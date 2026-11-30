@@ -515,8 +515,9 @@
 - (void)setClassicMode:(bool)classicMode {
     _info[@"classicMode"] = @(classicMode);
 
-    if(classicMode) {
+    if (classicMode) {
         [self defaultClassicMode];
+        [self save];
     } else {
         _info[@"LCClassicModeCache"] = nil;
         [self save];
@@ -524,7 +525,7 @@
 }
 
 - (NSUInteger)defaultClassicMode {
-    if(!self.classicMode) {
+    if (!self.classicMode || self.bundlePath.length == 0) {
         return 0;
     }
 
@@ -532,13 +533,20 @@
     NSDictionary *cache = _info[@"LCClassicModeCache"];
     NSNumber *cachedMode = cache[@"defaultClassicMode"];
     NSNumber *cachedSystemMajorVersion = cache[@"systemMajorVersion"];
-    if([cachedMode isKindOfClass:NSNumber.class] &&
-       [cachedSystemMajorVersion isKindOfClass:NSNumber.class] &&
-       cachedSystemMajorVersion.integerValue == systemMajorVersion) {
+    if ([cachedMode isKindOfClass:NSNumber.class] &&
+        [cachedSystemMajorVersion isKindOfClass:NSNumber.class] &&
+        cachedSystemMajorVersion.integerValue == systemMajorVersion) {
         return cachedMode.unsignedIntegerValue;
     }
 
     NSNumber *mode = LCGetDefaultClassicMode([NSURL fileURLWithPath:self.bundlePath]);
+    if (!mode) {
+        if (_info[@"LCClassicModeCache"] != nil) {
+            _info[@"LCClassicModeCache"] = nil;
+            [self save];
+        }
+        return 0;
+    }
 
     _info[@"LCClassicModeCache"] = @{
         @"defaultClassicMode": mode,

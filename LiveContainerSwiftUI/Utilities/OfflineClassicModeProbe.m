@@ -218,21 +218,25 @@ static BOOL LCSetScalarIvar(id object, const char *name, const void *value, size
 - (NSString *)vendorName { return nil; }
 - (NSArray*)UIBackgroundModes { return nil; }
 - (NSArray*)appTags { return nil; }
-- (BOOL)supportsMultiwindow { return nil; }
+- (BOOL)supportsMultiwindow { return NO; }
 - (LCFakeApplicationRecord*)correspondingApplicationRecord { return nil; }
 - (LCFakeApplicationRecord*)fbs_correspondingApplicationRecord { return nil; }
 @end
 
-void LCLoadSpringBoardFramework(void) {
+static BOOL LCLoadSpringBoardFramework(void) {
+    __block BOOL loaded = NO;
     bypass_os_variant_has_internal_content(^{
         dlerror();
         void *springBoard = dlopen("/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard",
                                    RTLD_LAZY | RTLD_GLOBAL);
-        (void)springBoard;
-        
-        NSCAssert(springBoard, @"Cannot load SpringBoard.framework: %s",
-                  dlerror() ?: "unknown dlopen error");
+        if (!springBoard) {
+            NSLog(@"[LC] Cannot load SpringBoard.framework: %s", dlerror() ?: "unknown dlopen error");
+            loaded = NO;
+        } else {
+            loaded = YES;
+        }
     });
+    return loaded;
 }
 
 static NSString *LCVersionString(uint32_t version) {
@@ -241,39 +245,79 @@ static NSString *LCVersionString(uint32_t version) {
 }
 
 NSNumber *LCGetDefaultClassicMode(NSURL *appURL) {
+    if (!appURL) {
+        return nil;
+    }
     NSBundle *bundle = [NSBundle bundleWithURL:appURL];
     NSURL *executableURL = bundle.executableURL;
-    assert(bundle && executableURL);
-    
+    if (!bundle || !executableURL) {
+        NSLog(@"[LC] LCGetDefaultClassicMode: missing bundle or executable for %@", appURL);
+        return nil;
+    }
+
     static Class SBApplicationClass;
     static Class SBApplicationInfoClass;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        LCLoadSpringBoardFramework();
-        SBApplicationClass = PrivClass(SBApplication);
-        SBApplicationInfoClass = PrivClass(SBApplicationInfo);
+        if (LCLoadSpringBoardFramework()) {
+            SBApplicationClass = PrivClass(SBApplication);
+            SBApplicationInfoClass = PrivClass(SBApplicationInfo);
+        }
     });
-    
+
+    if (!SBApplicationClass || !SBApplicationInfoClass) {
+        NSLog(@"[LC] LCGetDefaultClassicMode: unavailable SpringBoard classes (SBApplication=%@, SBApplicationInfo=%@, os=%@)",
+              SBApplicationClass, SBApplicationInfoClass, NSProcessInfo.processInfo.operatingSystemVersionString);
+        return nil;
+    }
+
     __block uint32_t sdk = 0;
     LCParseMachO(executableURL.fileSystemRepresentation, true, ^(const char *path, struct mach_header_64 *header, int fd, void *filePtr) {
         sdk = dyld_get_sdk_version((const struct mach_header *)header);
     });
-    
-    LCFakeApplicationProxy *proxy = [[LCFakeApplicationProxy alloc]
-                                     initWithBundle:bundle
-                                     executableURL:executableURL
-                                     sdkVersion:LCVersionString(sdk)
-                                     entitlements:@{}];
-    
-    SBApplicationInfo* sbAppInfo;
-    if ([SBApplicationInfoClass instancesRespondToSelector:@selector(_initWithApplicationProxy:record:appIdentity:processIdentity:overrideURL:)]) {
-        sbAppInfo = [[SBApplicationInfoClass alloc] _initWithApplicationProxy:proxy record:[LCFakeApplicationRecord new] appIdentity:[LCFakeApplicationIdentity new] processIdentity:[LCFakeProcessIdentity new] overrideURL:appURL];
-    } else {
-        sbAppInfo = [[SBApplicationInfoClass alloc] _initWithApplicationProxy:proxy overrideURL:appURL];
+
+    @try {
+        LCFakeApplicationProxy *proxy = [[LCFakeApplicationProxy alloc]
+                                         initWithBundle:bundle
+                                         executableURL:executableURL
+                                         sdkVersion:LCVersionString(sdk)
+                                         entitlements:@{}];
+
+        SBApplicationInfo *sbAppInfo = nil;
+        SEL modernInitSel = @selector(_initWithApplicationProxy:record:appIdentity:processIdentity:overrideURL:);
+        if ([SBApplicationInfoClass instancesRespondToSelector:modernInitSel]) {
+            sbAppInfo = [[SBApplicationInfoClass alloc] _initWithApplicationProxy:proxy
+                                                                           record:[LCFakeApplicationRecord new]
+                                                                      appIdentity:[LCFakeApplicationIdentity new]
+                                                                  processIdentity:[LCFakeProcessIdentity new]
+                                                                      overrideURL:appURL];
+        }
+        SEL legacyInitSel = @selector(_initWithApplicationProxy:overrideURL:);
+        if (!sbAppInfo && [SBApplicationInfoClass instancesRespondToSelector:legacyInitSel]) {
+            sbAppInfo = [[SBApplicationInfoClass alloc] _initWithApplicationProxy:proxy overrideURL:appURL];
+        }
+        if (!sbAppInfo) {
+            NSLog(@"[LC] LCGetDefaultClassicMode: SBApplicationInfo init returned nil (class=%@, os=%@)",
+                  NSStringFromClass(SBApplicationInfoClass), NSProcessInfo.processInfo.operatingSystemVersionString);
+            return nil;
+        }
+
+        SBApplication *sbApp = [[SBApplicationClass alloc] initWithApplicationInfo:sbAppInfo];
+        if (!sbApp) {
+            NSLog(@"[LC] LCGetDefaultClassicMode: SBApplication initWithApplicationInfo: returned nil (os=%@)",
+                  NSProcessInfo.processInfo.operatingSystemVersionString);
+            return nil;
+        }
+        if (![sbApp respondsToSelector:@selector(_defaultClassicMode)]) {
+            NSLog(@"[LC] LCGetDefaultClassicMode: SBApplication does not respond to _defaultClassicMode (os=%@)",
+                  NSProcessInfo.processInfo.operatingSystemVersionString);
+            return nil;
+        }
+
+        NSInteger mode = [sbApp _defaultClassicMode];
+        return @(mode);
+    } @catch (NSException *exception) {
+        NSLog(@"[LC] LCGetDefaultClassicMode exception: %@", exception);
+        return nil;
     }
-    assert(sbAppInfo);
-    SBApplication* sbApp = [[SBApplicationClass alloc] initWithApplicationInfo:sbAppInfo];
-    assert(sbApp);
-    NSInteger mode = [sbApp _defaultClassicMode];
-    return @(mode);
 }
