@@ -129,6 +129,7 @@ struct LaunchAppExtension: AppIntent {
 
         var bundleId: String? = nil
         var containerName: String? = nil
+        var urlToOpen: String? = nil
         var forceJIT: Bool = false
         guard var components = URLComponents(url: launchURL, resolvingAgainstBaseURL: false) else {
             throw LaunchAppExtensionError("URLComponents failed to initialize.")
@@ -151,6 +152,12 @@ struct LaunchAppExtension: AppIntent {
                 } else if forceJIT1 == "false" {
                     forceJIT = false
                 }
+            } else if queryItem.name == "open-url",
+                      let b64URL = queryItem.value,
+                      let urlData = Data(base64Encoded: b64URL),
+                      let decodedURL = String(data: urlData, encoding: .utf8),
+                      !decodedURL.isEmpty {
+                urlToOpen = decodedURL
             }
         }
         guard let bundleId else {
@@ -215,7 +222,11 @@ struct LaunchAppExtension: AppIntent {
         
         let willDirectLaunch = newLaunch && !forceJIT && !isHiden && !isLocked && !isJITNeeded
         if willDirectLaunch {
-            lcSharedDefaults.removeObject(forKey: "LCLaunchExtensionLaunchURL")
+            if let urlToOpen {
+                lcSharedDefaults.set(urlToOpen, forKey: "LCLaunchExtensionLaunchURL")
+            } else {
+                lcSharedDefaults.removeObject(forKey: "LCLaunchExtensionLaunchURL")
+            }
             lcSharedDefaults.set(schemeToLaunch, forKey: "LCLaunchExtensionScheme")
             lcSharedDefaults.set(bundleId, forKey: "LCLaunchExtensionBundleID")
             lcSharedDefaults.set(containerName, forKey: "LCLaunchExtensionContainerName")
