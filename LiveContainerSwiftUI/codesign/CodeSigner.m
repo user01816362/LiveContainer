@@ -32,9 +32,9 @@ static void installAppleDevelopmentIntermediate(void) {
     dispatch_once(&onceToken, ^{
         id intermediate;
 
-        CFDataRef data = (__bridge CFDataRef)(CFBridgingRelease(CFDataCreateWithBytesNoCopy(NULL, Apple_Worldwide_Developer_Relations_Certification_Authority_G3, sizeof(Apple_Worldwide_Developer_Relations_Certification_Authority_G3), kCFAllocatorNull)));
-
+        CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, Apple_Worldwide_Developer_Relations_Certification_Authority_G3, sizeof(Apple_Worldwide_Developer_Relations_Certification_Authority_G3), kCFAllocatorNull);
         intermediate = CFBridgingRelease(SecCertificateCreateWithData(NULL, data));
+        if (data) CFRelease(data);
 
         if (intermediate) {
             NSDictionary *query = @{
@@ -130,6 +130,7 @@ static NSError *applySignature(NSURL *url, NSDictionary *parameters) {
     status = SecCodeSignerAddSignatureWithErrors(signer, code, kSecCSDefaultFlags, &signingError);
     if(status == errSecInternalComponent && !appleG3Installed) {
         installAppleDevelopmentIntermediate();
+        if (signingError) CFRelease(signingError);
         signingError = NULL;
         status = SecCodeSignerAddSignatureWithErrors(signer, code, kSecCSDefaultFlags, &signingError);
     }
@@ -262,9 +263,9 @@ static void signFiles(NSArray<NSURL *> *files, NSData *data, NSString *password,
 }
 
 - (BOOL)checkValidityWithError:(NSError **)error {
-    CFDataRef data = (__bridge CFDataRef)(CFBridgingRelease(CFDataCreateWithBytesNoCopy(NULL, Apple_Worldwide_Developer_Relations_Certification_Authority_G3, sizeof(Apple_Worldwide_Developer_Relations_Certification_Authority_G3), kCFAllocatorNull)));
-
+    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, Apple_Worldwide_Developer_Relations_Certification_Authority_G3, sizeof(Apple_Worldwide_Developer_Relations_Certification_Authority_G3), kCFAllocatorNull);
     id intermediate = CFBridgingRelease(SecCertificateCreateWithData(NULL, data));
+    if (data) CFRelease(data);
 
     NSArray *certificates = intermediate ? @[_certificate, intermediate] : @[_certificate];
     id basicPolicy = CFBridgingRelease(SecPolicyCreateBasicX509());
