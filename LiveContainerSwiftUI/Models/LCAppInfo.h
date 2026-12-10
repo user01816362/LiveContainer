@@ -98,7 +98,6 @@ typedef NS_ENUM(NSInteger, MultitaskSpecified){
     NS_SWIFT_NAME(replaceInfoPlist(with:));
 - (BOOL)resetInfoPlistToOriginalWithError:(NSError * _Nullable * _Nullable)error
     NS_SWIFT_NAME(resetInfoPlistToOriginal());
-- (void)reloadInfoPlistFromDisk NS_SWIFT_NAME(reloadInfoPlistFromDisk());
 - (NSMutableArray<NSString *> * _Null_unspecified)urlSchemes;
 - (instancetype _Null_unspecified)initWithBundlePath:(NSString * _Null_unspecified)bundlePath;
 - (UIImage * _Null_unspecified)generateLiveContainerWrappedIconWithStyle:(GeneratedIconStyle)style;

@@ -494,15 +494,6 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         try await finishMetadataMutation(oldBundleId: oldBundleId, resignAfterSave: resignAfterSave)
     }
 
-    func notifyMetadataReloadedFromDisk() {
-        let oldBundleId = appInfo.bundleIdentifier() ?? ""
-        appInfo.reloadInfoPlistFromDisk()
-        let newBundleId = appInfo.bundleIdentifier() ?? oldBundleId
-        syncContainersAndSharedState(oldBundleId: oldBundleId, newBundleId: newBundleId)
-        metadataRevision &+= 1
-        objectWillChange.send()
-    }
-
     private func finishMetadataMutation(oldBundleId: String, resignAfterSave: Bool) async throws {
         let newBundleId = appInfo.bundleIdentifier() ?? oldBundleId
         syncContainersAndSharedState(oldBundleId: oldBundleId, newBundleId: newBundleId)

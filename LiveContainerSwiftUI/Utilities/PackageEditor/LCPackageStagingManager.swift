@@ -43,10 +43,6 @@ final class LCPackageStagingSession: Identifiable, @unchecked Sendable {
         }
     }
 
-    func markInstallSucceeded() {
-        cleanup(deleteSourceIPA: true)
-    }
-
     func cleanup(deleteSourceIPA: Bool = true) {
         let urlsToRemove: (URL?, URL?) = lock.withLock { state in
             let staging: URL? = state.didCleanStaging ? nil : stagingRootURL

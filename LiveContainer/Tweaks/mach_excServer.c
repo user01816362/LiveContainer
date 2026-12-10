@@ -77,7 +77,6 @@
 #define novalue void
 
 #define msgh_request_port    msgh_local_port
-#define MACH_MSGH_BITS_REQUEST(bits)    MACH_MSGH_BITS_LOCAL(bits)
 #define msgh_reply_port        msgh_remote_port
 #define MACH_MSGH_BITS_REPLY(bits)    MACH_MSGH_BITS_REMOTE(bits)
 

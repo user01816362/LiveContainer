@@ -1702,24 +1702,4 @@
     return YES;
 }
 
-- (void)reloadInfoPlistFromDisk {
-    NSString *infoPath = [_bundlePath stringByAppendingPathComponent:@"Info.plist"];
-    NSMutableDictionary *diskDict = [NSMutableDictionary dictionaryWithContentsOfFile:infoPath];
-    if (![diskDict isKindOfClass:NSMutableDictionary.class]) {
-        return;
-    }
-    if ([self doUseLCBundleId]) {
-        NSString *diskId = diskDict[@"CFBundleIdentifier"];
-        NSString *lcId = NSBundle.mainBundle.bundleIdentifier;
-        if ([diskId isKindOfClass:NSString.class] && diskId.length > 0 && lcId.length > 0 && ![diskId isEqualToString:lcId]) {
-            _info[@"LCOrignalBundleIdentifier"] = diskId;
-            diskDict[@"CFBundleIdentifier"] = lcId;
-            [self writeInfoPlistDictionaryAtomically:diskDict error:nil];
-            [self save];
-        }
-    }
-    _infoPlist = diskDict;
-    [self clearIconCache];
-}
-
 @end

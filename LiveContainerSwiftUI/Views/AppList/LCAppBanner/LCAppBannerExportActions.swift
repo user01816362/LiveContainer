@@ -127,7 +127,7 @@ extension LCAppBannerViewController {
             try fileManager.removeItem(at: lcAppInfoPath)
         }
 
-        for fileName in ["LCAppIconLight.png", "LCAppIconDark.png", "zsign_cache.json", "LiveContainer.tmp"] {
+        for fileName in ["LCAppIconLight.png", "LCAppIconDark.png", "LiveContainer.tmp"] {
             let fileURL = clonedBundleURL.appendingPathComponent(fileName)
             if fileManager.fileExists(atPath: fileURL.path) {
                 try? fileManager.removeItem(at: fileURL)

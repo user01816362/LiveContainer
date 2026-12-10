@@ -173,10 +173,6 @@ final class LCBoundedFileReader: @unchecked Sendable {
         return bigEndian ? raw.bigEndian : UInt64(littleEndian: raw)
     }
 
-    func readInt32(offset: UInt64, bigEndian: Bool = false) throws -> Int32 {
-        Int32(bitPattern: try readUInt32(offset: offset, bigEndian: bigEndian))
-    }
-
     // MARK: - Fast Mach-O Magic Detection & Bundle Resolution
 
     /// Known thin and universal (fat) Mach-O magic headers (host little-endian view).

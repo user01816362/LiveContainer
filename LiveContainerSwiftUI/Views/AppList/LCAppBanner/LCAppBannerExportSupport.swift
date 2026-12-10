@@ -40,7 +40,7 @@ func lcExportArtifactFileURL(fileName: String, fileManager: FileManager = .defau
 
 /// Restores `Info.plist` if `doUseLCBundleId` overwrote `CFBundleIdentifier` and
 /// strips LiveContainer-internal metadata files (`LCAppInfo.plist`, icon caches,
-/// `zsign_cache.json`, `LiveContainer.tmp`, `LCAppExtension.plist`, `LCUserData`)
+/// `LiveContainer.tmp`, `LCAppExtension.plist`, `LCUserData`)
 /// from a staged `.app` bundle. Optionally unpatches `MH_DYLIB` executables back
 /// to `MH_EXECUTE` for portable IPA exports.
 func lcSanitizeStagedAppBundle(
@@ -68,7 +68,7 @@ func lcSanitizeStagedAppBundle(
         }
     }
 
-    for artifact in ["LCAppInfo.plist", "LCAppIconLight.png", "LCAppIconDark.png", "zsign_cache.json", "LiveContainer.tmp", "LCUserData"] {
+    for artifact in ["LCAppInfo.plist", "LCAppIconLight.png", "LCAppIconDark.png", "LiveContainer.tmp", "LCUserData"] {
         let artifactURL = bundleURL.appendingPathComponent(artifact)
         if fileManager.fileExists(atPath: artifactURL.path) {
             try? fileManager.removeItem(at: artifactURL)

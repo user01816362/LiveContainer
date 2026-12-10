@@ -303,20 +303,6 @@ struct SiteAssociation : Decodable, Sendable {
 }
 
 
-struct JITStreamerEBLaunchAppResponse : Codable, Sendable {
-    let ok: Bool
-    let launching: Bool
-    let position: Int?
-    let error: String?
-}
-
-struct JITStreamerEBStatusResponse : Codable, Sendable {
-    let ok: Bool
-    let done: Bool
-    let position: Int?
-    let error: String?
-}
-
 struct JITStreamerEBMountResponse : Codable, Sendable {
     let ok: Bool
     let mounting: Bool
