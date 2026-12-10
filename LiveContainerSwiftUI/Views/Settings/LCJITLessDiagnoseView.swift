@@ -425,9 +425,10 @@ struct LCJITLessDiagnoseView : View {
     func validateCertificate() {
         certificateStatus = -1
         certificateValidateUntil = nil
+        certTeamId = nil
         Task { @MainActor in
             let (status, date, ou, error): (Int32, Date?, String?, String?) = await withCheckedContinuation { continuation in
-                _ = LCUtils.validateCertificate { status, date, ou, error in
+                LCUtils.validateCertificate { status, date, ou, error in
                     continuation.resume(returning: (status, date, ou, error))
                 }
             }

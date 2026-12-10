@@ -82,7 +82,7 @@ extension LCUtils {
         }
 
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            let progress = signFilesWithZSign(with: filesToSign) { success, error in
+            let progress = signFiles(with: filesToSign) { success, error in
                 if success {
                     c.resume()
                     return

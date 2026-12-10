@@ -277,7 +277,7 @@ final class LCAppInstaller {
                 }
 
                 // Extract sibling LCContainerData (or legacy LCUserData) OUT of the bundle BEFORE
-                // LCAppInfo/ZSign touch it so user data is never signed as app bundle resources.
+                // signing so user data is never included as an app bundle resource.
                 var resolvedImportedDataURL: URL? = nil
                 let siblingDataURL = archiveRootDir.appendingPathComponent("LCContainerData", isDirectory: true)
                 let siblingValues = try? siblingDataURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])

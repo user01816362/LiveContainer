@@ -10,7 +10,6 @@ typedef NS_ENUM(NSInteger, Store){
     Unknown = -1
 };
 
-void refreshFile(NSString * _Null_unspecified execPath);
 int dyld_get_program_sdk_version(void);
 uint32_t dyld_get_sdk_version(const struct mach_header * _Null_unspecified mh);
 
@@ -32,10 +31,10 @@ uint32_t dyld_get_sdk_version(const struct mach_header * _Null_unspecified mh);
 + (void)launchMultitaskGuestApp:(nonnull NSString *)displayName completionHandler:(void (^ NS_SWIFT_SENDABLE _Nullable)(NSNumber * _Nullable pid, NSError * _Nullable error))completionHandler;
 
 
-+ (nullable NSProgress *)signAppBundleWithZSign:(nonnull NSURL *)path completionHandler:(void (^ NS_SWIFT_SENDABLE _Nonnull)(BOOL success, NSError * _Nullable error))completionHandler;
-+ (nullable NSProgress *)signFilesWithZSignWithURLs:(nonnull NSArray<NSURL*>*)urls completionHandler:(void (^ NS_SWIFT_SENDABLE _Nonnull)(BOOL success, NSError * _Nullable error))completionHandler;
++ (nullable NSProgress *)signAppBundleWithURL:(nonnull NSURL *)path completionHandler:(void (^ NS_SWIFT_SENDABLE _Nonnull)(BOOL success, NSError * _Nullable error))completionHandler;
++ (nullable NSProgress *)signFilesWithURLs:(nonnull NSArray<NSURL*>*)urls completionHandler:(void (^ NS_SWIFT_SENDABLE _Nonnull)(BOOL success, NSError * _Nullable error))completionHandler;
 + (nullable NSString*)getCertTeamIdWithKeyData:(nonnull NSData*)keyData password:(nullable NSString*)password;
-+ (int)validateCertificateWithCompletionHandler:(void(^ NS_SWIFT_SENDABLE _Nonnull)(int status, NSDate * _Nullable expirationDate, NSString * _Nullable organizationalUnitName, NSString * _Nullable error))completionHandler;
++ (void)validateCertificateWithCompletionHandler:(void(^ NS_SWIFT_SENDABLE _Nonnull)(int status, NSDate * _Nullable expirationDate, NSString * _Nullable organizationalUnitName, NSString * _Nullable error))completionHandler;
 
 + (BOOL)isTXMScriptRequired;
 + (NSString * _Null_unspecified)base64EncodedUniversalJITScript;
@@ -52,14 +51,6 @@ uint32_t dyld_get_sdk_version(const struct mach_header * _Null_unspecified mh);
 
 @interface NSUserDefaults(LiveContainerSideStore)
 + (bool)sideStoreExist;
-@end
-
-@interface LCP12CertHelper : NSObject
-
-- (instancetype _Null_unspecified)initWithP12Data:(NSData * _Null_unspecified)p12Data password:(NSString * _Null_unspecified)password error:(NSError * _Null_unspecified * _Null_unspecified)error;
-- (NSDate * _Null_unspecified)getNotValidityNotAfterWithError:(NSError * _Null_unspecified * _Null_unspecified)error;
-- (NSString * _Null_unspecified)getOrgnizationUnitWithError:(NSError * _Null_unspecified * _Null_unspecified)error;
-
 @end
 
 typedef NS_ENUM(NSInteger, GeneratedIconStyle){
