@@ -1,0 +1,2654 @@
+//
+//  LCAgentWorkspaceTools.swift
+//  LiveContainerSwiftUI
+//
+//  Studio project store (with strict path-traversal & symlink escape guards),
+//  pluggable on-device build bridge, and LiveContainer-native tool registry for
+//  workspace editing, Multitask/Debug Studio control, Binary Dump queries,
+//  Apple DocC lookup, project notes, and structured user questions.
+//
+
+import Foundation
+
+// MARK: - Pluggable Compiler / Export Bridge (Milestone 4 Hook)
+
+protocol LCAgentBuildBridge: Sendable {
+    func buildProject(projectId: String, configuration: String) async throws -> String
+    func exportIPA(projectId: String) async throws -> String
+}
+
+// MARK: - Tool Execution Outcome
+
+struct LCAgentToolExecutionOutcome: Sendable {
+    let content: String
+    let isError: Bool
+    let imageBase64: String?
+    let fileChange: LCAgentFileChangeSummary?
+    let pendingQuestions: [LCAgentQuestion]?
+
+    init(
+        content: String,
+        isError: Bool = false,
+        imageBase64: String? = nil,
+        fileChange: LCAgentFileChangeSummary? = nil,
+        pendingQuestions: [LCAgentQuestion]? = nil
+    ) {
+        self.content = content
+        self.isError = isError
+        self.imageBase64 = imageBase64
+        self.fileChange = fileChange
+        self.pendingQuestions = pendingQuestions
+    }
+}
+
+// MARK: - Studio Project Store
+
+enum LCStudioProjectStoreError: LocalizedError, Sendable {
+    case invalidProjectId(String)
+    case invalidProjectName
+    case projectNotFound(String)
+    case unsafeRelativePath(String)
+    case fileNotFound(String)
+    case ioFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidProjectId(let id):
+            return "Invalid Studio project ID: '\(id)'."
+        case .invalidProjectName:
+            return "Project name must not be empty."
+        case .projectNotFound(let id):
+            return "Studio project '\(id)' was not found."
+        case .unsafeRelativePath(let path):
+            return "Blocked unsafe or out-of-sandbox path: '\(path)'."
+        case .fileNotFound(let path):
+            return "File not found in project: '\(path)'."
+        case .ioFailed(let detail):
+            return "Studio project I/O error: \(detail)"
+        }
+    }
+}
+
+enum LCStudioProjectStore {
+    private static var rootURL: URL {
+        LCPath.studioProjectsPath
+    }
+
+    static func projectDirectory(id: String) -> URL {
+        let safeId = sanitizedSingleComponent(id, fallback: "invalid-project")
+        return rootURL.appendingPathComponent(safeId, isDirectory: true)
+    }
+
+    static func listProjects() -> [LCStudioProjectInfo] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: rootURL.path),
+              let entries = try? fm.contentsOfDirectory(
+                at: rootURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+              ) else {
+            return []
+        }
+
+        var projects: [LCStudioProjectInfo] = []
+        for url in entries {
+            guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true,
+                  values.isSymbolicLink != true else {
+                continue
+            }
+            let manifestURL = url.appendingPathComponent("project.json")
+            if let info = decodeProjectInfo(at: manifestURL) {
+                projects.append(info)
+            }
+        }
+
+        return projects.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    static func loadProject(id: String) -> LCStudioProjectInfo? {
+        guard isSafeSingleComponent(id) else { return nil }
+        let manifestURL = projectDirectory(id: id).appendingPathComponent("project.json")
+        return decodeProjectInfo(at: manifestURL)
+    }
+
+    static func createProject(
+        name: String,
+        bundleIdentifier: String? = nil,
+        template: String = "swiftui"
+    ) throws -> LCStudioProjectInfo {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw LCStudioProjectStoreError.invalidProjectName
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
+
+        let slug = makeSlug(from: trimmedName)
+        let shortUUID = String(UUID().uuidString.prefix(8)).lowercased()
+        let projectId = "\(slug)-\(shortUUID)"
+        let projectDir = rootURL.appendingPathComponent(projectId, isDirectory: true)
+
+        let resolvedBundleId: String
+        if let explicit = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            resolvedBundleId = explicit
+        } else {
+            let bundleSlug = slug.replacingOccurrences(of: "_", with: "-")
+            resolvedBundleId = "com.livecontainer.studio.\(bundleSlug)"
+        }
+
+        let now = Date()
+        let info = LCStudioProjectInfo(
+            id: projectId,
+            name: trimmedName,
+            bundleIdentifier: resolvedBundleId,
+            sdkVersion: "27.0",
+            minimumIOSVersion: "16.0",
+            createdAt: now,
+            updatedAt: now
+        )
+
+        let sourcesDir = projectDir.appendingPathComponent("Sources", isDirectory: true)
+        let resourcesDir = projectDir.appendingPathComponent("Resources", isDirectory: true)
+        let testsDir = projectDir.appendingPathComponent("Tests", isDirectory: true)
+        let agentDir = projectDir.appendingPathComponent("agent", isDirectory: true)
+
+        try fm.createDirectory(at: sourcesDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: testsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: agentDir, withIntermediateDirectories: true)
+
+        let typePrefix = makeSwiftIdentifier(from: trimmedName)
+        let normalizedTemplate = template.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let appSwift = makeStarterAppSwift(typePrefix: typePrefix, appName: trimmedName)
+        let contentViewSwift = makeStarterContentViewSwift(
+            appName: trimmedName,
+            template: normalizedTemplate
+        )
+        let starterTestSwift = makeStarterTestsSwift(typePrefix: typePrefix, appName: trimmedName)
+        let notesMarkdown = """
+        # \(trimmedName) — Agent Notes
+
+        - Bundle Identifier: `\(resolvedBundleId)`
+        - Template: `\(normalizedTemplate.isEmpty ? "swiftui" : normalizedTemplate)`
+        - Target SDK: iOS \(info.sdkVersion) (min iOS \(info.minimumIOSVersion))
+
+        ## Architecture & Decisions
+        - Initial SwiftUI app scaffold created.
+        """
+
+        try appSwift.write(to: sourcesDir.appendingPathComponent("App.swift"), atomically: true, encoding: .utf8)
+        try contentViewSwift.write(to: sourcesDir.appendingPathComponent("ContentView.swift"), atomically: true, encoding: .utf8)
+        try starterTestSwift.write(to: testsDir.appendingPathComponent("\(typePrefix)Tests.swift"), atomically: true, encoding: .utf8)
+        try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+        try saveProjectInfo(info, to: projectDir.appendingPathComponent("project.json"))
+
+        return info
+    }
+
+    static func deleteProject(id: String) throws {
+        guard isSafeSingleComponent(id) else {
+            throw LCStudioProjectStoreError.invalidProjectId(id)
+        }
+        let dir = rootURL.appendingPathComponent(id, isDirectory: true)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path) else {
+            throw LCStudioProjectStoreError.projectNotFound(id)
+        }
+
+        let canonicalRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let canonicalDir = dir.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        guard canonicalDir.hasPrefix(rootPrefix) else {
+            throw LCStudioProjectStoreError.invalidProjectId(id)
+        }
+
+        try fm.removeItem(at: dir)
+    }
+
+    static func listRelativeFiles(projectId: String) -> [String] {
+        guard isSafeSingleComponent(projectId) else { return [] }
+        let projectDir = rootURL.appendingPathComponent(projectId, isDirectory: true)
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: projectDir.path, isDirectory: &isDir), isDir.boolValue else {
+            return []
+        }
+
+        let canonicalRoot = projectDir.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+
+        guard let enumerator = fm.enumerator(
+            at: projectDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsPackageDescendants]
+        ) else {
+            return []
+        }
+
+        var files: [String] = []
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isSymbolicLink != true,
+                  values.isRegularFile == true else {
+                continue
+            }
+            let canonicalPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard canonicalPath.hasPrefix(rootPrefix) else {
+                continue
+            }
+            let relPath = String(canonicalPath.dropFirst(rootPrefix.count))
+            if !relPath.isEmpty {
+                files.append(relPath)
+            }
+        }
+
+        return files.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    /// Resolves `relativePath` strictly inside `LCPath.studioProjectsPath/<projectId>/`,
+    /// blocking `..`, absolute paths, backslashes, NUL bytes, and symlink escapes.
+    static func resolveSafePath(projectId: String, relativePath: String) throws -> URL {
+        guard isSafeSingleComponent(projectId) else {
+            throw LCStudioProjectStoreError.invalidProjectId(projectId)
+        }
+
+        let projectDir = rootURL.appendingPathComponent(projectId, isDirectory: true)
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: projectDir.path, isDirectory: &isDir), isDir.boolValue else {
+            throw LCStudioProjectStoreError.projectNotFound(projectId)
+        }
+
+        // Verify projectDir itself is not a symlink escaping studioProjectsPath.
+        if let dirVals = try? projectDir.resourceValues(forKeys: [.isSymbolicLinkKey]),
+           dirVals.isSymbolicLink == true {
+            throw LCStudioProjectStoreError.invalidProjectId(projectId)
+        }
+
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("/"),
+              !trimmed.hasPrefix("~"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else {
+            throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+        }
+
+        let rawComponents = trimmed.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !rawComponents.isEmpty else {
+            throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+        }
+
+        for comp in rawComponents {
+            if comp.isEmpty || comp == "." || comp == ".." {
+                throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+            }
+        }
+
+        let canonicalRootURL = projectDir.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalRootPath = canonicalRootURL.path
+        let rootPrefix = canonicalRootPath.hasSuffix("/") ? canonicalRootPath : canonicalRootPath + "/"
+
+        // Walk each component from the canonical project root and reject any symlink component.
+        var cursorURL = canonicalRootURL
+        for comp in rawComponents {
+            cursorURL.appendPathComponent(comp)
+            if fm.fileExists(atPath: cursorURL.path) {
+                let values = try cursorURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+                if values.isSymbolicLink == true {
+                    throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+                }
+                let resolvedStep = cursorURL.resolvingSymlinksInPath().standardizedFileURL.path
+                guard resolvedStep.hasPrefix(rootPrefix) else {
+                    throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+                }
+            }
+        }
+
+        let finalStandardized = cursorURL.standardizedFileURL
+        guard finalStandardized.path.hasPrefix(rootPrefix) else {
+            throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+        }
+
+        // Also check the resolved path if the file already exists.
+        if fm.fileExists(atPath: finalStandardized.path) {
+            let resolvedFinal = finalStandardized.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolvedFinal.hasPrefix(rootPrefix) else {
+                throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+            }
+        }
+
+        return finalStandardized
+    }
+
+    static func touchProjectUpdatedAt(id: String) {
+        guard isSafeSingleComponent(id) else { return }
+        let manifestURL = rootURL
+            .appendingPathComponent(id, isDirectory: true)
+            .appendingPathComponent("project.json")
+        guard var info = decodeProjectInfo(at: manifestURL) else { return }
+        info.updatedAt = Date()
+        try? saveProjectInfo(info, to: manifestURL)
+    }
+
+    // MARK: - Internal Helpers
+
+    private static func isSafeSingleComponent(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed == value,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else {
+            return false
+        }
+        return true
+    }
+
+    private static func sanitizedSingleComponent(_ raw: String, fallback: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
+        let collapsed = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: ".-"))
+        if collapsed.isEmpty || collapsed == "." || collapsed == ".." {
+            return fallback
+        }
+        return collapsed
+    }
+
+    private static func makeSlug(from name: String) -> String {
+        let lowered = name.lowercased()
+        var out = ""
+        var prevDash = false
+        for scalar in lowered.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                out.unicodeScalars.append(scalar)
+                prevDash = false
+            } else if !prevDash && !out.isEmpty {
+                out.append("-")
+                prevDash = true
+            }
+        }
+        let trimmed = out.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return trimmed.isEmpty ? "app" : String(trimmed.prefix(32))
+    }
+
+    private static func makeSwiftIdentifier(from name: String) -> String {
+        let parts = name.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        let camel = parts.map { part -> String in
+            guard let first = part.first else { return "" }
+            return String(first).uppercased() + part.dropFirst()
+        }.joined()
+        if camel.isEmpty {
+            return "StudioApp"
+        }
+        if let first = camel.first, first.isNumber {
+            return "App" + camel
+        }
+        return camel
+    }
+
+    private static func decodeProjectInfo(at url: URL) -> LCStudioProjectInfo? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let isoDecoder = JSONDecoder()
+        isoDecoder.dateDecodingStrategy = .iso8601
+        if let info = try? isoDecoder.decode(LCStudioProjectInfo.self, from: data) {
+            return info
+        }
+        return try? JSONDecoder().decode(LCStudioProjectInfo.self, from: data)
+    }
+
+    private static func saveProjectInfo(_ info: LCStudioProjectInfo, to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(info)
+        try data.write(to: url, options: .atomic)
+    }
+
+    private static func makeStarterAppSwift(typePrefix: String, appName: String) -> String {
+        """
+        import SwiftUI
+
+        @main
+        struct \(typePrefix)App: App {
+            var body: some Scene {
+                WindowGroup {
+                    ContentView()
+                }
+            }
+        }
+        """
+    }
+
+    private static func makeStarterContentViewSwift(appName: String, template: String) -> String {
+        if template == "tabbed" {
+            return """
+            import SwiftUI
+
+            struct ContentView: View {
+                @State private var selectedTab = 0
+
+                var body: some View {
+                    TabView(selection: $selectedTab) {
+                        NavigationStack {
+                            VStack(spacing: 16) {
+                                Image(systemName: "sparkles")
+                                    .font(.largeTitle)
+                                    .foregroundStyle(.tint)
+                                Text("\(appName)")
+                                    .font(.title2.bold())
+                            }
+                            .padding()
+                            .navigationTitle("Home")
+                        }
+                        .tabItem {
+                            Label("Home", systemImage: "house")
+                        }
+                        .tag(0)
+
+                        NavigationStack {
+                            Text("Settings")
+                                .foregroundStyle(.secondary)
+                                .navigationTitle("Settings")
+                        }
+                        .tabItem {
+                            Label("Settings", systemImage: "gearshape")
+                        }
+                        .tag(1)
+                    }
+                }
+            }
+            """
+        }
+
+        return """
+        import SwiftUI
+
+        struct ContentView: View {
+            @State private var counter = 0
+
+            var body: some View {
+                NavigationStack {
+                    VStack(spacing: 20) {
+                        Image(systemName: "app.dashed")
+                            .font(.system(size: 48))
+                            .foregroundStyle(.tint)
+                        Text("\(appName)")
+                            .font(.title.bold())
+                        Text("Count: \\(counter)")
+                            .font(.headline)
+                            .monospacedDigit()
+                        Button("Increment") {
+                            counter += 1
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding()
+                    .navigationTitle("\(appName)")
+                }
+            }
+        }
+        """
+    }
+
+    private static func makeStarterTestsSwift(typePrefix: String, appName: String) -> String {
+        """
+        import Foundation
+
+        enum \(typePrefix)SmokeTests {
+            static func verifyLaunchTitle() -> Bool {
+                return !"\(appName)".isEmpty
+            }
+        }
+        """
+    }
+}
+
+// MARK: - Tool Registry & Execution Engine
+
+enum LCAgentToolRegistry {
+    private static let maxReadFileBytes = 2 * 1024 * 1024
+    private static let maxGrepFileBytes = 1024 * 1024
+    private static let maxToolOutputChars = 28_000
+    private static let maxAppleDocsBytes = 8 * 1024
+
+    // MARK: - Tool Definitions (All LiveContainer-Native Tools)
+
+    static let allDefinitions: [LCAgentToolDefinition] = [
+        // 1. Workspace / Project (8 tools)
+        LCAgentToolDefinition(
+            name: "list_projects",
+            description: "List all SwiftUI Studio projects stored in LiveContainer.",
+            inputSchema: schema(properties: [:], required: [])
+        ),
+        LCAgentToolDefinition(
+            name: "create_project",
+            description: "Create a new SwiftUI Studio project with starter Sources/App.swift, Sources/ContentView.swift, Tests/, Resources/, and agent/notes.md.",
+            inputSchema: schema(
+                properties: [
+                    "name": prop("string", "Display name for the new project."),
+                    "bundle_identifier": prop("string", "Optional bundle identifier (e.g., com.example.myapp)."),
+                    "template": prop("string", "Starter template: 'swiftui' (default) or 'tabbed'.")
+                ],
+                required: ["name"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "list_files",
+            description: "List relative file paths inside a Studio project.",
+            inputSchema: schema(
+                properties: [
+                    "project_id": prop("string", "Optional project ID (defaults to active project)."),
+                    "prefix": prop("string", "Optional relative directory prefix filter (e.g., 'Sources/').")
+                ],
+                required: []
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "read_file",
+            description: "Read a UTF-8 text file from a Studio project with 1-based line numbers.",
+            inputSchema: schema(
+                properties: [
+                    "path": prop("string", "Relative file path inside the project (e.g., 'Sources/ContentView.swift')."),
+                    "project_id": prop("string", "Optional project ID (defaults to active project)."),
+                    "start_line": prop("integer", "Optional 1-based starting line number (default 1)."),
+                    "end_line": prop("integer", "Optional 1-based inclusive ending line number."),
+                    "max_lines": prop("integer", "Maximum number of lines to return (default 300, max 600).")
+                ],
+                required: ["path"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "write_file",
+            description: "Create or overwrite a UTF-8 file inside a Studio project and return a unified diff.",
+            inputSchema: schema(
+                properties: [
+                    "path": prop("string", "Relative file path inside the project."),
+                    "content": prop("string", "Full UTF-8 file contents to write."),
+                    "project_id": prop("string", "Optional project ID (defaults to active project).")
+                ],
+                required: ["path", "content"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "edit_file",
+            description: "Perform an exact all-or-nothing search-and-replace edit in a project file and return a unified diff. Fails if old_text is missing or ambiguous unless replace_all is true.",
+            inputSchema: schema(
+                properties: [
+                    "path": prop("string", "Relative file path inside the project."),
+                    "old_text": prop("string", "Exact existing text to replace."),
+                    "new_text": prop("string", "Replacement text."),
+                    "replace_all": prop("boolean", "Replace all occurrences when true (default false requires a unique match)."),
+                    "project_id": prop("string", "Optional project ID (defaults to active project).")
+                ],
+                required: ["path", "old_text", "new_text"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "delete_file",
+            description: "Delete a regular file inside a Studio project (cannot delete project.json).",
+            inputSchema: schema(
+                properties: [
+                    "path": prop("string", "Relative file path to delete."),
+                    "project_id": prop("string", "Optional project ID (defaults to active project).")
+                ],
+                required: ["path"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "grep_files",
+            description: "Search across text files in a Studio project using literal substring or regular expression matching (capped at 50 matches).",
+            inputSchema: schema(
+                properties: [
+                    "pattern": prop("string", "Substring or regex pattern to search for."),
+                    "project_id": prop("string", "Optional project ID (defaults to active project)."),
+                    "path_prefix": prop("string", "Optional relative path prefix filter."),
+                    "is_regex": prop("boolean", "Interpret pattern as regular expression when true (default false)."),
+                    "case_sensitive": prop("boolean", "Match case-sensitively when true (default false)."),
+                    "max_results": prop("integer", "Maximum matches to return (default 50, max 50).")
+                ],
+                required: ["pattern"]
+            )
+        ),
+
+        // 2. LiveContainer Apps & Multitask (3 tools)
+        LCAgentToolDefinition(
+            name: "list_installed_apps",
+            description: "List apps installed in LiveContainer with display name, bundle ID, version, running status, and containers.",
+            inputSchema: schema(
+                properties: [
+                    "query": prop("string", "Optional case-insensitive filter on name or bundle ID."),
+                    "include_hidden": prop("boolean", "Include unlocked hidden apps when true (default false).")
+                ],
+                required: []
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "open_app_debug_studio",
+            description: "Open an installed LiveContainer app in Debug Studio so debug_* runtime tools can inspect and drive it.",
+            inputSchema: schema(
+                properties: [
+                    "bundle_id": prop("string", "Installed app bundle identifier."),
+                    "name": prop("string", "Installed app display name (used if bundle_id is omitted).")
+                ],
+                required: []
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "launch_app_multitask",
+            description: "Launch an installed LiveContainer app in Multitask mode.",
+            inputSchema: schema(
+                properties: [
+                    "bundle_id": prop("string", "Installed app bundle identifier."),
+                    "name": prop("string", "Installed app display name (used if bundle_id is omitted)."),
+                    "container_folder_name": prop("string", "Optional container folder name to launch with."),
+                    "url": prop("string", "Optional URL scheme string to hand off on launch.")
+                ],
+                required: []
+            )
+        ),
+
+        // 3. Live LCDebugAgent Runtime Inspection & QA Driving (7 tools)
+        LCAgentToolDefinition(
+            name: "debug_status",
+            description: "Read live telemetry from the connected Debug Studio guest app (PID, port, CPU%, RAM MB, FPS, threads, JIT status, error counts).",
+            inputSchema: schema(properties: [:], required: [])
+        ),
+        LCAgentToolDefinition(
+            name: "debug_read_logs",
+            description: "Read recent console logs from the connected Debug Studio session (limit capped at 100).",
+            inputSchema: schema(
+                properties: [
+                    "stream": prop("string", "Filter stream: 'all', 'stdio', 'nslog', 'oslog', 'webview', or 'errors'."),
+                    "query": prop("string", "Optional case-insensitive substring filter."),
+                    "limit": prop("integer", "Maximum recent log entries to return (default 50, max 100).")
+                ],
+                required: []
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "debug_read_network",
+            description: "Read recent captured HTTP/WebSocket transactions from the connected Debug Studio session.",
+            inputSchema: schema(
+                properties: [
+                    "host": prop("string", "Optional host substring filter."),
+                    "method": prop("string", "Optional HTTP method filter (e.g., GET, POST)."),
+                    "status": prop("string", "Optional status filter: 'all', '2xx', '3xx', '4xx', '5xx', 'errors', 'inflight', or exact numeric code."),
+                    "query": prop("string", "Optional URL/mime/GraphQL substring filter."),
+                    "limit": prop("integer", "Maximum transactions to return (default 30, max 100).")
+                ],
+                required: []
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "debug_capture_screenshot",
+            description: "Capture a live PNG screenshot and numbered accessibility element list from the guest app in Debug Studio.",
+            inputSchema: schema(
+                properties: [
+                    "include_tree": prop("boolean", "Include numbered accessibility elements (default true)."),
+                    "max_width": prop("integer", "Maximum image width in pixels (default 720, range 240-1080).")
+                ],
+                required: []
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "debug_drive_ui",
+            description: "Execute automated UI actions inside the guest app connected to Debug Studio ('tap', 'scroll', 'type', 'back', 'wait').",
+            inputSchema: schema(
+                properties: [
+                    "steps": .object([
+                        "type": .string("array"),
+                        "description": .string("Ordered UI steps to perform (max 25)."),
+                        "items": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "action": prop("string", "One of: 'tap', 'scroll', 'type', 'back', 'wait'."),
+                                "index": prop("integer", "Element index from debug_capture_screenshot."),
+                                "label": prop("string", "Accessibility label or identifier target."),
+                                "text": prop("string", "Text to type for 'type' action."),
+                                "direction": prop("string", "Scroll direction: 'up', 'down', 'left', or 'right'."),
+                                "ms": prop("integer", "Wait duration in milliseconds for 'wait' action (0-10000).")
+                            ]),
+                            "required": .array([.string("action")])
+                        ])
+                    ])
+                ],
+                required: ["steps"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "debug_view_hierarchy",
+            description: "Capture and summarize the live UIWindow/UIView hierarchy from the guest app in Debug Studio.",
+            inputSchema: schema(
+                properties: [
+                    "max_depth": prop("integer", "Maximum tree depth to format (default 8, max 20)."),
+                    "include_hidden": prop("boolean", "Include hidden views when true (default false).")
+                ],
+                required: []
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "debug_read_tests",
+            description: "Fetch recorded in-app test events from the guest Debug Agent (/api/tests).",
+            inputSchema: schema(properties: [:], required: [])
+        ),
+
+        // 4. Organized Binary Dump Manager (6 tools)
+        LCAgentToolDefinition(
+            name: "dumps_list",
+            description: "List persistent Binary Inspector dumps available in LiveContainer.",
+            inputSchema: schema(
+                properties: [
+                    "query": prop("string", "Optional filter on display name, bundle ID, or dump ID.")
+                ],
+                required: []
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "dump_summary",
+            description: "Read manifest metadata and SUMMARY.md for a saved binary dump.",
+            inputSchema: schema(
+                properties: [
+                    "dump_id": prop("string", "Dump identifier from dumps_list.")
+                ],
+                required: ["dump_id"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "dump_search",
+            description: "Run paginated SQLite FTS5 search across a binary dump (ObjC classes, Swift types, symbols, strings, entitlements, dylibs).",
+            inputSchema: schema(
+                properties: [
+                    "dump_id": prop("string", "Dump identifier."),
+                    "query": prop("string", "Search query string."),
+                    "scope": prop("string", "Scope: 'all', 'objc', 'swift', 'symbols', 'strings', 'entitlements', or 'dylibs'."),
+                    "target_slug": prop("string", "Optional target binary slug from dump_summary."),
+                    "limit": prop("integer", "Page size (default 30, max 100)."),
+                    "offset": prop("integer", "Pagination offset (default 0).")
+                ],
+                required: ["dump_id", "query"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "dump_read_file",
+            description: "Read a line range from any text artifact inside a binary dump (ObjC/Swift headers, metadata JSON, strings, notes).",
+            inputSchema: schema(
+                properties: [
+                    "dump_id": prop("string", "Dump identifier."),
+                    "relative_path": prop("string", "Relative file path inside the dump (e.g., from dump_search hits)."),
+                    "start_line": prop("integer", "1-based starting line number (default 1)."),
+                    "max_lines": prop("integer", "Maximum lines to read (default 200, max 400).")
+                ],
+                required: ["dump_id", "relative_path"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "dump_diff",
+            description: "Compute a structural diff between two binary dumps (added/removed ObjC classes, Swift types, entitlements, and dylibs).",
+            inputSchema: schema(
+                properties: [
+                    "old_dump_id": prop("string", "Baseline/older dump identifier."),
+                    "new_dump_id": prop("string", "Updated/newer dump identifier.")
+                ],
+                required: ["old_dump_id", "new_dump_id"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "dump_write_note",
+            description: "Write or append reverse-engineering research findings into a dump's notes directory (defaults to notes/findings.md).",
+            inputSchema: schema(
+                properties: [
+                    "dump_id": prop("string", "Dump identifier."),
+                    "content": prop("string", "Markdown note content to save."),
+                    "file_name": prop("string", "Optional note file name (default 'findings.md')."),
+                    "append": prop("boolean", "Append to existing note when true (default true), or overwrite when false.")
+                ],
+                required: ["dump_id", "content"]
+            )
+        ),
+
+        // 5. Docs, Memory & Human-in-the-loop (4 tools)
+        LCAgentToolDefinition(
+            name: "apple_docs_lookup",
+            description: "Fetch live Apple Developer DocC JSON documentation for a framework or symbol path (e.g., 'swiftui/view' or 'foundation/urlsession') and return a concise Markdown summary (max 8 KB).",
+            inputSchema: schema(
+                properties: [
+                    "path": prop("string", "Apple documentation path (e.g., 'swiftui/navigationstack', 'backgroundtasks/bgcontinuedprocessingtaskrequest').")
+                ],
+                required: ["path"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "update_project_notes",
+            description: "Read, overwrite, or append to the active Studio project's persistent agent/notes.md memory file.",
+            inputSchema: schema(
+                properties: [
+                    "action": prop("string", "One of 'read' (default), 'write', or 'append'."),
+                    "content": prop("string", "Markdown text for 'write' or 'append'."),
+                    "project_id": prop("string", "Optional project ID (defaults to active project).")
+                ],
+                required: []
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "ask_user",
+            description: "Pause the agent turn and present 1 to 4 structured clarification question cards to the user.",
+            inputSchema: schema(
+                properties: [
+                    "questions": .object([
+                        "type": .string("array"),
+                        "description": .string("Between 1 and 4 questions to ask the user."),
+                        "items": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "id": prop("string", "Optional stable question identifier."),
+                                "prompt": prop("string", "Clear question text for the user."),
+                                "options": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("string")]),
+                                    "description": .string("Optional quick-select choice labels.")
+                                ]),
+                                "allow_free_text": prop("boolean", "Allow custom typed answer in addition to options (default true).")
+                            ]),
+                            "required": .array([.string("prompt")])
+                        ])
+                    ])
+                ],
+                required: ["questions"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "build_project",
+            description: "Trigger an on-device Studio project build or IPA export via the registered Multi-SDK Compiler bridge.",
+            inputSchema: schema(
+                properties: [
+                    "project_id": prop("string", "Optional project ID (defaults to active project)."),
+                    "configuration": prop("string", "Build configuration: 'debug' (default) or 'release'."),
+                    "action": prop("string", "Action: 'build' (default) or 'export_ipa'.")
+                ],
+                required: []
+            )
+        )
+    ]
+
+    // MARK: - Execution Dispatcher
+
+    static func execute(
+        call: LCAgentToolCall,
+        activeProjectId: String?,
+        buildBridge: (any LCAgentBuildBridge)? = nil
+    ) async -> LCAgentToolExecutionOutcome {
+        let args = call.decodedArguments() ?? [:]
+
+        switch call.name {
+        // Workspace / Project
+        case "list_projects":
+            return executeListProjects(activeProjectId: activeProjectId)
+        case "create_project":
+            return executeCreateProject(args: args)
+        case "list_files":
+            return executeListFiles(args: args, activeProjectId: activeProjectId)
+        case "read_file":
+            return executeReadFile(args: args, activeProjectId: activeProjectId)
+        case "write_file":
+            return executeWriteFile(args: args, activeProjectId: activeProjectId)
+        case "edit_file":
+            return executeEditFile(args: args, activeProjectId: activeProjectId)
+        case "delete_file":
+            return executeDeleteFile(args: args, activeProjectId: activeProjectId)
+        case "grep_files":
+            return executeGrepFiles(args: args, activeProjectId: activeProjectId)
+
+        // LiveContainer Apps & Multitask
+        case "list_installed_apps":
+            return await executeListInstalledApps(args: args)
+        case "open_app_debug_studio":
+            return await executeOpenAppDebugStudio(args: args)
+        case "launch_app_multitask":
+            return await executeLaunchAppMultitask(args: args)
+
+        // Live LCDebugAgent Runtime Inspection & QA Driving
+        case "debug_status":
+            return await executeDebugStatus()
+        case "debug_read_logs":
+            return await executeDebugReadLogs(args: args)
+        case "debug_read_network":
+            return await executeDebugReadNetwork(args: args)
+        case "debug_capture_screenshot":
+            return await executeDebugCaptureScreenshot(args: args)
+        case "debug_drive_ui":
+            return await executeDebugDriveUI(args: args)
+        case "debug_view_hierarchy":
+            return await executeDebugViewHierarchy(args: args)
+        case "debug_read_tests":
+            return await executeDebugReadTests()
+
+        // Binary Dump Manager
+        case "dumps_list":
+            return await executeDumpsList(args: args)
+        case "dump_summary":
+            return await executeDumpSummary(args: args)
+        case "dump_search":
+            return await executeDumpSearch(args: args)
+        case "dump_read_file":
+            return await executeDumpReadFile(args: args)
+        case "dump_diff":
+            return await executeDumpDiff(args: args)
+        case "dump_write_note":
+            return await executeDumpWriteNote(args: args)
+
+        // Docs, Memory & Human-in-the-loop
+        case "apple_docs_lookup":
+            return await executeAppleDocsLookup(args: args)
+        case "update_project_notes":
+            return executeUpdateProjectNotes(args: args, activeProjectId: activeProjectId)
+        case "ask_user":
+            return executeAskUser(args: args)
+        case "build_project":
+            return await executeBuildProject(
+                args: args,
+                activeProjectId: activeProjectId,
+                buildBridge: buildBridge
+            )
+
+        default:
+            return LCAgentToolExecutionOutcome(
+                content: "Unknown tool '\(call.name)'.",
+                isError: true
+            )
+        }
+    }
+
+    // MARK: - Workspace / Project Tool Implementations
+
+    private enum ProjectIdResolution {
+        case resolved(String)
+        case failure(LCAgentToolExecutionOutcome)
+    }
+
+    private static func resolveProjectId(
+        args: [String: LCJSONValue],
+        activeProjectId: String?
+    ) -> ProjectIdResolution {
+        if let explicit = args["project_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return .resolved(explicit)
+        }
+        if let active = activeProjectId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !active.isEmpty {
+            return .resolved(active)
+        }
+        return .failure(LCAgentToolExecutionOutcome(
+            content: "No active Studio project is selected. Call list_projects or create_project first, or pass project_id explicitly.",
+            isError: true
+        ))
+    }
+
+    private static func executeListProjects(activeProjectId: String?) -> LCAgentToolExecutionOutcome {
+        let projects = LCStudioProjectStore.listProjects()
+        if projects.isEmpty {
+            return LCAgentToolExecutionOutcome(
+                content: "No Studio projects exist yet. Use create_project to scaffold a new SwiftUI project."
+            )
+        }
+        var lines: [String] = ["Found \(projects.count) Studio project(s):"]
+        for project in projects {
+            let marker = (project.id == activeProjectId) ? " [ACTIVE]" : ""
+            let files = LCStudioProjectStore.listRelativeFiles(projectId: project.id)
+            lines.append(
+                "- \(project.name)\(marker) | id=\(project.id) | bundleId=\(project.bundleIdentifier) | sdk=\(project.sdkVersion) (min iOS \(project.minimumIOSVersion)) | files=\(files.count)"
+            )
+        }
+        return LCAgentToolExecutionOutcome(content: lines.joined(separator: "\n"))
+    }
+
+    private static func executeCreateProject(args: [String: LCJSONValue]) -> LCAgentToolExecutionOutcome {
+        guard let name = args["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'name'.", isError: true)
+        }
+        let bundleId = args["bundle_identifier"]?.stringValue
+        let template = args["template"]?.stringValue ?? "swiftui"
+        do {
+            let project = try LCStudioProjectStore.createProject(
+                name: name,
+                bundleIdentifier: bundleId,
+                template: template
+            )
+            let files = LCStudioProjectStore.listRelativeFiles(projectId: project.id)
+            let summary = """
+            Created Studio project '\(project.name)'.
+            - id: \(project.id)
+            - bundleIdentifier: \(project.bundleIdentifier)
+            - sdkVersion: \(project.sdkVersion) (min iOS \(project.minimumIOSVersion))
+            - files:
+            \(files.map { "  - \($0)" }.joined(separator: "\n"))
+            """
+            return LCAgentToolExecutionOutcome(content: summary)
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
+
+    private static func executeListFiles(
+        args: [String: LCJSONValue],
+        activeProjectId: String?
+    ) -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: activeProjectId) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        guard LCStudioProjectStore.loadProject(id: projectId) != nil ||
+              FileManager.default.fileExists(atPath: LCStudioProjectStore.projectDirectory(id: projectId).path) else {
+            return LCAgentToolExecutionOutcome(content: "Studio project '\(projectId)' not found.", isError: true)
+        }
+
+        let prefix = args["prefix"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var files = LCStudioProjectStore.listRelativeFiles(projectId: projectId)
+        if !prefix.isEmpty {
+            files = files.filter { $0.hasPrefix(prefix) }
+        }
+        if files.isEmpty {
+            return LCAgentToolExecutionOutcome(content: "No files found in project '\(projectId)'\(prefix.isEmpty ? "" : " under '\(prefix)'").")
+        }
+
+        let cap = 500
+        let shown = files.prefix(cap)
+        var out = "Project '\(projectId)' files (\(files.count)):\n" + shown.joined(separator: "\n")
+        if files.count > cap {
+            out += "\n… (\(files.count - cap) more files omitted)"
+        }
+        return LCAgentToolExecutionOutcome(content: out)
+    }
+
+    private static func executeReadFile(
+        args: [String: LCJSONValue],
+        activeProjectId: String?
+    ) -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: activeProjectId) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        guard let relPath = args["path"]?.stringValue, !relPath.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'path'.", isError: true)
+        }
+
+        do {
+            let fileURL = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: relPath)
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: fileURL.path, isDirectory: &isDir) else {
+                return LCAgentToolExecutionOutcome(content: "File not found: '\(relPath)'.", isError: true)
+            }
+            guard !isDir.boolValue else {
+                return LCAgentToolExecutionOutcome(content: "'\(relPath)' is a directory, not a file. Use list_files instead.", isError: true)
+            }
+
+            let attrs = try fm.attributesOfItem(atPath: fileURL.path)
+            let fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+            if fileSize > maxReadFileBytes {
+                return LCAgentToolExecutionOutcome(
+                    content: "File '\(relPath)' is \(fileSize) bytes (exceeds 2 MB text read limit).",
+                    isError: true
+                )
+            }
+
+            let data = try Data(contentsOf: fileURL)
+            guard let text = String(data: data, encoding: .utf8) else {
+                return LCAgentToolExecutionOutcome(
+                    content: "File '\(relPath)' is not valid UTF-8 text (\(data.count) bytes).",
+                    isError: true
+                )
+            }
+
+            let allLines = text.replacingOccurrences(of: "\r\n", with: "\n")
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map(String.init)
+            let totalLines = allLines.count
+            let startLine = max(1, args["start_line"]?.intValue ?? 1)
+            let requestedMax = min(max(1, args["max_lines"]?.intValue ?? 300), 600)
+            let endLine: Int
+            if let explicitEnd = args["end_line"]?.intValue {
+                endLine = min(totalLines, max(startLine, min(explicitEnd, startLine + 600 - 1)))
+            } else {
+                endLine = min(totalLines, startLine + requestedMax - 1)
+            }
+
+            if startLine > totalLines {
+                return LCAgentToolExecutionOutcome(
+                    content: "File '\(relPath)' has only \(totalLines) line(s); start_line \(startLine) is past EOF."
+                )
+            }
+
+            var rendered: [String] = ["File: \(relPath) (lines \(startLine)-\(endLine) of \(totalLines))"]
+            rendered.reserveCapacity(endLine - startLine + 2)
+            for lineNo in startLine...endLine {
+                rendered.append(String(format: "%4d | %@", lineNo, allLines[lineNo - 1]))
+            }
+            if endLine < totalLines {
+                rendered.append("… (\(totalLines - endLine) more line(s) remaining; call read_file with start_line=\(endLine + 1))")
+            }
+
+            return LCAgentToolExecutionOutcome(content: truncateOutput(rendered.joined(separator: "\n")))
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
+
+    private static func executeWriteFile(
+        args: [String: LCJSONValue],
+        activeProjectId: String?
+    ) -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: activeProjectId) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        guard let relPath = args["path"]?.stringValue, !relPath.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'path'.", isError: true)
+        }
+        guard let newContent = args["content"]?.stringValue else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'content'.", isError: true)
+        }
+
+        do {
+            let fileURL = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: relPath)
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            let existed = fm.fileExists(atPath: fileURL.path, isDirectory: &isDir)
+            if existed && isDir.boolValue {
+                return LCAgentToolExecutionOutcome(content: "Cannot overwrite directory '\(relPath)' as a file.", isError: true)
+            }
+
+            let oldContent: String
+            if existed, let existingData = try? Data(contentsOf: fileURL),
+               let existingText = String(data: existingData, encoding: .utf8) {
+                oldContent = existingText
+            } else {
+                oldContent = ""
+            }
+
+            let parentDir = fileURL.deletingLastPathComponent()
+            try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+
+            // Re-verify resolved path after parent directory creation.
+            let verifiedURL = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: relPath)
+            try newContent.write(to: verifiedURL, atomically: true, encoding: .utf8)
+            LCStudioProjectStore.touchProjectUpdatedAt(id: projectId)
+
+            let diff = LCAgentCheckpointStore.computeUnifiedDiff(
+                oldText: oldContent,
+                newText: newContent,
+                filePath: relPath
+            )
+            let actionWord = existed ? "Updated" : "Created"
+            var body = "\(actionWord) '\(relPath)' (+\(diff.addedLines) / -\(diff.removedLines) lines)."
+            if !diff.diffPreview.isEmpty {
+                body += "\n\n```diff\n\(diff.diffPreview)\n```"
+            }
+            return LCAgentToolExecutionOutcome(content: body, fileChange: diff)
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
+
+    private static func executeEditFile(
+        args: [String: LCJSONValue],
+        activeProjectId: String?
+    ) -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: activeProjectId) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        guard let relPath = args["path"]?.stringValue, !relPath.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'path'.", isError: true)
+        }
+        guard let oldText = args["old_text"]?.stringValue, !oldText.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing or empty required parameter 'old_text'.", isError: true)
+        }
+        guard let newText = args["new_text"]?.stringValue else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'new_text'.", isError: true)
+        }
+        let replaceAll = args["replace_all"]?.boolValue ?? false
+
+        do {
+            let fileURL = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: relPath)
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: fileURL.path, isDirectory: &isDir), !isDir.boolValue else {
+                return LCAgentToolExecutionOutcome(content: "File not found: '\(relPath)'.", isError: true)
+            }
+
+            let data = try Data(contentsOf: fileURL)
+            guard let original = String(data: data, encoding: .utf8) else {
+                return LCAgentToolExecutionOutcome(content: "File '\(relPath)' is not valid UTF-8 text.", isError: true)
+            }
+
+            let matchRanges = findExactRanges(of: oldText, in: original)
+            if matchRanges.isEmpty {
+                let lineCount = original.split(separator: "\n", omittingEmptySubsequences: false).count
+                return LCAgentToolExecutionOutcome(
+                    content: "Edit aborted (all-or-nothing): 'old_text' was not found in '\(relPath)' (\(lineCount) lines). Use read_file to inspect exact text and indentation.",
+                    isError: true
+                )
+            }
+            if matchRanges.count > 1 && !replaceAll {
+                return LCAgentToolExecutionOutcome(
+                    content: "Edit aborted (all-or-nothing): 'old_text' matched \(matchRanges.count) locations in '\(relPath)'. Include more surrounding lines to make it unique, or pass replace_all: true.",
+                    isError: true
+                )
+            }
+
+            let updated: String
+            if replaceAll {
+                updated = original.replacingOccurrences(of: oldText, with: newText)
+            } else {
+                var copy = original
+                copy.replaceSubrange(matchRanges[0], with: newText)
+                updated = copy
+            }
+
+            try updated.write(to: fileURL, atomically: true, encoding: .utf8)
+            LCStudioProjectStore.touchProjectUpdatedAt(id: projectId)
+
+            let diff = LCAgentCheckpointStore.computeUnifiedDiff(
+                oldText: original,
+                newText: updated,
+                filePath: relPath
+            )
+            var body = "Edited '\(relPath)' (\(replaceAll ? matchRanges.count : 1) replacement(s), +\(diff.addedLines) / -\(diff.removedLines) lines)."
+            if !diff.diffPreview.isEmpty {
+                body += "\n\n```diff\n\(diff.diffPreview)\n```"
+            }
+            return LCAgentToolExecutionOutcome(content: body, fileChange: diff)
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
+
+    private static func executeDeleteFile(
+        args: [String: LCJSONValue],
+        activeProjectId: String?
+    ) -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: activeProjectId) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        guard let relPath = args["path"]?.stringValue, !relPath.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'path'.", isError: true)
+        }
+        let normalized = relPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalized == "project.json" {
+            return LCAgentToolExecutionOutcome(
+                content: "Refusing to delete 'project.json'. Delete the project through the project manager instead.",
+                isError: true
+            )
+        }
+
+        do {
+            let fileURL = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: normalized)
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: fileURL.path, isDirectory: &isDir) else {
+                return LCAgentToolExecutionOutcome(content: "File not found: '\(normalized)'.", isError: true)
+            }
+            guard !isDir.boolValue else {
+                return LCAgentToolExecutionOutcome(content: "Refusing to delete directory '\(normalized)'; specify a regular file path.", isError: true)
+            }
+
+            let oldText: String
+            if let data = try? Data(contentsOf: fileURL),
+               data.count <= 512 * 1024,
+               let text = String(data: data, encoding: .utf8) {
+                oldText = text
+            } else {
+                oldText = ""
+            }
+
+            try fm.removeItem(at: fileURL)
+            LCStudioProjectStore.touchProjectUpdatedAt(id: projectId)
+
+            let diff = LCAgentCheckpointStore.computeUnifiedDiff(
+                oldText: oldText,
+                newText: "",
+                filePath: normalized
+            )
+            return LCAgentToolExecutionOutcome(
+                content: "Deleted '\(normalized)' (-\(diff.removedLines) lines).",
+                fileChange: diff
+            )
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
+
+    private static func executeGrepFiles(
+        args: [String: LCJSONValue],
+        activeProjectId: String?
+    ) -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: activeProjectId) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        guard let pattern = args["pattern"]?.stringValue, !pattern.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'pattern'.", isError: true)
+        }
+        let isRegex = args["is_regex"]?.boolValue ?? false
+        let caseSensitive = args["case_sensitive"]?.boolValue ?? false
+        let pathPrefix = args["path_prefix"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let maxResults = min(max(1, args["max_results"]?.intValue ?? 50), 50)
+
+        var regex: NSRegularExpression?
+        if isRegex {
+            let options: NSRegularExpression.Options = caseSensitive ? [] : [.caseInsensitive]
+            do {
+                regex = try NSRegularExpression(pattern: pattern, options: options)
+            } catch {
+                return LCAgentToolExecutionOutcome(
+                    content: "Invalid regular expression '\(pattern)': \(error.localizedDescription)",
+                    isError: true
+                )
+            }
+        }
+
+        var files = LCStudioProjectStore.listRelativeFiles(projectId: projectId)
+        if !pathPrefix.isEmpty {
+            files = files.filter { $0.hasPrefix(pathPrefix) }
+        }
+
+        var matches: [String] = []
+        matches.reserveCapacity(maxResults)
+        var reachedCap = false
+        let fm = FileManager.default
+
+        for relPath in files {
+            guard let fileURL = try? LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: relPath),
+                  let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+                  let fileSize = (attrs[.size] as? NSNumber)?.intValue,
+                  fileSize <= maxGrepFileBytes,
+                  let data = try? Data(contentsOf: fileURL),
+                  let text = String(data: data, encoding: .utf8) else {
+                continue
+            }
+
+            let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
+                .split(separator: "\n", omittingEmptySubsequences: false)
+            for (idx, lineSub) in lines.enumerated() {
+                let line = String(lineSub)
+                let matched: Bool
+                if let regex {
+                    let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                    matched = regex.firstMatch(in: line, options: [], range: range) != nil
+                } else if caseSensitive {
+                    matched = line.contains(pattern)
+                } else {
+                    matched = line.localizedCaseInsensitiveContains(pattern)
+                }
+
+                if matched {
+                    let clippedLine = line.count > 220 ? String(line.prefix(220)) + "…" : line
+                    matches.append("\(relPath):\(idx + 1): \(clippedLine)")
+                    if matches.count >= maxResults {
+                        reachedCap = true
+                        break
+                    }
+                }
+            }
+            if reachedCap { break }
+        }
+
+        if matches.isEmpty {
+            return LCAgentToolExecutionOutcome(content: "No matches found for '\(pattern)' in project '\(projectId)'.")
+        }
+
+        var output = "Found \(matches.count) match(es)\(reachedCap ? " (capped at \(maxResults))" : ""):\n"
+        output += matches.joined(separator: "\n")
+        return LCAgentToolExecutionOutcome(content: truncateOutput(output))
+    }
+
+    // MARK: - LiveContainer Apps & Multitask Tool Implementations
+
+    private static func executeListInstalledApps(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let query = args["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let includeHidden = args["include_hidden"]?.boolValue ?? false
+
+        let lines: [String] = await MainActor.run {
+            let model = DataManager.shared.model
+            var allApps = model.apps
+            if includeHidden && model.isHiddenAppUnlocked {
+                allApps.append(contentsOf: model.hiddenApps)
+            }
+
+            let filtered = allApps.filter { app in
+                guard !query.isEmpty else { return true }
+                return app.displayName.localizedCaseInsensitiveContains(query)
+                    || app.bundleIdentifier.localizedCaseInsensitiveContains(query)
+                    || (app.appInfo.relativeBundlePath?.localizedCaseInsensitiveContains(query) ?? false)
+            }
+
+            return filtered.map { app in
+                let runningInMultitask = app.uiContainers.contains {
+                    MultitaskManager.isUsing(container: $0.folderName)
+                }
+                let isRunning = app.isAppRunning || runningInMultitask
+                let isDebugOpen = (model.activeDebugApp === app)
+                let containersDesc = app.uiContainers.map { container -> String in
+                    let sel = (container.folderName == app.uiSelectedContainer?.folderName) ? "*" : ""
+                    return "\(container.name)[\(container.folderName)]\(sel)"
+                }.joined(separator: ", ")
+
+                return "- \(app.displayName) | bundleId=\(app.bundleIdentifier) | version=\(app.version) | isRunning=\(isRunning) | debugStudioOpen=\(isDebugOpen) | shared=\(app.uiIsShared) | containers=[\(containersDesc)]"
+            }
+        }
+
+        if lines.isEmpty {
+            return LCAgentToolExecutionOutcome(
+                content: query.isEmpty
+                    ? "No installed apps found in LiveContainer."
+                    : "No installed apps matched query '\(query)'."
+            )
+        }
+        return LCAgentToolExecutionOutcome(
+            content: truncateOutput("Installed LiveContainer apps (\(lines.count)):\n" + lines.joined(separator: "\n"))
+        )
+    }
+
+    private static func executeOpenAppDebugStudio(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let bundleId = args["bundle_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = args["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !bundleId.isEmpty || !name.isEmpty else {
+            return LCAgentToolExecutionOutcome(
+                content: "Provide either 'bundle_id' or 'name' to open an app in Debug Studio.",
+                isError: true
+            )
+        }
+
+        return await MainActor.run {
+            let model = DataManager.shared.model
+            guard let app = findInstalledApp(in: model, bundleId: bundleId, name: name) else {
+                let sample = model.apps.prefix(10).map { "\($0.displayName) (\($0.bundleIdentifier))" }.joined(separator: ", ")
+                return LCAgentToolExecutionOutcome(
+                    content: "Could not find installed app matching bundle_id='\(bundleId)' name='\(name)'. Available apps: \(sample)",
+                    isError: true
+                )
+            }
+            model.activeDebugApp = app
+            return LCAgentToolExecutionOutcome(
+                content: "Opening '\(app.displayName)' (\(app.bundleIdentifier)) in Debug Studio. Wait a moment for LCDebugAgent to connect, then call debug_status."
+            )
+        }
+    }
+
+    @MainActor
+    private static func executeLaunchAppMultitask(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let bundleId = args["bundle_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = args["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let containerFolder = args["container_folder_name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let urlStr = args["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !bundleId.isEmpty || !name.isEmpty else {
+            return LCAgentToolExecutionOutcome(
+                content: "Provide either 'bundle_id' or 'name' to launch an app in Multitask.",
+                isError: true
+            )
+        }
+
+        let model = DataManager.shared.model
+        guard let app = findInstalledApp(in: model, bundleId: bundleId, name: name) else {
+            let sample = model.apps.prefix(10).map { "\($0.displayName) (\($0.bundleIdentifier))" }.joined(separator: ", ")
+            return LCAgentToolExecutionOutcome(
+                content: "Could not find installed app matching bundle_id='\(bundleId)' name='\(name)'. Available apps: \(sample)",
+                isError: true
+            )
+        }
+        do {
+            try await app.runApp(
+                multitask: true,
+                containerFolderName: (containerFolder?.isEmpty == false) ? containerFolder : nil,
+                urlStr: (urlStr?.isEmpty == false) ? urlStr : nil
+            )
+            return LCAgentToolExecutionOutcome(
+                content: "Launched '\(app.displayName)' (\(app.bundleIdentifier)) in Multitask mode."
+            )
+        } catch {
+            return LCAgentToolExecutionOutcome(
+                content: "Failed to launch '\(app.displayName)' in Multitask: \(error.localizedDescription)",
+                isError: true
+            )
+        }
+    }
+
+    @MainActor
+    private static func findInstalledApp(
+        in model: SharedModel,
+        bundleId: String,
+        name: String
+    ) -> LCAppModel? {
+        var candidates = model.apps
+        if model.isHiddenAppUnlocked {
+            candidates.append(contentsOf: model.hiddenApps)
+        }
+
+        if !bundleId.isEmpty {
+            if let exact = candidates.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(bundleId) == .orderedSame }) {
+                return exact
+            }
+            if let pathMatch = candidates.first(where: {
+                $0.appInfo.relativeBundlePath?.caseInsensitiveCompare(bundleId) == .orderedSame
+            }) {
+                return pathMatch
+            }
+        }
+        if !name.isEmpty {
+            if let exact = candidates.first(where: { $0.displayName.caseInsensitiveCompare(name) == .orderedSame }) {
+                return exact
+            }
+            if let partial = candidates.first(where: { $0.displayName.localizedCaseInsensitiveContains(name) }) {
+                return partial
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Live LCDebugAgent Runtime Tool Implementations
+
+    private static let noDebugSessionError = LCAgentToolExecutionOutcome(
+        content: "No active Debug Studio session is connected. Call open_app_debug_studio first (or open an app in Debug Studio) before calling debug_* tools.",
+        isError: true
+    )
+
+    @MainActor
+    private static func executeDebugStatus() async -> LCAgentToolExecutionOutcome {
+        guard let manager = DataManager.shared.model.activeDebugManager else {
+            return noDebugSessionError
+        }
+        if manager.isConnected {
+            await manager.refreshStatusOnly()
+        }
+        let t = manager.telemetryStore
+        let appDesc: String
+        if let app = DataManager.shared.model.activeDebugApp {
+            appDesc = "\(app.displayName) (\(app.bundleIdentifier))"
+        } else {
+            appDesc = "Unknown"
+        }
+
+        let rawStatusLines: [String?] = [
+            "Debug Studio Status:",
+            "- app: \(appDesc)",
+            "- connected: \(manager.isConnected) (connecting: \(manager.isConnecting))",
+            manager.connectionError.map { "- connectionError: \($0)" },
+            "- pid: \(t.pid)",
+            "- localPort: \(t.localPort)",
+            "- cpuPercent: \(String(format: "%.1f%%", t.cpuPercent))",
+            "- memoryMB: \(String(format: "%.1f MB", t.memoryMB))",
+            "- fps: \(t.fps)",
+            "- threads: \(t.threadCount)",
+            "- isJIT: \(t.isJIT)",
+            "- consoleLogs: \(manager.consoleStore.totalCount) (errors: \(manager.consoleStore.errorCount))",
+            "- networkRequests: \(manager.networkStore.totalCount) (errors: \(manager.networkStore.errorCount), inFlight: \(manager.networkStore.inFlightCount))",
+            "- uiEvents: \(manager.inspectorStore.totalEventCount)"
+        ]
+        let statusLines = rawStatusLines.compactMap { $0 }
+
+        return LCAgentToolExecutionOutcome(content: statusLines.joined(separator: "\n"))
+    }
+
+    private static func executeDebugReadLogs(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let stream = (args["stream"]?.stringValue ?? "all").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let query = (args["query"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let limit = min(max(1, args["limit"]?.intValue ?? 50), 100)
+
+        return await MainActor.run {
+            guard let manager = DataManager.shared.model.activeDebugManager else {
+                return noDebugSessionError
+            }
+            let allLogs = manager.consoleStore.logs
+            let filtered = allLogs.filter { entry in
+                switch stream {
+                case "", "all": break
+                case "stdio":
+                    guard entry.stream == "stdout" || entry.stream == "stderr" else { return false }
+                case "nslog":
+                    guard entry.stream == "nslog" else { return false }
+                case "oslog":
+                    guard entry.stream == "oslog" else { return false }
+                case "webview", "web":
+                    guard entry.stream == "webview" else { return false }
+                case "errors", "error":
+                    guard entry.isErrorLike else { return false }
+                default:
+                    guard entry.stream.lowercased() == stream else { return false }
+                }
+                guard !query.isEmpty else { return true }
+                return entry.text.localizedCaseInsensitiveContains(query)
+                    || entry.stream.localizedCaseInsensitiveContains(query)
+                    || (entry.subsystem?.localizedCaseInsensitiveContains(query) ?? false)
+                    || (entry.category?.localizedCaseInsensitiveContains(query) ?? false)
+            }
+
+            let recent = Array(filtered.suffix(limit))
+            if recent.isEmpty {
+                return LCAgentToolExecutionOutcome(
+                    content: "No matching console logs (total buffered: \(allLogs.count), errors: \(manager.consoleStore.errorCount))."
+                )
+            }
+
+            let lines = recent.map { entry -> String in
+                let ts = LCDebugFormatting.formatTimestamp(entry.timestamp)
+                let tsPrefix = ts.isEmpty ? "" : "[\(ts)] "
+                let sub = (entry.subsystem?.isEmpty == false) ? ":\(entry.subsystem!)" : ""
+                return "\(tsPrefix)[\(entry.stream.uppercased())/\(entry.effectiveLevel)\(sub)] \(entry.text)"
+            }
+            let header = "Showing \(recent.count) of \(filtered.count) matching log(s) (total buffered: \(allLogs.count)):"
+            return LCAgentToolExecutionOutcome(content: truncateOutput(header + "\n" + lines.joined(separator: "\n")))
+        }
+    }
+
+    private static func executeDebugReadNetwork(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let hostFilter = (args["host"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let methodFilter = (args["method"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let statusFilter = (args["status"]?.stringValue ?? "all").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let query = (args["query"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let limit = min(max(1, args["limit"]?.intValue ?? 30), 100)
+
+        return await MainActor.run {
+            guard let manager = DataManager.shared.model.activeDebugManager else {
+                return noDebugSessionError
+            }
+            let allTx = manager.networkStore.transactions
+            let filtered = allTx.filter { tx in
+                if !hostFilter.isEmpty && !tx.resolvedHost.localizedCaseInsensitiveContains(hostFilter) {
+                    return false
+                }
+                if !methodFilter.isEmpty && methodFilter != "ALL" && tx.method.uppercased() != methodFilter {
+                    return false
+                }
+                switch statusFilter {
+                case "", "all": break
+                case "2xx":
+                    guard (200...299).contains(tx.statusCode) else { return false }
+                case "3xx":
+                    guard (300...399).contains(tx.statusCode) else { return false }
+                case "4xx":
+                    guard (400...499).contains(tx.statusCode) else { return false }
+                case "5xx":
+                    guard (500...599).contains(tx.statusCode) else { return false }
+                case "errors", "error":
+                    guard tx.isFailure else { return false }
+                case "inflight", "live":
+                    guard tx.isInFlight else { return false }
+                default:
+                    if let exactCode = Int(statusFilter) {
+                        guard tx.statusCode == exactCode else { return false }
+                    }
+                }
+                guard !query.isEmpty else { return true }
+                return tx.url.localizedCaseInsensitiveContains(query)
+                    || tx.mimeType.localizedCaseInsensitiveContains(query)
+                    || tx.displaySource.localizedCaseInsensitiveContains(query)
+                    || (tx.graphQLOperation?.localizedCaseInsensitiveContains(query) ?? false)
+            }
+
+            let slice = Array(filtered.prefix(limit))
+            if slice.isEmpty {
+                return LCAgentToolExecutionOutcome(
+                    content: "No matching network transactions (total captured: \(allTx.count), errors: \(manager.networkStore.errorCount))."
+                )
+            }
+
+            let lines = slice.map { tx -> String in
+                let dur = LCDebugFormatting.formatDuration(tx.durationMs)
+                let size = LCDebugFormatting.formatByteCount(tx.effectiveByteCount)
+                var row = "- [\(tx.statusBadgeText)] \(tx.method) \(tx.url) (\(dur), \(size), \(tx.displaySource)\(tx.shortMimeLabel.isEmpty ? "" : "/\(tx.shortMimeLabel)"))"
+                if !tx.error.isEmpty {
+                    row += " | error=\(tx.error)"
+                } else if tx.isFailure && !tx.responseBodyPreview.isEmpty {
+                    let preview = String(tx.responseBodyPreview.prefix(160)).replacingOccurrences(of: "\n", with: " ")
+                    row += " | body=\(preview)"
+                }
+                return row
+            }
+            let header = "Showing \(slice.count) of \(filtered.count) matching transaction(s) (newest first, total captured: \(allTx.count)):"
+            return LCAgentToolExecutionOutcome(content: truncateOutput(header + "\n" + lines.joined(separator: "\n")))
+        }
+    }
+
+    @MainActor
+    private static func executeDebugCaptureScreenshot(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let includeTree = args["include_tree"]?.boolValue ?? true
+        let maxWidth = min(max(240, args["max_width"]?.intValue ?? 720), 1080)
+
+        guard let manager = DataManager.shared.model.activeDebugManager else {
+            return noDebugSessionError
+        }
+        do {
+            let result = try await manager.captureScreenshot(includeTree: includeTree, maxWidth: maxWidth)
+            var lines: [String] = [
+                "Captured screenshot: \(result.width)x\(result.height) @\(String(format: "%.1f", result.scale))x (ok=\(result.ok))."
+            ]
+            if let elements = result.elements, !elements.isEmpty {
+                lines.append("Accessibility elements (\(elements.count)):")
+                for el in elements.prefix(150) {
+                    let frameStr: String
+                    if el.frame.count >= 4 {
+                        frameStr = String(format: "(%.0f,%.0f %.0fx%.0f)", el.frame[0], el.frame[1], el.frame[2], el.frame[3])
+                    } else {
+                        frameStr = ""
+                    }
+                    let idPart = (el.identifier?.isEmpty == false) ? " id=\"\(el.identifier!)\"" : ""
+                    let valPart = (el.value?.isEmpty == false) ? " value=\"\(el.value!)\"" : ""
+                    let flags = "\(el.interactive ? "interactive" : "static")\(el.enabled ? "" : ",disabled")"
+                    lines.append("[\(el.index)] \(el.role) \"\(el.label)\"\(idPart)\(valPart) \(frameStr) [\(flags)]")
+                }
+                if elements.count > 150 {
+                    lines.append("… (\(elements.count - 150) more elements omitted)")
+                }
+            }
+            let base64 = result.pngBase64.isEmpty ? nil : result.pngBase64
+            return LCAgentToolExecutionOutcome(
+                content: truncateOutput(lines.joined(separator: "\n")),
+                imageBase64: base64
+            )
+        } catch {
+            return LCAgentToolExecutionOutcome(
+                content: "Failed to capture screenshot: \(error.localizedDescription)",
+                isError: true
+            )
+        }
+    }
+
+    @MainActor
+    private static func executeDebugDriveUI(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        guard let rawSteps = args["steps"]?.arrayValue, !rawSteps.isEmpty else {
+            return LCAgentToolExecutionOutcome(
+                content: "Missing or empty required parameter 'steps'.",
+                isError: true
+            )
+        }
+        if rawSteps.count > 25 {
+            return LCAgentToolExecutionOutcome(
+                content: "Too many UI steps (\(rawSteps.count)); maximum is 25 steps per call.",
+                isError: true
+            )
+        }
+
+        let allowedActions: Set<String> = ["tap", "scroll", "type", "back", "wait"]
+        var parsedSteps: [LCDebugDriveStep] = []
+        parsedSteps.reserveCapacity(rawSteps.count)
+
+        for (idx, stepValue) in rawSteps.enumerated() {
+            guard let obj = stepValue.objectValue,
+                  let action = obj["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  allowedActions.contains(action) else {
+                return LCAgentToolExecutionOutcome(
+                    content: "Step \(idx) has an invalid or missing 'action' (allowed: tap, scroll, type, back, wait).",
+                    isError: true
+                )
+            }
+            let ms = obj["ms"]?.intValue.map { min(max(0, $0), 10_000) }
+            parsedSteps.append(LCDebugDriveStep(
+                action: action,
+                index: obj["index"]?.intValue,
+                label: obj["label"]?.stringValue,
+                text: obj["text"]?.stringValue,
+                direction: obj["direction"]?.stringValue,
+                ms: ms
+            ))
+        }
+
+        guard let manager = DataManager.shared.model.activeDebugManager else {
+            return noDebugSessionError
+        }
+        do {
+            let result = try await manager.driveUI(steps: parsedSteps)
+            var lines: [String] = ["UI driver completed (ok=\(result.ok), steps=\(result.results.count)):"]
+            for stepResult in result.results {
+                let status = stepResult.ok ? "OK" : "FAIL"
+                let detail = (stepResult.detail?.isEmpty == false) ? " — \(stepResult.detail!)" : ""
+                lines.append("  #\(stepResult.index) [\(status)] \(stepResult.action)\(detail)")
+            }
+            if let elements = result.elements, !elements.isEmpty {
+                lines.append("Updated accessibility elements (\(elements.count)):")
+                for el in elements.prefix(80) {
+                    lines.append("  [\(el.index)] \(el.role) \"\(el.label)\"\(el.interactive ? " [interactive]" : "")")
+                }
+            }
+            return LCAgentToolExecutionOutcome(
+                content: truncateOutput(lines.joined(separator: "\n")),
+                isError: !result.ok
+            )
+        } catch {
+            return LCAgentToolExecutionOutcome(
+                content: "Failed to drive UI: \(error.localizedDescription)",
+                isError: true
+            )
+        }
+    }
+
+    @MainActor
+    private static func executeDebugViewHierarchy(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let maxDepth = min(max(1, args["max_depth"]?.intValue ?? 8), 20)
+        let includeHidden = args["include_hidden"]?.boolValue ?? false
+
+        guard let manager = DataManager.shared.model.activeDebugManager else {
+            return noDebugSessionError
+        }
+        guard manager.isConnected else {
+            return LCAgentToolExecutionOutcome(
+                content: "Debug Studio is not yet connected to the guest Debug Agent.",
+                isError: true
+            )
+        }
+        await manager.loadHierarchy()
+
+        let windows = manager.inspectorStore.hierarchyWindows
+        if windows.isEmpty {
+            let rawText = manager.inspectorStore.hierarchyText
+            if rawText.isEmpty {
+                return LCAgentToolExecutionOutcome(content: "View hierarchy is empty.", isError: true)
+            }
+            return LCAgentToolExecutionOutcome(content: truncateOutput(rawText, limit: 16_000))
+        }
+
+        var lines: [String] = ["View Hierarchy (\(windows.count) window(s)):"]
+        var nodeBudget = 300
+
+        func renderNode(_ node: LCDebugHierarchyNode, depth: Int) {
+            guard nodeBudget > 0 else { return }
+            if !includeHidden && node.isHidden { return }
+            let indent = String(repeating: "  ", count: depth)
+            var desc = "\(indent)- \(node.className)"
+            if !node.frame.isEmpty { desc += " \(node.frame)" }
+            if let vc = node.viewController, !vc.isEmpty { desc += " [VC: \(vc)]" }
+            if let aid = node.accessibilityId, !aid.isEmpty { desc += " (id=\(aid))" }
+            if node.isHidden { desc += " [hidden]" }
+            else if node.alpha < 0.99 { desc += String(format: " [alpha=%.2f]", node.alpha) }
+            lines.append(desc)
+            nodeBudget -= 1
+
+            if depth < maxDepth {
+                for child in node.children {
+                    renderNode(child, depth: depth + 1)
+                    if nodeBudget <= 0 { break }
+                }
+            } else if !node.children.isEmpty {
+                lines.append("\(indent)  … (\(node.children.count) child view(s) deeper than max_depth=\(maxDepth))")
+            }
+        }
+
+        for window in windows {
+            let keyTag = window.isKeyWindow ? " [KEY]" : ""
+            lines.append("Window: \(window.windowClass)\(keyTag) frame=\(window.frame) rootVC=\(window.rootViewController)")
+            if let rootNode = window.rootNode {
+                renderNode(rootNode, depth: 1)
+            }
+        }
+
+        if nodeBudget <= 0 {
+            lines.append("… (truncated after 300 view nodes)")
+        }
+        return LCAgentToolExecutionOutcome(content: truncateOutput(lines.joined(separator: "\n"), limit: 16_000))
+    }
+
+    @MainActor
+    private static func executeDebugReadTests() async -> LCAgentToolExecutionOutcome {
+        guard let manager = DataManager.shared.model.activeDebugManager else {
+            return noDebugSessionError
+        }
+        do {
+            let result = try await manager.fetchTestEvents()
+            if !result.available {
+                return LCAgentToolExecutionOutcome(
+                    content: "Test event stream is not available in this guest session (ok=\(result.ok), available=false)."
+                )
+            }
+            if result.events.isEmpty {
+                return LCAgentToolExecutionOutcome(
+                    content: "Test events available (ok=\(result.ok)), 0 events recorded so far."
+                )
+            }
+            var lines: [String] = ["Test events (\(result.events.count)):"]
+            for (idx, event) in result.events.prefix(100).enumerated() {
+                let pairs = event.keys.sorted().map { "\($0)=\(event[$0] ?? "")" }.joined(separator: ", ")
+                lines.append("[\(idx)] \(pairs)")
+            }
+            if result.events.count > 100 {
+                lines.append("… (\(result.events.count - 100) more events omitted)")
+            }
+            return LCAgentToolExecutionOutcome(content: truncateOutput(lines.joined(separator: "\n")))
+        } catch {
+            return LCAgentToolExecutionOutcome(
+                content: "Failed to read test events: \(error.localizedDescription)",
+                isError: true
+            )
+        }
+    }
+
+    // MARK: - Organized Binary Dump Manager Tool Implementations
+
+    @MainActor
+    private static func executeDumpsList(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let query = (args["query"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let store = LCDumpStore.shared
+        if store.entries.isEmpty {
+            await store.reloadIndex()
+        }
+        let entries = store.entries
+
+        let filtered = entries.filter { entry in
+            guard !query.isEmpty else { return true }
+            return entry.dumpId.localizedCaseInsensitiveContains(query)
+                || entry.displayName.localizedCaseInsensitiveContains(query)
+                || entry.bundleIdentifier.localizedCaseInsensitiveContains(query)
+                || entry.version.localizedCaseInsensitiveContains(query)
+        }
+
+        if filtered.isEmpty {
+            return LCAgentToolExecutionOutcome(
+                content: query.isEmpty
+                    ? "No binary dumps found in LiveContainer's Dump Manager."
+                    : "No binary dumps matched '\(query)'."
+            )
+        }
+
+        let lines = filtered.map { e in
+            let sizeText = ByteCountFormatter.string(fromByteCount: e.totalBytes, countStyle: .file)
+            return "- \(e.dumpId) | \(e.displayName) (\(e.bundleIdentifier) v\(e.version)) | arch=\(e.architecture) | profile=\(e.profile.rawValue) | targets=\(e.targetCount) | objc=\(e.totalObjCClasses) | swift=\(e.totalSwiftTypes) | symbols=\(e.totalSymbols) | encrypted=\(e.encryptedTargets) | issues=\(e.compatibilityIssues) | size=\(sizeText)"
+        }
+        return LCAgentToolExecutionOutcome(
+            content: truncateOutput("Binary dumps (\(filtered.count)):\n" + lines.joined(separator: "\n"))
+        )
+    }
+
+    @MainActor
+    private static func executeDumpSummary(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        guard let dumpId = args["dump_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !dumpId.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'dump_id'.", isError: true)
+        }
+
+        do {
+            let store = LCDumpStore.shared
+            let manifest = try await store.loadManifest(dumpId: dumpId)
+            let summaryMD = (try? await store.loadSummaryMarkdown(dumpId: dumpId)) ?? ""
+
+            var lines: [String] = [
+                "Manifest for \(manifest.dumpId):",
+                "- app: \(manifest.displayName) (\(manifest.bundleIdentifier) v\(manifest.version) build \(manifest.build))",
+                "- profile: \(manifest.profile.displayName)",
+                "- totals: ObjC classes=\(manifest.totalObjCClasses), protocols=\(manifest.totalObjCProtocols), categories=\(manifest.totalObjCCategories), Swift types=\(manifest.totalSwiftTypes), symbols=\(manifest.totalSymbols), strings=\(manifest.totalStrings)",
+                "- targets (\(manifest.targets.count), encrypted=\(manifest.encryptedTargets)):"
+            ]
+            for target in manifest.targets.prefix(40) {
+                lines.append("  - slug=\(target.slug) | \(target.displayName) (\(target.kind), \(target.architecture)\(target.isEncrypted ? ", ENCRYPTED" : "")) | objc=\(target.counts.objcClasses), swift=\(target.counts.swiftTypes), strings=\(target.counts.strings)")
+            }
+            if !manifest.notes.isEmpty {
+                lines.append("- notes: \(manifest.notes.joined(separator: ", "))")
+            }
+            if !summaryMD.isEmpty {
+                lines.append("\n--- SUMMARY.md ---\n\(summaryMD)")
+            }
+            return LCAgentToolExecutionOutcome(content: truncateOutput(lines.joined(separator: "\n"), limit: 24_000))
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
+
+    @MainActor
+    private static func executeDumpSearch(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        guard let dumpId = args["dump_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !dumpId.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'dump_id'.", isError: true)
+        }
+        guard let query = args["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !query.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'query'.", isError: true)
+        }
+        let scopeRaw = (args["scope"]?.stringValue ?? "all").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let scope = LCDumpSearchScope(rawValue: scopeRaw) ?? .all
+        let targetSlug = args["target_slug"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let limit = min(max(1, args["limit"]?.intValue ?? 30), 100)
+        let offset = max(0, args["offset"]?.intValue ?? 0)
+
+        do {
+            let hits = try await LCDumpStore.shared.searchDump(
+                dumpId: dumpId,
+                query: query,
+                scope: scope,
+                targetSlug: (targetSlug?.isEmpty == false) ? targetSlug : nil,
+                limit: limit,
+                offset: offset
+            )
+
+            if hits.isEmpty {
+                return LCAgentToolExecutionOutcome(
+                    content: "No hits for '\(query)' in dump '\(dumpId)' (scope=\(scope.rawValue), offset=\(offset))."
+                )
+            }
+
+            let lines = hits.enumerated().map { idx, hit -> String in
+                let pathPart = hit.relativeFilePath.map { " | file=\($0)" } ?? ""
+                return "[\(offset + idx + 1)] [\(hit.scope.rawValue)/\(hit.targetSlug)] \(hit.title) — \(hit.subtitle)\(pathPart)"
+            }
+            let header = "Dump '\(dumpId)' search hits (\(hits.count), offset=\(offset), scope=\(scope.rawValue)):"
+            return LCAgentToolExecutionOutcome(content: truncateOutput(header + "\n" + lines.joined(separator: "\n")))
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
+
+    @MainActor
+    private static func executeDumpReadFile(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        guard let dumpId = args["dump_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !dumpId.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'dump_id'.", isError: true)
+        }
+        guard let relPath = args["relative_path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !relPath.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'relative_path'.", isError: true)
+        }
+        let startLine = max(1, args["start_line"]?.intValue ?? 1)
+        let maxLines = min(max(1, args["max_lines"]?.intValue ?? 200), 400)
+
+        do {
+            let content = try await LCDumpStore.shared.readRelativeTextFile(
+                dumpId: dumpId,
+                relativePath: relPath,
+                maxLines: maxLines,
+                startLine: startLine
+            )
+            let header = "Dump '\(dumpId)' file '\(relPath)' (start_line=\(startLine), max_lines=\(maxLines)):\n"
+            return LCAgentToolExecutionOutcome(content: truncateOutput(header + content))
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
+
+    @MainActor
+    private static func executeDumpDiff(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        guard let oldId = args["old_dump_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !oldId.isEmpty,
+              let newId = args["new_dump_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !newId.isEmpty else {
+            return LCAgentToolExecutionOutcome(
+                content: "Missing required parameters 'old_dump_id' and 'new_dump_id'.",
+                isError: true
+            )
+        }
+
+        do {
+            let diff = try await LCDumpStore.shared.diffDumps(oldDumpId: oldId, newDumpId: newId)
+            let summary = """
+            Structural diff: \(diff.oldDumpId) -> \(diff.newDumpId)
+            - ObjC classes: +\(diff.addedObjCClasses.count) / -\(diff.removedObjCClasses.count)
+            - Swift types: +\(diff.addedSwiftTypes.count) / -\(diff.removedSwiftTypes.count)
+            - Entitlements: +\(diff.addedEntitlements.count) / -\(diff.removedEntitlements.count)
+            - Dylibs: +\(diff.addedDylibs.count) / -\(diff.removedDylibs.count)
+
+            \(diff.markdownReport)
+            """
+            return LCAgentToolExecutionOutcome(content: truncateOutput(summary, limit: 24_000))
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
+
+    @MainActor
+    private static func executeDumpWriteNote(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        guard let dumpId = args["dump_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !dumpId.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'dump_id'.", isError: true)
+        }
+        guard let content = args["content"]?.stringValue else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'content'.", isError: true)
+        }
+        let fileName = args["file_name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = (fileName?.isEmpty == false) ? fileName! : "findings.md"
+        let append = args["append"]?.boolValue ?? true
+
+        do {
+            try await LCDumpStore.shared.saveNote(
+                dumpId: dumpId,
+                fileName: resolvedName,
+                content: content,
+                append: append
+            )
+            return LCAgentToolExecutionOutcome(
+                content: "\(append ? "Appended to" : "Saved") note 'notes/\(resolvedName)' in dump '\(dumpId)'."
+            )
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
+
+    // MARK: - Docs, Memory & Human-in-the-loop Tool Implementations
+
+    private static func executeAppleDocsLookup(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        guard let rawPath = args["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPath.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'path'.", isError: true)
+        }
+
+        guard let normalized = normalizeAppleDocPath(rawPath) else {
+            return LCAgentToolExecutionOutcome(
+                content: "Invalid Apple documentation path '\(rawPath)'. Example paths: 'swiftui/view', 'foundation/urlsession'.",
+                isError: true
+            )
+        }
+
+        guard let url = URL(string: "https://developer.apple.com/tutorials/data/documentation/\(normalized).json") else {
+            return LCAgentToolExecutionOutcome(
+                content: "Could not construct Apple DocC URL for '\(normalized)'.",
+                isError: true
+            )
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("LiveContainerStudio/1.0", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse {
+                if http.statusCode == 404 {
+                    return LCAgentToolExecutionOutcome(
+                        content: "Apple documentation not found for '\(normalized)' (HTTP 404). Check lowercase framework/symbol spelling (e.g., 'swiftui/navigationstack', 'uikit/uiviewcontroller').",
+                        isError: true
+                    )
+                }
+                if !(200...299).contains(http.statusCode) {
+                    return LCAgentToolExecutionOutcome(
+                        content: "Apple documentation request failed with HTTP \(http.statusCode) for '\(normalized)'.",
+                        isError: true
+                    )
+                }
+            }
+
+            let markdown = formatAppleDocCJSON(data: data, docPath: normalized)
+            return LCAgentToolExecutionOutcome(content: truncateUTF8Bytes(markdown, maxBytes: maxAppleDocsBytes))
+        } catch {
+            return LCAgentToolExecutionOutcome(
+                content: "Failed to fetch Apple docs for '\(normalized)': \(error.localizedDescription)",
+                isError: true
+            )
+        }
+    }
+
+    private static func executeUpdateProjectNotes(
+        args: [String: LCJSONValue],
+        activeProjectId: String?
+    ) -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: activeProjectId) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        let action = (args["action"]?.stringValue ?? "read").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        do {
+            let notesURL = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: "agent/notes.md")
+            let fm = FileManager.default
+
+            switch action {
+            case "read":
+                guard fm.fileExists(atPath: notesURL.path) else {
+                    return LCAgentToolExecutionOutcome(content: "(agent/notes.md is currently empty)")
+                }
+                let text = (try? String(contentsOf: notesURL, encoding: .utf8)) ?? ""
+                return LCAgentToolExecutionOutcome(content: text.isEmpty ? "(agent/notes.md is currently empty)" : truncateOutput(text))
+
+            case "write", "append":
+                guard let content = args["content"]?.stringValue else {
+                    return LCAgentToolExecutionOutcome(
+                        content: "Missing required parameter 'content' for action '\(action)'.",
+                        isError: true
+                    )
+                }
+                try fm.createDirectory(at: notesURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let verifiedURL = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: "agent/notes.md")
+                let existing = (try? String(contentsOf: verifiedURL, encoding: .utf8)) ?? ""
+                let finalContent: String
+                if action == "append" && !existing.isEmpty {
+                    let sep = existing.hasSuffix("\n") ? "\n" : "\n\n"
+                    finalContent = existing + sep + content
+                } else {
+                    finalContent = content
+                }
+                try finalContent.write(to: verifiedURL, atomically: true, encoding: .utf8)
+                LCStudioProjectStore.touchProjectUpdatedAt(id: projectId)
+                return LCAgentToolExecutionOutcome(
+                    content: "\(action == "append" ? "Appended to" : "Updated") agent/notes.md (\(finalContent.utf8.count) bytes)."
+                )
+
+            default:
+                return LCAgentToolExecutionOutcome(
+                    content: "Invalid action '\(action)'. Allowed values: 'read', 'write', 'append'.",
+                    isError: true
+                )
+            }
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
+
+    private static func executeAskUser(args: [String: LCJSONValue]) -> LCAgentToolExecutionOutcome {
+        guard let rawQuestions = args["questions"]?.arrayValue, !rawQuestions.isEmpty else {
+            return LCAgentToolExecutionOutcome(
+                content: "ask_user requires a non-empty 'questions' array (1 to 4 questions).",
+                isError: true
+            )
+        }
+
+        var parsed: [LCAgentQuestion] = []
+        for (idx, item) in rawQuestions.prefix(4).enumerated() {
+            guard let dict = item.objectValue,
+                  let prompt = dict["prompt"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !prompt.isEmpty else {
+                continue
+            }
+            let explicitId = dict["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let questionId = (explicitId?.isEmpty == false) ? explicitId! : "q\(idx + 1)"
+            let options = (dict["options"]?.arrayValue ?? []).compactMap {
+                $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
+            let allowFreeText = dict["allow_free_text"]?.boolValue ?? true
+
+            parsed.append(LCAgentQuestion(
+                id: questionId,
+                prompt: prompt,
+                options: options,
+                allowFreeText: allowFreeText
+            ))
+        }
+
+        guard !parsed.isEmpty else {
+            return LCAgentToolExecutionOutcome(
+                content: "ask_user could not parse any valid question with a non-empty 'prompt'.",
+                isError: true
+            )
+        }
+
+        return LCAgentToolExecutionOutcome(
+            content: "Waiting for user answers to \(parsed.count) question(s).",
+            isError: false,
+            pendingQuestions: parsed
+        )
+    }
+
+    private static func executeBuildProject(
+        args: [String: LCJSONValue],
+        activeProjectId: String?,
+        buildBridge: (any LCAgentBuildBridge)?
+    ) async -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: activeProjectId) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
+        guard FileManager.default.fileExists(atPath: projectDir.path) else {
+            return LCAgentToolExecutionOutcome(
+                content: "Studio project '\(projectId)' does not exist.",
+                isError: true
+            )
+        }
+
+        let configuration = (args["configuration"]?.stringValue ?? "debug").trimmingCharacters(in: .whitespacesAndNewlines)
+        let action = (args["action"]?.stringValue ?? "build").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        guard let bridge = buildBridge else {
+            let fileCount = LCStudioProjectStore.listRelativeFiles(projectId: projectId).count
+            return LCAgentToolExecutionOutcome(
+                content: "Studio IDE project '\(projectId)' (\(fileCount) file(s)) is saved and ready at StudioProjects/\(projectId). On-device compiler builds and IPA exports arrive via Studio IDE Build Settings once the Multi-SDK Compiler bridge is enabled."
+            )
+        }
+
+        do {
+            let output: String
+            if action == "export_ipa" {
+                output = try await bridge.exportIPA(projectId: projectId)
+            } else {
+                output = try await bridge.buildProject(
+                    projectId: projectId,
+                    configuration: configuration.isEmpty ? "debug" : configuration
+                )
+            }
+            return LCAgentToolExecutionOutcome(content: truncateOutput(output))
+        } catch {
+            return LCAgentToolExecutionOutcome(
+                content: "Build failed for project '\(projectId)': \(error.localizedDescription)",
+                isError: true
+            )
+        }
+    }
+
+    // MARK: - Apple DocC Formatting Helpers
+
+    private static func normalizeAppleDocPath(_ raw: String) -> String? {
+        var working = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsed = URL(string: working), let host = parsed.host,
+           host.lowercased().contains("developer.apple.com") {
+            working = parsed.path
+        }
+        working = working.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if working.lowercased().hasPrefix("tutorials/data/documentation/") {
+            working = String(working.dropFirst("tutorials/data/documentation/".count))
+        } else if working.lowercased().hasPrefix("documentation/") {
+            working = String(working.dropFirst("documentation/".count))
+        }
+        if working.lowercased().hasSuffix(".json") {
+            working = String(working.dropLast(".json".count))
+        }
+        working = working.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        guard !working.isEmpty,
+              !working.contains(".."),
+              !working.contains("?"),
+              !working.contains("#"),
+              !working.contains("\\") else {
+            return nil
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "/-_().,:"))
+        guard working.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return nil
+        }
+        return working
+    }
+
+    private static func formatAppleDocCJSON(data: Data, docPath: String) -> String {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return "Unable to parse Apple DocC JSON for '\(docPath)'."
+        }
+
+        let metadata = root["metadata"] as? [String: Any] ?? [:]
+        let title = (metadata["title"] as? String) ?? docPath
+        let roleHeading = metadata["roleHeading"] as? String
+        let references = root["references"] as? [String: [String: Any]] ?? [:]
+
+        var lines: [String] = []
+        if let roleHeading, !roleHeading.isEmpty {
+            lines.append("# \(title) (\(roleHeading))")
+        } else {
+            lines.append("# \(title)")
+        }
+        lines.append("URL: https://developer.apple.com/documentation/\(docPath)")
+
+        if let platforms = metadata["platforms"] as? [[String: Any]], !platforms.isEmpty {
+            let platStrs = platforms.compactMap { plat -> String? in
+                guard let name = plat["name"] as? String else { return nil }
+                let ver = plat["introducedAt"] as? String
+                let deprecated = (plat["deprecated"] as? Bool) == true ? " (deprecated)" : ""
+                return ver.map { "\(name) \($0)+\(deprecated)" } ?? "\(name)\(deprecated)"
+            }
+            if !platStrs.isEmpty {
+                lines.append("Availability: \(platStrs.joined(separator: ", "))")
+            }
+        }
+
+        if let abstract = root["abstract"] as? [[String: Any]] {
+            let summaryText = flattenDocCInline(abstract, references: references).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !summaryText.isEmpty {
+                lines.append("")
+                lines.append(summaryText)
+            }
+        }
+
+        if let sections = root["primaryContentSections"] as? [[String: Any]] {
+            for section in sections {
+                let kind = (section["kind"] as? String) ?? ""
+                switch kind {
+                case "declarations":
+                    if let declarations = section["declarations"] as? [[String: Any]] {
+                        var declBlocks: [String] = []
+                        for decl in declarations {
+                            if let tokens = decl["tokens"] as? [[String: Any]] {
+                                let text = tokens.compactMap { $0["text"] as? String }.joined()
+                                if !text.isEmpty {
+                                    declBlocks.append(text)
+                                }
+                            }
+                        }
+                        if !declBlocks.isEmpty {
+                            lines.append("")
+                            lines.append("## Declaration")
+                            lines.append("```swift")
+                            lines.append(declBlocks.joined(separator: "\n"))
+                            lines.append("```")
+                        }
+                    }
+
+                case "parameters":
+                    if let params = section["parameters"] as? [[String: Any]], !params.isEmpty {
+                        lines.append("")
+                        lines.append("## Parameters")
+                        for param in params {
+                            let pName = (param["name"] as? String) ?? "param"
+                            let pContent = flattenDocCContentBlocks(
+                                param["content"] as? [[String: Any]] ?? [],
+                                references: references
+                            )
+                            lines.append("- `\(pName)`: \(pContent)")
+                        }
+                    }
+
+                case "content":
+                    let blockText = flattenDocCContentBlocks(
+                        section["content"] as? [[String: Any]] ?? [],
+                        references: references
+                    )
+                    if !blockText.isEmpty {
+                        lines.append("")
+                        lines.append("## Overview")
+                        lines.append(blockText)
+                    }
+
+                default:
+                    break
+                }
+            }
+        }
+
+        if let topics = root["topicSections"] as? [[String: Any]], !topics.isEmpty {
+            lines.append("")
+            lines.append("## Topics")
+            for topic in topics.prefix(8) {
+                if let topicTitle = topic["title"] as? String, !topicTitle.isEmpty {
+                    lines.append("### \(topicTitle)")
+                }
+                let ids = (topic["identifiers"] as? [String]) ?? []
+                for identifier in ids.prefix(12) {
+                    if let ref = references[identifier] {
+                        let refTitle = (ref["title"] as? String) ?? identifier
+                        let refAbstract = flattenDocCInline(
+                            ref["abstract"] as? [[String: Any]] ?? [],
+                            references: references
+                        ).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let urlSuffix = (ref["url"] as? String).map { " (`\($0)`)" } ?? ""
+                        if refAbstract.isEmpty {
+                            lines.append("- \(refTitle)\(urlSuffix)")
+                        } else {
+                            lines.append("- \(refTitle)\(urlSuffix): \(refAbstract)")
+                        }
+                    } else {
+                        lines.append("- \(identifier)")
+                    }
+                }
+            }
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    private static func flattenDocCInline(
+        _ nodes: [[String: Any]],
+        references: [String: [String: Any]]
+    ) -> String {
+        var result = ""
+        for node in nodes {
+            let type = (node["type"] as? String) ?? ""
+            switch type {
+            case "text":
+                result += (node["text"] as? String) ?? ""
+            case "codeVoice":
+                if let code = node["code"] as? String {
+                    result += "`\(code)`"
+                }
+            case "reference":
+                if let id = node["identifier"] as? String,
+                   let ref = references[id],
+                   let title = ref["title"] as? String {
+                    result += "`\(title)`"
+                } else if let text = node["text"] as? String {
+                    result += text
+                }
+            case "emphasis", "strong", "newTerm":
+                if let inner = node["inlineContent"] as? [[String: Any]] {
+                    result += flattenDocCInline(inner, references: references)
+                }
+            default:
+                if let text = node["text"] as? String {
+                    result += text
+                } else if let inner = node["inlineContent"] as? [[String: Any]] {
+                    result += flattenDocCInline(inner, references: references)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func flattenDocCContentBlocks(
+        _ blocks: [[String: Any]],
+        references: [String: [String: Any]]
+    ) -> String {
+        var parts: [String] = []
+        for block in blocks {
+            let type = (block["type"] as? String) ?? ""
+            switch type {
+            case "heading":
+                if let text = block["text"] as? String {
+                    parts.append("### \(text)")
+                }
+            case "paragraph":
+                if let inline = block["inlineContent"] as? [[String: Any]] {
+                    let text = flattenDocCInline(inline, references: references).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty { parts.append(text) }
+                }
+            case "codeListing":
+                if let codeLines = block["code"] as? [String] {
+                    let lang = (block["syntax"] as? String) ?? "swift"
+                    parts.append("```\(lang)\n\(codeLines.joined(separator: "\n"))\n```")
+                }
+            case "unorderedList", "orderedList":
+                if let items = block["items"] as? [[String: Any]] {
+                    for item in items {
+                        let sub = flattenDocCContentBlocks(
+                            item["content"] as? [[String: Any]] ?? [],
+                            references: references
+                        )
+                        if !sub.isEmpty {
+                            parts.append("- \(sub)")
+                        }
+                    }
+                }
+            case "aside":
+                let style = (block["style"] as? String)?.capitalized ?? "Note"
+                let sub = flattenDocCContentBlocks(
+                    block["content"] as? [[String: Any]] ?? [],
+                    references: references
+                )
+                if !sub.isEmpty {
+                    parts.append("> **\(style):** \(sub)")
+                }
+            default:
+                break
+            }
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    // MARK: - General Helpers
+
+    private static func schema(
+        properties: [String: LCJSONValue],
+        required: [String]
+    ) -> [String: LCJSONValue] {
+        var dict: [String: LCJSONValue] = [
+            "type": .string("object"),
+            "properties": .object(properties)
+        ]
+        if !required.isEmpty {
+            dict["required"] = .array(required.map { .string($0) })
+        }
+        return dict
+    }
+
+    private static func prop(_ type: String, _ description: String) -> LCJSONValue {
+        .object([
+            "type": .string(type),
+            "description": .string(description)
+        ])
+    }
+
+    private static func findExactRanges(of needle: String, in haystack: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var searchStart = haystack.startIndex
+        while searchStart < haystack.endIndex,
+              let range = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+            ranges.append(range)
+            searchStart = range.upperBound
+        }
+        return ranges
+    }
+
+    private static func truncateOutput(_ text: String, limit: Int = maxToolOutputChars) -> String {
+        guard text.count > limit else { return text }
+        let kept = String(text.prefix(limit))
+        return "\(kept)\n… [truncated \(text.count - limit) chars]"
+    }
+
+    private static func truncateUTF8Bytes(_ text: String, maxBytes: Int) -> String {
+        let utf8 = text.utf8
+        guard utf8.count > maxBytes else { return text }
+        let suffix = "\n… [truncated to 8 KB]"
+        let targetBudget = max(0, maxBytes - suffix.utf8.count)
+        var currentIndex = text.startIndex
+        var byteCount = 0
+        while currentIndex < text.endIndex {
+            let nextIndex = text.index(after: currentIndex)
+            let charBytes = text[currentIndex..<nextIndex].utf8.count
+            if byteCount + charBytes > targetBudget {
+                break
+            }
+            byteCount += charBytes
+            currentIndex = nextIndex
+        }
+        return String(text[..<currentIndex]) + suffix
+    }
+}

@@ -73,6 +73,7 @@ struct LCSettingsView: View {
     @ObservedObject private var presetStore = LCProfilePresetStore.shared
 
     @State private var isViewAppeared = false
+    @State private var helpPresent = false
 
     let storeName = LCUtils.getStoreName()
 
@@ -324,6 +325,11 @@ struct LCSettingsView: View {
                 }
 
                 Section {
+                    Button {
+                        helpPresent = true
+                    } label: {
+                        Label("Help & Documentation", systemImage: "questionmark.circle")
+                    }
                     HStack {
                         Image("GitHub")
                         Button("LiveContainer/LiveContainer") {
@@ -490,6 +496,9 @@ struct LCSettingsView: View {
                     certificateImportPasswordAlert.show = false
                 }
             )
+            .sheet(isPresented: $helpPresent) {
+                LCHelpView(isPresent: $helpPresent)
+            }
         }
         .onAppear() {
             if !isViewAppeared {

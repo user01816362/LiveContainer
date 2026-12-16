@@ -21,6 +21,8 @@ struct LCPath {
     public static let appGroupPath = docPath.appendingPathComponent("Data/AppGroup")
     public static let tweakPath = docPath.appendingPathComponent("Tweaks")
     public static let dumpsPath = docPath.appendingPathComponent("Dumps")
+    public static let studioProjectsPath = docPath.appendingPathComponent("StudioProjects")
+    public static let agentDataPath = docPath.appendingPathComponent("AgentData")
     
     public static let lcGroupDocPath = {
         let fm = FileManager()
@@ -141,6 +143,10 @@ class SharedModel: ObservableObject {
     }
     @Published var activeDebugApp : LCAppModel? = nil
     var appModelDelegate : LCAppModelDelegate? = nil
+    @Published var isStudioPresented = false
+    @Published var activeStudioSection: LCStudioSection = .agent
+    @Published var studioInitialPrompt: String? = nil
+    weak var activeDebugManager: LCDebugStudioManager? = nil
     
     static let isPhone: Bool = {
         UIDevice.current.userInterfaceIdiom == .phone

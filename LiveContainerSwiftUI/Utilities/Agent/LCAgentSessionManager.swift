@@ -1,0 +1,1727 @@
+//
+//  LCAgentSessionManager.swift
+//  LiveContainerSwiftUI
+//
+//  MainActor Observable orchestrator for LiveContainer's on-device AI Agent:
+//  multi-turn streaming execution, live write previews, mid-run steering,
+//  structured ask_user pauses, non-destructive context compaction, isolated
+//  Fresh Eyes code review, APFS checkpoints, and iOS 26/27 BGContinuedProcessingTask
+//  plus local notification support.
+//
+
+import Foundation
+import Observation
+
+#if canImport(BackgroundTasks)
+import BackgroundTasks
+#endif
+
+#if canImport(UserNotifications)
+import UserNotifications
+#endif
+
+#if canImport(UIKit)
+import UIKit
+#endif
+
+@MainActor
+@Observable
+final class LCAgentSessionManager {
+    static let shared = LCAgentSessionManager()
+
+    // MARK: - Observed Public State
+
+    var config: LCAgentProviderConfig
+    private(set) var sessions: [LCAgentSessionSummary] = []
+    private(set) var currentThread: LCAgentSessionThread
+    private(set) var projects: [LCStudioProjectInfo] = []
+    var activeProjectId: String?
+
+    private(set) var isRunning = false
+    private(set) var phaseText = "Ready"
+    private(set) var detailText = ""
+    private(set) var liveText = ""
+    private(set) var liveThinking = ""
+    private(set) var liveWritePreview: LCAgentLiveWritePreview? = nil
+
+    private(set) var queuedSteers: [String] = []
+    private(set) var pendingQuestions: [LCAgentQuestion] = []
+    var reviewFindings: [LCAgentReviewFinding] = []
+    private(set) var isReviewing = false
+
+    private(set) var availableModels: [LCAgentModelOption] = []
+    private(set) var isLoadingModels = false
+    private(set) var backgroundExecutionNote: String? = nil
+
+    var buildBridge: (any LCAgentBuildBridge)? = nil
+
+    /// Cached Equatable summary updated only when status fields actually change so
+    /// tab bar / status accessory observers avoid unnecessary SwiftUI invalidations.
+    var statusSummary: LCAgentStatusSummary = .idle
+
+    // MARK: - Internal Engine State (Non-Observed)
+
+    @ObservationIgnored private var activeRunTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var pendingQuestionToolCall: LCAgentToolCall? = nil
+    @ObservationIgnored private var pendingPartialToolResults: [LCAgentContentBlock] = []
+    @ObservationIgnored private var pendingRemainingToolCalls: [LCAgentToolCall] = []
+    @ObservationIgnored private var didAutoCheckpointThisRun = false
+
+    #if os(iOS) && canImport(BackgroundTasks)
+    @ObservationIgnored private var registeredBGTaskIdentifier: String? = nil
+    @ObservationIgnored private var submittedBGTaskIdentifier: String? = nil
+    @ObservationIgnored private var activeContinuedTask: BGContinuedProcessingTask? = nil
+    @ObservationIgnored private var bgProgressTickerTask: Task<Void, Never>? = nil
+    #endif
+
+    // MARK: - Storage Paths
+
+    private static var agentDataRootURL: URL {
+        LCPath.agentDataPath
+    }
+
+    private static var configFileURL: URL {
+        agentDataRootURL.appendingPathComponent("config.json")
+    }
+
+    private static var sessionsDirectoryURL: URL {
+        agentDataRootURL.appendingPathComponent("sessions", isDirectory: true)
+    }
+
+    private static var sessionsIndexFileURL: URL {
+        sessionsDirectoryURL.appendingPathComponent("index.json")
+    }
+
+    // MARK: - Initialization
+
+    private init() {
+        let loadedConfig = Self.loadConfigFromDisk()
+        self.config = loadedConfig
+        self.availableModels = loadedConfig.activeProvider.fallbackModels
+
+        let loadedProjects = LCStudioProjectStore.listProjects()
+        self.projects = loadedProjects
+
+        let loadedSummaries = Self.loadSessionSummariesFromDisk()
+        self.sessions = loadedSummaries
+
+        if let latestSummary = loadedSummaries.first,
+           var loadedThread = Self.loadThreadFromDisk(id: latestSummary.id) {
+            if Self.hasUnansweredToolCalls(in: loadedThread.messages) {
+                loadedThread.wasInterrupted = true
+            }
+            self.currentThread = loadedThread
+            if let threadProjectId = loadedThread.projectId,
+               loadedProjects.contains(where: { $0.id == threadProjectId }) {
+                self.activeProjectId = threadProjectId
+            } else {
+                self.activeProjectId = loadedProjects.first?.id
+            }
+        } else {
+            let initialProjectId = loadedProjects.first?.id
+            let fresh = LCAgentSessionThread(projectId: initialProjectId)
+            self.currentThread = fresh
+            self.activeProjectId = initialProjectId
+        }
+
+        refreshStatusSummary()
+    }
+
+    // MARK: - Public Configuration & Models
+
+    func reloadAll() {
+        let loadedConfig = Self.loadConfigFromDisk()
+        self.config = loadedConfig
+        if availableModels.isEmpty || availableModels.first?.provider != loadedConfig.activeProvider {
+            availableModels = loadedConfig.activeProvider.fallbackModels
+        }
+
+        let loadedProjects = LCStudioProjectStore.listProjects()
+        self.projects = loadedProjects
+        if let activeId = activeProjectId,
+           !loadedProjects.contains(where: { $0.id == activeId }) {
+            self.activeProjectId = loadedProjects.first?.id
+        } else if activeProjectId == nil {
+            self.activeProjectId = loadedProjects.first?.id
+        }
+
+        let loadedSummaries = Self.loadSessionSummariesFromDisk()
+        self.sessions = loadedSummaries
+
+        if !isRunning, let reloaded = Self.loadThreadFromDisk(id: currentThread.id) {
+            self.currentThread = reloaded
+        }
+        refreshStatusSummary()
+    }
+
+    func saveConfig(_ newConfig: LCAgentProviderConfig) {
+        let providerChanged = (newConfig.activeProvider != config.activeProvider)
+            || (newConfig.customBaseURL != config.customBaseURL)
+        self.config = newConfig
+        Self.saveConfigToDisk(newConfig)
+        if providerChanged {
+            self.availableModels = newConfig.activeProvider.fallbackModels
+        }
+        refreshStatusSummary()
+    }
+
+    func refreshModels() async {
+        guard !isLoadingModels else { return }
+        isLoadingModels = true
+        defer { isLoadingModels = false }
+
+        let currentConfig = self.config
+        do {
+            let fetched = try await LCAgentLLMClient.fetchAvailableModels(config: currentConfig)
+            if currentConfig.activeProvider == self.config.activeProvider {
+                self.availableModels = fetched.isEmpty
+                    ? currentConfig.activeProvider.fallbackModels
+                    : fetched
+            }
+        } catch {
+            if currentConfig.activeProvider == self.config.activeProvider {
+                self.availableModels = currentConfig.activeProvider.fallbackModels
+            }
+        }
+    }
+
+    // MARK: - Session Management
+
+    func createNewSession(projectId: String? = nil) {
+        if isRunning {
+            cancelRun()
+        }
+        clearPendingQuestionsState()
+        reviewFindings = []
+        queuedSteers = []
+        backgroundExecutionNote = nil
+
+        let targetProjectId = projectId ?? activeProjectId
+        let fresh = LCAgentSessionThread(projectId: targetProjectId)
+        currentThread = fresh
+        if let targetProjectId {
+            activeProjectId = targetProjectId
+        }
+        phaseText = "Ready"
+        detailText = ""
+        liveText = ""
+        liveThinking = ""
+        liveWritePreview = nil
+        persistCurrentThread(saveEvenIfEmpty: false)
+        refreshStatusSummary()
+    }
+
+    func switchSession(id: UUID) {
+        guard id != currentThread.id else { return }
+        if isRunning {
+            cancelRun()
+        }
+        clearPendingQuestionsState()
+        reviewFindings = []
+        queuedSteers = []
+        backgroundExecutionNote = nil
+
+        if let loaded = Self.loadThreadFromDisk(id: id) {
+            var thread = loaded
+            if Self.hasUnansweredToolCalls(in: thread.messages) {
+                thread.wasInterrupted = true
+            }
+            currentThread = thread
+            if let pid = thread.projectId, projects.contains(where: { $0.id == pid }) {
+                activeProjectId = pid
+            }
+            phaseText = thread.wasInterrupted ? "Interrupted" : "Ready"
+            detailText = thread.lastError ?? ""
+            liveText = ""
+            liveThinking = ""
+            liveWritePreview = nil
+            refreshStatusSummary()
+        }
+    }
+
+    func deleteSession(id: UUID) {
+        if id == currentThread.id && isRunning {
+            cancelRun()
+        }
+
+        let fm = FileManager.default
+        let threadURL = Self.threadFileURL(for: id)
+        if fm.fileExists(atPath: threadURL.path) {
+            try? fm.removeItem(at: threadURL)
+        }
+
+        sessions.removeAll { $0.id == id }
+        Self.saveSessionSummariesToDisk(sessions)
+
+        if id == currentThread.id {
+            clearPendingQuestionsState()
+            reviewFindings = []
+            queuedSteers = []
+            if let nextSummary = sessions.first,
+               let nextThread = Self.loadThreadFromDisk(id: nextSummary.id) {
+                currentThread = nextThread
+            } else {
+                currentThread = LCAgentSessionThread(projectId: activeProjectId)
+            }
+            phaseText = "Ready"
+            detailText = ""
+            liveText = ""
+            liveThinking = ""
+            liveWritePreview = nil
+        }
+
+        refreshStatusSummary()
+    }
+
+    // MARK: - Project Management
+
+    func selectProject(id: String?) {
+        activeProjectId = id
+        currentThread.projectId = id
+        if !currentThread.messages.isEmpty {
+            persistCurrentThread(saveEvenIfEmpty: false)
+        }
+        refreshStatusSummary()
+    }
+
+    @discardableResult
+    func createProject(
+        name: String,
+        template: String = "swiftui",
+        bundleIdentifier: String? = nil
+    ) throws -> LCStudioProjectInfo {
+        let project = try LCStudioProjectStore.createProject(
+            name: name,
+            bundleIdentifier: bundleIdentifier,
+            template: template
+        )
+        projects = LCStudioProjectStore.listProjects()
+        selectProject(id: project.id)
+        return project
+    }
+
+    func deleteProject(id: String) throws {
+        try LCStudioProjectStore.deleteProject(id: id)
+        projects = LCStudioProjectStore.listProjects()
+        if activeProjectId == id {
+            let fallback = projects.first?.id
+            selectProject(id: fallback)
+        }
+    }
+
+    // MARK: - Prompting, Mid-Run Steering & Structured Questions
+
+    func sendPrompt(_ text: String, contextAttachments: [String] = []) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedAttachments = contextAttachments
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !trimmed.isEmpty || !cleanedAttachments.isEmpty else { return }
+
+        let composedText: String
+        if cleanedAttachments.isEmpty {
+            composedText = trimmed
+        } else {
+            let attachmentSection = cleanedAttachments.joined(separator: "\n\n---\n\n")
+            composedText = trimmed.isEmpty
+                ? attachmentSection
+                : "\(trimmed)\n\n<attached_context>\n\(attachmentSection)\n</attached_context>"
+        }
+
+        // Mid-run steering: queue user messages to be injected before the next turn.
+        if isRunning {
+            queuedSteers.append(composedText)
+            detailText = "\(queuedSteers.count) queued update\(queuedSteers.count == 1 ? "" : "s")"
+            refreshStatusSummary()
+            return
+        }
+
+        // If the user sends a normal prompt while questions are pending, close out
+        // the pending ask_user tool call with their free-text reply so the thread stays valid.
+        if !pendingQuestions.isEmpty, let questionCall = pendingQuestionToolCall {
+            let fallbackAnswers: [String: String] = Dictionary(
+                uniqueKeysWithValues: pendingQuestions.map { ($0.id, composedText) }
+            )
+            submitQuestionAnswers(fallbackAnswers, questionCallOverride: questionCall)
+            return
+        }
+
+        // Repair any orphaned tool calls from an earlier crash/interruption before appending.
+        repairUnansweredToolCallsIfNeeded(
+            reason: "Previous run ended before tool execution completed."
+        )
+
+        if currentThread.messages.isEmpty || currentThread.title == "New Session" {
+            currentThread.title = Self.deriveSessionTitle(from: trimmed.isEmpty ? composedText : trimmed)
+        }
+        currentThread.projectId = activeProjectId
+        currentThread.lastError = nil
+        currentThread.updatedAt = Date()
+        currentThread.messages.append(
+            LCAgentMessage(role: .user, blocks: [.text(composedText)])
+        )
+        persistCurrentThread(saveEvenIfEmpty: true)
+
+        startAgentLoop()
+    }
+
+    func removeQueuedSteer(at index: Int) {
+        guard queuedSteers.indices.contains(index) else { return }
+        queuedSteers.remove(at: index)
+        refreshStatusSummary()
+    }
+
+    func submitQuestionAnswers(_ answers: [String: String]) {
+        guard let questionCall = pendingQuestionToolCall else {
+            clearPendingQuestionsState()
+            refreshStatusSummary()
+            return
+        }
+        submitQuestionAnswers(answers, questionCallOverride: questionCall)
+    }
+
+    private func submitQuestionAnswers(
+        _ answers: [String: String],
+        questionCallOverride questionCall: LCAgentToolCall
+    ) {
+        let questionsSnapshot = pendingQuestions
+        let priorResults = pendingPartialToolResults
+        let remainingCalls = pendingRemainingToolCalls
+
+        clearPendingQuestionsState()
+
+        var formattedLines: [String] = ["User answers:"]
+        for question in questionsSnapshot {
+            let answer = answers[question.id]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? answers[question.prompt]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? "(no answer provided)"
+            formattedLines.append("- [\(question.id)] \(question.prompt)\n  Answer: \(answer)")
+        }
+
+        let answerPayload = LCAgentToolResultPayload(
+            toolUseId: questionCall.id,
+            name: questionCall.name,
+            content: formattedLines.joined(separator: "\n"),
+            isError: false
+        )
+
+        var collectedResults = priorResults
+        collectedResults.append(.toolResult(answerPayload))
+
+        startAgentLoop(
+            initialToolResults: collectedResults,
+            pendingCallsToFinish: remainingCalls
+        )
+    }
+
+    func cancelRun() {
+        activeRunTask?.cancel()
+        activeRunTask = nil
+
+        let hadPendingQuestion = pendingQuestionToolCall != nil
+        clearPendingQuestionsState()
+
+        // Ensure every unanswered tool_use receives a synthetic tool_result so the
+        // thread remains strictly valid for Anthropic / OpenAI / Gemini APIs.
+        repairUnansweredToolCallsIfNeeded(reason: "Stopped by user.")
+
+        isRunning = false
+        currentThread.wasInterrupted = false
+        liveText = ""
+        liveThinking = ""
+        liveWritePreview = nil
+        phaseText = hadPendingQuestion ? "Cancelled" : "Stopped"
+        detailText = ""
+
+        if !currentThread.messages.isEmpty {
+            currentThread.updatedAt = Date()
+            persistCurrentThread(saveEvenIfEmpty: false)
+        }
+
+        finishContinuedProcessingTask(success: false)
+        refreshStatusSummary()
+    }
+
+    func retryLastFailedTurn() {
+        guard !isRunning else { return }
+        guard !currentThread.messages.isEmpty else { return }
+        currentThread.lastError = nil
+        repairUnansweredToolCallsIfNeeded(reason: "Previous attempt failed before tool execution completed.")
+        persistCurrentThread(saveEvenIfEmpty: false)
+        startAgentLoop()
+    }
+
+    func resumeInterruptedRun() {
+        guard !isRunning else { return }
+        guard !currentThread.messages.isEmpty else { return }
+
+        currentThread.lastError = nil
+        currentThread.wasInterrupted = false
+
+        let repaired = repairUnansweredToolCallsIfNeeded(
+            reason: "Previous run was interrupted before tool execution completed. Please continue where you left off."
+        )
+
+        if !repaired, currentThread.messages.last?.role == .assistant {
+            currentThread.messages.append(
+                LCAgentMessage(
+                    role: .user,
+                    blocks: [.text("The previous run was interrupted. Please review the current workspace state and continue where you left off.")]
+                )
+            )
+        }
+
+        currentThread.updatedAt = Date()
+        persistCurrentThread(saveEvenIfEmpty: false)
+        startAgentLoop()
+    }
+
+    // MARK: - Fresh Eyes Code Review
+
+    func toggleReviewFinding(id: UUID) {
+        guard let idx = reviewFindings.firstIndex(where: { $0.id == id }) else { return }
+        reviewFindings[idx].isSelected.toggle()
+    }
+
+    func runFreshEyesReview() async {
+        guard !isReviewing else { return }
+        let changes = currentThread.fileChanges
+        guard !changes.isEmpty else {
+            reviewFindings = []
+            return
+        }
+
+        isReviewing = true
+        defer { isReviewing = false }
+
+        // Deduplicate changed file paths while keeping latest diff context per file.
+        var orderedPaths: [String] = []
+        var latestDiffByPath: [String: LCAgentFileChangeSummary] = [:]
+        for change in changes {
+            if latestDiffByPath[change.filePath] == nil {
+                orderedPaths.append(change.filePath)
+            }
+            latestDiffByPath[change.filePath] = change
+        }
+
+        var reviewBundle: [String] = []
+        var charBudget = 36_000
+
+        for path in orderedPaths {
+            guard charBudget > 500 else { break }
+            var section = "### File: \(path)\n"
+            if let summary = latestDiffByPath[path], !summary.diffPreview.isEmpty {
+                section += "Recent diff (+\(summary.addedLines)/-\(summary.removedLines)):\n```diff\n\(summary.diffPreview)\n```\n"
+            }
+            if let projectId = activeProjectId,
+               let url = try? LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: path),
+               let data = try? Data(contentsOf: url),
+               data.count <= 256 * 1024,
+               let content = String(data: data, encoding: .utf8) {
+                let clipped = content.count > 8_000 ? String(content.prefix(8_000)) + "\n// ... truncated ..." : content
+                section += "Current file contents:\n```swift\n\(clipped)\n```\n"
+            }
+            if section.count > charBudget {
+                section = String(section.prefix(charBudget))
+            }
+            charBudget -= section.count
+            reviewBundle.append(section)
+        }
+
+        let reviewSystemPrompt = """
+        You are an independent, senior iOS 27 / Swift 6.0 code reviewer performing a Fresh Eyes audit.
+        Inspect ONLY the provided diffs and current file contents for real bugs:
+        - Swift 6 strict concurrency / actor-isolation errors
+        - Crashes, force unwraps, memory leaks, or broken SwiftUI state/identity
+        - Security issues (path traversal, leaked secrets, injection)
+        - Missing error handling or broken logic
+
+        Respond ONLY with a valid JSON array of finding objects (or `[]` if there are no material issues).
+        Each object must have keys:
+        - "severity": "high" | "medium" | "low"
+        - "file": relative file path string
+        - "line": integer line number or null
+        - "title": concise issue title
+        - "detail": concrete explanation and suggested fix
+        """
+
+        let reviewMessage = LCAgentMessage(
+            role: .user,
+            blocks: [.text("Review these modified files:\n\n" + reviewBundle.joined(separator: "\n"))]
+        )
+
+        var reviewConfig = self.config
+        reviewConfig.enableThinking = false
+
+        var responseText = ""
+        do {
+            let stream = LCAgentLLMClient.streamTurn(
+                config: reviewConfig,
+                systemPrompt: reviewSystemPrompt,
+                messages: [reviewMessage],
+                tools: []
+            )
+            for try await event in stream {
+                switch event {
+                case .textDelta(let delta):
+                    responseText += delta
+                case .completedTurn(let blocks, _, _):
+                    let finalPlain = blocks.compactMap { block -> String? in
+                        if case .text(let t) = block { return t }
+                        return nil
+                    }.joined(separator: "\n")
+                    if !finalPlain.isEmpty {
+                        responseText = finalPlain
+                    }
+                case .thinkingDelta, .toolInputDelta:
+                    break
+                }
+            }
+            self.reviewFindings = Self.parseReviewFindings(from: responseText)
+        } catch {
+            let scrubbed = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
+            self.reviewFindings = [
+                LCAgentReviewFinding(
+                    severity: "low",
+                    file: orderedPaths.first ?? "",
+                    line: nil,
+                    title: "Code Review Could Not Complete",
+                    detail: scrubbed,
+                    isSelected: false
+                )
+            ]
+        }
+    }
+
+    func fixSelectedReviewFindings() {
+        let selected = reviewFindings.filter(\.isSelected)
+        guard !selected.isEmpty else { return }
+
+        var lines: [String] = [
+            "Please fix the following selected Fresh Eyes review finding(s) carefully using edit_file, then verify the updated code:"
+        ]
+        for (idx, finding) in selected.enumerated() {
+            let loc = finding.line.map { "\(finding.file):\($0)" } ?? finding.file
+            lines.append("\(idx + 1). [\(finding.severity.uppercased())] \(finding.title) (\(loc))\n   \(finding.detail)")
+        }
+
+        sendPrompt(lines.joined(separator: "\n\n"))
+    }
+
+    // MARK: - Checkpoints
+
+    func listCheckpoints() -> [LCAgentCheckpoint] {
+        guard let projectId = activeProjectId else { return [] }
+        return LCAgentCheckpointStore.listCheckpoints(projectId: projectId)
+    }
+
+    func createManualCheckpoint(label: String) throws {
+        guard let projectId = activeProjectId else {
+            throw LCStudioProjectStoreError.projectNotFound("(no active project)")
+        }
+        let dir = LCStudioProjectStore.projectDirectory(id: projectId)
+        _ = try LCAgentCheckpointStore.createCheckpoint(
+            projectId: projectId,
+            projectDir: dir,
+            label: label
+        )
+    }
+
+    func restoreCheckpoint(_ cp: LCAgentCheckpoint) throws {
+        let dir = LCStudioProjectStore.projectDirectory(id: cp.projectId)
+        try LCAgentCheckpointStore.restoreCheckpoint(cp, to: dir)
+        projects = LCStudioProjectStore.listProjects()
+    }
+
+    // MARK: - Non-Destructive Context Compaction
+
+    /// Returns a compacted copy of `messages` ready for provider transmission without
+    /// ever mutating `currentThread.messages`. Keeps recent turns intact while stripping
+    /// old thinking blocks, old base64 screenshots, and oversized historical file payloads.
+    nonisolated static func compactMessagesForAPI(
+        _ messages: [LCAgentMessage],
+        contextWindow: Int
+    ) -> [LCAgentMessage] {
+        guard !messages.isEmpty else { return [] }
+
+        let targetTokenBudget = max(2_048, Int(Double(max(4_096, contextWindow)) * 0.72))
+        let recentFullCount = 6
+
+        var compacted = compactPass(
+            messages,
+            keepRecentFullCount: recentFullCount,
+            aggressive: false
+        )
+
+        if estimateTokenCount(compacted) <= targetTokenBudget {
+            return compacted
+        }
+
+        // Second pass: aggressively compact older tool outputs/inputs down to 1-line summaries.
+        compacted = compactPass(
+            messages,
+            keepRecentFullCount: 2,
+            aggressive: true
+        )
+
+        if estimateTokenCount(compacted) <= targetTokenBudget {
+            return compacted
+        }
+
+        // Final pass: drop oldest complete turn groups while keeping the first user prompt
+        // and never splitting an assistant tool_use from its matching tool_result message.
+        let groups = groupAtomicTurns(compacted)
+        guard groups.count > 2 else { return compacted }
+
+        let firstGroup = groups[0]
+        var keptTailGroups: [[LCAgentMessage]] = []
+        var usedTokens = estimateTokenCount(firstGroup) + 80
+
+        for group in groups.dropFirst().reversed() {
+            let groupTokens = estimateTokenCount(group)
+            if usedTokens + groupTokens <= targetTokenBudget || keptTailGroups.isEmpty {
+                keptTailGroups.insert(group, at: 0)
+                usedTokens += groupTokens
+            } else {
+                break
+            }
+        }
+
+        let droppedGroupCount = groups.count - 1 - keptTailGroups.count
+        var finalMessages: [LCAgentMessage] = firstGroup
+        if droppedGroupCount > 0 {
+            finalMessages.append(
+                LCAgentMessage(
+                    role: .user,
+                    blocks: [.text("[Earlier conversation context compacted: \(droppedGroupCount) older turn group(s) omitted to fit context window.]")]
+                )
+            )
+        }
+        for group in keptTailGroups {
+            finalMessages.append(contentsOf: group)
+        }
+        return finalMessages
+    }
+
+    private nonisolated static func compactPass(
+        _ messages: [LCAgentMessage],
+        keepRecentFullCount: Int,
+        aggressive: Bool
+    ) -> [LCAgentMessage] {
+        let cutoffIndex = max(0, messages.count - keepRecentFullCount)
+        let toolOutputThreshold = aggressive ? 320 : 1_200
+        let toolInputThreshold = aggressive ? 320 : 1_000
+
+        return messages.enumerated().map { index, message in
+            let isOlder = index < cutoffIndex
+            var newBlocks: [LCAgentContentBlock] = []
+            newBlocks.reserveCapacity(message.blocks.count)
+
+            for block in message.blocks {
+                switch block {
+                case .thinking:
+                    // Always strip thinking blocks from outbound history for cache stability.
+                    continue
+
+                case .text(let text):
+                    if isOlder && aggressive && text.count > 2_000 {
+                        let head = String(text.prefix(600))
+                        newBlocks.append(.text("\(head)\n… [Compacted earlier text: \(text.count) chars]"))
+                    } else {
+                        newBlocks.append(.text(text))
+                    }
+
+                case .toolUse(let call):
+                    if isOlder && call.inputJSON.count > toolInputThreshold &&
+                        (call.name == "write_file" || call.name == "edit_file") {
+                        let path = call.decodedArguments()?["path"]?.stringValue ?? ""
+                        let summaryObj: [String: String] = [
+                            "path": path,
+                            "_compacted": "Earlier \(call.name) payload (\(call.inputJSON.count) chars) omitted"
+                        ]
+                        let compactJSON: String
+                        if let data = try? JSONSerialization.data(withJSONObject: summaryObj, options: [.sortedKeys]),
+                           let str = String(data: data, encoding: .utf8) {
+                            compactJSON = str
+                        } else {
+                            compactJSON = "{}"
+                        }
+                        newBlocks.append(.toolUse(LCAgentToolCall(
+                            id: call.id,
+                            name: call.name,
+                            inputJSON: compactJSON
+                        )))
+                    } else {
+                        newBlocks.append(.toolUse(call))
+                    }
+
+                case .toolResult(let payload):
+                    if isOlder {
+                        var compactedContent = payload.content
+                        if payload.imageBase64 != nil {
+                            let firstLine = compactedContent
+                                .split(separator: "\n", maxSplits: 1)
+                                .first
+                                .map(String.init) ?? ""
+                            compactedContent = firstLine.isEmpty
+                                ? "[Earlier screenshot image omitted to save context]"
+                                : "\(firstLine) [Earlier screenshot image omitted]"
+                        } else if compactedContent.count > toolOutputThreshold {
+                            let firstLine = compactedContent
+                                .split(separator: "\n", maxSplits: 1)
+                                .first
+                                .map { String($0.prefix(180)) } ?? ""
+                            compactedContent = "\(firstLine) … [Compacted \(payload.name) output: \(payload.content.count) chars]"
+                        }
+                        newBlocks.append(.toolResult(LCAgentToolResultPayload(
+                            toolUseId: payload.toolUseId,
+                            name: payload.name,
+                            content: compactedContent,
+                            isError: payload.isError,
+                            imageBase64: nil
+                        )))
+                    } else {
+                        newBlocks.append(.toolResult(payload))
+                    }
+                }
+            }
+
+            if newBlocks.isEmpty {
+                newBlocks.append(.text(""))
+            }
+
+            return LCAgentMessage(
+                id: message.id,
+                role: message.role,
+                blocks: newBlocks,
+                createdAt: message.createdAt,
+                usage: message.usage
+            )
+        }
+    }
+
+    private nonisolated static func groupAtomicTurns(_ messages: [LCAgentMessage]) -> [[LCAgentMessage]] {
+        var groups: [[LCAgentMessage]] = []
+        var idx = 0
+        while idx < messages.count {
+            let msg = messages[idx]
+            let hasToolUse = msg.blocks.contains {
+                if case .toolUse = $0 { return true }
+                return false
+            }
+            if msg.role == .assistant, hasToolUse, idx + 1 < messages.count, messages[idx + 1].role == .tool {
+                groups.append([msg, messages[idx + 1]])
+                idx += 2
+            } else {
+                groups.append([msg])
+                idx += 1
+            }
+        }
+        return groups
+    }
+
+    private nonisolated static func estimateTokenCount(_ messages: [LCAgentMessage]) -> Int {
+        var chars = 0
+        for msg in messages {
+            for block in msg.blocks {
+                switch block {
+                case .text(let t): chars += t.count
+                case .thinking(let t): chars += t.count
+                case .toolUse(let c): chars += c.name.count + c.inputJSON.count + 24
+                case .toolResult(let r):
+                    chars += r.name.count + r.content.count + 24
+                    if r.imageBase64 != nil {
+                        chars += 6_000
+                    }
+                }
+            }
+        }
+        return max(1, chars / 4)
+    }
+
+    // MARK: - Core Agent Execution Loop
+
+    private func startAgentLoop(
+        initialToolResults: [LCAgentContentBlock] = [],
+        pendingCallsToFinish: [LCAgentToolCall] = []
+    ) {
+        guard !isRunning else { return }
+
+        isRunning = true
+        didAutoCheckpointThisRun = false
+        currentThread.wasInterrupted = true
+        currentThread.lastError = nil
+        liveText = ""
+        liveThinking = ""
+        liveWritePreview = nil
+        phaseText = "Thinking…"
+        detailText = config.selectedModelID
+        backgroundExecutionNote = nil
+        persistCurrentThread(saveEvenIfEmpty: true)
+        refreshStatusSummary()
+
+        activeRunTask?.cancel()
+        activeRunTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runAgentLoop(
+                initialToolResults: initialToolResults,
+                pendingCallsToFinish: pendingCallsToFinish
+            )
+        }
+    }
+
+    private func runAgentLoop(
+        initialToolResults: [LCAgentContentBlock],
+        pendingCallsToFinish: [LCAgentToolCall]
+    ) async {
+        await beginContinuedProcessingTaskIfPermitted()
+
+        do {
+            // If resuming after an ask_user pause that had trailing tool calls in the same turn,
+            // finish executing those tool calls and commit the combined .tool message first.
+            if !initialToolResults.isEmpty || !pendingCallsToFinish.isEmpty {
+                var results = initialToolResults
+                if let paused = await executeToolCallBatch(
+                    pendingCallsToFinish,
+                    priorResults: &results
+                ), paused {
+                    return
+                }
+                if !results.isEmpty {
+                    currentThread.messages.append(
+                        LCAgentMessage(role: .tool, blocks: results)
+                    )
+                    currentThread.updatedAt = Date()
+                    persistCurrentThread(saveEvenIfEmpty: true)
+                }
+            }
+
+            let maxTurns = max(1, min(config.maxTurns, 100))
+
+            for turnIndex in 1...maxTurns {
+                try Task.checkCancellation()
+
+                // Inject any user mid-run steering messages before the next turn.
+                if !queuedSteers.isEmpty {
+                    let steers = queuedSteers
+                    queuedSteers.removeAll()
+                    let steerText = steers.count == 1
+                        ? "[User steering update]\n\(steers[0])"
+                        : "[User steering updates]\n" + steers.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+                    currentThread.messages.append(
+                        LCAgentMessage(role: .user, blocks: [.text(steerText)])
+                    )
+                    currentThread.updatedAt = Date()
+                    persistCurrentThread(saveEvenIfEmpty: true)
+                }
+
+                phaseText = turnIndex == 1 ? "Thinking…" : "Step \(turnIndex)…"
+                detailText = config.selectedModelID
+                liveText = ""
+                liveThinking = ""
+                liveWritePreview = nil
+                refreshStatusSummary()
+                updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: phaseText)
+
+                let systemPrompt = buildSystemPrompt()
+                let apiMessages = Self.compactMessagesForAPI(
+                    currentThread.messages,
+                    contextWindow: resolvedContextWindow()
+                )
+
+                var scannersByToolId: [String: LCPartialToolInputScanner] = [:]
+                var completedBlocks: [LCAgentContentBlock]? = nil
+                var completedUsage = LCAgentTokenUsage()
+
+                let stream = LCAgentLLMClient.streamTurn(
+                    config: config,
+                    systemPrompt: systemPrompt,
+                    messages: apiMessages,
+                    tools: LCAgentToolRegistry.allDefinitions
+                )
+
+                for try await event in stream {
+                    try Task.checkCancellation()
+                    switch event {
+                    case .textDelta(let delta):
+                        liveText += delta
+                        if phaseText != "Responding…" {
+                            phaseText = "Responding…"
+                            refreshStatusSummary()
+                        }
+
+                    case .thinkingDelta(let delta):
+                        liveThinking += delta
+                        if phaseText != "Reasoning…" {
+                            phaseText = "Reasoning…"
+                            refreshStatusSummary()
+                        }
+
+                    case .toolInputDelta(let id, let name, let partialJSON):
+                        let nextPhase = "Preparing \(name)…"
+                        if phaseText != nextPhase {
+                            phaseText = nextPhase
+                            detailText = name
+                            refreshStatusSummary()
+                        }
+                        var scanner = scannersByToolId[id] ?? LCPartialToolInputScanner(toolName: name)
+                        if let preview = scanner.append(partialJSON) {
+                            liveWritePreview = preview
+                            if !preview.filePath.isEmpty {
+                                detailText = preview.filePath
+                            }
+                        }
+                        scannersByToolId[id] = scanner
+
+                    case .completedTurn(let blocks, let usage, _):
+                        completedBlocks = blocks
+                        completedUsage = usage
+                    }
+                }
+
+                try Task.checkCancellation()
+
+                var finalBlocks = completedBlocks ?? []
+                if finalBlocks.isEmpty {
+                    if !liveThinking.isEmpty {
+                        finalBlocks.append(.thinking(liveThinking))
+                    }
+                    if !liveText.isEmpty {
+                        finalBlocks.append(.text(liveText))
+                    }
+                }
+
+                liveText = ""
+                liveThinking = ""
+                liveWritePreview = nil
+
+                currentThread.totalInputTokens += completedUsage.inputTokens
+                currentThread.totalOutputTokens += completedUsage.outputTokens
+
+                if !finalBlocks.isEmpty {
+                    currentThread.messages.append(
+                        LCAgentMessage(
+                            role: .assistant,
+                            blocks: finalBlocks,
+                            usage: completedUsage
+                        )
+                    )
+                    currentThread.updatedAt = Date()
+                    persistCurrentThread(saveEvenIfEmpty: true)
+                }
+
+                let toolCalls: [LCAgentToolCall] = finalBlocks.compactMap { block in
+                    if case .toolUse(let call) = block { return call }
+                    return nil
+                }
+
+                if toolCalls.isEmpty {
+                    // If the user queued a mid-run steering message while the assistant was finishing,
+                    // loop immediately so the steer is handled.
+                    if !queuedSteers.isEmpty {
+                        continue
+                    }
+                    break
+                }
+
+                var turnToolResults: [LCAgentContentBlock] = []
+                turnToolResults.reserveCapacity(toolCalls.count)
+
+                if let pausedForQuestions = await executeToolCallBatch(
+                    toolCalls,
+                    priorResults: &turnToolResults
+                ), pausedForQuestions {
+                    return
+                }
+
+                try Task.checkCancellation()
+
+                currentThread.messages.append(
+                    LCAgentMessage(role: .tool, blocks: turnToolResults)
+                )
+                currentThread.updatedAt = Date()
+                persistCurrentThread(saveEvenIfEmpty: true)
+            }
+
+            // Completed cleanly.
+            isRunning = false
+            activeRunTask = nil
+            currentThread.wasInterrupted = false
+            currentThread.updatedAt = Date()
+            liveText = ""
+            liveThinking = ""
+            liveWritePreview = nil
+            phaseText = "Ready"
+            detailText = ""
+            persistCurrentThread(saveEvenIfEmpty: false)
+            refreshStatusSummary()
+            finishContinuedProcessingTask(success: true)
+
+            postLocalNotificationIfBackgrounded(
+                title: "LiveContainer Agent Finished",
+                body: currentThread.title.isEmpty ? "Your agent task completed." : "Completed: \(currentThread.title)"
+            )
+        } catch is CancellationError {
+            // Cancellation is finalized by cancelRun(); just ensure cleanup if cancelled externally.
+            if isRunning {
+                isRunning = false
+                activeRunTask = nil
+                liveText = ""
+                liveThinking = ""
+                liveWritePreview = nil
+                phaseText = "Stopped"
+                detailText = ""
+                refreshStatusSummary()
+                finishContinuedProcessingTask(success: false)
+            }
+        } catch LCAgentError.cancelled {
+            if isRunning {
+                isRunning = false
+                activeRunTask = nil
+                liveText = ""
+                liveThinking = ""
+                liveWritePreview = nil
+                phaseText = "Stopped"
+                detailText = ""
+                refreshStatusSummary()
+                finishContinuedProcessingTask(success: false)
+            }
+        } catch {
+            let scrubbed = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
+            isRunning = false
+            activeRunTask = nil
+            currentThread.wasInterrupted = false
+            currentThread.lastError = scrubbed
+            currentThread.updatedAt = Date()
+            liveText = ""
+            liveThinking = ""
+            liveWritePreview = nil
+            phaseText = "Error"
+            detailText = scrubbed
+            persistCurrentThread(saveEvenIfEmpty: false)
+            refreshStatusSummary()
+            finishContinuedProcessingTask(success: false)
+
+            postLocalNotificationIfBackgrounded(
+                title: "LiveContainer Agent Error",
+                body: scrubbed
+            )
+        }
+    }
+
+    /// Executes a batch of tool calls sequentially. Returns `true` if execution paused on `ask_user`.
+    private func executeToolCallBatch(
+        _ toolCalls: [LCAgentToolCall],
+        priorResults: inout [LCAgentContentBlock]
+    ) async -> Bool? {
+        for (idx, call) in toolCalls.enumerated() {
+            if Task.isCancelled {
+                return nil
+            }
+
+            phaseText = "Running \(call.name)…"
+            detailText = Self.summarizeToolCallDetail(call)
+            refreshStatusSummary()
+            updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: phaseText)
+
+            // Take a lazy automatic APFS snapshot right before the first mutating project edit in this run.
+            if config.autoCheckpoint && !didAutoCheckpointThisRun && Self.isMutatingProjectTool(call.name) {
+                let targetProjectId = call.decodedArguments()?["project_id"]?.stringValue ?? activeProjectId
+                if let targetProjectId, !targetProjectId.isEmpty {
+                    let projectDir = LCStudioProjectStore.projectDirectory(id: targetProjectId)
+                    if FileManager.default.fileExists(atPath: projectDir.path) {
+                        _ = try? LCAgentCheckpointStore.createCheckpoint(
+                            projectId: targetProjectId,
+                            projectDir: projectDir,
+                            label: "Before Agent Edit"
+                        )
+                        didAutoCheckpointThisRun = true
+                    }
+                }
+            }
+
+            let currentProjectId = activeProjectId
+            let bridge = buildBridge
+            let outcome = await LCAgentToolRegistry.execute(
+                call: call,
+                activeProjectId: currentProjectId,
+                buildBridge: bridge
+            )
+
+            if Task.isCancelled {
+                return nil
+            }
+
+            if call.name == "create_project" && !outcome.isError {
+                let beforeIds = Set(projects.map(\.id))
+                projects = LCStudioProjectStore.listProjects()
+                if let newest = projects.first(where: { !beforeIds.contains($0.id) }) {
+                    activeProjectId = newest.id
+                    currentThread.projectId = newest.id
+                }
+            }
+
+            if let fileChange = outcome.fileChange {
+                currentThread.fileChanges.append(fileChange)
+                projects = LCStudioProjectStore.listProjects()
+            }
+
+            if let questions = outcome.pendingQuestions, !questions.isEmpty {
+                pendingQuestions = questions
+                pendingQuestionToolCall = call
+                pendingPartialToolResults = priorResults
+                pendingRemainingToolCalls = Array(toolCalls.dropFirst(idx + 1))
+
+                isRunning = false
+                activeRunTask = nil
+                currentThread.wasInterrupted = false
+                currentThread.updatedAt = Date()
+                liveText = ""
+                liveThinking = ""
+                liveWritePreview = nil
+                phaseText = "Waiting for your answer"
+                detailText = "\(questions.count) question\(questions.count == 1 ? "" : "s")"
+                persistCurrentThread(saveEvenIfEmpty: true)
+                refreshStatusSummary()
+                finishContinuedProcessingTask(success: true)
+
+                postLocalNotificationIfBackgrounded(
+                    title: "LiveContainer Agent Needs Input",
+                    body: questions.first?.prompt ?? "Open LiveContainer to answer the agent's question."
+                )
+                return true
+            }
+
+            let payload = LCAgentToolResultPayload(
+                toolUseId: call.id,
+                name: call.name,
+                content: outcome.content,
+                isError: outcome.isError,
+                imageBase64: outcome.imageBase64
+            )
+            priorResults.append(.toolResult(payload))
+        }
+
+        return false
+    }
+
+    // MARK: - System Prompt & Helpers
+
+    private func buildSystemPrompt() -> String {
+        var sections: [String] = [
+            """
+            You are LiveContainer Studio Agent, an autonomous iOS 27 / Swift 6.0 engineering, debugging, and binary analysis assistant running natively inside LiveContainer on iOS.
+
+            Core capabilities via tools:
+            1. Studio SwiftUI Projects (`list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `build_project`).
+            2. LiveContainer Apps & Multitask (`list_installed_apps`, `open_app_debug_studio`, `launch_app_multitask`).
+            3. Live Debug Studio QA & Runtime Inspection (`debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`).
+            4. Binary Inspector Dump Store (`dumps_list`, `dump_summary`, `dump_search`, `dump_read_file`, `dump_diff`, `dump_write_note`).
+            5. Apple Documentation & Human-in-the-loop (`apple_docs_lookup`, `ask_user`).
+
+            Guidelines:
+            - Always inspect existing files with `read_file` or `list_files` before editing.
+            - Prefer exact surgical `edit_file` changes over rewriting entire files.
+            - Target Swift 6.0 strict concurrency and modern iOS 27 SwiftUI APIs (`@Observable`, `@MainActor`, `NavigationStack`).
+            - Use `ask_user` sparingly when key user preferences or product decisions are genuinely ambiguous.
+            - Keep answers clear, concise, and grounded in actual tool outputs.
+            """
+        ]
+
+        if let projectId = activeProjectId,
+           let project = projects.first(where: { $0.id == projectId }) ?? LCStudioProjectStore.loadProject(id: projectId) {
+            let files = LCStudioProjectStore.listRelativeFiles(projectId: project.id)
+            let filePreview = files.prefix(40).joined(separator: ", ")
+            var projectSection = """
+            Active Studio Project:
+            - Name: \(project.name)
+            - ID: \(project.id)
+            - Bundle ID: \(project.bundleIdentifier)
+            - Target SDK: iOS \(project.sdkVersion) (min iOS \(project.minimumIOSVersion))
+            - Files (\(files.count)): \(filePreview)\(files.count > 40 ? " …" : "")
+            """
+            if let notesURL = try? LCStudioProjectStore.resolveSafePath(projectId: project.id, relativePath: "agent/notes.md"),
+               let notes = try? String(contentsOf: notesURL, encoding: .utf8),
+               !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let clippedNotes = notes.count > 2_000 ? String(notes.prefix(2_000)) + "\n…" : notes
+                projectSection += "\n\nProject agent/notes.md:\n\(clippedNotes)"
+            }
+            sections.append(projectSection)
+        } else {
+            sections.append("Active Studio Project: None selected (use list_projects or create_project if building an app).")
+        }
+
+        let sharedModel = DataManager.shared.model
+        if let debugManager = sharedModel.activeDebugManager {
+            let appName = sharedModel.activeDebugApp?.displayName ?? "Guest App"
+            sections.append(
+                "Debug Studio: Open for '\(appName)' (connected=\(debugManager.isConnected), pid=\(debugManager.telemetryStore.pid))."
+            )
+        } else {
+            sections.append("Debug Studio: Not currently open (call open_app_debug_studio to inspect an installed app).")
+        }
+
+        return sections.joined(separator: "\n\n")
+    }
+
+    private func resolvedContextWindow() -> Int {
+        let modelID = config.selectedModelID
+        if let option = availableModels.first(where: { $0.id == modelID }) {
+            return option.contextWindow
+        }
+        if let fallback = config.activeProvider.fallbackModels.first(where: { $0.id == modelID }) {
+            return fallback.contextWindow
+        }
+        return 128_000
+    }
+
+    private func refreshStatusSummary() {
+        let next = LCAgentStatusSummary(
+            isRunning: isRunning,
+            phaseText: phaseText,
+            detailText: detailText,
+            hasPendingQuestions: !pendingQuestions.isEmpty,
+            sessionTitle: currentThread.title
+        )
+        if statusSummary != next {
+            statusSummary = next
+        }
+    }
+
+    private func clearPendingQuestionsState() {
+        pendingQuestions = []
+        pendingQuestionToolCall = nil
+        pendingPartialToolResults = []
+        pendingRemainingToolCalls = []
+    }
+
+    @discardableResult
+    private func repairUnansweredToolCallsIfNeeded(reason: String) -> Bool {
+        let missing = Self.unansweredToolCalls(in: currentThread.messages)
+        guard !missing.isEmpty else { return false }
+        let syntheticBlocks: [LCAgentContentBlock] = missing.map { call in
+            .toolResult(LCAgentToolResultPayload(
+                toolUseId: call.id,
+                name: call.name,
+                content: reason,
+                isError: true
+            ))
+        }
+        currentThread.messages.append(
+            LCAgentMessage(role: .tool, blocks: syntheticBlocks)
+        )
+        return true
+    }
+
+    private static func unansweredToolCalls(in messages: [LCAgentMessage]) -> [LCAgentToolCall] {
+        var answeredIds = Set<String>()
+        for message in messages {
+            for block in message.blocks {
+                if case .toolResult(let payload) = block {
+                    answeredIds.insert(payload.toolUseId)
+                }
+            }
+        }
+        var unanswered: [LCAgentToolCall] = []
+        for message in messages where message.role == .assistant {
+            for block in message.blocks {
+                if case .toolUse(let call) = block, !answeredIds.contains(call.id) {
+                    unanswered.append(call)
+                }
+            }
+        }
+        return unanswered
+    }
+
+    private static func hasUnansweredToolCalls(in messages: [LCAgentMessage]) -> Bool {
+        !unansweredToolCalls(in: messages).isEmpty
+    }
+
+    private static func isMutatingProjectTool(_ name: String) -> Bool {
+        switch name {
+        case "write_file", "edit_file", "delete_file":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func summarizeToolCallDetail(_ call: LCAgentToolCall) -> String {
+        guard let args = call.decodedArguments() else { return call.name }
+        if let path = args["path"]?.stringValue, !path.isEmpty { return path }
+        if let relPath = args["relative_path"]?.stringValue, !relPath.isEmpty { return relPath }
+        if let query = args["query"]?.stringValue, !query.isEmpty { return query }
+        if let pattern = args["pattern"]?.stringValue, !pattern.isEmpty { return pattern }
+        if let bundleId = args["bundle_id"]?.stringValue, !bundleId.isEmpty { return bundleId }
+        if let name = args["name"]?.stringValue, !name.isEmpty { return name }
+        if let dumpId = args["dump_id"]?.stringValue, !dumpId.isEmpty { return dumpId }
+        return call.name
+    }
+
+    private static func deriveSessionTitle(from prompt: String) -> String {
+        let singleLine = prompt
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !singleLine.isEmpty else { return "New Session" }
+        if singleLine.count <= 48 {
+            return singleLine
+        }
+        return String(singleLine.prefix(45)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    private static func parseReviewFindings(from rawText: String) -> [LCAgentReviewFinding] {
+        struct RawFinding: Decodable {
+            let severity: String?
+            let file: String?
+            let line: Int?
+            let title: String?
+            let detail: String?
+        }
+
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        var candidates: [String] = [trimmed]
+        if let start = trimmed.firstIndex(of: "["),
+           let end = trimmed.lastIndex(of: "]"),
+           start <= end {
+            candidates.insert(String(trimmed[start...end]), at: 0)
+        }
+
+        let decoder = JSONDecoder()
+        for candidate in candidates {
+            guard let data = candidate.data(using: .utf8),
+                  let rawList = try? decoder.decode([RawFinding].self, from: data) else {
+                continue
+            }
+            return rawList.compactMap { item -> LCAgentReviewFinding? in
+                let title = item.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let detail = item.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !title.isEmpty || !detail.isEmpty else { return nil }
+                let sev = item.severity?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "medium"
+                return LCAgentReviewFinding(
+                    severity: sev.isEmpty ? "medium" : sev,
+                    file: item.file ?? "",
+                    line: item.line,
+                    title: title.isEmpty ? "Review Finding" : title,
+                    detail: detail.isEmpty ? title : detail,
+                    isSelected: true
+                )
+            }
+        }
+
+        if trimmed.lowercased().contains("no issues") || trimmed == "[]" {
+            return []
+        }
+
+        return [
+            LCAgentReviewFinding(
+                severity: "medium",
+                file: "",
+                line: nil,
+                title: "Fresh Eyes Review Notes",
+                detail: String(trimmed.prefix(1_500)),
+                isSelected: true
+            )
+        ]
+    }
+
+    // MARK: - iOS 26/27 BGContinuedProcessingTask & Local Notifications
+
+    private func beginContinuedProcessingTaskIfPermitted() async {
+        #if os(iOS) && canImport(BackgroundTasks)
+        guard let taskId = Self.resolveContinuedTaskIdentifier() else {
+            backgroundExecutionNote = "Keep LiveContainer open while the agent runs."
+            return
+        }
+
+        // BGTaskScheduler crashes if the same identifier is registered more than once.
+        if registeredBGTaskIdentifier != taskId {
+            let registered = BGTaskScheduler.shared.register(
+                forTaskWithIdentifier: taskId,
+                using: .main
+            ) { [weak self] task in
+                MainActor.assumeIsolated {
+                    guard let continuedTask = task as? BGContinuedProcessingTask else {
+                        task.setTaskCompleted(success: false)
+                        return
+                    }
+                    self?.attachContinuedProcessingTask(continuedTask)
+                }
+            }
+            guard registered else {
+                backgroundExecutionNote = "Keep LiveContainer open while the agent runs."
+                return
+            }
+            registeredBGTaskIdentifier = taskId
+        }
+
+        let initialSubtitle = phaseText.isEmpty ? "Running agent…" : phaseText
+        do {
+            try await Self.submitContinuedProcessingOffMain(
+                identifier: taskId,
+                title: "LiveContainer Agent",
+                subtitle: initialSubtitle
+            )
+            submittedBGTaskIdentifier = taskId
+            backgroundExecutionNote = nil
+        } catch {
+            // Sideloaders that do not rewrite BGTaskSchedulerPermittedIdentifiers will trigger
+            // BGTaskSchedulerErrorCodeNotPermitted here; degrade gracefully with a clear notice.
+            backgroundExecutionNote = "Keep LiveContainer open while the agent runs."
+        }
+        #endif
+    }
+
+    #if os(iOS) && canImport(BackgroundTasks)
+    private nonisolated static func submitContinuedProcessingOffMain(
+        identifier: String,
+        title: String,
+        subtitle: String
+    ) async throws {
+        try await Task.detached(priority: .utility) {
+            let request = BGContinuedProcessingTaskRequest(
+                identifier: identifier,
+                title: title,
+                subtitle: subtitle
+            )
+            request.strategy = .fail
+            try BGTaskScheduler.shared.submit(request)
+        }.value
+    }
+
+    private func attachContinuedProcessingTask(_ task: BGContinuedProcessingTask) {
+        if !isRunning {
+            task.setTaskCompleted(success: true)
+            return
+        }
+
+        activeContinuedTask = task
+        task.progress.totalUnitCount = 100
+        task.progress.completedUnitCount = 1
+        task.updateTitle("LiveContainer Agent", subtitle: phaseText)
+
+        task.expirationHandler = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleContinuedProcessingExpired()
+            }
+        }
+
+        bgProgressTickerTask?.cancel()
+        bgProgressTickerTask = Task { @MainActor [weak self] in
+            var ticks: Int64 = 1
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.isRunning, let activeTask = self.activeContinuedTask else {
+                    break
+                }
+                ticks = min(ticks + 1, 95)
+                activeTask.progress.completedUnitCount = ticks
+                let sub = self.detailText.isEmpty ? self.phaseText : "\(self.phaseText) — \(self.detailText)"
+                activeTask.updateTitle("LiveContainer Agent", subtitle: sub)
+            }
+        }
+    }
+
+    private func handleContinuedProcessingExpired() {
+        bgProgressTickerTask?.cancel()
+        bgProgressTickerTask = nil
+        if let task = activeContinuedTask {
+            activeContinuedTask = nil
+            task.setTaskCompleted(success: false)
+        }
+        if isRunning {
+            backgroundExecutionNote = "Background execution window expired. Open LiveContainer to continue."
+            persistCurrentThread(saveEvenIfEmpty: false)
+            postLocalNotificationIfBackgrounded(
+                title: "LiveContainer Agent Paused",
+                body: "Background time expired. Reopen LiveContainer to resume your session."
+            )
+        }
+    }
+
+    private static func resolveContinuedTaskIdentifier() -> String? {
+        guard let permitted = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] else {
+            return nil
+        }
+        let bundleId = (Bundle.main.bundleIdentifier ?? "").lowercased()
+        for entry in permitted where entry.hasSuffix(".*") {
+            let prefix = String(entry.dropLast(2))
+            if !bundleId.isEmpty && prefix.lowercased().hasPrefix(bundleId) {
+                return "\(prefix).agent-run"
+            }
+        }
+        if let firstWildcard = permitted.first(where: { $0.hasSuffix(".*") }) {
+            let prefix = String(firstWildcard.dropLast(2))
+            return "\(prefix).agent-run"
+        }
+        return nil
+    }
+    #endif
+
+    private func updateContinuedTaskPresentation(title: String, subtitle: String) {
+        #if os(iOS) && canImport(BackgroundTasks)
+        activeContinuedTask?.updateTitle(title, subtitle: subtitle)
+        #endif
+    }
+
+    private func finishContinuedProcessingTask(success: Bool) {
+        #if os(iOS) && canImport(BackgroundTasks)
+        bgProgressTickerTask?.cancel()
+        bgProgressTickerTask = nil
+        if let task = activeContinuedTask {
+            activeContinuedTask = nil
+            if success {
+                task.progress.completedUnitCount = task.progress.totalUnitCount
+            }
+            task.setTaskCompleted(success: success)
+        }
+        if let submittedId = submittedBGTaskIdentifier {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: submittedId)
+            submittedBGTaskIdentifier = nil
+        }
+        #endif
+    }
+
+    private func postLocalNotificationIfBackgrounded(title: String, body: String) {
+        #if os(iOS) && canImport(UIKit) && canImport(UserNotifications)
+        guard UIApplication.shared.applicationState != .active else { return }
+        let notifTitle = title
+        let notifBody = body
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            var allowed = settings.authorizationStatus == .authorized
+                || settings.authorizationStatus == .provisional
+                || settings.authorizationStatus == .ephemeral
+            if settings.authorizationStatus == .notDetermined {
+                allowed = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+            }
+            guard allowed else { return }
+
+            let content = UNMutableNotificationContent()
+            content.title = notifTitle
+            content.body = notifBody
+            content.sound = .default
+
+            let request = UNNotificationRequest(
+                identifier: "lc.agent.\(UUID().uuidString)",
+                content: content,
+                trigger: nil
+            )
+            try? await center.add(request)
+        }
+        #endif
+    }
+
+    // MARK: - Disk Persistence
+
+    private func persistCurrentThread(saveEvenIfEmpty: Bool) {
+        guard saveEvenIfEmpty || !currentThread.messages.isEmpty else { return }
+        Self.saveThreadToDisk(currentThread)
+
+        let summary = currentThread.summary
+        var updated = sessions
+        updated.removeAll { $0.id == summary.id }
+        updated.insert(summary, at: 0)
+        updated.sort { $0.updatedAt > $1.updatedAt }
+        sessions = updated
+        Self.saveSessionSummariesToDisk(updated)
+    }
+
+    private static func threadFileURL(for id: UUID) -> URL {
+        sessionsDirectoryURL.appendingPathComponent("\(id.uuidString).json")
+    }
+
+    private static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    private static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+
+    private static func loadConfigFromDisk() -> LCAgentProviderConfig {
+        guard let data = try? Data(contentsOf: configFileURL) else {
+            return LCAgentProviderConfig()
+        }
+        if let decoded = try? makeDecoder().decode(LCAgentProviderConfig.self, from: data) {
+            return decoded
+        }
+        return (try? JSONDecoder().decode(LCAgentProviderConfig.self, from: data)) ?? LCAgentProviderConfig()
+    }
+
+    private static func saveConfigToDisk(_ config: LCAgentProviderConfig) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: agentDataRootURL, withIntermediateDirectories: true)
+        if let data = try? makeEncoder().encode(config) {
+            try? data.write(to: configFileURL, options: .atomic)
+        }
+    }
+
+    private static func loadSessionSummariesFromDisk() -> [LCAgentSessionSummary] {
+        let fm = FileManager.default
+        if let data = try? Data(contentsOf: sessionsIndexFileURL) {
+            if let decoded = try? makeDecoder().decode([LCAgentSessionSummary].self, from: data) {
+                return decoded.sorted { $0.updatedAt > $1.updatedAt }
+            }
+            if let fallback = try? JSONDecoder().decode([LCAgentSessionSummary].self, from: data) {
+                return fallback.sorted { $0.updatedAt > $1.updatedAt }
+            }
+        }
+
+        // Rebuild index from session JSON files if index.json is missing.
+        guard let files = try? fm.contentsOfDirectory(
+            at: sessionsDirectoryURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        var rebuilt: [LCAgentSessionSummary] = []
+        for url in files where url.pathExtension == "json" && url.lastPathComponent != "index.json" {
+            if let data = try? Data(contentsOf: url),
+               let thread = (try? makeDecoder().decode(LCAgentSessionThread.self, from: data))
+                ?? (try? JSONDecoder().decode(LCAgentSessionThread.self, from: data)) {
+                rebuilt.append(thread.summary)
+            }
+        }
+        rebuilt.sort { $0.updatedAt > $1.updatedAt }
+        if !rebuilt.isEmpty {
+            saveSessionSummariesToDisk(rebuilt)
+        }
+        return rebuilt
+    }
+
+    private static func saveSessionSummariesToDisk(_ summaries: [LCAgentSessionSummary]) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: sessionsDirectoryURL, withIntermediateDirectories: true)
+        if let data = try? makeEncoder().encode(summaries) {
+            try? data.write(to: sessionsIndexFileURL, options: .atomic)
+        }
+    }
+
+    private static func loadThreadFromDisk(id: UUID) -> LCAgentSessionThread? {
+        let url = threadFileURL(for: id)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        if let decoded = try? makeDecoder().decode(LCAgentSessionThread.self, from: data) {
+            return decoded
+        }
+        return try? JSONDecoder().decode(LCAgentSessionThread.self, from: data)
+    }
+
+    private static func saveThreadToDisk(_ thread: LCAgentSessionThread) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: sessionsDirectoryURL, withIntermediateDirectories: true)
+        if let data = try? makeEncoder().encode(thread) {
+            try? data.write(to: threadFileURL(for: thread.id), options: .atomic)
+        }
+    }
+}

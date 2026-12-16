@@ -298,7 +298,13 @@ struct LCDebugStudioView: View {
         .task {
             await prepareAndLaunchDebugSession()
         }
+        .onAppear {
+            DataManager.shared.model.activeDebugManager = manager
+        }
         .onDisappear {
+            if DataManager.shared.model.activeDebugManager === manager {
+                DataManager.shared.model.activeDebugManager = nil
+            }
             terminateSignal = true
             manager.disconnect()
         }

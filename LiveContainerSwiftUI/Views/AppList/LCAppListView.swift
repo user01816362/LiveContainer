@@ -92,8 +92,6 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     @State private var navigateTo : AnyView?
     @State private var isNavigationActive = false
     
-    @State private var helpPresent = false
-    
     @State private var customSortViewPresent = false
     
     @EnvironmentObject private var sharedModel : SharedModel
@@ -308,8 +306,8 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
 
     @ToolbarContentBuilder
     private var appListToolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) {
-            if UserDefaults.sideStoreExist() {
+        if UserDefaults.sideStoreExist() {
+            ToolbarItemGroup(placement: .topBarLeading) {
                 let iconSize = UIFont.preferredFont(forTextStyle: .body).lineHeight
                 Button {
                     LCUtils.openSideStore(delegate: self)
@@ -317,11 +315,22 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                     IconImageView(icon: BuiltInSideStoreAppInfo.shared.iconIsDarkIcon(darkModeIcon))
                         .frame(width: iconSize, height: iconSize)
                 }
-            } else {
-                Button("Help", systemImage: "questionmark") {
-                    helpPresent = true
+                .accessibilityLabel("Open SideStore")
+
+                LCAgentTopBarButton {
+                    sharedModel.activeStudioSection = .agent
+                    sharedModel.isStudioPresented = true
                 }
             }
+            .visibilityPriority(.high)
+        } else {
+            ToolbarItem(placement: .topBarLeading) {
+                LCAgentTopBarButton {
+                    sharedModel.activeStudioSection = .agent
+                    sharedModel.isStudioPresented = true
+                }
+            }
+            .visibilityPriority(.high)
         }
 
         ToolbarItem(placement: .topBarTrailing) {
@@ -329,6 +338,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 Task { await onOpenWebViewTapped() }
             })
         }
+        .visibilityPriority(.low)
 
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
@@ -356,6 +366,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 Label("Sort by", systemImage: "line.3.horizontal.decrease.circle")
             }
         }
+        .visibilityPriority(.low)
 
         ToolbarItem(placement: .topBarPinnedTrailing) {
             if sharedModel.multiLCStatus != 2 {
@@ -494,9 +505,6 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             }
             .fullScreenCover(isPresented: $safariViewOpened) {
                 SafariView(url: $safariViewURL)
-            }
-            .sheet(isPresented: $helpPresent) {
-                LCHelpView(isPresent: $helpPresent)
             }
             .sheet(isPresented: $customSortViewPresent) {
                 LCCustomSortView()

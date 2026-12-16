@@ -17,6 +17,8 @@ struct LCTabView: View {
     @EnvironmentObject var sceneDelegate: SceneDelegate
     @EnvironmentObject var downloadManager: LCDownloadManager
     @ObservedObject var sourcesViewModel = AltStoreSourcesViewModel.shared
+    private let agentManager = LCAgentSessionManager.shared
+    @State private var studioDetent: PresentationDetent = .medium
     @State var shouldToggleMainWindowOpen = false
     @State private var lastPresentedDownloadRequest: LCPendingDownloadPreInstallRequest?
     @State private var handedOffDownloadRequestIds: Set<UUID> = []
@@ -49,6 +51,33 @@ struct LCTabView: View {
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
+        .tabViewBottomAccessory(isEnabled: agentManager.statusSummary.isRunning || agentManager.statusSummary.hasPendingQuestions) {
+            LCAgentStatusAccessoryBar(status: agentManager.statusSummary) {
+                sharedModel.activeStudioSection = .agent
+                sharedModel.isStudioPresented = true
+            }
+        }
+        .sheet(isPresented: $sharedModel.isStudioPresented) {
+            LCStudioHubView()
+                .presentationDetents([.medium, .large], selection: $studioDetent)
+                .presentationDragIndicator(.visible)
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                .onAppear {
+                    if sharedModel.activeStudioSection != .agent || agentManager.statusSummary.hasPendingQuestions {
+                        studioDetent = .large
+                    }
+                }
+        }
+        .onChange(of: sharedModel.activeStudioSection) { _, newSection in
+            if newSection != .agent {
+                studioDetent = .large
+            }
+        }
+        .onChange(of: agentManager.statusSummary.hasPendingQuestions) { _, hasPending in
+            if hasPending {
+                studioDetent = .large
+            }
+        }
         .sheet(item: $downloadManager.pendingPreInstallRequest, onDismiss: {
             if let dismissed = lastPresentedDownloadRequest {
                 if handedOffDownloadRequestIds.remove(dismissed.id) == nil {
@@ -202,6 +231,31 @@ struct LCTabView: View {
         case "source":
             sharedModel.selectedTab = .sources
             sharedModel.deepLink = url
+        case "agent", "studio":
+            if let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                let queryItems = components.queryItems ?? []
+                if let sectionRaw = queryItems.first(where: { $0.name.lowercased() == "section" })?.value?.lowercased() {
+                    switch sectionRaw {
+                    case "ide":
+                        sharedModel.activeStudioSection = .ide
+                        studioDetent = .large
+                    case "dumps":
+                        sharedModel.activeStudioSection = .dumps
+                        studioDetent = .large
+                    default:
+                        sharedModel.activeStudioSection = .agent
+                    }
+                } else {
+                    sharedModel.activeStudioSection = .agent
+                }
+                if let prompt = queryItems.first(where: { $0.name.lowercased() == "prompt" })?.value,
+                   !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    sharedModel.studioInitialPrompt = prompt
+                }
+            } else {
+                sharedModel.activeStudioSection = .agent
+            }
+            sharedModel.isStudioPresented = true
         default:
             return
         }
