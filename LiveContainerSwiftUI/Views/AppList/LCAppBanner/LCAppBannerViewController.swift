@@ -442,8 +442,9 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
             fixedSource: source,
             autoDismissOnCreate: false,
             onDumpCreated: { [weak self, weak presenter] manifest in
-                let openDetail = { [weak self] in
-                    self?.delegate.openNavigationView(view: AnyView(
+                let openDetail: () -> Void = { [weak self] in
+                    guard let self else { return }
+                    self.delegate.openNavigationView(view: AnyView(
                         LCDumpDetailView(dumpId: manifest.dumpId, initialTitle: manifest.displayName)
                     ))
                 }
