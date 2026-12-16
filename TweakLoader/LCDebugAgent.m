@@ -22,7 +22,6 @@
 #include <dlfcn.h>
 #include <dns_sd.h>
 #include <errno.h>
-#include <execinfo.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <mach-o/dyld.h>
@@ -32,12 +31,17 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 
 #import "../LiveContainer/utils.h"
@@ -300,6 +304,10 @@ static UIWindow *LCActiveGuestWindow(void) {
 - (void)simulateMemoryWarning;
 - (NSDictionary *)captureViewHierarchy;
 - (NSArray *)captureLoadedDylibs;
+- (uint64_t)dataRevision;
+- (NSDictionary *)captureScreenshotWithTree:(BOOL)includeTree maxWidth:(NSInteger)maxWidth;
+- (NSDictionary *)executeDriveSteps:(NSArray<NSDictionary *> *)steps;
+- (NSDictionary *)captureTestEvents;
 @end
 
 // MARK: - NSLog / NSLogv Hook & Signal/Exception Crash Capture (100% JIT-less)
@@ -336,9 +344,65 @@ static void LCDebugHook_NSLog(NSString *format, ...) {
     va_end(args);
 }
 
+// Strictly async-signal-safe formatting & write helpers (stack-only, zero locks/malloc/ObjC).
+static void LCAsyncWriteAll(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+static void LCAsyncWriteCStr(int fd, const char *s) {
+    if (!s) return;
+    size_t len = 0;
+    while (s[len] != '\0') len++;
+    LCAsyncWriteAll(fd, s, len);
+}
+
+static void LCAsyncWriteInt64(int fd, int64_t val) {
+    char tmp[32];
+    size_t pos = sizeof(tmp);
+    uint64_t uval = 0;
+    bool neg = (val < 0);
+    if (neg) {
+        uval = (uint64_t)(-(val + 1)) + 1ULL;
+    } else {
+        uval = (uint64_t)val;
+    }
+    if (uval == 0) {
+        tmp[--pos] = '0';
+    } else {
+        while (uval > 0 && pos > 1) {
+            tmp[--pos] = (char)('0' + (uval % 10ULL));
+            uval /= 10ULL;
+        }
+    }
+    if (neg && pos > 0) {
+        tmp[--pos] = '-';
+    }
+    LCAsyncWriteAll(fd, tmp + pos, sizeof(tmp) - pos);
+}
+
+static void LCAsyncWriteHex64(int fd, uint64_t val) {
+    static const char kHexDigits[] = "0123456789abcdef";
+    char buf[18];
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = 0; i < 16; i++) {
+        unsigned shift = (unsigned)((15 - i) * 4);
+        buf[2 + i] = kHexDigits[(val >> shift) & 0xFULL];
+    }
+    LCAsyncWriteAll(fd, buf, sizeof(buf));
+}
+
 static void LCDebugSignalHandler(int sig, siginfo_t *info, void *context) {
-    (void)info;
-    (void)context;
     if (gLCCrashLogPath[0] != '\0') {
         int fd = open(gLCCrashLogPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
@@ -351,15 +415,40 @@ static void LCDebugSignalHandler(int sig, siginfo_t *info, void *context) {
                 case SIGFPE:  sigName = "SIGFPE"; break;
                 default: break;
             }
-            const char *hdr = "=== Crash Signal Caught: ";
-            write(fd, hdr, strlen(hdr));
-            write(fd, sigName, strlen(sigName));
-            write(fd, " ===\n", 5);
-            void *frames[64];
-            int count = backtrace(frames, 64);
-            if (count > 0) {
-                backtrace_symbols_fd(frames, count, fd);
+            LCAsyncWriteCStr(fd, "=== Crash Signal Caught: ");
+            LCAsyncWriteCStr(fd, sigName);
+            LCAsyncWriteCStr(fd, " (sig=");
+            LCAsyncWriteInt64(fd, (int64_t)sig);
+            LCAsyncWriteCStr(fd, ") ===\n");
+            if (info) {
+                LCAsyncWriteCStr(fd, "si_code=");
+                LCAsyncWriteInt64(fd, (int64_t)info->si_code);
+                LCAsyncWriteCStr(fd, "\nsi_addr=");
+                LCAsyncWriteHex64(fd, (uint64_t)(uintptr_t)info->si_addr);
+                LCAsyncWriteCStr(fd, "\n");
             }
+#if defined(__arm64__) || defined(__aarch64__)
+            if (context) {
+                ucontext_t *uc = (ucontext_t *)context;
+                if (uc->uc_mcontext) {
+#if defined(__DARWIN_OPAQUE_ARM_THREAD_STATE64) && __DARWIN_OPAQUE_ARM_THREAD_STATE64
+                    uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__opaque_pc;
+#if __has_feature(ptrauth_calls)
+                    pc = (uintptr_t)ptrauth_strip((void *)pc, ptrauth_key_process_independent_code);
+#endif
+#elif defined(__darwin_arm_thread_state64_get_pc)
+                    uintptr_t pc = (uintptr_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+#else
+                    uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+#endif
+                    LCAsyncWriteCStr(fd, "pc=");
+                    LCAsyncWriteHex64(fd, (uint64_t)pc);
+                    LCAsyncWriteCStr(fd, "\n");
+                }
+            }
+#else
+            (void)context;
+#endif
             close(fd);
         }
     }
@@ -770,6 +859,10 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
 @property (nonatomic, strong) NSTimer *refreshTimer;
 @property (nonatomic, strong) NSArray<NSDictionary *> *displayRows;
 @property (nonatomic, strong) NSArray<NSDictionary *> *cachedRuntimeRows;
+@property (nonatomic, assign) uint64_t lastLoadedRevision;
+@property (nonatomic, assign) NSInteger lastLoadedTab;
+@property (nonatomic, assign) NSInteger lastLoadedLogFilter;
+@property (nonatomic, assign) BOOL forceTableReload;
 - (void)reloadDataNow;
 - (void)handleTabOrFilterChanged;
 - (void)handleCopy;
@@ -796,7 +889,10 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
     self.navigationItem.rightBarButtonItem = closeBtn;
 
     self.metricsLabel = [[UILabel alloc] init];
-    self.metricsLabel.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightSemibold];
+    self.metricsLabel.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption2] scaledFontForFont:[UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightSemibold]];
+    self.metricsLabel.adjustsFontForContentSizeCategory = YES;
+    self.metricsLabel.adjustsFontSizeToFitWidth = YES;
+    self.metricsLabel.minimumScaleFactor = 0.75;
     self.metricsLabel.textColor = UIColor.systemCyanColor;
     self.metricsLabel.textAlignment = NSTextAlignmentCenter;
 
@@ -818,7 +914,7 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
     actionBar.axis = UILayoutConstraintAxisHorizontal;
     actionBar.distribution = UIStackViewDistributionFillEqually;
     actionBar.spacing = 6;
-    [actionBar.heightAnchor constraintEqualToConstant:30].active = YES;
+    [actionBar.heightAnchor constraintGreaterThanOrEqualToConstant:30].active = YES;
 
     // Vertical stack collapses logFilterControl cleanly when hidden (no blank gap on other tabs)
     self.headerStack = [[UIStackView alloc] initWithArrangedSubviews:@[self.metricsLabel, self.tabControl, self.logFilterControl, actionBar]];
@@ -850,6 +946,9 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
         [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor]
     ]];
 
+    self.lastLoadedTab = -1;
+    self.lastLoadedLogFilter = -1;
+    self.forceTableReload = YES;
     [self reloadDataNow];
     __weak typeof(self) weakSelf = self;
     self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
@@ -860,6 +959,12 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
         }
         [strongSelf reloadDataNow];
     }];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    self.forceTableReload = YES;
+    [self reloadDataNow];
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
@@ -877,7 +982,10 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
 - (UIButton *)makeActionButton:(NSString *)title action:(SEL)sel {
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
     [btn setTitle:title forState:UIControlStateNormal];
-    btn.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+    btn.titleLabel.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption2] scaledFontForFont:[UIFont systemFontOfSize:11 weight:UIFontWeightBold]];
+    btn.titleLabel.adjustsFontForContentSizeCategory = YES;
+    btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    btn.titleLabel.minimumScaleFactor = 0.7;
     btn.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
     [btn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     btn.layer.cornerRadius = 10;
@@ -889,6 +997,7 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
     if (self.tabControl.selectedSegmentIndex == 3) {
         self.cachedRuntimeRows = nil; // Refresh runtime snapshot on explicit switch to Runtime tab
     }
+    self.forceTableReload = YES;
     [self reloadDataNow];
 }
 
@@ -921,6 +1030,10 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
 }
 
 - (void)reloadDataNow {
+    if (!self.isViewLoaded || self.view.window == nil) {
+        return;
+    }
+
     NSDictionary *st = [LCDebugServer.shared currentStatusDictionary];
     BOOL jit = [st[@"isJIT"] boolValue];
     self.metricsLabel.text = [NSString stringWithFormat:@"PID %@ · %.0f%% CPU · %.0f MB · %@ FPS · %@",
@@ -937,12 +1050,27 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
     self.netPauseBtn.backgroundColor = netPaused ? [UIColor.systemRedColor colorWithAlphaComponent:0.65] : [UIColor.systemTealColor colorWithAlphaComponent:0.45];
 
     NSInteger tab = self.tabControl.selectedSegmentIndex;
+    NSInteger filter = self.logFilterControl.selectedSegmentIndex;
     self.logFilterControl.hidden = (tab != 0);
+
+    uint64_t currentRev = [LCDebugServer.shared dataRevision];
+    BOOL needsTableReload = self.forceTableReload ||
+                            (currentRev != self.lastLoadedRevision) ||
+                            (tab != self.lastLoadedTab) ||
+                            (tab == 0 && filter != self.lastLoadedLogFilter) ||
+                            (tab == 3 && !self.cachedRuntimeRows);
+    if (!needsTableReload) {
+        return;
+    }
+
+    // Avoid interrupting active user scrolling; retry on next tick once idle
+    if (self.tableView.isDragging || self.tableView.isDecelerating) {
+        return;
+    }
 
     NSArray<NSDictionary *> *nextRows = nil;
     if (tab == 0) {
         NSArray<NSDictionary *> *allLogs = [LCDebugServer.shared logsSnapshot];
-        NSInteger filter = self.logFilterControl.selectedSegmentIndex;
         NSMutableArray *filtered = [NSMutableArray array];
         for (NSInteger i = (NSInteger)allLogs.count - 1; i >= 0; i--) {
             NSDictionary *entry = allLogs[(NSUInteger)i];
@@ -967,11 +1095,12 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
         nextRows = self.cachedRuntimeRows;
     }
 
-    // Avoid interrupting active user scrolling unless row content actually changed
-    if (!self.tableView.isDragging && !self.tableView.isDecelerating) {
-        self.displayRows = nextRows;
-        [self.tableView reloadData];
-    }
+    self.displayRows = nextRows;
+    self.lastLoadedRevision = currentRev;
+    self.lastLoadedTab = tab;
+    self.lastLoadedLogFilter = filter;
+    self.forceTableReload = NO;
+    [self.tableView reloadData];
 }
 
 - (void)toggleXRay {
@@ -990,9 +1119,11 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
     NSDictionary *st = [LCDebugServer.shared currentStatusDictionary];
     [LCDebugServer.shared setLANEnabled:![st[@"lanEnabled"] boolValue]];
     self.cachedRuntimeRows = nil;
+    self.forceTableReload = YES;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         weakSelf.cachedRuntimeRows = nil;
+        weakSelf.forceTableReload = YES;
         [weakSelf reloadDataNow];
     });
 }
@@ -1034,6 +1165,7 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
     else if (tab == 1) [LCDebugServer.shared clearNetwork];
     else if (tab == 2) [LCDebugServer.shared clearUIEvents];
     else self.cachedRuntimeRows = nil;
+    self.forceTableReload = YES;
     [self reloadDataNow];
 }
 
@@ -1060,9 +1192,9 @@ static void LCApplyXRayToView(UIView *view, BOOL enabled) {
 
     UIListContentConfiguration *cfg = [UIListContentConfiguration subtitleCellConfiguration];
     cfg.textProperties.numberOfLines = 3;
-    cfg.textProperties.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightMedium];
+    cfg.textProperties.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleFootnote] scaledFontForFont:[UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightMedium]];
     cfg.secondaryTextProperties.numberOfLines = 2;
-    cfg.secondaryTextProperties.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
+    cfg.secondaryTextProperties.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption2] scaledFontForFont:[UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular]];
     cfg.secondaryTextProperties.color = [UIColor colorWithWhite:0.72 alpha:1.0];
 
     if (tab == 0) {
@@ -1245,7 +1377,7 @@ static NSString *LCDebugWebConsoleHTML(void) {
     "<button class='btn' onclick=\"setNetScope('err',this)\">Errors</button>"
     "<button class='btn' onclick=\"setNetScope('gql',this)\">GQL</button>"
     "<button class='btn' onclick=\"setNetScope('ws',this)\">WS</button>"
-    "<a class='btn' id='a-net-har' style='text-decoration:none' href='/api/network/har?redact=0' target='_blank'>Export HAR</a>"
+    "<button class='btn' id='a-net-har' onclick='exportHar()'>Export HAR</button>"
     "<button class='btn' onclick=\"act('clear_network')\">Clear</button>"
     "</div>"
     "<div class='pill' id='netStats' style='margin-bottom:10px;display:inline-block'>0 requests</div>"
@@ -1259,33 +1391,40 @@ static NSString *LCDebugWebConsoleHTML(void) {
     "</main>"
     "<script>"
     "let logs=[],nets=[],evs=[],netScope='all',netPaused=false,netRedact=false;"
+    "const ALLOWED_IMG_MIMES=new Set(['image/png','image/jpeg','image/gif','image/webp']);"
+    "let authToken=(new URLSearchParams(location.search).get('token')||'').trim()||(function(){try{return sessionStorage.getItem('lc_dbg_token')||'';}catch(e){return '';}})();"
+    "if(authToken){try{sessionStorage.setItem('lc_dbg_token',authToken);}catch(e){}}"
+    "function ensureToken(force){if(!authToken||force){const v=window.prompt('Enter LiveContainer Debug session token:');if(v&&v.trim()){authToken=v.trim();try{sessionStorage.setItem('lc_dbg_token',authToken);}catch(e){}}}return authToken;}"
+    "async function apiFetch(url,opts){const o=Object.assign({},opts||{});const h=Object.assign({},o.headers||{});if(authToken)h['Authorization']='Bearer '+authToken;o.headers=h;let r=await fetch(url,o);if(r.status===401){authToken='';try{sessionStorage.removeItem('lc_dbg_token');}catch(e){}if(ensureToken(true)){h['Authorization']='Bearer '+authToken;r=await fetch(url,o);}}return r;}"
     "function showTab(id,el){document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active'));document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));document.getElementById(id).classList.add('active');el.classList.add('active');}"
-    "function esc(v){return String(v==null?'':v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}"
     "function fmtBytes(b){b=Number(b||0);if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';return (b/1048576).toFixed(2)+' MB';}"
     "function setNetScope(s,btn){netScope=s;renderNets();}"
     "function upsertNet(n){const i=nets.findIndex(x=>x.id===n.id);if(i>=0){nets[i]=n;}else{nets.unshift(n);if(nets.length>1000)nets.pop();}renderNets();}"
-    "function renderSelectedView(v){if(!v)return;let b=document.getElementById('tapbanner');b.style.display='block';b.innerHTML='<strong>Inspected View:</strong> <code>'+esc(v.class)+'</code> | VC: <code>'+esc(v.viewController||'-')+'</code> | '+esc(v.frame);}"
-    "function applyStatus(s){document.getElementById('title').textContent=s.bundleId||'LiveContainer';document.getElementById('p-pid').textContent='PID '+s.pid;document.getElementById('p-cpu').textContent='CPU '+(s.cpuPercent||0).toFixed(1)+'%';document.getElementById('p-ram').textContent='RAM '+(s.memoryMB||0).toFixed(1)+' MB';document.getElementById('p-fps').textContent=(s.fps||0)+' FPS';document.getElementById('p-jit').textContent=s.isJIT?'JIT ON':'JIT-Less';document.getElementById('b-xray').classList.toggle('on',!!s.xrayEnabled);document.getElementById('b-tap').classList.toggle('on',!!s.tapInspectEnabled);document.getElementById('b-notif').classList.toggle('on',!!s.notificationMonitorEnabled);netPaused=!!s.networkPaused;const np=document.getElementById('b-net-pause');if(np){np.textContent=netPaused?'Capture Paused':'Capture ON';np.classList.toggle('on',!netPaused);}if(typeof s.networkRedactSensitive==='boolean'){netRedact=s.networkRedactSensitive;const nr=document.getElementById('b-net-redact');if(nr){nr.textContent=netRedact?'Redact ON':'Real Data (No Redact)';nr.classList.toggle('on',!netRedact);}const har=document.getElementById('a-net-har');if(har){har.href='/api/network/har?redact='+(netRedact?'1':'0');}}if(s.selectedView)renderSelectedView(s.selectedView);}"
-    "async function toggleNetPause(){await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'set_network_paused',paused:!netPaused})});applyStatus(await(await fetch('/api/status')).json());}"
-    "async function toggleNetRedact(){await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'set_network_settings',redactSensitive:!netRedact})});applyStatus(await(await fetch('/api/status')).json());renderNets();}"
-    "async function loadFullNetBody(id,el){if(el.dataset.loaded)return;el.dataset.loaded='1';const rFlag=netRedact?'1':'0';const [rq,rs]=await Promise.all([fetch('/api/network/body?id='+encodeURIComponent(id)+'&part=request&redact='+rFlag).then(r=>r.json()),fetch('/api/network/body?id='+encodeURIComponent(id)+'&part=response&redact='+rFlag).then(r=>r.json())]);const n=nets.find(x=>x.id===id)||{};let rqTxt=rq.text||rq.hexPreview||n.requestBodyPreview||'';let rsTxt=rs.text||rs.hexPreview||n.responseBodyPreview||'';try{if(rqTxt.trim().startsWith('{')||rqTxt.trim().startsWith('['))rqTxt=JSON.stringify(JSON.parse(rqTxt),null,2);}catch(e){}try{if(rsTxt.trim().startsWith('{')||rsTxt.trim().startsWith('['))rsTxt=JSON.stringify(JSON.parse(rsTxt),null,2);}catch(e){}let imgHtml=(rs.isImage&&rs.base64)?'<div style=\"margin:8px 0\"><img style=\"max-width:260px;max-height:220px;border-radius:8px;border:1px solid var(--b)\" src=\"data:'+(rs.mimeType||'image/png')+';base64,'+rs.base64+'\"/></div>':'';const m=n.metrics?('\\nMetrics: DNS '+n.metrics.dnsMs+'ms · TCP '+n.metrics.connectMs+'ms · TLS '+n.metrics.tlsMs+'ms · Wait '+n.metrics.waitMs+'ms · DL '+n.metrics.responseMs+'ms · '+(n.metrics.protocolName||'-')+' '+(n.metrics.remoteAddress||'')):'';const reqH=rq.requestHeaders||n.requestHeaders||{};const respH=rs.responseHeaders||n.responseHeaders||{};const curlStr=rs.curl||rq.curl||n.curl||'';el.querySelector('pre').textContent=curlStr+m+'\\n\\nRequest Headers:\\n'+JSON.stringify(reqH,null,2)+'\\n\\nResponse Headers:\\n'+JSON.stringify(respH,null,2)+'\\n\\nRequest Body ('+rq.byteCount+' B):\\n'+rqTxt+'\\n\\nResponse ('+rs.byteCount+' B):\\n'+rsTxt;if(imgHtml){el.insertAdjacentHTML('beforeend',imgHtml);}}"
-    "async function replayNet(id){const n=nets.find(x=>x.id===id);if(!n)return;await fetch('/api/network/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({transactionId:n.id,method:n.method,url:n.url,headers:n.requestHeaders||{}})});}"
+    "function renderSelectedView(v){if(!v)return;const b=document.getElementById('tapbanner');b.style.display='block';const st=document.createElement('strong');st.textContent='Inspected View: ';const c1=document.createElement('code');c1.textContent=String(v.class||'');const c2=document.createElement('code');c2.textContent=String(v.viewController||'-');b.replaceChildren(st,c1,document.createTextNode(' | VC: '),c2,document.createTextNode(' | '+String(v.frame||'')));}"
+    "function applyStatus(s){if(!s||s.error)return;document.getElementById('title').textContent=s.bundleId||'LiveContainer';document.getElementById('p-pid').textContent='PID '+s.pid;document.getElementById('p-cpu').textContent='CPU '+(s.cpuPercent||0).toFixed(1)+'%';document.getElementById('p-ram').textContent='RAM '+(s.memoryMB||0).toFixed(1)+' MB';document.getElementById('p-fps').textContent=(s.fps||0)+' FPS';document.getElementById('p-jit').textContent=s.isJIT?'JIT ON':'JIT-Less';document.getElementById('b-xray').classList.toggle('on',!!s.xrayEnabled);document.getElementById('b-tap').classList.toggle('on',!!s.tapInspectEnabled);document.getElementById('b-notif').classList.toggle('on',!!s.notificationMonitorEnabled);netPaused=!!s.networkPaused;const np=document.getElementById('b-net-pause');if(np){np.textContent=netPaused?'Capture Paused':'Capture ON';np.classList.toggle('on',!netPaused);}if(typeof s.networkRedactSensitive==='boolean'){netRedact=s.networkRedactSensitive;const nr=document.getElementById('b-net-redact');if(nr){nr.textContent=netRedact?'Redact ON':'Real Data (No Redact)';nr.classList.toggle('on',!netRedact);}}if(s.selectedView)renderSelectedView(s.selectedView);}"
+    "async function exportHar(){const r=await apiFetch('/api/network/har?redact='+(netRedact?'1':'0'));if(!r.ok)return;const blob=await r.blob();const u=URL.createObjectURL(blob);const a=document.createElement('a');a.href=u;a.download='livecontainer-network.har';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),1000);}"
+    "async function toggleNetPause(){await apiFetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'set_network_paused',paused:!netPaused})});applyStatus(await(await apiFetch('/api/status')).json());}"
+    "async function toggleNetRedact(){await apiFetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'set_network_settings',redactSensitive:!netRedact})});applyStatus(await(await apiFetch('/api/status')).json());nets=await(await apiFetch('/api/network')).json();renderNets();}"
+    "async function loadFullNetBody(id,el){if(el.dataset.loaded)return;el.dataset.loaded='1';const rFlag=netRedact?'1':'0';const [rq,rs]=await Promise.all([apiFetch('/api/network/body?id='+encodeURIComponent(id)+'&part=request&redact='+rFlag).then(r=>r.json()),apiFetch('/api/network/body?id='+encodeURIComponent(id)+'&part=response&redact='+rFlag).then(r=>r.json())]);const n=nets.find(x=>x.id===id)||{};let rqTxt=rq.text||rq.hexPreview||n.requestBodyPreview||'';let rsTxt=rs.text||rs.hexPreview||n.responseBodyPreview||'';try{if(rqTxt.trim().startsWith('{')||rqTxt.trim().startsWith('['))rqTxt=JSON.stringify(JSON.parse(rqTxt),null,2);}catch(e){}try{if(rsTxt.trim().startsWith('{')||rsTxt.trim().startsWith('['))rsTxt=JSON.stringify(JSON.parse(rsTxt),null,2);}catch(e){}const m=n.metrics?('\\nMetrics: DNS '+n.metrics.dnsMs+'ms · TCP '+n.metrics.connectMs+'ms · TLS '+n.metrics.tlsMs+'ms · Wait '+n.metrics.waitMs+'ms · DL '+n.metrics.responseMs+'ms · '+(n.metrics.protocolName||'-')+' '+(n.metrics.remoteAddress||'')):'';const reqH=rq.requestHeaders||n.requestHeaders||{};const respH=rs.responseHeaders||n.responseHeaders||{};const curlStr=rq.curl||rs.curl||n.curl||'';el.querySelector('pre').textContent=curlStr+m+'\\n\\nRequest Headers:\\n'+JSON.stringify(reqH,null,2)+'\\n\\nResponse Headers:\\n'+JSON.stringify(respH,null,2)+'\\n\\nRequest Body ('+(rq.byteCount||0)+' B):\\n'+rqTxt+'\\n\\nResponse ('+(rs.byteCount||0)+' B):\\n'+rsTxt;const rawMime=String(rs.mimeType||'').split(';')[0].trim().toLowerCase();if(rs.isImage&&typeof rs.base64==='string'&&rs.base64.length>0&&ALLOWED_IMG_MIMES.has(rawMime)&&/^[A-Za-z0-9+/=\\s]+$/.test(rs.base64)){const wrap=document.createElement('div');wrap.style.margin='8px 0';const img=document.createElement('img');img.style.maxWidth='260px';img.style.maxHeight='220px';img.style.borderRadius='8px';img.style.border='1px solid var(--b)';img.src='data:'+rawMime+';base64,'+rs.base64.replace(/\\s+/g,'');wrap.appendChild(img);el.appendChild(wrap);}}"
+    "async function replayNet(id){const n=nets.find(x=>x.id===id);if(!n)return;await apiFetch('/api/network/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({transactionId:n.id,method:n.method,url:n.url,headers:n.requestHeaders||{}})});}"
     "function copyCurl(id){const n=nets.find(x=>x.id===id);if(n&&n.curl&&navigator.clipboard){navigator.clipboard.writeText(n.curl);}}"
     "function renderLogs(){let q=document.getElementById('logFilter').value.toLowerCase();let el=document.getElementById('logbox');el.textContent=logs.filter(l=>!q||(l.text||'').toLowerCase().includes(q)||(l.stream||'').toLowerCase().includes(q)||(l.subsystem||'').toLowerCase().includes(q)).map(l=>'['+l.stream+(l.subsystem?':'+l.subsystem:'')+'] '+l.text).join('\\n');el.scrollTop=el.scrollHeight;}"
-    "function renderNets(){const q=(document.getElementById('netFilter')?document.getElementById('netFilter').value:'').toLowerCase();const shown=nets.filter(n=>{if(netScope==='err'&&!(n.state==='failed'||n.statusCode<0||n.statusCode>=400||n.error))return false;if(netScope==='gql'&&!n.isGraphQL)return false;if(netScope==='ws'&&n.source!=='websocket')return false;if(!q)return true;return (n.url||'').toLowerCase().includes(q)||(n.method||'').toLowerCase().includes(q)||String(n.statusCode).includes(q)||(n.mimeType||'').toLowerCase().includes(q);});const totalB=shown.reduce((a,b)=>a+Number(b.bytes||0),0);const errs=shown.filter(n=>n.state==='failed'||n.statusCode<0||n.statusCode>=400).length;document.getElementById('netStats').textContent=shown.length+' / '+nets.length+' requests · '+fmtBytes(totalB)+' · '+errs+' errors';let el=document.getElementById('netlist');el.innerHTML=shown.map(n=>{const live=(n.state==='pending'||n.state==='receiving');const badge=live?'LIVE':n.statusCode;const col=live?'#facc15':(n.statusCode>=200&&n.statusCode<300?'#4ade80':(n.statusCode===101?'#38bdf8':'#f87171'));const tag=n.isGraphQL?(' · GQL '+(n.graphQLOperation||'')):(n.source==='webview'?' · WebView':(n.source==='websocket'?' · WS':''));return '<div class=\"row\"><div><strong>'+esc(n.method)+'</strong> <span style=\"color:'+col+';font-weight:700\">['+esc(badge)+']</span> '+esc(n.durationMs)+'ms · '+esc(fmtBytes(n.bytes))+' · <span style=\"color:var(--sub)\">'+esc(n.mimeType||'-')+esc(tag)+'</span> · <code>'+esc(n.url)+'</code></div><details style=\"margin-top:6px\" ontoggle=\"if(this.open)loadFullNetBody(\\''+esc(n.id)+'\\',this)\"><summary>Inspect Payload, Waterfall & Actions</summary><div style=\"margin:6px 0;display:flex;gap:8px\"><button class=\"btn\" onclick=\"copyCurl(\\''+esc(n.id)+'\\')\">Copy cURL</button><button class=\"btn\" onclick=\"replayNet(\\''+esc(n.id)+'\\')\">Replay</button></div><pre style=\"white-space:pre-wrap;word-break:break-word\">Loading payload...</pre></details></div>';}).join('');}"
-    "function renderEvs(){let el=document.getElementById('evlist');el.innerHTML=evs.map(e=>'<div class=\"row\"><strong>['+esc((e.kind||'ui').toUpperCase())+']</strong> '+esc(e.title)+' <span style=\"color:var(--sub)\">'+esc(e.detail||'')+' · VC: '+esc(e.viewController||'-')+'</span></div>').join('');}"
-    "async function act(name){await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:name})});if(name==='clear_logs'){logs=[];renderLogs();}if(name==='clear_network'){nets=[];renderNets();}if(name==='clear_events'){evs=[];renderEvs();}}"
-    "async function loadHierarchy(){let r=await fetch('/api/hierarchy');document.getElementById('hierbox').textContent=JSON.stringify(await r.json(),null,2);}"
-    "async function loadDylibs(){let r=await fetch('/api/dylibs');let d=await r.json();document.getElementById('dylibbox').innerHTML='<h4>Loaded Images ('+d.length+')</h4><div class=\"logbox\" style=\"max-height:220px\">'+d.map(x=>esc(x.base)+'  '+esc(x.path)).join('\\n')+'</div>';}"
-    "async function searchClasses(){let q=document.getElementById('clsQ').value;let r=await fetch('/api/classes?q='+encodeURIComponent(q));let d=await r.json();document.getElementById('clsbox').innerHTML='<h4>ObjC Classes ('+d.length+')</h4><div class=\"logbox\" style=\"max-height:220px\">'+d.map(esc).join('\\n')+'</div>';}"
-    "async function loadSandbox(){let r=await fetch('/api/sandbox');document.getElementById('sbox').textContent=JSON.stringify(await r.json(),null,2);}"
-    "async function loadFrida(){let r=await fetch('/api/frida');document.getElementById('fbox').textContent=JSON.stringify(await r.json(),null,2);}"
+    "function renderNets(){const q=(document.getElementById('netFilter')?document.getElementById('netFilter').value:'').toLowerCase();const shown=nets.filter(n=>{if(netScope==='err'&&!(n.state==='failed'||n.statusCode<0||n.statusCode>=400||n.error))return false;if(netScope==='gql'&&!n.isGraphQL)return false;if(netScope==='ws'&&n.source!=='websocket')return false;if(!q)return true;return (n.url||'').toLowerCase().includes(q)||(n.method||'').toLowerCase().includes(q)||String(n.statusCode).includes(q)||(n.mimeType||'').toLowerCase().includes(q);});const totalB=shown.reduce((a,b)=>a+Number(b.bytes||0),0);const errs=shown.filter(n=>n.state==='failed'||n.statusCode<0||n.statusCode>=400).length;document.getElementById('netStats').textContent=shown.length+' / '+nets.length+' requests · '+fmtBytes(totalB)+' · '+errs+' errors';const el=document.getElementById('netlist');const frag=document.createDocumentFragment();for(const n of shown){const txId=String(n.id||'');const live=(n.state==='pending'||n.state==='receiving');const badge=live?'LIVE':String(n.statusCode);const col=live?'#facc15':(n.statusCode>=200&&n.statusCode<300?'#4ade80':(n.statusCode===101?'#38bdf8':'#f87171'));const tag=n.isGraphQL?(' · GQL '+(n.graphQLOperation||'')):(n.source==='webview'?' · WebView':(n.source==='websocket'?' · WS':''));const row=document.createElement('div');row.className='row';const hdr=document.createElement('div');const mEl=document.createElement('strong');mEl.textContent=String(n.method||'GET');const bEl=document.createElement('span');bEl.style.color=col;bEl.style.fontWeight='700';bEl.textContent='['+badge+']';const metaEl=document.createElement('span');metaEl.style.color='var(--sub)';metaEl.textContent=String(n.mimeType||'-')+tag;const urlEl=document.createElement('code');urlEl.textContent=String(n.url||'');hdr.append(mEl,document.createTextNode(' '),bEl,document.createTextNode(' '+String(n.durationMs||0)+'ms · '+fmtBytes(n.bytes)+' · '),metaEl,document.createTextNode(' · '),urlEl);const det=document.createElement('details');det.style.marginTop='6px';det.dataset.txId=txId;det.addEventListener('toggle',function(){if(this.open)loadFullNetBody(this.dataset.txId,this);});const sum=document.createElement('summary');sum.textContent='Inspect Payload, Waterfall & Actions';const bar=document.createElement('div');bar.style.margin='6px 0';bar.style.display='flex';bar.style.gap='8px';const copyBtn=document.createElement('button');copyBtn.className='btn';copyBtn.textContent='Copy cURL';copyBtn.dataset.txId=txId;copyBtn.addEventListener('click',function(){copyCurl(this.dataset.txId);});const replayBtn=document.createElement('button');replayBtn.className='btn';replayBtn.textContent='Replay';replayBtn.dataset.txId=txId;replayBtn.addEventListener('click',function(){replayNet(this.dataset.txId);});bar.append(copyBtn,replayBtn);const pre=document.createElement('pre');pre.style.whiteSpace='pre-wrap';pre.style.wordBreak='break-word';pre.textContent='Loading payload...';det.append(sum,bar,pre);row.append(hdr,det);frag.appendChild(row);}el.replaceChildren(frag);}"
+    "function renderEvs(){const el=document.getElementById('evlist');const frag=document.createDocumentFragment();for(const e of evs){const row=document.createElement('div');row.className='row';const st=document.createElement('strong');st.textContent='['+String(e.kind||'ui').toUpperCase()+']';const sp=document.createElement('span');sp.style.color='var(--sub)';sp.textContent=String(e.detail||'')+' · VC: '+String(e.viewController||'-');row.append(st,document.createTextNode(' '+String(e.title||'')+' '),sp);frag.appendChild(row);}el.replaceChildren(frag);}"
+    "async function act(name){await apiFetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:name})});if(name==='clear_logs'){logs=[];renderLogs();}if(name==='clear_network'){nets=[];renderNets();}if(name==='clear_events'){evs=[];renderEvs();}}"
+    "async function loadHierarchy(){let r=await apiFetch('/api/hierarchy');document.getElementById('hierbox').textContent=JSON.stringify(await r.json(),null,2);}"
+    "async function loadDylibs(){let r=await apiFetch('/api/dylibs');let d=await r.json();const box=document.getElementById('dylibbox');const h=document.createElement('h4');h.textContent='Loaded Images ('+d.length+')';const lb=document.createElement('div');lb.className='logbox';lb.style.maxHeight='220px';lb.textContent=d.map(x=>String(x.base||'')+'  '+String(x.path||'')).join('\\n');box.replaceChildren(h,lb);}"
+    "async function searchClasses(){let q=document.getElementById('clsQ').value;let r=await apiFetch('/api/classes?q='+encodeURIComponent(q));let d=await r.json();const box=document.getElementById('clsbox');const h=document.createElement('h4');h.textContent='ObjC Classes ('+d.length+')';const lb=document.createElement('div');lb.className='logbox';lb.style.maxHeight='220px';lb.textContent=d.map(x=>String(x)).join('\\n');box.replaceChildren(h,lb);}"
+    "async function loadSandbox(){let r=await apiFetch('/api/sandbox');document.getElementById('sbox').textContent=JSON.stringify(await r.json(),null,2);}"
+    "async function loadFrida(){let r=await apiFetch('/api/frida');document.getElementById('fbox').textContent=JSON.stringify(await r.json(),null,2);}"
     "async function boot(){"
-    "applyStatus(await(await fetch('/api/status')).json());"
-    "logs=await(await fetch('/api/logs')).json();renderLogs();"
-    "nets=await(await fetch('/api/network')).json();renderNets();"
-    "evs=await(await fetch('/api/events')).json();renderEvs();"
-    "const es=new EventSource('/api/stream');"
+    "ensureToken(false);"
+    "const stRes=await apiFetch('/api/status');if(!stRes.ok)return;"
+    "applyStatus(await stRes.json());"
+    "logs=await(await apiFetch('/api/logs')).json();renderLogs();"
+    "nets=await(await apiFetch('/api/network')).json();renderNets();"
+    "evs=await(await apiFetch('/api/events')).json();renderEvs();"
+    "const es=new EventSource('/api/stream?token='+encodeURIComponent(authToken));"
     "es.addEventListener('telemetry',e=>applyStatus(JSON.parse(e.data)));"
     "es.addEventListener('log',e=>{logs.push(JSON.parse(e.data));if(logs.length>2000)logs.shift();renderLogs();});"
     "es.addEventListener('network',e=>upsertNet(JSON.parse(e.data)));"
@@ -1300,8 +1439,16 @@ static NSString *LCDebugWebConsoleHTML(void) {
 
 @interface LCDebugServer () {
     os_unfair_lock _dataLock;
+    NSString *_lastPublishedLANIP;
+    _Atomic BOOL _lanEnabledAtomic;
+    _Atomic BOOL _xrayEnabledAtomic;
+    _Atomic BOOL _tapInspectEnabledAtomic;
+    _Atomic BOOL _notificationMonitorEnabledAtomic;
+    _Atomic NSUInteger _errorLogCountAtomic;
+    _Atomic uint64_t _dataRevisionAtomic;
 }
 @property (nonatomic, strong) dispatch_queue_t serverQueue;
+@property (nonatomic, strong) dispatch_queue_t pipeQueue;
 @property (nonatomic, strong) dispatch_queue_t osLogQueue;
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *logs;
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *uiEvents;
@@ -1318,7 +1465,7 @@ static NSString *LCDebugWebConsoleHTML(void) {
 @property (nonatomic, strong) dispatch_source_t lanAcceptSource;
 @property (nonatomic, assign) DNSServiceRef bonjourRef;
 @property (nonatomic, strong) dispatch_source_t bonjourSource;
-@property (nonatomic, copy) NSString *lastPublishedLANIP;
+@property (atomic, copy) NSString *lastPublishedLANIP;
 
 @property (nonatomic, assign) int savedStdoutFD;
 @property (nonatomic, assign) int savedStderrFD;
@@ -1340,12 +1487,12 @@ static NSString *LCDebugWebConsoleHTML(void) {
 @property (atomic, assign) double lastMemoryMB;
 @property (atomic, assign) NSUInteger lastThreadCount;
 @property (atomic, assign) BOOL lastJITState;
-@property (atomic, assign) NSUInteger errorLogCount;
+@property (atomic, assign, readonly) NSUInteger errorLogCount;
 
-@property (nonatomic, assign) BOOL xrayEnabled;
-@property (nonatomic, assign) BOOL tapInspectEnabled;
-@property (nonatomic, assign) BOOL notificationMonitorEnabled;
-@property (nonatomic, assign) BOOL lanEnabled;
+@property (atomic, assign, readonly) BOOL xrayEnabled;
+@property (atomic, assign, readonly) BOOL tapInspectEnabled;
+@property (atomic, assign, readonly) BOOL notificationMonitorEnabled;
+@property (atomic, assign, readonly) BOOL lanEnabled;
 @property (nonatomic, copy) NSString *authToken;
 @property (nonatomic, strong) NSDictionary *selectedViewInfo;
 @property (nonatomic, strong) LCDebugInspectOverlayView *inspectOverlay;
@@ -1413,7 +1560,14 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
     self = [super init];
     if (self) {
         _dataLock = OS_UNFAIR_LOCK_INIT;
+        atomic_init(&_lanEnabledAtomic, NO);
+        atomic_init(&_xrayEnabledAtomic, NO);
+        atomic_init(&_tapInspectEnabledAtomic, NO);
+        atomic_init(&_notificationMonitorEnabledAtomic, NO);
+        atomic_init(&_errorLogCountAtomic, 0);
+        atomic_init(&_dataRevisionAtomic, 1);
         _serverQueue = dispatch_queue_create("com.kdt.livecontainer.debugserver", DISPATCH_QUEUE_SERIAL);
+        _pipeQueue = dispatch_queue_create("com.kdt.livecontainer.debug.pipe", DISPATCH_QUEUE_SERIAL);
         _osLogQueue = dispatch_queue_create("com.kdt.livecontainer.debug.oslog", DISPATCH_QUEUE_SERIAL);
         _logs = [NSMutableArray array];
         _uiEvents = [NSMutableArray array];
@@ -1430,6 +1584,48 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
         _seenAtLastOSLogDate = [NSMutableSet set];
     }
     return self;
+}
+
+- (NSString *)lastPublishedLANIP {
+    os_unfair_lock_lock(&_dataLock);
+    NSString *copy = [_lastPublishedLANIP copy];
+    os_unfair_lock_unlock(&_dataLock);
+    return copy;
+}
+
+- (void)setLastPublishedLANIP:(NSString *)lastPublishedLANIP {
+    NSString *copy = [lastPublishedLANIP copy];
+    os_unfair_lock_lock(&_dataLock);
+    _lastPublishedLANIP = copy;
+    os_unfair_lock_unlock(&_dataLock);
+}
+
+- (BOOL)lanEnabled {
+    return atomic_load(&_lanEnabledAtomic);
+}
+
+- (BOOL)xrayEnabled {
+    return atomic_load(&_xrayEnabledAtomic);
+}
+
+- (BOOL)tapInspectEnabled {
+    return atomic_load(&_tapInspectEnabledAtomic);
+}
+
+- (BOOL)notificationMonitorEnabled {
+    return atomic_load(&_notificationMonitorEnabledAtomic);
+}
+
+- (NSUInteger)errorLogCount {
+    return atomic_load(&_errorLogCountAtomic);
+}
+
+- (uint64_t)dataRevision {
+    return atomic_load(&_dataRevisionAtomic);
+}
+
+- (void)bumpDataRevision {
+    atomic_fetch_add(&_dataRevisionAtomic, 1);
 }
 
 - (void)start {
@@ -1497,6 +1693,36 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
     }
 }
 
+typedef struct {
+    uint8_t bytes[4];
+    size_t len;
+} LCPipeUTF8State;
+
+static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len) {
+    if (!bytes || len == 0) return 0;
+    if ((bytes[len - 1] & 0x80) == 0) return 0; // Ends on ASCII byte
+
+    size_t maxBack = len < 4 ? len : 4;
+    for (size_t back = 1; back <= maxBack; back++) {
+        uint8_t b = bytes[len - back];
+        if ((b & 0xC0) == 0x80) {
+            continue; // Continuation byte
+        }
+        size_t expected = 0;
+        if ((b & 0xE0) == 0xC0 && b >= 0xC2) {
+            expected = 2;
+        } else if ((b & 0xF0) == 0xE0) {
+            expected = 3;
+        } else if ((b & 0xF8) == 0xF0 && b <= 0xF4) {
+            expected = 4;
+        } else {
+            return 0; // Invalid lead byte; let decoder handle it
+        }
+        return (back < expected) ? back : 0;
+    }
+    return 0;
+}
+
 - (dispatch_source_t)installPipeTeeForFD:(int)targetFD
                                isStderr:(BOOL)isStderr
                            savedFDOut:(int *)savedFDOut {
@@ -1516,23 +1742,49 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
     fcntl(pfd[0], F_SETFL, O_NONBLOCK);
     int readFD = pfd[0];
 
-    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)readFD, 0, self.serverQueue);
+    // Drain pipes on dedicated serial pipeQueue (NOT serverQueue) so writes never self-deadlock.
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)readFD, 0, self.pipeQueue);
     __weak typeof(self) weakSelf = self;
+    __block LCPipeUTF8State utf8State = { {0, 0, 0, 0}, 0 };
     dispatch_source_set_event_handler(source, ^{
-        char buf[4096];
+        uint8_t buf[4096 + 4];
         for (;;) {
-            ssize_t n = read(readFD, buf, sizeof(buf) - 1);
+            if (utf8State.len > 0) {
+                memcpy(buf, utf8State.bytes, utf8State.len);
+            }
+            ssize_t n = read(readFD, buf + utf8State.len, 4096);
             if (n > 0) {
-                if (saved >= 0) write(saved, buf, (size_t)n);
-                buf[n] = '\0';
-                NSString *chunk = [[NSString alloc] initWithBytes:buf length:(NSUInteger)n encoding:NSUTF8StringEncoding]
-                    ?: [[NSString alloc] initWithBytes:buf length:(NSUInteger)n encoding:NSISOLatin1StringEncoding];
-                if (chunk.length > 0) [weakSelf consumePipeChunk:chunk isStderr:isStderr];
+                if (saved >= 0) {
+                    (void)write(saved, buf + utf8State.len, (size_t)n);
+                }
+                size_t total = utf8State.len + (size_t)n;
+                size_t trailing = LCUTF8IncompleteTrailingByteCount(buf, total);
+                size_t decodeLen = total - trailing;
+                if (trailing > 0) {
+                    memcpy(utf8State.bytes, buf + decodeLen, trailing);
+                }
+                utf8State.len = trailing;
+                if (decodeLen > 0) {
+                    NSString *chunk = [[NSString alloc] initWithBytes:buf length:decodeLen encoding:NSUTF8StringEncoding]
+                        ?: [[NSString alloc] initWithBytes:buf length:decodeLen encoding:NSISOLatin1StringEncoding];
+                    if (chunk.length > 0) {
+                        [weakSelf consumePipeChunk:chunk isStderr:isStderr];
+                    }
+                }
             } else if (n == 0) {
+                if (utf8State.len > 0) {
+                    NSString *chunk = [[NSString alloc] initWithBytes:utf8State.bytes length:utf8State.len encoding:NSUTF8StringEncoding]
+                        ?: [[NSString alloc] initWithBytes:utf8State.bytes length:utf8State.len encoding:NSISOLatin1StringEncoding];
+                    utf8State.len = 0;
+                    if (chunk.length > 0) {
+                        [weakSelf consumePipeChunk:chunk isStderr:isStderr];
+                    }
+                }
                 // EOF: cancel source so dispatch does not busy-spin at 100% CPU
                 dispatch_source_cancel(source);
                 break;
             } else {
+                if (errno == EINTR) continue;
                 break;
             }
         }
@@ -1555,10 +1807,12 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
 }
 
 - (void)consumePipeChunk:(NSString *)chunk isStderr:(BOOL)isStderr {
+    // Runs serially on self.pipeQueue.
     NSMutableString *buffer = isStderr ? self.stderrLineBuffer : self.stdoutLineBuffer;
     [buffer appendString:chunk];
     NSString *stream = isStderr ? @"stderr" : @"stdout";
     NSString *level = isStderr ? @"error" : @"info";
+    NSMutableArray<NSString *> *readyLines = [NSMutableArray array];
 
     for (;;) {
         NSRange nl = [buffer rangeOfString:@"\n"];
@@ -1572,13 +1826,20 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
             if (isStderr && LCMatchesRecentNSLogMessage(line)) {
                 continue; // Suppress duplicate stderr echo of already-captured NSLog
             }
-            [self appendLogEntryOnServerQueueStream:stream level:level subsystem:nil category:nil text:line];
+            [readyLines addObject:line];
         }
     }
     if (buffer.length > 2048) {
         NSString *line = [buffer copy];
         [buffer setString:@""];
-        [self appendLogEntryOnServerQueueStream:stream level:level subsystem:nil category:nil text:line];
+        [readyLines addObject:line];
+    }
+    if (readyLines.count > 0) {
+        dispatch_async(self.serverQueue, ^{
+            for (NSString *line in readyLines) {
+                [self appendLogEntryOnServerQueueStream:stream level:level subsystem:nil category:nil text:line];
+            }
+        });
     }
 }
 
@@ -1709,6 +1970,7 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
         engine.onNetworkEventUpdate = ^(NSDictionary<NSString *, id> *entry) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
+            [strongSelf bumpDataRevision];
             NSDictionary *safeEntry = LCSanitizeJSONValue(entry);
             dispatch_async(strongSelf.serverQueue, ^{
                 [strongSelf broadcastSSEEvent:"network" payload:safeEntry];
@@ -1792,7 +2054,7 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
     NSString *safeLevel = level ?: @"info";
     if ([safeStream isEqualToString:@"stderr"] || [safeStream isEqualToString:@"crash"] ||
         [safeLevel isEqualToString:@"error"] || [safeLevel isEqualToString:@"fault"]) {
-        self.errorLogCount = self.errorLogCount + 1;
+        atomic_fetch_add(&_errorLogCountAtomic, 1);
     }
     NSDictionary *entry = @{
         @"id": NSUUID.UUID.UUIDString,
@@ -1809,6 +2071,7 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
         [self.logs removeObjectsInRange:NSMakeRange(0, self.logs.count - 2000)];
     }
     os_unfair_lock_unlock(&_dataLock);
+    [self bumpDataRevision];
     [self broadcastSSEEvent:"log" payload:entry];
 }
 
@@ -1835,6 +2098,7 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
             [self.uiEvents removeLastObject];
         }
         os_unfair_lock_unlock(&self->_dataLock);
+        [self bumpDataRevision];
         [self broadcastSSEEvent:"uievent" payload:entry];
     });
 }
@@ -1861,17 +2125,20 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
     os_unfair_lock_lock(&_dataLock);
     [self.logs removeAllObjects];
     os_unfair_lock_unlock(&_dataLock);
-    self.errorLogCount = 0;
+    atomic_store(&_errorLogCountAtomic, 0);
+    [self bumpDataRevision];
 }
 
 - (void)clearNetwork {
     [LCDebugNetworkEngine.shared clearTransactions];
+    [self bumpDataRevision];
 }
 
 - (void)clearUIEvents {
     os_unfair_lock_lock(&_dataLock);
     [self.uiEvents removeAllObjects];
     os_unfair_lock_unlock(&_dataLock);
+    [self bumpDataRevision];
 }
 
 // MARK: - Telemetry & FPS
@@ -2085,15 +2352,15 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
         self.localListenFD = fd;
         self.localPort = port;
         LCDebugNetworkSetExcludedLocalPorts(port, self.lanPort);
-        self.localAcceptSource = [self makeAcceptSourceForSocket:fd];
+        self.localAcceptSource = [self makeAcceptSourceForSocket:fd boundPort:port];
         [self publishSharedSessionInfoWithLANIP:nil];
     });
 }
 
 - (void)setLANEnabled:(BOOL)enabled {
     dispatch_async(self.serverQueue, ^{
-        if (self.lanEnabled == enabled) return;
-        self.lanEnabled = enabled;
+        if (atomic_load(&self->_lanEnabledAtomic) == enabled) return;
+        atomic_store(&self->_lanEnabledAtomic, enabled);
         if (enabled) {
             uint16_t port = 0;
             int fd = [self bindListeningSocketWithAddress:INADDR_ANY outPort:&port];
@@ -2101,10 +2368,10 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
                 self.lanListenFD = fd;
                 self.lanPort = port;
                 LCDebugNetworkSetExcludedLocalPorts(self.localPort, port);
-                self.lanAcceptSource = [self makeAcceptSourceForSocket:fd];
+                self.lanAcceptSource = [self makeAcceptSourceForSocket:fd boundPort:port];
                 [self startBonjourServiceWithPort:port];
             } else {
-                self.lanEnabled = NO;
+                atomic_store(&self->_lanEnabledAtomic, NO);
             }
         } else {
             [self stopBonjourService];
@@ -2116,6 +2383,7 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
             self.lanPort = 0;
             LCDebugNetworkSetExcludedLocalPorts(self.localPort, 0);
         }
+        [self bumpDataRevision];
         [self publishSharedSessionInfoWithLANIP:nil];
         [self broadcastSSEEvent:"telemetry" payload:[self currentStatusDictionary]];
     });
@@ -2159,7 +2427,34 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
     }
 }
 
-- (dispatch_source_t)makeAcceptSourceForSocket:(int)listenFD {
+- (BOOL)isAllowedOrigin:(NSString *)origin forBoundPort:(uint16_t)boundPort {
+    if (origin.length == 0 || boundPort == 0) return NO;
+    NSString *norm = [[origin stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    NSString *loopbackIP = [NSString stringWithFormat:@"http://127.0.0.1:%u", (unsigned)boundPort];
+    NSString *localhost = [NSString stringWithFormat:@"http://localhost:%u", (unsigned)boundPort];
+    if ([norm isEqualToString:loopbackIP] || [norm isEqualToString:localhost]) {
+        return YES;
+    }
+    if (self.lanPort > 0 && boundPort == self.lanPort) {
+        NSString *cachedLAN = self.lastPublishedLANIP;
+        if (cachedLAN.length > 0) {
+            NSString *lanOrigin = [NSString stringWithFormat:@"http://%@:%u", cachedLAN.lowercaseString, (unsigned)boundPort];
+            if ([norm isEqualToString:lanOrigin]) {
+                return YES;
+            }
+        }
+        NSString *liveLAN = LCBestLANIPv4Address();
+        if (liveLAN.length > 0) {
+            NSString *liveOrigin = [NSString stringWithFormat:@"http://%@:%u", liveLAN.lowercaseString, (unsigned)boundPort];
+            if ([norm isEqualToString:liveOrigin]) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+- (dispatch_source_t)makeAcceptSourceForSocket:(int)listenFD boundPort:(uint16_t)boundPort {
     dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)listenFD, 0, self.serverQueue);
     __weak typeof(self) weakSelf = self;
     dispatch_source_set_event_handler(src, ^{
@@ -2171,7 +2466,7 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
             int yes = 1;
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
             BOOL isLoopback = (clientAddr.sin_family == AF_INET && ntohl(clientAddr.sin_addr.s_addr) == INADDR_LOOPBACK);
-            [weakSelf handleClientSocket:clientFD isLoopback:isLoopback];
+            [weakSelf handleClientSocket:clientFD isLoopback:isLoopback boundPort:boundPort];
         }
     });
     dispatch_source_set_cancel_handler(src, ^{
@@ -2181,7 +2476,8 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
     return src;
 }
 
-- (void)handleClientSocket:(int)clientFD isLoopback:(BOOL)isLoopback {
+- (void)handleClientSocket:(int)clientFD isLoopback:(BOOL)isLoopback boundPort:(uint16_t)boundPort {
+    (void)isLoopback;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         struct timeval rcvTV = { .tv_sec = 2, .tv_usec = 0 };
@@ -2217,7 +2513,7 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
 
         NSInteger contentLength = 0;
         NSString *bearerToken = nil;
-        NSString *cookieToken = nil;
+        NSString *originHeader = nil;
         for (NSString *line in lines) {
             NSString *lower = line.lowercaseString;
             if ([lower hasPrefix:@"content-length:"]) {
@@ -2227,17 +2523,11 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
                 if ([val.lowercaseString hasPrefix:@"bearer "]) {
                     bearerToken = [[val substringFromIndex:7] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
                 }
-            } else if ([lower hasPrefix:@"cookie:"]) {
-                NSString *cookieVal = [line substringFromIndex:7];
-                for (NSString *part in [cookieVal componentsSeparatedByString:@";"]) {
-                    NSString *trimmed = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-                    if ([trimmed hasPrefix:@"lc_dbg_token="]) {
-                        cookieToken = [trimmed substringFromIndex:13];
-                    }
-                }
+            } else if ([lower hasPrefix:@"origin:"]) {
+                originHeader = [[line substringFromIndex:7] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
             }
         }
-        if (contentLength > (1024 * 1024)) {
+        if (contentLength < 0 || contentLength > (1024 * 1024)) {
             close(clientFD);
             return;
         }
@@ -2257,6 +2547,7 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
 
         NSString *queryToken = nil;
         NSURLComponents *comp = [NSURLComponents componentsWithString:fullPath];
+        NSString *reqPath = comp.path ?: fullPath;
         for (NSURLQueryItem *q in comp.queryItems) {
             if ([q.name isEqualToString:@"token"]) {
                 queryToken = q.value;
@@ -2264,21 +2555,40 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
             }
         }
 
-        NSString *setCookieToken = nil;
-        if (!isLoopback) {
-            BOOL ok = LCDebugConstantTimeEquals(queryToken, strongSelf.authToken) ||
-                      LCDebugConstantTimeEquals(bearerToken, strongSelf.authToken) ||
-                      LCDebugConstantTimeEquals(cookieToken, strongSelf.authToken);
+        // Mac Web Console HTML at `/` stays accessible on loopback/LAN; ALL `/api/*` endpoints
+        // (including loopback 127.0.0.1, SSE `/api/stream`, GET & POST) require the session token.
+        BOOL isRootConsolePage = ([method isEqualToString:@"GET"] && [reqPath isEqualToString:@"/"]);
+        if (!isRootConsolePage) {
+            BOOL ok = LCDebugConstantTimeEquals(bearerToken, strongSelf.authToken) ||
+                      LCDebugConstantTimeEquals(queryToken, strongSelf.authToken);
             if (!ok) {
-                [strongSelf writeResponseFD:clientFD status:401 contentType:"application/json" setCookieToken:nil data:LCJSONDataFromObject(@{ @"error": @"Unauthorized: provide ?token= shown in Debug HUD" })];
+                [strongSelf writeResponseFD:clientFD
+                                     status:401
+                                contentType:"application/json"
+                             setCookieToken:nil
+                                       data:LCJSONDataFromObject(@{ @"ok": @NO, @"error": @"Unauthorized: provide Authorization: Bearer <token> or ?token=<token>" })];
                 return;
-            }
-            if (queryToken.length > 0 && cookieToken.length == 0) {
-                setCookieToken = strongSelf.authToken;
             }
         }
 
-        [strongSelf routeMethod:method target:fullPath body:bodyData clientFD:clientFD setCookieToken:setCookieToken];
+        // Enforce strict same-origin validation on POST mutation endpoints whenever Origin is present.
+        if ([method isEqualToString:@"POST"] && originHeader.length > 0) {
+            BOOL isMutationEndpoint = [reqPath isEqualToString:@"/api/action"] ||
+                                      [reqPath isEqualToString:@"/api/network/replay"] ||
+                                      [reqPath isEqualToString:@"/api/drive"] ||
+                                      [reqPath isEqualToString:@"/api/network/settings"] ||
+                                      [reqPath hasPrefix:@"/api/"];
+            if (isMutationEndpoint && ![strongSelf isAllowedOrigin:originHeader forBoundPort:boundPort]) {
+                [strongSelf writeResponseFD:clientFD
+                                     status:403
+                                contentType:"application/json"
+                             setCookieToken:nil
+                                       data:LCJSONDataFromObject(@{ @"ok": @NO, @"error": @"Forbidden: invalid Origin header" })];
+                return;
+            }
+        }
+
+        [strongSelf routeMethod:method target:fullPath body:bodyData clientFD:clientFD setCookieToken:nil];
     });
 }
 
@@ -2291,7 +2601,19 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
 }
 
 - (void)writeResponseFD:(int)fd status:(int)status contentType:(const char *)ctype setCookieToken:(NSString *)cookieToken extraHeaders:(NSString *)extraHeaders data:(NSData *)body {
-    NSString *statusText = status == 200 ? @"OK" : (status == 401 ? @"Unauthorized" : (status == 404 ? @"Not Found" : @"Bad Request"));
+    NSString *statusText = @"Bad Request";
+    switch (status) {
+        case 200: statusText = @"OK"; break;
+        case 400: statusText = @"Bad Request"; break;
+        case 401: statusText = @"Unauthorized"; break;
+        case 403: statusText = @"Forbidden"; break;
+        case 404: statusText = @"Not Found"; break;
+        case 405: statusText = @"Method Not Allowed"; break;
+        case 500: statusText = @"Internal Server Error"; break;
+        case 503: statusText = @"Service Unavailable"; break;
+        case 504: statusText = @"Gateway Timeout"; break;
+        default: break;
+    }
     NSString *cookieHeader = cookieToken.length > 0
         ? [NSString stringWithFormat:@"Set-Cookie: lc_dbg_token=%@; Path=/; HttpOnly; SameSite=Strict\r\n", cookieToken]
         : @"";
@@ -2427,6 +2749,18 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
     }
 
     if ([path isEqualToString:@"/api/network/settings"]) {
+        if ([method isEqualToString:@"POST"]) {
+            NSDictionary *json = body.length > 0 ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
+            if (![json isKindOfClass:NSDictionary.class]) {
+                [self writeResponseFD:clientFD status:400 contentType:"application/json" data:LCJSONDataFromObject(@{ @"ok": @NO, @"error": @"Expected JSON object" })];
+                return;
+            }
+            [LCDebugNetworkEngine.shared updateSettings:json[@"settings"] ?: json];
+            [self bumpDataRevision];
+            dispatch_async(self.serverQueue, ^{
+                [self broadcastSSEEvent:"telemetry" payload:[self currentStatusDictionary]];
+            });
+        }
         NSDictionary *settings = [LCDebugNetworkEngine.shared settingsDictionary];
         [self writeResponseFD:clientFD status:200 contentType:"application/json" data:LCJSONDataFromObject(settings)];
         return;
@@ -2457,7 +2791,52 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
 
     if ([path isEqualToString:@"/api/hierarchy"]) {
         NSDictionary *tree = [self captureViewHierarchy];
-        [self writeResponseFD:clientFD status:200 contentType:"application/json" data:LCJSONDataFromObject(tree ?: @{})];
+        int code = (tree[@"ok"] != nil && ![tree[@"ok"] boolValue]) ? 504 : 200;
+        [self writeResponseFD:clientFD status:code contentType:"application/json" data:LCJSONDataFromObject(tree ?: @{})];
+        return;
+    }
+
+    if ([path isEqualToString:@"/api/screenshot"] && [method isEqualToString:@"GET"]) {
+        BOOL includeTree = YES;
+        NSInteger maxWidth = 720;
+        for (NSURLQueryItem *qi in comp.queryItems) {
+            if ([qi.name isEqualToString:@"tree"] && qi.value.length > 0) {
+                NSString *v = qi.value.lowercaseString;
+                includeTree = !([v isEqualToString:@"0"] || [v isEqualToString:@"false"] || [v isEqualToString:@"no"]);
+            } else if ([qi.name isEqualToString:@"maxWidth"] && qi.value.length > 0) {
+                maxWidth = qi.value.integerValue;
+            }
+        }
+        maxWidth = MAX(240, MIN(1440, maxWidth));
+        NSDictionary *shot = [self captureScreenshotWithTree:includeTree maxWidth:maxWidth];
+        int code = 200;
+        if (shot[@"ok"] != nil && ![shot[@"ok"] boolValue]) {
+            NSString *err = [shot[@"error"] isKindOfClass:NSString.class] ? shot[@"error"] : @"";
+            code = [err containsString:@"Timed out"] ? 504 : 503;
+        }
+        [self writeResponseFD:clientFD status:code contentType:"application/json" data:LCJSONDataFromObject(shot ?: @{})];
+        return;
+    }
+
+    if ([path isEqualToString:@"/api/drive"] && [method isEqualToString:@"POST"]) {
+        NSDictionary *json = body.length > 0 ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
+        NSArray *steps = [json isKindOfClass:NSDictionary.class] && [json[@"steps"] isKindOfClass:NSArray.class] ? json[@"steps"] : nil;
+        if (!steps || steps.count == 0) {
+            [self writeResponseFD:clientFD status:400 contentType:"application/json" data:LCJSONDataFromObject(@{ @"ok": @NO, @"error": @"Expected JSON object with non-empty 'steps' array" })];
+            return;
+        }
+        if (steps.count > 10) {
+            [self writeResponseFD:clientFD status:400 contentType:"application/json" data:LCJSONDataFromObject(@{ @"ok": @NO, @"error": @"Too many steps (maximum 10)" })];
+            return;
+        }
+        NSDictionary *res = [self executeDriveSteps:steps];
+        [self writeResponseFD:clientFD status:200 contentType:"application/json" data:LCJSONDataFromObject(res ?: @{})];
+        return;
+    }
+
+    if ([path isEqualToString:@"/api/tests"] && [method isEqualToString:@"GET"]) {
+        NSDictionary *tests = [self captureTestEvents];
+        [self writeResponseFD:clientFD status:200 contentType:"application/json" data:LCJSONDataFromObject(tests ?: @{})];
         return;
     }
 
@@ -2553,8 +2932,9 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
 }
 
 - (void)setXRayEnabled:(BOOL)enabled {
-    self.xrayEnabled = enabled;
+    atomic_store(&_xrayEnabledAtomic, enabled);
     atomic_store(&gLCDebugXRayAtomic, enabled);
+    [self bumpDataRevision];
     dispatch_async(self.serverQueue, ^{
         [self broadcastSSEEvent:"telemetry" payload:[self currentStatusDictionary]];
     });
@@ -2566,25 +2946,23 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
 }
 
 - (void)setNotificationMonitorEnabled:(BOOL)enabled {
-    _notificationMonitorEnabled = enabled;
+    atomic_store(&_notificationMonitorEnabledAtomic, enabled);
     atomic_store(&gLCDebugNotifMonitorAtomic, enabled);
+    [self bumpDataRevision];
     dispatch_async(self.serverQueue, ^{
         [self broadcastSSEEvent:"telemetry" payload:[self currentStatusDictionary]];
     });
 }
 
 - (void)setTapInspectEnabled:(BOOL)enabled {
-    _tapInspectEnabled = enabled;
-    dispatch_async(self.serverQueue, ^{
-        [self broadcastSSEEvent:"telemetry" payload:[self currentStatusDictionary]];
-    });
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.inspectOverlay) {
             [self.inspectOverlay removeFromSuperview];
             self.inspectOverlay = nil;
         }
+        BOOL attached = NO;
         if (enabled) {
-            UIWindow *win = LCActiveGuestWindow();
+            UIWindow *win = LCVisibleGuestWindows().firstObject ?: LCActiveGuestWindow();
             if (win) {
                 LCDebugInspectOverlayView *overlay = [[LCDebugInspectOverlayView alloc] initWithFrame:win.bounds];
                 __weak typeof(self) weakSelf = self;
@@ -2599,9 +2977,16 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
                     });
                 };
                 [win addSubview:overlay];
+                [win bringSubviewToFront:overlay];
                 self.inspectOverlay = overlay;
+                attached = (overlay.superview == win);
             }
         }
+        atomic_store(&self->_tapInspectEnabledAtomic, attached);
+        [self bumpDataRevision];
+        dispatch_async(self.serverQueue, ^{
+            [self broadcastSSEEvent:"telemetry" payload:[self currentStatusDictionary]];
+        });
     });
 }
 
@@ -2633,8 +3018,7 @@ static NSDictionary *LCSerializeViewNode(UIView *view, NSInteger depth, NSIntege
 }
 
 - (NSDictionary *)captureViewHierarchy {
-    __block NSDictionary *result = @{};
-    void (^captureBlock)(void) = ^{
+    NSDictionary *(^captureBlock)(void) = ^NSDictionary *{
         NSArray<UIWindow *> *guestWindows = LCVisibleGuestWindows();
         NSMutableArray *serializedWindows = [NSMutableArray arrayWithCapacity:guestWindows.count];
         NSInteger totalBudget = 1200;
@@ -2651,7 +3035,7 @@ static NSDictionary *LCSerializeViewNode(UIView *view, NSInteger depth, NSIntege
             }];
         }
         NSDictionary *primary = serializedWindows.firstObject ?: @{};
-        result = @{
+        return @{
             @"windowCount": @(serializedWindows.count),
             @"windowClass": primary[@"windowClass"] ?: @"UIWindow",
             @"rootViewController": primary[@"rootViewController"] ?: @"",
@@ -2660,11 +3044,875 @@ static NSDictionary *LCSerializeViewNode(UIView *view, NSInteger depth, NSIntege
         };
     };
     if (NSThread.isMainThread) {
-        captureBlock();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), captureBlock);
+        return captureBlock();
     }
-    return result;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSDictionary *captured = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        captured = captureBlock();
+        dispatch_semaphore_signal(sem);
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC))) != 0) {
+        return @{
+            @"ok": @NO,
+            @"error": @"Timed out waiting for guest main thread (2.0s)",
+            @"windowCount": @(0),
+            @"windows": @[]
+        };
+    }
+    return captured ?: @{};
+}
+
+// MARK: - Screenshot, Accessibility Tree, Drive Automation & Test Events
+
+static void LCDebugEnableAccessibilityBestEffortOnce(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY);
+        if (!h) return;
+        void (*setEnabled)(Boolean) = (void (*)(Boolean))dlsym(h, "_AXSApplicationAccessibilitySetEnabled");
+        if (setEnabled) {
+            setEnabled(true);
+        }
+    });
+}
+
+static NSString *LCDebugRoleFromTraits(UIAccessibilityTraits traits, NSString *fallback) {
+    if (traits & UIAccessibilityTraitButton) return @"button";
+    if (traits & UIAccessibilityTraitLink) return @"link";
+    if (traits & UIAccessibilityTraitSearchField) return @"searchField";
+    if (traits & UIAccessibilityTraitAdjustable) return @"adjustable";
+    if (traits & UIAccessibilityTraitHeader) return @"header";
+    if (traits & UIAccessibilityTraitTabBar) return @"tabBar";
+    if (traits & UIAccessibilityTraitStaticText) return @"text";
+    if (traits & UIAccessibilityTraitImage) return @"image";
+    return fallback ?: @"element";
+}
+
+static BOOL LCDebugIsLeafUIControl(UIView *v) {
+    return [v isKindOfClass:UIButton.class] ||
+           [v isKindOfClass:UISwitch.class] ||
+           [v isKindOfClass:UISlider.class] ||
+           [v isKindOfClass:UITextField.class] ||
+           [v isKindOfClass:UIStepper.class] ||
+           [v isKindOfClass:UISegmentedControl.class] ||
+           [v isKindOfClass:UIPageControl.class];
+}
+
+static NSArray<NSNumber *> *LCDebugFrameArray(CGRect r) {
+    return @[
+        @(round(r.origin.x * 10.0) / 10.0),
+        @(round(r.origin.y * 10.0) / 10.0),
+        @(round(r.size.width * 10.0) / 10.0),
+        @(round(r.size.height * 10.0) / 10.0)
+    ];
+}
+
+static void LCDebugWalkAccessibleNode(id node,
+                                      UIWindow *win,
+                                      NSInteger depth,
+                                      NSMutableSet<NSValue *> *visited,
+                                      NSMutableArray<NSDictionary *> *outElements,
+                                      NSMutableArray *outTargets) {
+    if (!node || !win || depth > 32 || outElements.count >= 120) return;
+    NSValue *key = [NSValue valueWithNonretainedObject:node];
+    if ([visited containsObject:key]) return;
+    [visited addObject:key];
+
+    if ([node isKindOfClass:UIView.class]) {
+        UIView *v = (UIView *)node;
+        if (v.isHidden || v.alpha < 0.01 || LCDebugIsInternalDebugClass(v.class)) {
+            return;
+        }
+        CGRect rectInWin = [v convertRect:v.bounds toView:win];
+        BOOL visible = (rectInWin.size.width >= 1.0 && rectInWin.size.height >= 1.0 && CGRectIntersectsRect(rectInWin, win.bounds));
+        if (!visible && v.clipsToBounds) {
+            return;
+        }
+
+        BOOL isControl = [v isKindOfClass:UIControl.class];
+        BOOL isTextInput = [v isKindOfClass:UITextField.class] || [v isKindOfClass:UITextView.class] || [v isKindOfClass:UISearchBar.class];
+        BOOL isCell = [v isKindOfClass:UITableViewCell.class] || [v isKindOfClass:UICollectionViewCell.class];
+        BOOL isScrollable = NO;
+        if ([v isKindOfClass:UIScrollView.class] && ![v isKindOfClass:UITextView.class]) {
+            UIScrollView *sv = (UIScrollView *)v;
+            isScrollable = (sv.contentSize.height > sv.bounds.size.height + 1.0 || sv.contentSize.width > sv.bounds.size.width + 1.0);
+        }
+        BOOL hasTapGR = NO;
+        for (UIGestureRecognizer *gr in v.gestureRecognizers) {
+            if ([gr isKindOfClass:UITapGestureRecognizer.class] && gr.isEnabled) {
+                hasTapGR = YES;
+                break;
+            }
+        }
+
+        UIAccessibilityTraits traits = v.accessibilityTraits;
+        BOOL interactiveTraits = ((traits & (UIAccessibilityTraitButton | UIAccessibilityTraitLink | UIAccessibilityTraitAdjustable | UIAccessibilityTraitSearchField)) != 0);
+        BOOL interactive = v.isUserInteractionEnabled && (isControl || isTextInput || isCell || hasTapGR || interactiveTraits);
+
+        NSString *label = v.accessibilityLabel;
+        if (label.length == 0) {
+            if ([v isKindOfClass:UIButton.class]) {
+                UIButton *btn = (UIButton *)v;
+                label = btn.currentTitle ?: btn.titleLabel.text;
+            } else if ([v isKindOfClass:UILabel.class]) {
+                label = ((UILabel *)v).text;
+            } else if ([v isKindOfClass:UITextField.class]) {
+                label = ((UITextField *)v).placeholder;
+            } else if ([v isKindOfClass:UISearchBar.class]) {
+                label = ((UISearchBar *)v).placeholder;
+            }
+        }
+        NSString *identifier = v.accessibilityIdentifier ?: @"";
+        NSString *value = v.accessibilityValue;
+        if (value.length == 0) {
+            if ([v isKindOfClass:UITextField.class]) {
+                value = ((UITextField *)v).text;
+            } else if ([v isKindOfClass:UITextView.class]) {
+                value = ((UITextView *)v).text;
+            } else if ([v isKindOfClass:UISearchBar.class]) {
+                value = ((UISearchBar *)v).text;
+            } else if ([v isKindOfClass:UISwitch.class]) {
+                value = ((UISwitch *)v).isOn ? @"1" : @"0";
+            } else if ([v isKindOfClass:UISlider.class]) {
+                value = [NSString stringWithFormat:@"%.2f", ((UISlider *)v).value];
+            } else if ([v isKindOfClass:UISegmentedControl.class]) {
+                UISegmentedControl *sc = (UISegmentedControl *)v;
+                if (sc.selectedSegmentIndex >= 0 && sc.selectedSegmentIndex < (NSInteger)sc.numberOfSegments) {
+                    value = [sc titleForSegmentAtIndex:(NSUInteger)sc.selectedSegmentIndex];
+                }
+            }
+        }
+        BOOL enabled = isControl ? ((UIControl *)v).isEnabled : ((traits & UIAccessibilityTraitNotEnabled) == 0);
+
+        NSString *role = nil;
+        if ([v isKindOfClass:UIButton.class]) role = @"button";
+        else if ([v isKindOfClass:UITextField.class]) role = @"textField";
+        else if ([v isKindOfClass:UITextView.class]) role = @"textView";
+        else if ([v isKindOfClass:UISearchBar.class]) role = @"searchField";
+        else if ([v isKindOfClass:UISwitch.class]) role = @"switch";
+        else if ([v isKindOfClass:UISlider.class]) role = @"slider";
+        else if ([v isKindOfClass:UISegmentedControl.class]) role = @"segmentedControl";
+        else if (isCell) role = @"cell";
+        else if (isScrollable) role = @"scrollView";
+        else if ([v isKindOfClass:UILabel.class]) role = @"text";
+        else if ([v isKindOfClass:UIImageView.class]) role = @"image";
+        else role = LCDebugRoleFromTraits(traits, @"view");
+
+        BOOL shouldEmit = visible && (interactive || isScrollable || v.isAccessibilityElement || label.length > 0 || identifier.length > 0);
+        if (shouldEmit && outElements.count < 120) {
+            NSUInteger idx = outElements.count;
+            [outElements addObject:@{
+                @"index": @(idx),
+                @"role": role ?: @"view",
+                @"label": label ?: @"",
+                @"identifier": identifier,
+                @"value": value ?: @"",
+                @"frame": LCDebugFrameArray(rectInWin),
+                @"enabled": @(enabled),
+                @"interactive": @(interactive)
+            }];
+            [outTargets addObject:v];
+        }
+
+        if (LCDebugIsLeafUIControl(v)) {
+            return;
+        }
+
+        NSArray *axElems = nil;
+        @try {
+            axElems = v.accessibilityElements;
+        } @catch (__unused NSException *ex) {
+            axElems = nil;
+        }
+        if ([axElems isKindOfClass:NSArray.class] && axElems.count > 0) {
+            for (id child in axElems) {
+                if (outElements.count >= 120) break;
+                LCDebugWalkAccessibleNode(child, win, depth + 1, visited, outElements, outTargets);
+            }
+        } else if (!v.isAccessibilityElement) {
+            @try {
+                NSInteger count = [v accessibilityElementCount];
+                if (count > 0 && count != NSNotFound) {
+                    NSInteger cap = MIN(count, (NSInteger)200);
+                    for (NSInteger i = 0; i < cap && outElements.count < 120; i++) {
+                        id child = [v accessibilityElementAtIndex:i];
+                        if (child) {
+                            LCDebugWalkAccessibleNode(child, win, depth + 1, visited, outElements, outTargets);
+                        }
+                    }
+                }
+            } @catch (__unused NSException *ex) {
+                // Ignore custom container failures
+            }
+        }
+
+        for (UIView *sub in v.subviews) {
+            if (outElements.count >= 120) break;
+            LCDebugWalkAccessibleNode(sub, win, depth + 1, visited, outElements, outTargets);
+        }
+        return;
+    }
+
+    // Non-UIView accessibility element (e.g., UIAccessibilityElement or SwiftUI.AccessibilityNode)
+    @try {
+        NSObject *obj = (NSObject *)node;
+        CGRect axRect = obj.accessibilityFrame;
+        CGRect rectInWin = axRect;
+        if (win.windowScene.screen) {
+            rectInWin = [win convertRect:axRect fromCoordinateSpace:win.windowScene.screen.coordinateSpace];
+        }
+        BOOL visible = (rectInWin.size.width >= 1.0 && rectInWin.size.height >= 1.0 && CGRectIntersectsRect(rectInWin, win.bounds));
+
+        NSString *label = [obj.accessibilityLabel isKindOfClass:NSString.class] ? obj.accessibilityLabel : @"";
+        NSString *identifier = @"";
+        if ([obj respondsToSelector:@selector(accessibilityIdentifier)]) {
+            NSString *rawId = [(id<UIAccessibilityIdentification>)obj accessibilityIdentifier];
+            if ([rawId isKindOfClass:NSString.class]) identifier = rawId;
+        }
+        NSString *value = [obj.accessibilityValue isKindOfClass:NSString.class] ? obj.accessibilityValue : @"";
+        UIAccessibilityTraits traits = obj.accessibilityTraits;
+        BOOL enabled = ((traits & UIAccessibilityTraitNotEnabled) == 0);
+        BOOL interactive = ((traits & (UIAccessibilityTraitButton | UIAccessibilityTraitLink | UIAccessibilityTraitAdjustable | UIAccessibilityTraitSearchField)) != 0);
+        NSString *role = LCDebugRoleFromTraits(traits, @"element");
+
+        NSArray *nested = nil;
+        if ([obj respondsToSelector:@selector(accessibilityElements)]) {
+            nested = obj.accessibilityElements;
+        }
+        if (visible && (obj.isAccessibilityElement || label.length > 0 || identifier.length > 0 || interactive) && outElements.count < 120) {
+            NSUInteger idx = outElements.count;
+            [outElements addObject:@{
+                @"index": @(idx),
+                @"role": role,
+                @"label": label,
+                @"identifier": identifier,
+                @"value": value,
+                @"frame": LCDebugFrameArray(rectInWin),
+                @"enabled": @(enabled),
+                @"interactive": @(interactive)
+            }];
+            [outTargets addObject:obj];
+        }
+        if ([nested isKindOfClass:NSArray.class]) {
+            for (id child in nested) {
+                if (outElements.count >= 120) break;
+                LCDebugWalkAccessibleNode(child, win, depth + 1, visited, outElements, outTargets);
+            }
+        }
+    } @catch (__unused NSException *ex) {
+        // Never crash guest app while inspecting accessibility node
+    }
+}
+
+static NSArray<NSDictionary *> *LCDebugCollectAccessibleElements(UIWindow *win, NSMutableArray * _Nullable outTargets) {
+    if (!win) return @[];
+    NSMutableArray<NSDictionary *> *elements = [NSMutableArray array];
+    NSMutableArray *targets = outTargets ?: [NSMutableArray array];
+    NSMutableSet<NSValue *> *visited = [NSMutableSet set];
+    LCDebugWalkAccessibleNode(win, win, 0, visited, elements, targets);
+    return elements;
+}
+
+- (NSDictionary *)captureScreenshotWithTree:(BOOL)includeTree maxWidth:(NSInteger)maxWidth {
+    NSInteger clampedMaxWidth = MAX(240, MIN(1440, maxWidth));
+    if (includeTree) {
+        LCDebugEnableAccessibilityBestEffortOnce();
+    }
+
+    NSDictionary *(^captureBlock)(void) = ^NSDictionary *{
+        UIWindow *win = LCActiveGuestWindow();
+        if (!win) {
+            return @{ @"ok": @NO, @"error": @"No visible guest window" };
+        }
+        CGRect bounds = win.bounds;
+        if (bounds.size.width < 1.0 || bounds.size.height < 1.0) {
+            return @{ @"ok": @NO, @"error": @"Guest window has empty bounds" };
+        }
+
+        CGFloat nativeScale = win.traitCollection.displayScale > 0.0
+            ? win.traitCollection.displayScale
+            : (win.windowScene.screen.scale > 0.0 ? win.windowScene.screen.scale : 2.0);
+        CGFloat nativePixelW = bounds.size.width * nativeScale;
+        CGFloat renderScale = (nativePixelW > (CGFloat)clampedMaxWidth)
+            ? ((CGFloat)clampedMaxWidth / bounds.size.width)
+            : nativeScale;
+        renderScale = MAX(0.5, renderScale);
+
+        UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
+        fmt.scale = renderScale;
+        fmt.opaque = NO;
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:bounds.size format:fmt];
+        UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            BOOL drew = [win drawViewHierarchyInRect:bounds afterScreenUpdates:NO];
+            if (!drew) {
+                [win.layer renderInContext:ctx.CGContext];
+            }
+        }];
+        NSData *pngData = image ? UIImagePNGRepresentation(image) : nil;
+        if (pngData.length == 0) {
+            return @{ @"ok": @NO, @"error": @"Failed to render screenshot PNG" };
+        }
+
+        NSInteger outW = image.CGImage ? (NSInteger)CGImageGetWidth(image.CGImage) : (NSInteger)llround(bounds.size.width * renderScale);
+        NSInteger outH = image.CGImage ? (NSInteger)CGImageGetHeight(image.CGImage) : (NSInteger)llround(bounds.size.height * renderScale);
+        double effectiveScale = (bounds.size.width > 0.0) ? ((double)outW / (double)bounds.size.width) : (double)renderScale;
+        NSString *b64 = [pngData base64EncodedStringWithOptions:0] ?: @"";
+        NSArray<NSDictionary *> *elements = includeTree ? LCDebugCollectAccessibleElements(win, nil) : @[];
+
+        return @{
+            @"ok": @YES,
+            @"width": @(outW),
+            @"height": @(outH),
+            @"scale": @(round(effectiveScale * 1000.0) / 1000.0),
+            @"pngBase64": b64,
+            @"elements": elements
+        };
+    };
+
+    if (NSThread.isMainThread) {
+        return captureBlock();
+    }
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSDictionary *captured = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        captured = captureBlock();
+        dispatch_semaphore_signal(sem);
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC))) != 0) {
+        return @{
+            @"ok": @NO,
+            @"error": @"Timed out waiting for guest main thread (3.0s)"
+        };
+    }
+    return captured ?: @{ @"ok": @NO, @"error": @"Screenshot capture failed" };
+}
+
+static UIView *LCDebugFindFirstResponderInView(UIView *view) {
+    if (!view || view.isHidden || LCDebugIsInternalDebugClass(view.class)) return nil;
+    if (view.isFirstResponder) return view;
+    for (UIView *sub in view.subviews) {
+        UIView *found = LCDebugFindFirstResponderInView(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static UIView *LCDebugFindTextInputInView(UIView *view) {
+    if (!view || view.isHidden || view.alpha < 0.01 || LCDebugIsInternalDebugClass(view.class)) return nil;
+    if ([view isKindOfClass:UITextField.class] && ((UITextField *)view).isEnabled) return view;
+    if ([view isKindOfClass:UITextView.class] && ((UITextView *)view).isEditable) return view;
+    if ([view isKindOfClass:UISearchBar.class]) return ((UISearchBar *)view).searchTextField;
+    for (UIView *sub in view.subviews) {
+        UIView *found = LCDebugFindTextInputInView(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void LCDebugFindScrollViewsInView(UIView *view, UIWindow *win, NSMutableArray<UIScrollView *> *outViews) {
+    if (!view || view.isHidden || view.alpha < 0.01 || LCDebugIsInternalDebugClass(view.class)) return;
+    if ([view isKindOfClass:UIScrollView.class] && ![view isKindOfClass:UITextView.class]) {
+        UIScrollView *sv = (UIScrollView *)view;
+        CGRect r = [sv convertRect:sv.bounds toView:win];
+        if (r.size.width >= 20.0 && r.size.height >= 20.0 && CGRectIntersectsRect(r, win.bounds) && sv.isScrollEnabled) {
+            [outViews addObject:sv];
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        LCDebugFindScrollViewsInView(sub, win, outViews);
+    }
+}
+
+static UIViewController *LCDebugTopmostViewController(UIViewController *root) {
+    UIViewController *cur = root;
+    int guard = 0;
+    while (cur && guard < 32) {
+        guard++;
+        if (cur.presentedViewController && !LCDebugIsInternalDebugClass(cur.presentedViewController.class)) {
+            cur = cur.presentedViewController;
+            continue;
+        }
+        if ([cur isKindOfClass:UITabBarController.class]) {
+            UIViewController *sel = ((UITabBarController *)cur).selectedViewController;
+            if (sel) { cur = sel; continue; }
+        }
+        if ([cur isKindOfClass:UINavigationController.class]) {
+            UIViewController *top = ((UINavigationController *)cur).topViewController;
+            if (top) { cur = top; continue; }
+        }
+        break;
+    }
+    return cur;
+}
+
+static id LCDebugResolveDriveTarget(NSDictionary *step,
+                                    NSArray<NSDictionary *> *elements,
+                                    NSArray *targets,
+                                    NSDictionary **outElementDict) {
+    id idxVal = step[@"index"];
+    if ([idxVal isKindOfClass:NSNumber.class]) {
+        NSInteger idx = ((NSNumber *)idxVal).integerValue;
+        if (idx >= 0 && (NSUInteger)idx < targets.count && (NSUInteger)idx < elements.count) {
+            if (outElementDict) *outElementDict = elements[(NSUInteger)idx];
+            return targets[(NSUInteger)idx];
+        }
+        return nil;
+    }
+    NSString *labelQuery = [step[@"label"] isKindOfClass:NSString.class] ? step[@"label"] : nil;
+    if (labelQuery.length == 0) return nil;
+
+    NSInteger exactNonInteractive = -1;
+    NSInteger subInteractive = -1;
+    NSInteger subNonInteractive = -1;
+    for (NSUInteger i = 0; i < elements.count && i < targets.count; i++) {
+        NSDictionary *el = elements[i];
+        NSString *lbl = [el[@"label"] isKindOfClass:NSString.class] ? el[@"label"] : @"";
+        NSString *ident = [el[@"identifier"] isKindOfClass:NSString.class] ? el[@"identifier"] : @"";
+        BOOL interactive = [el[@"interactive"] boolValue];
+        BOOL exact = ([lbl caseInsensitiveCompare:labelQuery] == NSOrderedSame) ||
+                     ([ident caseInsensitiveCompare:labelQuery] == NSOrderedSame);
+        if (exact) {
+            if (interactive) {
+                if (outElementDict) *outElementDict = el;
+                return targets[i];
+            }
+            if (exactNonInteractive < 0) exactNonInteractive = (NSInteger)i;
+            continue;
+        }
+        BOOL sub = (lbl.length > 0 && [lbl localizedCaseInsensitiveContainsString:labelQuery]) ||
+                   (ident.length > 0 && [ident localizedCaseInsensitiveContainsString:labelQuery]);
+        if (sub) {
+            if (interactive && subInteractive < 0) subInteractive = (NSInteger)i;
+            else if (!interactive && subNonInteractive < 0) subNonInteractive = (NSInteger)i;
+        }
+    }
+    NSInteger best = (exactNonInteractive >= 0) ? exactNonInteractive : ((subInteractive >= 0) ? subInteractive : subNonInteractive);
+    if (best >= 0 && (NSUInteger)best < targets.count) {
+        if (outElementDict) *outElementDict = elements[(NSUInteger)best];
+        return targets[(NSUInteger)best];
+    }
+    return nil;
+}
+
+static BOOL LCDebugTriggerTapOnTarget(id target, NSString **outMethod) {
+    if (!target) return NO;
+    if ([target isKindOfClass:UISwitch.class]) {
+        UISwitch *sw = (UISwitch *)target;
+        if (!sw.isEnabled) return NO;
+        [sw setOn:!sw.isOn animated:YES];
+        [sw sendActionsForControlEvents:UIControlEventValueChanged];
+        if (outMethod) *outMethod = @"UISwitch.toggle";
+        return YES;
+    }
+    if ([target isKindOfClass:UITextField.class] || [target isKindOfClass:UITextView.class] || [target isKindOfClass:UISearchBar.class]) {
+        [(UIResponder *)target becomeFirstResponder];
+        if (outMethod) *outMethod = @"becomeFirstResponder";
+        return YES;
+    }
+    if ([target isKindOfClass:UIControl.class]) {
+        UIControl *ctrl = (UIControl *)target;
+        if (!ctrl.isEnabled) return NO;
+        UIControlEvents ev = (ctrl.allControlEvents & UIControlEventTouchUpInside)
+            ? UIControlEventTouchUpInside
+            : ((ctrl.allControlEvents & UIControlEventPrimaryActionTriggered)
+               ? UIControlEventPrimaryActionTriggered
+               : UIControlEventTouchUpInside);
+        [ctrl sendActionsForControlEvents:ev];
+        if (outMethod) *outMethod = @"UIControl.sendActions";
+        return YES;
+    }
+    if ([target isKindOfClass:UITableViewCell.class]) {
+        UITableViewCell *cell = (UITableViewCell *)target;
+        UIView *cur = cell.superview;
+        while (cur && ![cur isKindOfClass:UITableView.class]) cur = cur.superview;
+        if ([cur isKindOfClass:UITableView.class]) {
+            UITableView *tv = (UITableView *)cur;
+            NSIndexPath *ip = [tv indexPathForCell:cell];
+            if (ip) {
+                [tv selectRowAtIndexPath:ip animated:YES scrollPosition:UITableViewScrollPositionNone];
+                if ([tv.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) {
+                    [tv.delegate tableView:tv didSelectRowAtIndexPath:ip];
+                    if (outMethod) *outMethod = @"UITableView.didSelectRow";
+                    return YES;
+                }
+            }
+        }
+    }
+    if ([target isKindOfClass:UICollectionViewCell.class]) {
+        UICollectionViewCell *cell = (UICollectionViewCell *)target;
+        UIView *cur = cell.superview;
+        while (cur && ![cur isKindOfClass:UICollectionView.class]) cur = cur.superview;
+        if ([cur isKindOfClass:UICollectionView.class]) {
+            UICollectionView *cv = (UICollectionView *)cur;
+            NSIndexPath *ip = [cv indexPathForCell:cell];
+            if (ip) {
+                [cv selectItemAtIndexPath:ip animated:YES scrollPosition:UICollectionViewScrollPositionNone];
+                if ([cv.delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) {
+                    [cv.delegate collectionView:cv didSelectItemAtIndexPath:ip];
+                    if (outMethod) *outMethod = @"UICollectionView.didSelectItem";
+                    return YES;
+                }
+            }
+        }
+    }
+    if ([target respondsToSelector:@selector(accessibilityActivate)]) {
+        if ([(NSObject *)target accessibilityActivate]) {
+            if (outMethod) *outMethod = @"accessibilityActivate";
+            return YES;
+        }
+    }
+    if ([target isKindOfClass:UIView.class]) {
+        UIView *cur = ((UIView *)target).superview;
+        int guard = 0;
+        while (cur && guard < 6) {
+            guard++;
+            if ([cur isKindOfClass:UIControl.class] && ((UIControl *)cur).isEnabled) {
+                [(UIControl *)cur sendActionsForControlEvents:UIControlEventTouchUpInside];
+                if (outMethod) *outMethod = @"ancestor.UIControl.sendActions";
+                return YES;
+            }
+            cur = cur.superview;
+        }
+    }
+    return NO;
+}
+
+static NSDictionary *LCDebugDriveStepResultDict(NSUInteger idx, NSString *action, BOOL ok, NSString *detail) {
+    return @{
+        @"index": @(idx),
+        @"action": action ?: @"",
+        @"ok": @(ok),
+        @"detail": detail ?: @""
+    };
+}
+
+- (NSDictionary *)executeSingleDriveStepOnMain:(NSDictionary *)step stepIndex:(NSUInteger)stepIdx {
+    NSString *action = [[step[@"action"] isKindOfClass:NSString.class] ? step[@"action"] : @"" lowercaseString];
+    UIWindow *win = LCActiveGuestWindow();
+    if (!win) {
+        return LCDebugDriveStepResultDict(stepIdx, action, NO, @"No visible guest window");
+    }
+
+    if ([action isEqualToString:@"tap"]) {
+        NSMutableArray *targets = [NSMutableArray array];
+        NSArray<NSDictionary *> *elements = LCDebugCollectAccessibleElements(win, targets);
+        NSDictionary *elDict = nil;
+        id target = LCDebugResolveDriveTarget(step, elements, targets, &elDict);
+        if (!target) {
+            return LCDebugDriveStepResultDict(stepIdx, @"tap", NO, @"Target element not found");
+        }
+        NSString *methodUsed = nil;
+        BOOL tapped = LCDebugTriggerTapOnTarget(target, &methodUsed);
+        NSString *elLabel = [elDict[@"label"] isKindOfClass:NSString.class] ? elDict[@"label"] : @"";
+        if (!tapped) {
+            NSString *msg = elLabel.length > 0
+                ? [NSString stringWithFormat:@"Element '%@' could not be activated", elLabel]
+                : @"Element could not be activated";
+            return LCDebugDriveStepResultDict(stepIdx, @"tap", NO, msg);
+        }
+        NSString *detail = elLabel.length > 0
+            ? [NSString stringWithFormat:@"%@ (%@)", methodUsed ?: @"tap", elLabel]
+            : (methodUsed ?: @"tap");
+        return LCDebugDriveStepResultDict(stepIdx, @"tap", YES, detail);
+    }
+
+    if ([action isEqualToString:@"type"]) {
+        NSString *text = [step[@"text"] isKindOfClass:NSString.class] ? step[@"text"] : nil;
+        if (!text) {
+            return LCDebugDriveStepResultDict(stepIdx, @"type", NO, @"Missing 'text' string");
+        }
+        UIView *inputView = nil;
+        if (step[@"index"] != nil || [step[@"label"] isKindOfClass:NSString.class]) {
+            NSMutableArray *targets = [NSMutableArray array];
+            NSArray<NSDictionary *> *elements = LCDebugCollectAccessibleElements(win, targets);
+            NSDictionary *elDict = nil;
+            id target = LCDebugResolveDriveTarget(step, elements, targets, &elDict);
+            if (!target) {
+                return LCDebugDriveStepResultDict(stepIdx, @"type", NO, @"Target text input not found");
+            }
+            if ([target isKindOfClass:UITextField.class] || [target isKindOfClass:UITextView.class]) {
+                inputView = (UIView *)target;
+            } else if ([target isKindOfClass:UISearchBar.class]) {
+                inputView = ((UISearchBar *)target).searchTextField;
+            } else if ([target isKindOfClass:UIView.class]) {
+                inputView = LCDebugFindTextInputInView((UIView *)target);
+            } else {
+                // Non-UIView SwiftUI accessibility node: activate to focus backing text input, or hit-test frame center.
+                if ([target respondsToSelector:@selector(accessibilityActivate)]) {
+                    [(NSObject *)target accessibilityActivate];
+                }
+                UIView *fr = LCDebugFindFirstResponderInView(win);
+                if ([fr isKindOfClass:UITextField.class] || [fr isKindOfClass:UITextView.class]) {
+                    inputView = fr;
+                } else if ([elDict[@"frame"] isKindOfClass:NSArray.class] && [elDict[@"frame"] count] == 4) {
+                    NSArray *f = elDict[@"frame"];
+                    CGPoint mid = CGPointMake([f[0] doubleValue] + [f[2] doubleValue] * 0.5,
+                                              [f[1] doubleValue] + [f[3] doubleValue] * 0.5);
+                    UIView *hit = [win hitTest:mid withEvent:nil];
+                    UIView *cur = hit;
+                    while (cur && cur != win) {
+                        if ([cur isKindOfClass:UITextField.class] || [cur isKindOfClass:UITextView.class]) {
+                            inputView = cur;
+                            break;
+                        }
+                        if ([cur isKindOfClass:UISearchBar.class]) {
+                            inputView = ((UISearchBar *)cur).searchTextField;
+                            break;
+                        }
+                        cur = cur.superview;
+                    }
+                    if (!inputView && hit) {
+                        inputView = LCDebugFindTextInputInView(hit);
+                    }
+                }
+            }
+        } else {
+            UIView *fr = LCDebugFindFirstResponderInView(win);
+            if ([fr isKindOfClass:UITextField.class] || [fr isKindOfClass:UITextView.class]) {
+                inputView = fr;
+            } else {
+                inputView = LCDebugFindTextInputInView(win);
+            }
+        }
+
+        if (!inputView) {
+            return LCDebugDriveStepResultDict(stepIdx, @"type", NO, @"No editable UITextField or UITextView found");
+        }
+        BOOL clearFirst = [step[@"clear"] boolValue];
+        [inputView becomeFirstResponder];
+        if ([inputView isKindOfClass:UITextField.class]) {
+            UITextField *tf = (UITextField *)inputView;
+            if (clearFirst) tf.text = @"";
+            NSString *before = tf.text ?: @"";
+            [tf insertText:text];
+            if (text.length > 0 && [(tf.text ?: @"") isEqualToString:before]) {
+                tf.text = [before stringByAppendingString:text];
+            }
+            [tf sendActionsForControlEvents:UIControlEventEditingChanged];
+            [NSNotificationCenter.defaultCenter postNotificationName:UITextFieldTextDidChangeNotification object:tf];
+            return LCDebugDriveStepResultDict(stepIdx, @"type", YES, [NSString stringWithFormat:@"Typed %lu chars into UITextField", (unsigned long)text.length]);
+        }
+        if ([inputView isKindOfClass:UITextView.class]) {
+            UITextView *tv = (UITextView *)inputView;
+            if (clearFirst) tv.text = @"";
+            NSString *before = tv.text ?: @"";
+            [tv insertText:text];
+            if (text.length > 0 && [(tv.text ?: @"") isEqualToString:before]) {
+                tv.text = [before stringByAppendingString:text];
+                if ([tv.delegate respondsToSelector:@selector(textViewDidChange:)]) {
+                    [tv.delegate textViewDidChange:tv];
+                }
+                [NSNotificationCenter.defaultCenter postNotificationName:UITextViewTextDidChangeNotification object:tv];
+            }
+            return LCDebugDriveStepResultDict(stepIdx, @"type", YES, [NSString stringWithFormat:@"Typed %lu chars into UITextView", (unsigned long)text.length]);
+        }
+        return LCDebugDriveStepResultDict(stepIdx, @"type", NO, @"Resolved view is not editable");
+    }
+
+    if ([action isEqualToString:@"scroll"]) {
+        NSString *dir = [[step[@"direction"] isKindOfClass:NSString.class] ? step[@"direction"] : @"down" lowercaseString];
+        if (!([dir isEqualToString:@"up"] || [dir isEqualToString:@"down"] || [dir isEqualToString:@"left"] || [dir isEqualToString:@"right"])) {
+            return LCDebugDriveStepResultDict(stepIdx, @"scroll", NO, @"Invalid direction (expected up|down|left|right)");
+        }
+        BOOL horiz = ([dir isEqualToString:@"left"] || [dir isEqualToString:@"right"]);
+        UIScrollView *sv = nil;
+
+        if (step[@"index"] != nil || [step[@"label"] isKindOfClass:NSString.class]) {
+            NSMutableArray *targets = [NSMutableArray array];
+            NSArray<NSDictionary *> *elements = LCDebugCollectAccessibleElements(win, targets);
+            id target = LCDebugResolveDriveTarget(step, elements, targets, nil);
+            if ([target isKindOfClass:UIScrollView.class]) {
+                sv = (UIScrollView *)target;
+            } else if ([target isKindOfClass:UIView.class]) {
+                UIView *cur = ((UIView *)target).superview;
+                while (cur) {
+                    if ([cur isKindOfClass:UIScrollView.class]) { sv = (UIScrollView *)cur; break; }
+                    cur = cur.superview;
+                }
+                if (!sv) {
+                    NSMutableArray<UIScrollView *> *nested = [NSMutableArray array];
+                    LCDebugFindScrollViewsInView((UIView *)target, win, nested);
+                    sv = nested.firstObject;
+                }
+            }
+        }
+        if (!sv) {
+            NSMutableArray<UIScrollView *> *candidates = [NSMutableArray array];
+            LCDebugFindScrollViewsInView(win, win, candidates);
+            CGFloat bestArea = -1.0;
+            for (UIScrollView *c in candidates) {
+                BOOL axisMatch = horiz
+                    ? (c.contentSize.width > c.bounds.size.width + 1.0)
+                    : (c.contentSize.height > c.bounds.size.height + 1.0);
+                CGFloat area = c.bounds.size.width * c.bounds.size.height + (axisMatch ? 1e9 : 0.0);
+                if (area > bestArea) {
+                    bestArea = area;
+                    sv = c;
+                }
+            }
+        }
+        if (!sv) {
+            return LCDebugDriveStepResultDict(stepIdx, @"scroll", NO, @"No visible UIScrollView found");
+        }
+
+        UIEdgeInsets inset = sv.adjustedContentInset;
+        CGFloat minX = -inset.left;
+        CGFloat maxX = MAX(minX, sv.contentSize.width - sv.bounds.size.width + inset.right);
+        CGFloat minY = -inset.top;
+        CGFloat maxY = MAX(minY, sv.contentSize.height - sv.bounds.size.height + inset.bottom);
+        CGPoint offset = sv.contentOffset;
+        if ([dir isEqualToString:@"down"]) {
+            offset.y = MIN(maxY, offset.y + sv.bounds.size.height * 0.7);
+        } else if ([dir isEqualToString:@"up"]) {
+            offset.y = MAX(minY, offset.y - sv.bounds.size.height * 0.7);
+        } else if ([dir isEqualToString:@"right"]) {
+            offset.x = MIN(maxX, offset.x + sv.bounds.size.width * 0.7);
+        } else if ([dir isEqualToString:@"left"]) {
+            offset.x = MAX(minX, offset.x - sv.bounds.size.width * 0.7);
+        }
+        [sv setContentOffset:offset animated:YES];
+        return LCDebugDriveStepResultDict(stepIdx, @"scroll", YES, [NSString stringWithFormat:@"Scrolled %@ to (%.0f, %.0f)", dir, round(offset.x), round(offset.y)]);
+    }
+
+    if ([action isEqualToString:@"back"]) {
+        UIViewController *topVC = LCDebugTopmostViewController(win.rootViewController);
+        UINavigationController *nav = [topVC isKindOfClass:UINavigationController.class]
+            ? (UINavigationController *)topVC
+            : topVC.navigationController;
+        if (nav && nav.viewControllers.count > 1) {
+            [nav popViewControllerAnimated:YES];
+            return LCDebugDriveStepResultDict(stepIdx, @"back", YES, @"popViewController");
+        }
+        if (topVC.presentingViewController) {
+            [topVC dismissViewControllerAnimated:YES completion:nil];
+            return LCDebugDriveStepResultDict(stepIdx, @"back", YES, @"dismissViewController");
+        }
+        NSMutableArray *targets = [NSMutableArray array];
+        NSArray<NSDictionary *> *elements = LCDebugCollectAccessibleElements(win, targets);
+        for (NSString *fallbackLabel in @[@"Back", @"Close", @"Dismiss"]) {
+            id target = LCDebugResolveDriveTarget(@{ @"label": fallbackLabel }, elements, targets, nil);
+            NSString *methodUsed = nil;
+            if (target && LCDebugTriggerTapOnTarget(target, &methodUsed)) {
+                return LCDebugDriveStepResultDict(stepIdx, @"back", YES, methodUsed ?: @"accessibilityBack");
+            }
+        }
+        return LCDebugDriveStepResultDict(stepIdx, @"back", NO, @"No navigation stack or modal to go back from");
+    }
+
+    return LCDebugDriveStepResultDict(stepIdx, action, NO, @"Unsupported action (expected tap|scroll|type|back|wait)");
+}
+
+- (NSDictionary *)executeDriveSteps:(NSArray<NSDictionary *> *)steps {
+    LCDebugEnableAccessibilityBestEffortOnce();
+    NSMutableArray<NSDictionary *> *results = [NSMutableArray arrayWithCapacity:steps.count];
+    BOOL allOK = YES;
+
+    for (NSUInteger i = 0; i < steps.count && i < 10; i++) {
+        id rawStep = steps[i];
+        if (![rawStep isKindOfClass:NSDictionary.class]) {
+            [results addObject:LCDebugDriveStepResultDict(i, @"", NO, @"Step must be a JSON object")];
+            allOK = NO;
+            break;
+        }
+        NSDictionary *step = (NSDictionary *)rawStep;
+        NSString *action = [[step[@"action"] isKindOfClass:NSString.class] ? step[@"action"] : @"" lowercaseString];
+        if ([action isEqualToString:@"wait"]) {
+            NSInteger ms = [step[@"ms"] isKindOfClass:NSNumber.class] ? [step[@"ms"] integerValue] : 300;
+            ms = MAX(0, MIN(5000, ms));
+            if (ms > 0 && !NSThread.isMainThread) {
+                usleep((useconds_t)ms * 1000U);
+            }
+            [results addObject:LCDebugDriveStepResultDict(i, @"wait", YES, [NSString stringWithFormat:@"Waited %ldms", (long)ms])];
+            continue;
+        }
+
+        NSDictionary *stepResult = nil;
+        if (NSThread.isMainThread) {
+            stepResult = [self executeSingleDriveStepOnMain:step stepIndex:i];
+        } else {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSDictionary *captured = nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                captured = [self executeSingleDriveStepOnMain:step stepIndex:i];
+                dispatch_semaphore_signal(sem);
+            });
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC))) != 0) {
+                stepResult = LCDebugDriveStepResultDict(i, action, NO, @"Timed out waiting for guest main thread (3.0s)");
+            } else {
+                stepResult = captured ?: LCDebugDriveStepResultDict(i, action, NO, @"Step execution failed");
+            }
+        }
+        [results addObject:stepResult];
+        if (![stepResult[@"ok"] boolValue]) {
+            allOK = NO;
+            break;
+        }
+    }
+
+    NSArray<NSDictionary *> *finalElements = @[];
+    if (NSThread.isMainThread) {
+        finalElements = LCDebugCollectAccessibleElements(LCActiveGuestWindow(), nil);
+    } else {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSArray<NSDictionary *> *capturedElems = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            capturedElems = LCDebugCollectAccessibleElements(LCActiveGuestWindow(), nil);
+            dispatch_semaphore_signal(sem);
+        });
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC))) == 0 && capturedElems) {
+            finalElements = capturedElems;
+        }
+    }
+
+    return @{
+        @"ok": @(allOK),
+        @"results": results,
+        @"elements": finalElements
+    };
+}
+
+- (NSDictionary *)captureTestEvents {
+    const char *pathEnv = getenv("LC_TEST_EVENTS");
+    if (!pathEnv || pathEnv[0] == '\0') {
+        pathEnv = getenv("OSW_TEST_EVENTS");
+    }
+    if (!pathEnv || pathEnv[0] == '\0') {
+        return @{ @"ok": @YES, @"available": @NO, @"events": @[] };
+    }
+    NSString *path = @(pathEnv);
+    if (![NSFileManager.defaultManager isReadableFileAtPath:path]) {
+        return @{ @"ok": @YES, @"available": @NO, @"events": @[] };
+    }
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) {
+        return @{ @"ok": @YES, @"available": @NO, @"events": @[] };
+    }
+    NSUInteger maxRead = 2 * 1024 * 1024;
+    NSData *slice = data.length > maxRead
+        ? [data subdataWithRange:NSMakeRange(data.length - maxRead, maxRead)]
+        : data;
+    NSString *raw = [[NSString alloc] initWithData:slice encoding:NSUTF8StringEncoding]
+        ?: [[NSString alloc] initWithData:slice encoding:NSISOLatin1StringEncoding]
+        ?: @"";
+    NSMutableArray<NSDictionary *> *events = [NSMutableArray array];
+    NSArray<NSString *> *lines = [raw componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
+    for (NSString *line in lines) {
+        NSString *trimmed = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (trimmed.length == 0) continue;
+        NSData *lineData = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
+        if (!lineData) continue;
+        id parsed = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:nil];
+        if ([parsed isKindOfClass:NSDictionary.class]) {
+            [events addObject:LCSanitizeJSONValue(parsed)];
+            if (events.count >= 2000) break;
+        }
+    }
+    return @{
+        @"ok": @YES,
+        @"available": @YES,
+        @"events": events
+    };
 }
 
 - (NSArray *)captureLoadedDylibs {
@@ -2900,7 +4148,7 @@ static NSDictionary *LCSerializeViewNode(UIView *view, NSInteger depth, NSIntege
         effect = [[glassClass alloc] init];
     }
     if (!effect) {
-        effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+        effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
     }
     UIVisualEffectView *blurView = [[UIVisualEffectView alloc] initWithEffect:effect];
     blurView.frame = pillContainer.bounds;
@@ -2909,8 +4157,11 @@ static NSDictionary *LCSerializeViewNode(UIView *view, NSInteger depth, NSIntege
 
     UILabel *lbl = [[UILabel alloc] initWithFrame:pillContainer.bounds];
     lbl.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    lbl.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightSemibold];
-    lbl.textColor = UIColor.whiteColor;
+    lbl.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption2] scaledFontForFont:[UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightSemibold]];
+    lbl.adjustsFontForContentSizeCategory = YES;
+    lbl.adjustsFontSizeToFitWidth = YES;
+    lbl.minimumScaleFactor = 0.75;
+    lbl.textColor = UIColor.labelColor;
     lbl.textAlignment = NSTextAlignmentCenter;
     lbl.text = @"DBG Ready";
     [blurView.contentView addSubview:lbl];
@@ -2976,25 +4227,34 @@ void LCDebugAgentInitIfNeeded(void) {
             NSDictionary *appInfo = [NSUserDefaults guestAppInfo];
             shouldEnable = [appInfo[@"LCDebugModeEnabled"] boolValue];
         }
-        if (!shouldEnable && [NSUserDefaults respondsToSelector:@selector(lcSharedDefaults)]) {
+        if ([NSUserDefaults respondsToSelector:@selector(lcSharedDefaults)]) {
             NSUserDefaults *shared = [NSUserDefaults lcSharedDefaults];
             NSString *pendingBundleId = [shared stringForKey:@"LCDebugPendingBundleID"];
             NSString *pendingRelPath = [shared stringForKey:@"LCDebugPendingRelativePath"];
-            NSString *currentBundleId = NSBundle.mainBundle.bundleIdentifier;
-            NSString *guestId = [NSUserDefaults respondsToSelector:@selector(lcGuestAppId)] ? [NSUserDefaults lcGuestAppId] : nil;
-            NSString *relPath = NSBundle.mainBundle.bundlePath.lastPathComponent;
-            BOOL matched = NO;
-            if (pendingRelPath.length > 0 && relPath.length > 0 && [pendingRelPath isEqualToString:relPath]) {
-                matched = YES;
-            } else if (pendingBundleId.length > 0 &&
-                       ((currentBundleId.length > 0 && [pendingBundleId isEqualToString:currentBundleId]) ||
-                        (guestId.length > 0 && [pendingBundleId isEqualToString:guestId]))) {
-                matched = YES;
-            }
-            if (matched) {
-                shouldEnable = YES;
-                [shared removeObjectForKey:@"LCDebugPendingBundleID"];
-                [shared removeObjectForKey:@"LCDebugPendingRelativePath"];
+            if (pendingBundleId.length > 0 || pendingRelPath.length > 0) {
+                NSString *currentBundleId = NSBundle.mainBundle.bundleIdentifier;
+                NSString *guestId = [NSUserDefaults respondsToSelector:@selector(lcGuestAppId)] ? [NSUserDefaults lcGuestAppId] : nil;
+                NSString *relPath = NSBundle.mainBundle.bundlePath.lastPathComponent;
+                BOOL matched = NO;
+                if (pendingRelPath.length > 0 && relPath.length > 0 && [pendingRelPath isEqualToString:relPath]) {
+                    matched = YES;
+                } else if (pendingBundleId.length > 0 &&
+                           ((currentBundleId.length > 0 && [pendingBundleId isEqualToString:currentBundleId]) ||
+                            (guestId.length > 0 && [pendingBundleId isEqualToString:guestId]))) {
+                    matched = YES;
+                }
+                if (matched) {
+                    shouldEnable = YES;
+                    [shared removeObjectForKey:@"LCDebugPendingBundleID"];
+                    [shared removeObjectForKey:@"LCDebugPendingRelativePath"];
+                }
+            } else {
+                if ([shared objectForKey:@"LCDebugPendingBundleID"] != nil) {
+                    [shared removeObjectForKey:@"LCDebugPendingBundleID"];
+                }
+                if ([shared objectForKey:@"LCDebugPendingRelativePath"] != nil) {
+                    [shared removeObjectForKey:@"LCDebugPendingRelativePath"];
+                }
             }
         }
         if (!shouldEnable) {

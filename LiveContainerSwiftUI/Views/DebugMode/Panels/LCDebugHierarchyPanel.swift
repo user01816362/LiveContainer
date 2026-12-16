@@ -18,6 +18,11 @@ struct LCDebugHierarchyPanel: View {
     @State private var inspectedNode: LCDebugHierarchyNode? = nil
     @State private var showRawJSON = false
 
+    private var clampedWindowIndex: Int {
+        guard !inspectorStore.hierarchyWindows.isEmpty else { return 0 }
+        return min(max(0, selectedWindowIndex), inspectorStore.hierarchyWindows.count - 1)
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 6) {
@@ -38,6 +43,7 @@ struct LCDebugHierarchyPanel: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear Hierarchy Search")
                     }
                 }
                 .padding(.horizontal, 8)
@@ -50,15 +56,20 @@ struct LCDebugHierarchyPanel: View {
                             Button {
                                 selectedWindowIndex = idx
                             } label: {
-                                Text("\(win.windowClass)\(win.isKeyWindow ? " (Key)" : "")")
+                                if clampedWindowIndex == idx {
+                                    Label("\(win.windowClass)\(win.isKeyWindow ? " (Key)" : "")", systemImage: "checkmark")
+                                } else {
+                                    Text("\(win.windowClass)\(win.isKeyWindow ? " (Key)" : "")")
+                                }
                             }
                         }
                     } label: {
-                        Text("Win \(selectedWindowIndex + 1)/\(inspectorStore.hierarchyWindows.count)")
+                        Text("Win \(clampedWindowIndex + 1)/\(inspectorStore.hierarchyWindows.count)")
                             .font(.caption2.bold())
                     }
                     .buttonStyle(.glass)
                     .controlSize(.mini)
+                    .accessibilityLabel("Select Window")
                 }
 
                 Button {
@@ -72,6 +83,7 @@ struct LCDebugHierarchyPanel: View {
                 }
                 .buttonStyle(.glass)
                 .controlSize(.mini)
+                .accessibilityLabel("Refresh View Hierarchy")
 
                 Menu {
                     Button("View Raw JSON", systemImage: "curlybraces") {
@@ -86,19 +98,19 @@ struct LCDebugHierarchyPanel: View {
                 }
                 .buttonStyle(.glass)
                 .controlSize(.mini)
+                .accessibilityLabel("Hierarchy Actions")
             }
 
             if inspectorStore.hierarchyWindows.isEmpty {
                 ScrollView {
                     Text(inspectorStore.hierarchyText.isEmpty ? "Tap refresh to snapshot the live view hierarchy." : inspectorStore.hierarchyText)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 10)
                 }
             } else {
-                let safeIdx = min(selectedWindowIndex, inspectorStore.hierarchyWindows.count - 1)
-                let win = inspectorStore.hierarchyWindows[safeIdx]
+                let win = inspectorStore.hierarchyWindows[clampedWindowIndex]
                 let flattened = flattenedNodes(from: win.rootNode)
 
                 ScrollView {
@@ -109,7 +121,7 @@ struct LCDebugHierarchyPanel: View {
                                 .foregroundStyle(.cyan)
                             if win.isKeyWindow {
                                 Text("KEY")
-                                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                    .font(.caption2.bold().monospaced())
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
                                     .background(Color.green.opacity(0.18), in: .capsule)
@@ -144,6 +156,15 @@ struct LCDebugHierarchyPanel: View {
                 }
             }
         }
+        .onChange(of: inspectorStore.hierarchyWindows.count) { _, newCount in
+            if newCount == 0 {
+                selectedWindowIndex = 0
+            } else if selectedWindowIndex >= newCount {
+                selectedWindowIndex = newCount - 1
+            } else if selectedWindowIndex < 0 {
+                selectedWindowIndex = 0
+            }
+        }
         .sheet(item: $inspectedNode) { node in
             LCDebugHierarchyNodeDetailSheet(node: node) { text, msg in
                 onCopyWithFeedback(text, msg)
@@ -153,7 +174,7 @@ struct LCDebugHierarchyPanel: View {
             NavigationStack {
                 ScrollView {
                     Text(inspectorStore.hierarchyText)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.caption.monospaced())
                         .textSelection(.enabled)
                         .padding()
                 }
@@ -170,6 +191,7 @@ struct LCDebugHierarchyPanel: View {
                     }
                 }
             }
+            .preferredColorScheme(.dark)
         }
     }
 
@@ -222,24 +244,28 @@ private struct LCDebugHierarchyTreeRowView: View {
             if !row.node.children.isEmpty {
                 Button(action: onToggleExpand) {
                     Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.bold())
                         .foregroundStyle(.secondary)
-                        .frame(width: 16, height: 20)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .padding(.horizontal, -10)
+                .padding(.vertical, -10)
+                .accessibilityLabel(isCollapsed ? "Expand \(row.node.className)" : "Collapse \(row.node.className)")
             } else {
-                Color.clear.frame(width: 16, height: 1)
+                Color.clear.frame(width: 24, height: 1)
             }
 
             Button(action: onSelectNode) {
                 HStack(spacing: 5) {
                     Text(row.node.className)
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .font(.caption.weight(.semibold).monospaced())
                         .foregroundStyle(row.node.isDimmed ? Color.secondary : Color.white)
                         .lineLimit(1)
                     if let vc = row.node.viewController, !vc.isEmpty {
                         Text(vc)
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .font(.caption2.weight(.medium).monospaced())
                             .foregroundStyle(.cyan)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
@@ -248,21 +274,23 @@ private struct LCDebugHierarchyTreeRowView: View {
                     }
                     if let accId = row.node.accessibilityId, !accId.isEmpty {
                         Text("#\(accId)")
-                            .font(.system(size: 9, design: .monospaced))
+                            .font(.caption2.monospaced())
                             .foregroundStyle(.mint)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 4)
                     Text(row.node.frame)
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.caption2.monospaced())
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                 }
+                .frame(minHeight: 24)
+                .contentShape(.rect)
             }
             .buttonStyle(.plain)
         }
         .opacity(row.node.isDimmed ? 0.58 : 1.0)
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
     }
 }
 
@@ -299,5 +327,6 @@ private struct LCDebugHierarchyNodeDetailSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }

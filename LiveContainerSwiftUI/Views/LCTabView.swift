@@ -285,8 +285,14 @@ struct LCTabView: View {
             return
         }
 
-        guard let task = SecTaskCreateFromSelf(nil),
-              let value = SecTaskCopyValueForEntitlement(task, "application-identifier" as CFString, nil),
+        guard let task = SecTaskCreateFromSelf(nil) else {
+            errorInfo = "Unable to determine application-identifier"
+            errorShow = true
+            return
+        }
+        defer { Unmanaged<CFTypeRef>.fromOpaque(task).release() }
+
+        guard let value = SecTaskCopyValueForEntitlement(task, "application-identifier" as CFString, nil),
               let appIdentifier = value.takeRetainedValue() as? String else {
             errorInfo = "Unable to determine application-identifier"
             errorShow = true
@@ -311,8 +317,14 @@ struct LCTabView: View {
     }
 
     func checkGetTaskAllow() {
-        guard let task = SecTaskCreateFromSelf(nil),
-              let value = SecTaskCopyValueForEntitlement(task, "get-task-allow" as CFString, nil),
+        guard let task = SecTaskCreateFromSelf(nil) else {
+            errorInfo = "lc.settings.notDevCert".loc
+            errorShow = true
+            return
+        }
+        defer { Unmanaged<CFTypeRef>.fromOpaque(task).release() }
+
+        guard let value = SecTaskCopyValueForEntitlement(task, "get-task-allow" as CFString, nil),
               (value.takeRetainedValue() as? NSNumber)?.boolValue ?? false else {
             errorInfo = "lc.settings.notDevCert".loc
             errorShow = true

@@ -38,6 +38,7 @@ struct LCDebugConsolePanel: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear Console Search")
                     }
                 }
                 .padding(.horizontal, 8)
@@ -52,6 +53,7 @@ struct LCDebugConsolePanel: View {
                 }
                 .buttonStyle(.glass)
                 .controlSize(.mini)
+                .accessibilityLabel(consoleStore.isPaused ? "Resume Console Logs" : "Pause Console Logs")
 
                 Button {
                     consoleStore.autoScroll.toggle()
@@ -61,6 +63,7 @@ struct LCDebugConsolePanel: View {
                 }
                 .buttonStyle(.glass)
                 .controlSize(.mini)
+                .accessibilityLabel(consoleStore.autoScroll ? "Disable Auto-Scroll" : "Enable Auto-Scroll")
 
                 Menu {
                     Button("Refresh Snapshot", systemImage: "arrow.clockwise") {
@@ -88,15 +91,28 @@ struct LCDebugConsolePanel: View {
                 }
                 .buttonStyle(.glass)
                 .controlSize(.mini)
+                .accessibilityLabel("Console Actions")
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
+                    if consoleStore.isPaused && consoleStore.pausedBufferedCount > 0 {
+                        Button("Paused (+\(consoleStore.pausedBufferedCount))") {
+                            consoleStore.isPaused = false
+                        }
+                        .font(.caption2.bold().monospaced())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Color.orange.opacity(0.75), in: .capsule)
+                        .foregroundStyle(.white)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Resume and flush \(consoleStore.pausedBufferedCount) buffered logs")
+                    }
                     ForEach(LCDebugLogStreamFilter.allCases) { filter in
                         Button(filter.rawValue) {
                             consoleStore.streamFilter = filter
                         }
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
                         .background(consoleStore.streamFilter == filter ? Color.blue.opacity(0.75) : Color.white.opacity(0.08), in: .capsule)
@@ -163,11 +179,11 @@ private struct LCDebugLogRow: View {
                 let stamp = LCDebugFormatting.formatTimestamp(entry.timestamp)
                 if !stamp.isEmpty {
                     Text(stamp)
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.caption2.monospaced())
                         .foregroundStyle(.tertiary)
                 }
                 Text(entry.stream.uppercased())
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .font(.caption2.bold().monospaced())
                     .foregroundStyle(streamColor)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
@@ -175,13 +191,13 @@ private struct LCDebugLogRow: View {
 
                 if let sub = entry.subsystem, !sub.isEmpty {
                     Text(sub)
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
 
                 Text(entry.text)
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.caption.monospaced())
                     .foregroundStyle(entry.isErrorLike ? .red : .white)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .multilineTextAlignment(.leading)
@@ -246,6 +262,7 @@ private struct LCDebugLogDetailSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -276,6 +293,7 @@ struct LCDebugEventsPanel: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear Event Search")
                     }
                 }
                 .padding(.horizontal, 8)
@@ -302,7 +320,7 @@ struct LCDebugEventsPanel: View {
                         Button(kind.rawValue) {
                             inspectorStore.eventKindFilter = kind
                         }
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)
                         .background(inspectorStore.eventKindFilter == kind ? Color.cyan.opacity(0.68) : Color.white.opacity(0.08), in: .capsule)
@@ -336,7 +354,7 @@ private struct LCDebugEventRow: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
                 Text(event.kind.uppercased())
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .font(.caption2.bold().monospaced())
                     .foregroundStyle(kindColor)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
@@ -348,7 +366,7 @@ private struct LCDebugEventRow: View {
                 let stamp = LCDebugFormatting.formatTimestamp(event.timestamp)
                 if !stamp.isEmpty {
                     Text(stamp)
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.caption2.monospaced())
                         .foregroundStyle(.tertiary)
                 }
             }
@@ -403,5 +421,6 @@ private struct LCDebugEventDetailSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }

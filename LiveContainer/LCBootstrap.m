@@ -724,17 +724,26 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         appExecPath = strdup(selected32bitLayerBundle.executablePath.UTF8String);
         overwriteExecPath(appExecPath);
     }
+    const char *envDebugMode = getenv("LC_DEBUG_MODE");
+    BOOL envDebugActive = (envDebugMode && envDebugMode[0] == '1');
     NSString *pendingDebugBundleId = [lcSharedDefaults stringForKey:@"LCDebugPendingBundleID"];
     NSString *pendingDebugRelPath = [lcSharedDefaults stringForKey:@"LCDebugPendingRelativePath"];
-    const char *envDebugMode = getenv("LC_DEBUG_MODE");
-    BOOL pendingMatched =
-        (pendingDebugBundleId.length > 0 && ([pendingDebugBundleId isEqualToString:appBundle.bundleIdentifier] || [pendingDebugBundleId isEqualToString:lcGuestAppId])) ||
-        (pendingDebugRelPath.length > 0 && [pendingDebugRelPath isEqualToString:selectedApp]);
-    if (pendingMatched) {
+    BOOL hasPendingDebugKeys = ([lcSharedDefaults objectForKey:@"LCDebugPendingBundleID"] != nil ||
+                                [lcSharedDefaults objectForKey:@"LCDebugPendingRelativePath"] != nil);
+    BOOL pendingMatched = NO;
+    if (isLiveProcess && pendingDebugBundleId.length > 0 && pendingDebugRelPath.length > 0) {
+        BOOL bundleIdMatches = [pendingDebugBundleId isEqualToString:appBundle.bundleIdentifier] ||
+            (lcGuestAppId.length > 0 && [pendingDebugBundleId isEqualToString:lcGuestAppId]);
+        BOOL relPathMatches = [pendingDebugRelPath isEqualToString:selectedApp];
+        pendingMatched = bundleIdMatches && relPathMatches;
+    }
+    if (hasPendingDebugKeys) {
+        // Always consume/clear pending keys so stale or mismatched entries from an older/aborted
+        // Debug Studio launch never leak into unrelated normal launches.
         [lcSharedDefaults removeObjectForKey:@"LCDebugPendingBundleID"];
         [lcSharedDefaults removeObjectForKey:@"LCDebugPendingRelativePath"];
     }
-    BOOL debugModeActive = (envDebugMode && envDebugMode[0] == '1') ||
+    BOOL debugModeActive = envDebugActive ||
         [guestAppInfo[@"LCDebugModeEnabled"] boolValue] ||
         pendingMatched;
     if (debugModeActive) {

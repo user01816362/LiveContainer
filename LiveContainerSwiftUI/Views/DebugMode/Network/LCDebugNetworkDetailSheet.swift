@@ -60,8 +60,11 @@ struct LCDebugNetworkDetailSheet: View {
                         toggleRedactSensitive()
                     },
                     onCopyCurl: {
+                        let preferredRedactedCurl = [reqBodyPayload?.curl, respBodyPayload?.curl]
+                            .compactMap { $0 }
+                            .first(where: { !$0.isEmpty })
                         let cmd = isRedacting
-                            ? (respBodyPayload?.curl ?? reqBodyPayload?.curl ?? currentEntry.curl)
+                            ? (preferredRedactedCurl ?? currentEntry.curl)
                             : currentEntry.curl
                         copyWithToast(cmd, message: isRedacting ? "Copied Redacted cURL" : "Copied Full cURL")
                     },
@@ -169,6 +172,7 @@ struct LCDebugNetworkDetailSheet: View {
                 LCDebugNetworkReplaySheet(initialTarget: target, manager: manager)
             }
         }
+        .preferredColorScheme(.dark)
     }
 
     private func toggleRedactSensitive() {
@@ -364,13 +368,22 @@ private struct LCNetworkTimingWaterfallView: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 68, alignment: .leading)
                     GeometryReader { geo in
-                        let startOffset = (CGFloat(phase.startMs) / CGFloat(totalPhaseSpan)) * geo.size.width
-                        let width = phase.ms > 0 ? max(4, (CGFloat(phase.ms) / CGFloat(totalPhaseSpan)) * geo.size.width) : 2
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(phase.ms > 0 ? phase.color : Color.white.opacity(0.14))
-                            .frame(width: min(width, max(2, geo.size.width - startOffset)), height: 8)
-                            .offset(x: min(startOffset, max(0, geo.size.width - 4)))
-                            .frame(maxHeight: .infinity, alignment: .leading)
+                        let totalWidth = max(geo.size.width, 4)
+                        let rawLeading = (CGFloat(phase.startMs) / CGFloat(totalPhaseSpan)) * totalWidth
+                        let clampedLeading = min(max(0, rawLeading), max(0, totalWidth - 4))
+                        let rawWidth = phase.ms > 0 ? max(4, (CGFloat(phase.ms) / CGFloat(totalPhaseSpan)) * totalWidth) : 2
+                        let barWidth = min(rawWidth, max(2, totalWidth - clampedLeading))
+                        HStack(spacing: 0) {
+                            if clampedLeading > 0 {
+                                Color.clear
+                                    .frame(width: clampedLeading, height: 8)
+                            }
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(phase.ms > 0 ? phase.color : Color.white.opacity(0.14))
+                                .frame(width: barWidth, height: 8)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(maxHeight: .infinity, alignment: .leading)
                     }
                     .frame(height: 14)
                     Text("\(phase.ms) ms")
@@ -470,6 +483,7 @@ private struct LCNetworkRequestSection: View {
                 payload: bodyPayload,
                 fallbackPreview: entry.requestBodyPreview,
                 isLoading: isLoading,
+                redactSensitive: redactSensitive,
                 onCopy: onCopy
             )
         }
@@ -501,6 +515,7 @@ private struct LCNetworkResponseSection: View {
                 payload: bodyPayload,
                 fallbackPreview: entry.responseBodyPreview,
                 isLoading: isLoading,
+                redactSensitive: redactSensitive,
                 onCopy: onCopy
             )
         }
@@ -590,11 +605,26 @@ private struct LCNetworkGraphQLCard: View {
     }
 }
 
+private struct LCNetworkBodyRenderIdentity: Equatable {
+    let payloadId: String?
+    let part: String?
+    let byteCount: Int
+    let isImage: Bool
+    let truncated: Bool
+    let textCount: Int
+    let base64Count: Int
+    let fallbackCount: Int
+    let redactSensitive: Bool
+    let textHead: String
+    let textTail: String
+}
+
 private struct LCNetworkBodyViewerCard: View {
     let title: String
     let payload: LCDebugNetworkBodyPayload?
     let fallbackPreview: String
     let isLoading: Bool
+    let redactSensitive: Bool
     let onCopy: (String, String) -> Void
 
     @State private var mode: LCNetworkBodyViewMode = .pretty
@@ -604,6 +634,19 @@ private struct LCNetworkBodyViewerCard: View {
 
     var body: some View {
         let rawText = (payload?.text.isEmpty == false) ? (payload?.text ?? "") : fallbackPreview
+        let renderIdentity = LCNetworkBodyRenderIdentity(
+            payloadId: payload?.id,
+            part: payload?.part,
+            byteCount: payload?.byteCount ?? 0,
+            isImage: payload?.isImage ?? false,
+            truncated: payload?.truncated ?? false,
+            textCount: rawText.utf8.count,
+            base64Count: payload?.base64.utf8.count ?? 0,
+            fallbackCount: fallbackPreview.utf8.count,
+            redactSensitive: redactSensitive,
+            textHead: String(rawText.prefix(24)),
+            textTail: String(rawText.suffix(24))
+        )
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -670,6 +713,7 @@ private struct LCNetworkBodyViewerCard: View {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Clear Body Search")
                         }
                     }
                     .padding(.horizontal, 8)
@@ -677,7 +721,7 @@ private struct LCNetworkBodyViewerCard: View {
                     .background(Color.white.opacity(0.07), in: .rect(cornerRadius: 8))
 
                     Text(filteredDisplayLines(activeText))
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.caption.monospaced())
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(10)
@@ -695,7 +739,7 @@ private struct LCNetworkBodyViewerCard: View {
                 }
             }
         }
-        .task(id: "\(rawText)-\(payload?.base64 ?? "")") {
+        .task(id: renderIdentity) {
             let b64 = (payload?.isImage == true) ? (payload?.base64 ?? "") : ""
             if !b64.isEmpty {
                 decodedImage = await Task.detached(priority: .utility) {

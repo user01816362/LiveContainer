@@ -439,7 +439,7 @@ struct LCPackageEditorView: View {
                         .font(.title2)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.secondary.opacity(0.15))
+                        .background { Color.secondary.opacity(0.15) }
                 }
             }
             .frame(width: 58, height: 58)

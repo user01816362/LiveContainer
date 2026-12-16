@@ -404,10 +404,19 @@ struct LCSettingsView: View {
                         } label: {
                             Text("Reset Symbol Offsets")
                         }
-                        Button {
-                            presentRuntimeInspectorOverlay()
-                        } label: {
-                            Text("Show Runtime Inspector Overlay")
+                        if isHostRuntimeInspectorAvailable {
+                            Button {
+                                presentRuntimeInspectorOverlay()
+                            } label: {
+                                Text("Show Runtime Inspector Overlay")
+                            }
+                        } else {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Runtime Inspector Overlay")
+                                Text("Runs inside guest apps. Long-press an app and choose \"Launch in Debug Studio\".")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     } header: {
                         Text("Developer Settings")
@@ -464,7 +473,7 @@ struct LCSettingsView: View {
                 Text("lc.settings.importCertFromBuiltinSideStoreDesc".loc)
             }
             .betterFileImporter(isPresented: $certificateImportFileAlert.show, types: [.p12], multiple: false, callback: { fileUrls in
-                certificateImportFileAlert.close(result: fileUrls[0])
+                certificateImportFileAlert.close(result: fileUrls.first)
             }, onDismiss: {
                 certificateImportFileAlert.close(result: nil)
             })
@@ -577,9 +586,25 @@ struct LCSettingsView: View {
         LCUtils.appGroupUserDefault.removeObject(forKey: "symbolOffsetCache")
     }
 
+    private var isHostRuntimeInspectorAvailable: Bool {
+        let sharedSel = NSSelectorFromString("shared")
+        let overlaySel = NSSelectorFromString("overlayWindow")
+        let tapSel = NSSelectorFromString("handleOverlayPillTap")
+        guard let serverCls = NSClassFromString("LCDebugServer") as? NSObject.Type,
+              serverCls.responds(to: sharedSel),
+              let shared = serverCls.perform(sharedSel)?.takeUnretainedValue() as? NSObject else {
+            return false
+        }
+        return shared.responds(to: tapSel) &&
+            shared.responds(to: overlaySel) &&
+            shared.perform(overlaySel)?.takeUnretainedValue() != nil
+    }
+
     func presentRuntimeInspectorOverlay() {
+        let sharedSel = NSSelectorFromString("shared")
         if let serverCls = NSClassFromString("LCDebugServer") as? NSObject.Type,
-           let shared = serverCls.perform(NSSelectorFromString("shared"))?.takeUnretainedValue() as? NSObject {
+           serverCls.responds(to: sharedSel),
+           let shared = serverCls.perform(sharedSel)?.takeUnretainedValue() as? NSObject {
             let sel = NSSelectorFromString("handleOverlayPillTap")
             if shared.responds(to: sel) {
                 shared.perform(sel)

@@ -30,6 +30,8 @@
 @property(nonatomic) bool isAppTerminationCleanUpCalled;
 @property(nonatomic) BOOL isTerminating;
 @property(nonatomic) BOOL isRegisteredForSceneDiff;
+@property(nonatomic, assign) uint64_t terminationGeneration;
+@property(nonatomic, strong, nullable) dispatch_block_t pendingForceKillBlock;
 @property(nonatomic, readwrite) BOOL hasSpoofedViewport;
 @property(nonatomic, readwrite) CGSize emulatedViewportSize;
 @property(nonatomic, readwrite, nullable) NSString *emulatedViewportLabel;
@@ -400,24 +402,55 @@ static UIScreen *LCFallbackActiveScreen(void) {
     }
 }
 
-- (void)terminate {
-    self.isTerminating = YES;
-    if (NSThread.isMainThread) {
-        [self unregisterHostSceneDiffAction];
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self unregisterHostSceneDiffAction];
-        });
+- (void)cancelPendingForceKill {
+    self.terminationGeneration += 1;
+    if (self.pendingForceKillBlock) {
+        dispatch_block_cancel(self.pendingForceKillBlock);
+        self.pendingForceKillBlock = nil;
     }
-    if(self.isAppRunning) {
-        NSExtension *ext = self.extension;
+}
+
+- (void)terminate {
+    dispatch_block_t performTerminate = ^{
+        if (self.isAppTerminationCleanUpCalled) {
+            return;
+        }
+        BOOL alreadyTerminating = self.isTerminating;
+        self.isTerminating = YES;
+        [self unregisterHostSceneDiffAction];
+        if (alreadyTerminating) {
+            return;
+        }
         int targetPid = self.pid;
-        [ext _kill:SIGTERM];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (targetPid > 0 && getpgid(targetPid) > 0) {
-                [ext _kill:SIGKILL];
-            }
-        });
+        NSExtension *ext = self.extension;
+        NSUUID *requestIdentifier = self.identifier;
+        if (targetPid > 0 && ext && self.isAppRunning) {
+            [ext _kill:SIGTERM];
+            [self cancelPendingForceKill];
+            uint64_t expectedGeneration = self.terminationGeneration;
+            dispatch_block_t killBlock = dispatch_block_create(0, ^{
+                if (self.terminationGeneration != expectedGeneration || self.isAppTerminationCleanUpCalled) {
+                    return;
+                }
+                self.pendingForceKillBlock = nil;
+                if (targetPid <= 0 || self.pid != targetPid) {
+                    return;
+                }
+                if (!requestIdentifier || [ext pidForRequestIdentifier:requestIdentifier] != targetPid) {
+                    return;
+                }
+                if (getpgid(targetPid) > 0) {
+                    [ext _kill:SIGKILL];
+                }
+            });
+            self.pendingForceKillBlock = killBlock;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), killBlock);
+        }
+    };
+    if (NSThread.isMainThread) {
+        performTerminate();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), performTerminate);
     }
 }
 
@@ -513,7 +546,13 @@ static UIScreen *LCFallbackActiveScreen(void) {
 }
 
 - (BOOL)isAppRunning {
-    return _pid > 0 && getpgid(_pid) > 0;
+    if (_isAppTerminationCleanUpCalled || _pid <= 0) {
+        return NO;
+    }
+    if (_extension && _identifier && [_extension pidForRequestIdentifier:_identifier] != _pid) {
+        return NO;
+    }
+    return getpgid(_pid) > 0;
 }
 
 - (void)appTerminationCleanUp {
@@ -522,7 +561,12 @@ static UIScreen *LCFallbackActiveScreen(void) {
     }
     _isAppTerminationCleanUpCalled = true;
     self.isTerminating = YES;
+    self.pid = 0;
+    if (NSThread.isMainThread) {
+        [self cancelPendingForceKill];
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
+        [self cancelPendingForceKill];
         [self unregisterHostSceneDiffAction];
         if(self.sceneID) {
             [[PrivClass(FBSceneManager) sharedInstance] destroyScene:self.sceneID withTransitionContext:nil];
@@ -537,6 +581,7 @@ static UIScreen *LCFallbackActiveScreen(void) {
         }
         self.contentView = nil;
         self.presenter = nil;
+        self.identifier = nil;
 
         [LCSharedUtils wipeStrictContainerForDataUUIDIfNeeded:self.dataUUID];
         
@@ -573,6 +618,10 @@ static UIScreen *LCFallbackActiveScreen(void) {
 }
 
 - (void)dealloc {
+    if (_pendingForceKillBlock) {
+        dispatch_block_cancel(_pendingForceKillBlock);
+        _pendingForceKillBlock = nil;
+    }
     UIWindowScene *hostScene = _hostScene;
     NSString *sceneID = _sceneID;
     _hostScene = nil;

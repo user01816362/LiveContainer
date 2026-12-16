@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 @MainActor
 protocol LCAppModelDelegate {
@@ -377,28 +378,33 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         if jitNeeded {
             if multitask {
                 let displayName = appInfo.displayName() ?? ""
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    LCUtils.launchMultitaskGuestApp(displayName) { [weak self] pidNumber, error in
+                let pid: Int = try await withCheckedThrowingContinuation { continuation in
+                    let resumed = OSAllocatedUnfairLock(initialState: false)
+                    LCUtils.launchMultitaskGuestApp(displayName) { pidNumber, error in
+                        let shouldResume = resumed.withLock { alreadyResumed -> Bool in
+                            if alreadyResumed {
+                                return false
+                            }
+                            alreadyResumed = true
+                            return true
+                        }
+                        guard shouldResume else { return }
                         if let error {
                             continuation.resume(throwing: error)
                             return
                         }
-                        guard let pidNumber else {
+                        guard let pidNumber, pidNumber.intValue > 0 else {
                             continuation.resume(throwing: "Failed to obtain PID from LiveProcess")
                             return
                         }
-                        Task { @MainActor [weak self] in
-                            if let self {
-                                let name = self.appInfo.displayName() ?? ""
-                                if let scriptData = self.jitLaunchScriptJs, !scriptData.isEmpty {
-                                    await self.delegate?.jitLaunch(withPID: pidNumber.intValue, withScript: scriptData, appName: name)
-                                } else {
-                                    await self.delegate?.jitLaunch(withPID: pidNumber.intValue, withScript: nil, appName: name)
-                                }
-                            }
-                            continuation.resume()
-                        }
+                        continuation.resume(returning: pidNumber.intValue)
                     }
+                }
+                let name = self.appInfo.displayName() ?? ""
+                if let scriptData = self.jitLaunchScriptJs, !scriptData.isEmpty {
+                    await self.delegate?.jitLaunch(withPID: pid, withScript: scriptData, appName: name)
+                } else {
+                    await self.delegate?.jitLaunch(withPID: pid, withScript: nil, appName: name)
                 }
             } else {
                 // Non-multitask JIT flow remains unchanged

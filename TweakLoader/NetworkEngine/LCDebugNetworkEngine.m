@@ -27,13 +27,20 @@ static NSString *const kLCNetDefaultsExcludedHostsKey = @"LCDebugNetworkExcluded
 
 @interface LCDebugNetworkEngine () {
     os_unfair_lock _storeLock;
+    _Atomic BOOL _recordingPausedAtomic;
+    _Atomic BOOL _cacheMediaBodiesAtomic;
+    _Atomic NSInteger _cacheLimitMBAtomic;
+    _Atomic NSInteger _maxTransactionsAtomic;
+    _Atomic BOOL _redactSensitiveAtomic;
 }
 @property (nonatomic, strong) dispatch_queue_t recordQueue;
 @property (nonatomic, strong) NSMutableArray<LCDebugNetworkTransaction *> *transactions;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, LCDebugNetworkTransaction *> *transactionsById;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *webViewClientIdMap;
 @property (nonatomic, strong) NSMutableSet<NSString *> *excludedHosts;
 @property (nonatomic, strong) LCDebugNetworkBodyCache *bodyCache;
 @property (nonatomic, strong) NSURLSession *replaySession;
+@property (nonatomic, copy) NSString *prefsPlistPath;
 @end
 
 @implementation LCDebugNetworkEngine
@@ -54,39 +61,73 @@ static NSString *const kLCNetDefaultsExcludedHostsKey = @"LCDebugNetworkExcluded
         _recordQueue = dispatch_queue_create("com.kdt.livecontainer.debug.network", DISPATCH_QUEUE_SERIAL);
         _transactions = [NSMutableArray array];
         _transactionsById = [NSMutableDictionary dictionary];
+        _webViewClientIdMap = [NSMutableDictionary dictionary];
         _bodyCache = [[LCDebugNetworkBodyCache alloc] init];
+        _prefsPlistPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"LCDebugNetworkEnginePrefs.plist"];
 
-        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-        _recordingPaused = [defaults boolForKey:kLCNetDefaultsPausedKey];
-        LCDebugNetworkSetPausedAtomic(_recordingPaused);
-
-        if ([defaults objectForKey:kLCNetDefaultsMediaKey] != nil) {
-            _cacheMediaBodies = [defaults boolForKey:kLCNetDefaultsMediaKey];
-        } else {
-            _cacheMediaBodies = YES;
+        NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:_prefsPlistPath];
+        if (![prefs isKindOfClass:NSDictionary.class]) {
+            prefs = @{};
         }
-        NSInteger savedLimit = [defaults integerForKey:kLCNetDefaultsCacheLimitMBKey];
-        _cacheLimitMB = (savedLimit >= 4 && savedLimit <= 50) ? savedLimit : 16;
-        _bodyCache.totalCostLimit = (NSUInteger)_cacheLimitMB * 1024 * 1024;
 
-        NSInteger savedMaxRows = [defaults integerForKey:kLCNetDefaultsMaxRowsKey];
-        _maxTransactions = (savedMaxRows >= 100 && savedMaxRows <= 2000) ? savedMaxRows : 500;
+        BOOL paused = [prefs[kLCNetDefaultsPausedKey] boolValue];
+        atomic_init(&_recordingPausedAtomic, paused);
+        LCDebugNetworkSetPausedAtomic(paused);
 
-        if ([defaults objectForKey:kLCNetDefaultsRedactSensitiveKey] != nil) {
-            _redactSensitive = [defaults boolForKey:kLCNetDefaultsRedactSensitiveKey];
-        } else {
-            _redactSensitive = NO;
-        }
-        _redactExports = _redactSensitive;
+        BOOL cacheMedia = (prefs[kLCNetDefaultsMediaKey] != nil)
+            ? [prefs[kLCNetDefaultsMediaKey] boolValue]
+            : YES;
+        atomic_init(&_cacheMediaBodiesAtomic, cacheMedia);
 
-        NSArray<NSString *> *savedHosts = [defaults stringArrayForKey:kLCNetDefaultsExcludedHostsKey];
+        NSInteger savedLimit = [prefs[kLCNetDefaultsCacheLimitMBKey] integerValue];
+        NSInteger cacheLimit = (savedLimit >= 4 && savedLimit <= 50) ? savedLimit : 16;
+        atomic_init(&_cacheLimitMBAtomic, cacheLimit);
+        _bodyCache.totalCostLimit = (NSUInteger)cacheLimit * 1024 * 1024;
+
+        NSInteger savedMaxRows = [prefs[kLCNetDefaultsMaxRowsKey] integerValue];
+        NSInteger maxRows = (savedMaxRows >= 100 && savedMaxRows <= 2000) ? savedMaxRows : 500;
+        atomic_init(&_maxTransactionsAtomic, maxRows);
+
+        BOOL redact = (prefs[kLCNetDefaultsRedactSensitiveKey] != nil)
+            ? [prefs[kLCNetDefaultsRedactSensitiveKey] boolValue]
+            : NO;
+        atomic_init(&_redactSensitiveAtomic, redact);
+        LCDebugNetworkSetRedactSensitiveAtomic(redact);
+
+        NSArray *savedHosts = [prefs[kLCNetDefaultsExcludedHostsKey] isKindOfClass:NSArray.class]
+            ? prefs[kLCNetDefaultsExcludedHostsKey]
+            : nil;
         _excludedHosts = [NSMutableSet set];
-        for (NSString *h in savedHosts) {
+        for (id h in savedHosts) {
+            if (![h isKindOfClass:NSString.class]) continue;
             NSString *norm = [self normalizeHostRule:h];
             if (norm.length > 0) [_excludedHosts addObject:norm];
         }
     }
     return self;
+}
+
+- (void)persistSettingsAsync {
+    NSString *path = self.prefsPlistPath;
+    if (path.length == 0) return;
+    NSDictionary *snapshot = @{
+        kLCNetDefaultsPausedKey: @(atomic_load(&_recordingPausedAtomic)),
+        kLCNetDefaultsMediaKey: @(atomic_load(&_cacheMediaBodiesAtomic)),
+        kLCNetDefaultsCacheLimitMBKey: @(atomic_load(&_cacheLimitMBAtomic)),
+        kLCNetDefaultsMaxRowsKey: @(atomic_load(&_maxTransactionsAtomic)),
+        kLCNetDefaultsRedactSensitiveKey: @(atomic_load(&_redactSensitiveAtomic)),
+        kLCNetDefaultsRedactKey: @(atomic_load(&_redactSensitiveAtomic)),
+        kLCNetDefaultsExcludedHostsKey: [self excludedHostsSnapshot]
+    };
+    dispatch_async(self.recordQueue, ^{
+        NSData *plistData = [NSPropertyListSerialization dataWithPropertyList:snapshot
+                                                                       format:NSPropertyListBinaryFormat_v1_0
+                                                                      options:0
+                                                                        error:nil];
+        if (plistData.length > 0) {
+            [plistData writeToFile:path atomically:YES];
+        }
+    });
 }
 
 - (NSUInteger)maxSingleBodyBytes {
@@ -128,38 +169,61 @@ static NSString *const kLCNetDefaultsExcludedHostsKey = @"LCDebugNetworkExcluded
     return NO;
 }
 
+- (BOOL)isRecordingPaused {
+    return atomic_load(&_recordingPausedAtomic);
+}
+
 - (void)setRecordingPaused:(BOOL)recordingPaused {
-    _recordingPaused = recordingPaused;
+    atomic_store(&_recordingPausedAtomic, recordingPaused);
     LCDebugNetworkSetPausedAtomic(recordingPaused);
-    [NSUserDefaults.standardUserDefaults setBool:recordingPaused forKey:kLCNetDefaultsPausedKey];
+    [self persistSettingsAsync];
+}
+
+- (BOOL)cacheMediaBodies {
+    return atomic_load(&_cacheMediaBodiesAtomic);
 }
 
 - (void)setCacheMediaBodies:(BOOL)cacheMediaBodies {
-    _cacheMediaBodies = cacheMediaBodies;
-    [NSUserDefaults.standardUserDefaults setBool:cacheMediaBodies forKey:kLCNetDefaultsMediaKey];
+    atomic_store(&_cacheMediaBodiesAtomic, cacheMediaBodies);
+    [self persistSettingsAsync];
+}
+
+- (NSInteger)cacheLimitMB {
+    return atomic_load(&_cacheLimitMBAtomic);
 }
 
 - (void)setCacheLimitMB:(NSInteger)cacheLimitMB {
     NSInteger clamped = MAX(4, MIN(50, cacheLimitMB));
-    _cacheLimitMB = clamped;
+    atomic_store(&_cacheLimitMBAtomic, clamped);
     self.bodyCache.totalCostLimit = (NSUInteger)clamped * 1024 * 1024;
-    [NSUserDefaults.standardUserDefaults setInteger:clamped forKey:kLCNetDefaultsCacheLimitMBKey];
+    [self persistSettingsAsync];
+}
+
+- (NSInteger)maxTransactions {
+    return atomic_load(&_maxTransactionsAtomic);
 }
 
 - (void)setMaxTransactions:(NSInteger)maxTransactions {
     NSInteger clamped = MAX(100, MIN(2000, maxTransactions));
-    _maxTransactions = clamped;
-    [NSUserDefaults.standardUserDefaults setInteger:clamped forKey:kLCNetDefaultsMaxRowsKey];
+    atomic_store(&_maxTransactionsAtomic, clamped);
     os_unfair_lock_lock(&_storeLock);
     [self trimTransactionsLocked];
     os_unfair_lock_unlock(&_storeLock);
+    [self persistSettingsAsync];
+}
+
+- (BOOL)redactSensitive {
+    return atomic_load(&_redactSensitiveAtomic);
 }
 
 - (void)setRedactSensitive:(BOOL)redactSensitive {
-    _redactSensitive = redactSensitive;
-    _redactExports = redactSensitive;
-    [NSUserDefaults.standardUserDefaults setBool:redactSensitive forKey:kLCNetDefaultsRedactSensitiveKey];
-    [NSUserDefaults.standardUserDefaults setBool:redactSensitive forKey:kLCNetDefaultsRedactKey];
+    atomic_store(&_redactSensitiveAtomic, redactSensitive);
+    LCDebugNetworkSetRedactSensitiveAtomic(redactSensitive);
+    [self persistSettingsAsync];
+}
+
+- (BOOL)redactExports {
+    return atomic_load(&_redactSensitiveAtomic);
 }
 
 - (void)setRedactExports:(BOOL)redactExports {
@@ -167,13 +231,14 @@ static NSString *const kLCNetDefaultsExcludedHostsKey = @"LCDebugNetworkExcluded
 }
 
 - (NSDictionary<NSString *, id> *)settingsDictionary {
+    BOOL redact = self.redactSensitive;
     return @{
         @"paused": @(self.isRecordingPaused),
         @"cacheMediaBodies": @(self.cacheMediaBodies),
         @"cacheLimitMB": @(self.cacheLimitMB),
         @"maxTransactions": @(self.maxTransactions),
-        @"redactSensitive": @(self.redactSensitive),
-        @"redactExports": @(self.redactSensitive),
+        @"redactSensitive": @(redact),
+        @"redactExports": @(redact),
         @"excludedHosts": [self excludedHostsSnapshot]
     };
 }
@@ -206,9 +271,8 @@ static NSString *const kLCNetDefaultsExcludedHostsKey = @"LCDebugNetworkExcluded
                 if (norm.length > 0) [self.excludedHosts addObject:norm];
             }
         }
-        NSArray<NSString *> *persisted = [self.excludedHosts.allObjects sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)];
         os_unfair_lock_unlock(&_storeLock);
-        [NSUserDefaults.standardUserDefaults setObject:persisted forKey:kLCNetDefaultsExcludedHostsKey];
+        [self persistSettingsAsync];
     }
 }
 
@@ -224,9 +288,8 @@ static NSString *const kLCNetDefaultsExcludedHostsKey = @"LCDebugNetworkExcluded
     if (norm.length == 0) return;
     os_unfair_lock_lock(&_storeLock);
     [self.excludedHosts addObject:norm];
-    NSArray<NSString *> *persisted = [self.excludedHosts.allObjects sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)];
     os_unfair_lock_unlock(&_storeLock);
-    [NSUserDefaults.standardUserDefaults setObject:persisted forKey:kLCNetDefaultsExcludedHostsKey];
+    [self persistSettingsAsync];
 }
 
 - (void)removeExcludedHost:(NSString *)host {
@@ -234,16 +297,15 @@ static NSString *const kLCNetDefaultsExcludedHostsKey = @"LCDebugNetworkExcluded
     if (norm.length == 0) return;
     os_unfair_lock_lock(&_storeLock);
     [self.excludedHosts removeObject:norm];
-    NSArray<NSString *> *persisted = [self.excludedHosts.allObjects sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)];
     os_unfair_lock_unlock(&_storeLock);
-    [NSUserDefaults.standardUserDefaults setObject:persisted forKey:kLCNetDefaultsExcludedHostsKey];
+    [self persistSettingsAsync];
 }
 
 - (void)clearExcludedHosts {
     os_unfair_lock_lock(&_storeLock);
     [self.excludedHosts removeAllObjects];
     os_unfair_lock_unlock(&_storeLock);
-    [NSUserDefaults.standardUserDefaults removeObjectForKey:kLCNetDefaultsExcludedHostsKey];
+    [self persistSettingsAsync];
 }
 
 - (void)trimTransactionsLocked {
@@ -263,6 +325,7 @@ static NSString *const kLCNetDefaultsExcludedHostsKey = @"LCDebugNetworkExcluded
     os_unfair_lock_lock(&_storeLock);
     [self.transactions removeAllObjects];
     [self.transactionsById removeAllObjects];
+    [self.webViewClientIdMap removeAllObjects];
     os_unfair_lock_unlock(&_storeLock);
     [self.bodyCache removeAllObjects];
 }
@@ -366,6 +429,7 @@ static NSString *const kLCNetDefaultsExcludedHostsKey = @"LCDebugNetworkExcluded
     }
 
     tx.curl = LCDebugBuildCurlCommand(req, effectiveReqBody, tx.requestEncoding, NO);
+    tx.redactedCurl = LCDebugBuildCurlCommand(req, effectiveReqBody, tx.requestEncoding, YES);
 }
 
 // MARK: - Lifecycle Recording Methods
@@ -682,13 +746,10 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
         } else {
             tx.state = @"receiving";
         }
-        NSString *transcript = [tx.wsFrames componentsJoinedByString:@"\n"];
-        NSData *tData = [transcript dataUsingEncoding:NSUTF8StringEncoding];
-        if (tData.length > 0) {
-            tx.hasResponseBody = YES;
-            [self.bodyCache setData:tData mimeType:@"text/plain" contentEncoding:nil forKey:[txId stringByAppendingString:@":resp"]];
-            tx.responseBodyPreview = frameSummary.length > 1024 ? [[frameSummary substringToIndex:1024] stringByAppendingString:@"…"] : frameSummary;
-        }
+        tx.hasResponseBody = (tx.wsFrames.count > 0);
+        tx.responseBodyPreview = frameSummary.length > 1024
+            ? [[frameSummary substringToIndex:1024] stringByAppendingString:@"…"]
+            : frameSummary;
         NSDictionary *snap = [tx toCompactDictionary];
         os_unfair_lock_unlock(&self->_storeLock);
         [self emitUpdate:snap];
@@ -700,7 +761,12 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
     NSURL *url = [NSURL URLWithString:urlStr];
     if (url && [self isURLDenied:url]) return;
 
-    NSString *txId = [payload[@"id"] isKindOfClass:NSString.class] ? payload[@"id"] : NSUUID.UUID.UUIDString;
+    // Never trust client-supplied WKWebView id as txId (prevents ID injection/DOM XSS).
+    // Use it strictly as a bounded internal correlation key to pair start -> finish/error.
+    NSString *rawClientId = [payload[@"id"] isKindOfClass:NSString.class] ? payload[@"id"] : nil;
+    if (rawClientId.length == 0 || rawClientId.length > 128) {
+        rawClientId = nil;
+    }
     NSString *phase = [payload[@"phase"] isKindOfClass:NSString.class] ? payload[@"phase"] : @"finish";
     NSString *method = [payload[@"method"] isKindOfClass:NSString.class] ? payload[@"method"] : @"GET";
     NSString *mechanism = [payload[@"mechanism"] isKindOfClass:NSString.class] ? payload[@"mechanism"] : @"WKWebView";
@@ -716,6 +782,25 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
 
     dispatch_async(self.recordQueue, ^{
         os_unfair_lock_lock(&self->_storeLock);
+        NSString *txId = nil;
+        if ([phase isEqualToString:@"start"]) {
+            txId = NSUUID.UUID.UUIDString;
+            if (rawClientId) {
+                if (self.webViewClientIdMap.count >= 512) {
+                    [self.webViewClientIdMap removeAllObjects];
+                }
+                self.webViewClientIdMap[rawClientId] = txId;
+            }
+        } else {
+            if (rawClientId) {
+                txId = self.webViewClientIdMap[rawClientId];
+                [self.webViewClientIdMap removeObjectForKey:rawClientId];
+            }
+            if (txId.length == 0) {
+                txId = NSUUID.UUID.UUIDString;
+            }
+        }
+
         LCDebugNetworkTransaction *tx = [self upsertTransactionLockedWithId:txId];
         if (tx.timestamp == 0) tx.timestamp = CFAbsoluteTimeGetCurrent();
         tx.source = @"webview";
@@ -765,6 +850,7 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
         synthetic.allHTTPHeaderFields = tx.requestHeaders;
         NSData *reqData = reqBody.length > 0 ? [reqBody dataUsingEncoding:NSUTF8StringEncoding] : nil;
         tx.curl = LCDebugBuildCurlCommand(synthetic, reqData, nil, NO);
+        tx.redactedCurl = LCDebugBuildCurlCommand(synthetic, reqData, nil, YES);
 
         NSDictionary *snap = [tx toCompactDictionary];
         os_unfair_lock_unlock(&self->_storeLock);
@@ -778,15 +864,20 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
                                                          part:(NSString *)part
                                                        redact:(BOOL)redact {
     BOOL isReq = [[part lowercaseString] isEqualToString:@"request"];
-    NSString *key = [transactionID stringByAppendingString:(isReq ? @":req" : @":resp")];
-    LCDebugBodyCacheNode *node = [self.bodyCache nodeForKey:key];
+    NSString *reqKey = [transactionID stringByAppendingString:@":req"];
+    NSString *respKey = [transactionID stringByAppendingString:@":resp"];
+    LCDebugBodyCacheNode *reqNode = [self.bodyCache nodeForKey:reqKey];
+    LCDebugBodyCacheNode *node = isReq ? reqNode : [self.bodyCache nodeForKey:respKey];
 
     os_unfair_lock_lock(&_storeLock);
     LCDebugNetworkTransaction *tx = self.transactionsById[transactionID];
     NSString *mime = node.mimeType ?: (isReq ? LCDebugHeaderValueCaseInsensitive(tx.requestHeaders, @"Content-Type") : tx.mimeType) ?: @"";
     NSString *enc = node.contentEncoding ?: (isReq ? tx.requestEncoding : tx.responseEncoding) ?: @"";
+    NSString *reqEnc = tx.requestEncoding ?: reqNode.contentEncoding ?: @"";
     NSString *fallbackPreview = isReq ? tx.requestBodyPreview : tx.responseBodyPreview;
     NSString *urlStr = tx.urlString ?: @"";
+    NSString *storedCurl = redact ? (tx.redactedCurl ?: @"") : (tx.curl ?: @"");
+    NSArray<NSString *> *wsFramesCopy = (!isReq && tx.wsFrames.count > 0) ? [tx.wsFrames copy] : nil;
     NSDictionary<NSString *, NSString *> *reqHeaders = LCDebugSanitizeHeaders(tx.requestHeaders, redact);
     NSDictionary<NSString *, NSString *> *respHeaders = LCDebugSanitizeHeaders(tx.responseHeaders, redact);
     NSURL *parsedURL = (urlStr.length > 0) ? [NSURL URLWithString:urlStr] : nil;
@@ -797,7 +888,27 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
     }
     os_unfair_lock_unlock(&_storeLock);
 
-    if (!node || node.data.length == 0) {
+    // Always build cURL from the REQUEST body and REQUEST encoding, regardless of `part`.
+    NSString *curlStr = @"";
+    if (synthetic && reqNode.data.length > 0) {
+        curlStr = LCDebugBuildCurlCommand(synthetic, reqNode.data, reqEnc, redact);
+    } else if (storedCurl.length > 0) {
+        curlStr = storedCurl;
+    } else if (synthetic) {
+        curlStr = LCDebugBuildCurlCommand(synthetic, nil, reqEnc, redact);
+    }
+
+    // Materialize WebSocket transcript on demand instead of re-encoding on every frame.
+    NSData *data = node.data;
+    if ((!data || data.length == 0) && wsFramesCopy.count > 0) {
+        NSString *transcript = [wsFramesCopy componentsJoinedByString:@"\n"];
+        data = [transcript dataUsingEncoding:NSUTF8StringEncoding];
+        mime = @"text/plain";
+        enc = @"";
+    }
+
+    if (!data || data.length == 0) {
+        NSString *outPreview = redact ? LCDebugRedactBodyText(fallbackPreview) : (fallbackPreview ?: @"");
         return @{
             @"id": transactionID ?: @"",
             @"part": isReq ? @"request" : @"response",
@@ -806,17 +917,16 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
             @"encoding": enc,
             @"isBinary": @NO,
             @"isImage": @NO,
-            @"text": fallbackPreview ?: @"",
+            @"text": outPreview,
             @"base64": @"",
             @"hexPreview": @"",
-            @"truncated": @(fallbackPreview.length > 0),
+            @"truncated": @(outPreview.length > 0),
             @"requestHeaders": reqHeaders,
             @"responseHeaders": respHeaders,
-            @"curl": synthetic ? LCDebugBuildCurlCommand(synthetic, nil, enc, redact) : @""
+            @"curl": curlStr
         };
     }
 
-    NSData *data = node.data;
     BOOL isImage = [mime.lowercaseString hasPrefix:@"image/"];
     BOOL isText = !isImage && LCDebugIsTextLikeMime(mime, data);
 
@@ -838,6 +948,9 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
         text = [[NSString alloc] initWithData:slice encoding:NSUTF8StringEncoding]
             ?: [[NSString alloc] initWithData:slice encoding:NSISOLatin1StringEncoding]
             ?: @"";
+        if (redact && text.length > 0) {
+            text = LCDebugRedactBodyText(text);
+        }
     } else {
         NSUInteger maxB64Bytes = 256 * 1024;
         NSData *slice = data.length > maxB64Bytes ? [data subdataWithRange:NSMakeRange(0, maxB64Bytes)] : data;
@@ -859,7 +972,7 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
         @"truncated": @(truncated),
         @"requestHeaders": reqHeaders,
         @"responseHeaders": respHeaders,
-        @"curl": synthetic ? LCDebugBuildCurlCommand(synthetic, isReq ? data : nil, enc, redact) : @""
+        @"curl": curlStr
     };
 }
 
@@ -870,7 +983,7 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
     os_unfair_lock_lock(&_storeLock);
     NSMutableArray<NSDictionary<NSString *, id> *> *txSnapshots = [NSMutableArray arrayWithCapacity:self.transactions.count];
     for (LCDebugNetworkTransaction *tx in [self.transactions reverseObjectEnumerator]) {
-        [txSnapshots addObject:[tx toCompactDictionary]];
+        [txSnapshots addObject:[tx toCompactDictionaryWithRedact:NO]];
     }
     os_unfair_lock_unlock(&_storeLock);
 
@@ -906,8 +1019,19 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
 
         NSMutableArray *harQuery = [NSMutableArray array];
         NSURLComponents *comp = [NSURLComponents componentsWithString:urlString];
+        NSMutableArray<NSURLQueryItem *> *sanitizedQueryItems = redact ? [NSMutableArray arrayWithCapacity:comp.queryItems.count] : nil;
         for (NSURLQueryItem *qi in comp.queryItems) {
-            [harQuery addObject:@{ @"name": qi.name ?: @"", @"value": qi.value ?: @"" }];
+            NSString *qName = qi.name ?: @"";
+            NSString *qVal = (redact && LCDebugIsSensitiveQueryParam(qName)) ? @"<redacted>" : (qi.value ?: @"");
+            [harQuery addObject:@{ @"name": qName, @"value": qVal }];
+            if (redact) {
+                [sanitizedQueryItems addObject:[NSURLQueryItem queryItemWithName:qName value:qVal]];
+            }
+        }
+        NSString *harURLString = urlString;
+        if (redact && comp && comp.queryItems.count > 0) {
+            comp.queryItems = sanitizedQueryItems;
+            harURLString = comp.string ?: urlString;
         }
 
         NSMutableDictionary *postData = nil;
@@ -915,6 +1039,9 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
         if (reqNode.data.length > 0 && reqNode.data.length <= 131072 && LCDebugIsTextLikeMime(reqNode.mimeType, reqNode.data)) {
             NSString *reqTxt = [[NSString alloc] initWithData:reqNode.data encoding:NSUTF8StringEncoding];
             if (reqTxt) {
+                if (redact) {
+                    reqTxt = LCDebugRedactBodyText(reqTxt);
+                }
                 postData = [@{
                     @"mimeType": reqNode.mimeType ?: @"application/octet-stream",
                     @"text": reqTxt
@@ -930,7 +1057,12 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
         if (respNode.data.length > 0 && respNode.data.length <= 262144) {
             if (LCDebugIsTextLikeMime(mimeType, respNode.data)) {
                 NSString *txt = [[NSString alloc] initWithData:respNode.data encoding:NSUTF8StringEncoding];
-                if (txt) content[@"text"] = txt;
+                if (txt) {
+                    if (redact) {
+                        txt = LCDebugRedactBodyText(txt);
+                    }
+                    content[@"text"] = txt;
+                }
             } else {
                 content[@"text"] = [respNode.data base64EncodedStringWithOptions:0];
                 content[@"encoding"] = @"base64";
@@ -939,7 +1071,7 @@ static NSString *LCPreviewSafeText(NSData * _Nullable data, NSUInteger maxBytes)
 
         NSMutableDictionary *harReq = [@{
             @"method": method,
-            @"url": urlString,
+            @"url": harURLString,
             @"httpVersion": metrics[@"protocolName"] ?: @"HTTP/1.1",
             @"headers": harReqHeaders,
             @"queryString": harQuery,

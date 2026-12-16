@@ -44,13 +44,18 @@ FOUNDATION_EXPORT void LCDebugNetworkSetExcludedLocalPorts(uint16_t localPort, u
 /// Returns YES if `url` targets LiveContainer's own local debug server.
 FOUNDATION_EXPORT BOOL LCDebugIsOwnDebugRequestURL(NSURL * _Nullable url);
 
-/// Global pause atomic flag checked by all network/webview hooks.
+/// Global pause and redaction atomic flags checked by network/webview hooks & serializers.
 FOUNDATION_EXPORT BOOL LCDebugNetworkIsPausedAtomic(void);
 FOUNDATION_EXPORT void LCDebugNetworkSetPausedAtomic(BOOL paused);
+FOUNDATION_EXPORT BOOL LCDebugNetworkIsRedactSensitiveAtomic(void);
+FOUNDATION_EXPORT void LCDebugNetworkSetRedactSensitiveAtomic(BOOL redact);
 
-/// Case-insensitive header lookup and sensitive-header redaction.
+/// Case-insensitive header lookup and sensitive-header / URL / body redaction.
 FOUNDATION_EXPORT NSString * _Nullable LCDebugHeaderValueCaseInsensitive(NSDictionary * _Nullable headers, NSString *name);
 FOUNDATION_EXPORT NSDictionary<NSString *, NSString *> *LCDebugSanitizeHeaders(NSDictionary * _Nullable headers, BOOL redactSensitive);
+FOUNDATION_EXPORT BOOL LCDebugIsSensitiveQueryParam(NSString * _Nullable name);
+FOUNDATION_EXPORT NSString *LCDebugRedactURLString(NSString * _Nullable urlString);
+FOUNDATION_EXPORT NSString *LCDebugRedactBodyText(NSString * _Nullable text);
 
 /// Inflates gzip, zlib, deflate, or Brotli payloads up to `maxOutputBytes`.
 FOUNDATION_EXPORT NSData * _Nullable LCDebugInflateData(NSData * _Nullable data,
@@ -133,10 +138,12 @@ FOUNDATION_EXPORT NSString *LCDebugBuildCurlCommand(NSURLRequest * _Nullable req
 @property (nonatomic, copy) NSString *graphQLOperation;
 @property (nonatomic, copy, nullable) NSDictionary<NSString *, id> *metrics;
 @property (nonatomic, copy) NSString *curl;
+@property (nonatomic, copy) NSString *redactedCurl;
 @property (nonatomic, copy) NSString *errorText;
 @property (nonatomic, strong, nullable) NSMutableArray<NSString *> *wsFrames;
 
 - (NSDictionary<NSString *, id> *)toCompactDictionary;
+- (NSDictionary<NSString *, id> *)toCompactDictionaryWithRedact:(BOOL)redact;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -27,6 +27,14 @@ static PiPManager* sharedInstance = nil;
     return sharedInstance;
 }
 
++ (nullable instancetype)sharedIfCreated {
+    return sharedInstance;
+}
+
++ (BOOL)isPiPActive {
+    return sharedInstance != nil && sharedInstance.isPiP;
+}
+
 - (DecoratedAppSceneViewController *)displayingDecoratedVC {
     return (id)self.displayingVC.delegate;
 }
@@ -45,11 +53,6 @@ static PiPManager* sharedInstance = nil;
 
 - (instancetype)init {
     self = [super init];
-    if (self) {
-        NSError* error = nil;
-        [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&error];
-        [[AVAudioSession sharedInstance] setActive:YES withOptions:1 error:&error];
-    }
     return self;
 }
 
@@ -65,6 +68,10 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (void)startPiPWithVC:(AppSceneViewController*)vc {
+    NSError* error = nil;
+    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&error];
+    [[AVAudioSession sharedInstance] setActive:YES withOptions:1 error:&error];
+
     [self.pipController stopPictureInPicture];
     if(self.displayingVC) {
         [self.displayingDecoratedVC unminimizeWindowPiP];

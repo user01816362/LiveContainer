@@ -51,20 +51,39 @@ final class LCDebugConsoleStore {
     var streamFilter: LCDebugLogStreamFilter = .all {
         didSet { recomputeFilteredLogs() }
     }
-    var isPaused: Bool = false
+    var isPaused: Bool = false {
+        didSet {
+            if oldValue && !isPaused {
+                flushPausedBuffer()
+            }
+        }
+    }
     var autoScroll: Bool = true
     var selectedLog: LCDebugLogEntry? = nil
 
     private(set) var totalCount: Int = 0
     private(set) var errorCount: Int = 0
+    private(set) var pausedBufferedCount: Int = 0
+
+    @ObservationIgnored private var pausedBuffer: [LCDebugLogEntry] = []
 
     func replaceAll(_ entries: [LCDebugLogEntry]) {
+        pausedBuffer.removeAll(keepingCapacity: true)
+        pausedBufferedCount = 0
         logs = entries
         recomputeAllDerived()
     }
 
     func appendBatch(_ incoming: [LCDebugLogEntry]) {
-        guard !incoming.isEmpty, !isPaused else { return }
+        guard !incoming.isEmpty else { return }
+        if isPaused {
+            pausedBuffer.append(contentsOf: incoming)
+            if pausedBuffer.count > 2000 {
+                pausedBuffer.removeFirst(pausedBuffer.count - 2000)
+            }
+            pausedBufferedCount = pausedBuffer.count
+            return
+        }
         logs.append(contentsOf: incoming)
         if logs.count > 2000 {
             logs.removeFirst(logs.count - 2000)
@@ -72,7 +91,24 @@ final class LCDebugConsoleStore {
         recomputeAllDerived()
     }
 
+    private func flushPausedBuffer() {
+        guard !pausedBuffer.isEmpty else {
+            pausedBufferedCount = 0
+            return
+        }
+        let buffered = pausedBuffer
+        pausedBuffer.removeAll(keepingCapacity: true)
+        pausedBufferedCount = 0
+        logs.append(contentsOf: buffered)
+        if logs.count > 2000 {
+            logs.removeFirst(logs.count - 2000)
+        }
+        recomputeAllDerived()
+    }
+
     func clear() {
+        pausedBuffer.removeAll(keepingCapacity: true)
+        pausedBufferedCount = 0
         logs.removeAll()
         recomputeAllDerived()
     }
@@ -144,42 +180,65 @@ final class LCDebugNetworkStore {
     private(set) var inFlightCount: Int = 0
     private(set) var averageDurationMs: Int = 0
 
+    @ObservationIgnored private var indexById: [String: Int] = [:]
+
     func replaceAll(_ list: [LCDebugNetworkEntry]) {
         transactions = list
+        rebuildIndexById()
         recomputeAllDerived()
     }
 
     func applyUpserts(_ updates: [LCDebugNetworkEntry]) {
         guard !updates.isEmpty else { return }
-        var indexById: [String: Int] = Dictionary(minimumCapacity: transactions.count)
-        for (idx, item) in transactions.enumerated() {
-            indexById[item.id] = idx
+        if indexById.count != transactions.count {
+            rebuildIndexById()
         }
+
+        var newEntries: [LCDebugNetworkEntry] = []
+        var newIndexById: [String: Int] = [:]
+
         for tx in updates {
-            if let existingIdx = indexById[tx.id] {
+            if let existingIdx = indexById[tx.id], existingIdx < transactions.count {
                 transactions[existingIdx] = tx
+            } else if let pendingIdx = newIndexById[tx.id] {
+                newEntries[pendingIdx] = tx
             } else {
-                transactions.insert(tx, at: 0)
-                // Re-sync indices only when inserting at front
-                indexById.removeAll(keepingCapacity: true)
-                for (i, item) in transactions.enumerated() {
-                    indexById[item.id] = i
-                }
+                newIndexById[tx.id] = newEntries.count
+                newEntries.append(tx)
             }
         }
+
+        if !newEntries.isEmpty {
+            let addedCount = newEntries.count
+            let prepended = Array(newEntries.reversed())
+            transactions.insert(contentsOf: prepended, at: 0)
+            for idx in indexById.indices {
+                indexById.values[idx] += addedCount
+            }
+            for (offset, tx) in prepended.enumerated() {
+                indexById[tx.id] = offset
+            }
+        }
+
         let maxKeep = max(100, settings.maxTransactions)
         if transactions.count > maxKeep {
+            for idx in maxKeep..<transactions.count {
+                indexById.removeValue(forKey: transactions[idx].id)
+            }
             transactions.removeLast(transactions.count - maxKeep)
         }
+
         if let currentSel = selectedTransaction,
-           let refreshed = transactions.first(where: { $0.id == currentSel.id }) {
-            selectedTransaction = refreshed
+           let selIdx = indexById[currentSel.id],
+           selIdx < transactions.count {
+            selectedTransaction = transactions[selIdx]
         }
         recomputeAllDerived()
     }
 
     func clearAll() {
         transactions.removeAll()
+        indexById.removeAll(keepingCapacity: true)
         selectedTransaction = nil
         recomputeAllDerived()
     }
@@ -187,10 +246,19 @@ final class LCDebugNetworkStore {
     func clearFilteredOnly() {
         let removeIDs = Set(filteredTransactions.map(\.id))
         transactions.removeAll { removeIDs.contains($0.id) }
+        rebuildIndexById()
         if let sel = selectedTransaction, removeIDs.contains(sel.id) {
             selectedTransaction = nil
         }
         recomputeAllDerived()
+    }
+
+    private func rebuildIndexById() {
+        indexById.removeAll(keepingCapacity: true)
+        indexById.reserveCapacity(transactions.count)
+        for (idx, item) in transactions.enumerated() {
+            indexById[item.id] = idx
+        }
     }
 
     func resetFilters() {
@@ -308,7 +376,7 @@ final class LCDebugInspectorStore {
     var fridaInfo: LCDebugFridaInfo? = nil
 
     var selectedView: LCDebugSelectedView? = nil
-    var showSelectedViewSheet: Bool = false
+    var inspectedViewSheetItem: LCDebugSelectedView? = nil
 
     func replaceEvents(_ list: [LCDebugUIEventEntry]) {
         uiEvents = list
@@ -363,6 +431,104 @@ private enum LCDecodedSSEMessage: Sendable {
     case tap(LCDebugSelectedView)
 }
 
+private struct LCDebugDriveRequestPayload: Encodable, Sendable {
+    let steps: [LCDebugDriveStep]
+}
+
+private actor LCSSEBatchBuffer {
+    private var pending: [LCDecodedSSEMessage] = []
+    private var flushTask: Task<Void, Never>?
+    private let onFlush: @Sendable ([LCDecodedSSEMessage]) async -> Void
+
+    init(onFlush: @escaping @Sendable ([LCDecodedSSEMessage]) async -> Void) {
+        self.onFlush = onFlush
+        self.pending.reserveCapacity(32)
+    }
+
+    func append(_ message: LCDecodedSSEMessage) async {
+        pending.append(message)
+        let shouldFlushImmediately: Bool
+        switch message {
+        case .telemetry, .tap:
+            shouldFlushImmediately = true
+        default:
+            shouldFlushImmediately = pending.count >= 16
+        }
+
+        if shouldFlushImmediately {
+            await flushNow()
+        } else if flushTask == nil {
+            flushTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else { return }
+                await self?.flushFromTimer()
+            }
+        }
+    }
+
+    private func flushFromTimer() async {
+        flushTask = nil
+        await flushNow()
+    }
+
+    func flushNow() async {
+        flushTask?.cancel()
+        flushTask = nil
+        guard !pending.isEmpty else { return }
+        let batch = pending
+        pending.removeAll(keepingCapacity: true)
+        await onFlush(batch)
+    }
+
+    func cancel() {
+        flushTask?.cancel()
+        flushTask = nil
+        pending.removeAll()
+    }
+}
+
+private final class LCSSEDataTaskDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let continuation: AsyncThrowingStream<Data, Error>.Continuation
+    private let onConnected: @Sendable () -> Void
+
+    init(
+        continuation: AsyncThrowingStream<Data, Error>.Continuation,
+        onConnected: @escaping @Sendable () -> Void
+    ) {
+        self.continuation = continuation
+        self.onConnected = onConnected
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            completionHandler(.cancel)
+            continuation.finish(throwing: LCDebugClientError.httpStatus(http.statusCode, nil))
+            return
+        }
+        onConnected()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if !data.isEmpty {
+            continuation.yield(data)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        if let error {
+            continuation.finish(throwing: error)
+        } else {
+            continuation.finish()
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class LCDebugStudioManager {
@@ -377,11 +543,20 @@ final class LCDebugStudioManager {
     var jitStatusBanner: String? = nil
 
     @ObservationIgnored private var expectedPID: Int32 = 0
+    @ObservationIgnored private var guestTerminated: Bool = false
+    @ObservationIgnored private var consecutiveReconnectFailures: Int = 0
     @ObservationIgnored private var lastStatusSelectedView: LCDebugSelectedView? = nil
     @ObservationIgnored private nonisolated(unsafe) var connectionTask: Task<Void, Never>? = nil
     @ObservationIgnored private nonisolated(unsafe) var sseTask: Task<Void, Never>? = nil
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private let decoder = JSONDecoder()
+    @ObservationIgnored private let encoder = JSONEncoder()
+
+    private static let strictQueryValueAllowed: CharacterSet = {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-._~")
+        return cs
+    }()
 
     init() {
         let config = URLSessionConfiguration.ephemeral
@@ -447,8 +622,11 @@ final class LCDebugStudioManager {
     func startConnecting(expectedPID: Int32) {
         disconnect(clearPersistedSession: false)
         self.expectedPID = expectedPID
+        self.guestTerminated = false
+        self.consecutiveReconnectFailures = 0
         self.connectionError = nil
         self.isConnecting = true
+        self.telemetryStore.localPort = 0
         if expectedPID > 0 {
             telemetryStore.pid = Int(expectedPID)
         }
@@ -456,11 +634,17 @@ final class LCDebugStudioManager {
         connectionTask = Task { [weak self] in
             let deadline = Date().addingTimeInterval(25)
             while !Task.isCancelled && Date() < deadline {
-                guard let self else { return }
+                guard let self, !self.guestTerminated else { return }
+                if expectedPID > 0 && self.isProcessDead(expectedPID) {
+                    self.stopForDeadGuest(message: "Guest process (PID \(expectedPID)) exited.")
+                    return
+                }
                 if let discovered = self.discoverSession(expectedPID: expectedPID) {
                     self.telemetryStore.localPort = discovered.port
                     self.telemetryStore.pid = discovered.pid
-                    self.telemetryStore.authToken = discovered.token
+                    if !discovered.token.isEmpty {
+                        self.telemetryStore.authToken = discovered.token
+                    }
                     if await self.bootstrapConnection() {
                         self.isConnecting = false
                         return
@@ -468,14 +652,23 @@ final class LCDebugStudioManager {
                 }
                 try? await Task.sleep(for: .milliseconds(250))
             }
-            guard let self, !Task.isCancelled, !self.isConnected else { return }
+            guard let self, !Task.isCancelled, !self.isConnected, !self.guestTerminated else { return }
             self.isConnecting = false
-            self.connectionError = "Timed out connecting to Debug Agent (PID \(expectedPID)). Tap Reconnect to retry."
+            self.connectionError = "Timed out connecting to Debug Agent (PID \(expectedPID)). Tap Retry to reconnect."
         }
     }
 
     func reconnect() {
         startConnecting(expectedPID: expectedPID)
+    }
+
+    func markGuestExited(pid: Int32? = nil) {
+        guestTerminated = true
+        let targetPID = pid ?? (expectedPID > 0 ? expectedPID : Int32(telemetryStore.pid))
+        stopForDeadGuest(
+            message: targetPID > 0 ? "Guest process (PID \(targetPID)) exited." : "Guest process exited."
+        )
+        Self.clearStaleSessionMetadata(forPID: targetPID)
     }
 
     func disconnect(clearPersistedSession: Bool = true) {
@@ -485,9 +678,36 @@ final class LCDebugStudioManager {
         sseTask = nil
         isConnected = false
         isConnecting = false
+        consecutiveReconnectFailures = 0
         if clearPersistedSession {
-            Self.clearStaleSessionMetadata(forPID: expectedPID > 0 ? expectedPID : Int32(telemetryStore.pid))
+            let pidToClear = expectedPID > 0 ? expectedPID : Int32(telemetryStore.pid)
+            telemetryStore.localPort = 0
+            Self.clearStaleSessionMetadata(forPID: pidToClear)
         }
+    }
+
+    private func stopForDeadGuest(message: String) {
+        connectionTask?.cancel()
+        connectionTask = nil
+        sseTask?.cancel()
+        sseTask = nil
+        isConnected = false
+        isConnecting = false
+        telemetryStore.localPort = 0
+        connectionError = message
+    }
+
+    private func isProcessDead(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        errno = 0
+        if kill(pid, 0) != 0 && errno == ESRCH {
+            return true
+        }
+        errno = 0
+        if getpgid(pid) < 0 && errno == ESRCH {
+            return true
+        }
+        return false
     }
 
     private func bootstrapConnection() async -> Bool {
@@ -533,106 +753,148 @@ final class LCDebugStudioManager {
         }
     }
 
+    private nonisolated static func makeSSEChunkStream(
+        session: URLSession,
+        request: URLRequest,
+        onConnected: @escaping @Sendable () -> Void
+    ) -> AsyncThrowingStream<Data, Error> {
+        AsyncThrowingStream { continuation in
+            let delegate = LCSSEDataTaskDelegate(continuation: continuation, onConnected: onConnected)
+            let task = session.dataTask(with: request)
+            task.delegate = delegate
+            continuation.onTermination = { @Sendable _ in
+                task.cancel()
+            }
+            task.resume()
+        }
+    }
+
     private func startSSEStream() {
         sseTask?.cancel()
         let session = self.session
 
         sseTask = Task.detached(priority: .utility) { [weak self] in
             let bgDecoder = JSONDecoder()
+            var retryAttempt = 0
+
             while !Task.isCancelled {
                 guard let req = await self?.makeStreamRequest() else {
                     break
                 }
 
-                do {
-                    let (bytes, response) = try await session.bytes(for: req)
-                    if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                        throw URLError(.badServerResponse)
-                    }
-
+                let batchBuffer = LCSSEBatchBuffer { [weak self] batch in
                     await MainActor.run { [weak self] in
-                        self?.isConnected = true
-                        self?.connectionError = nil
+                        self?.applySSEBatch(batch)
+                    }
+                }
+
+                var receivedConnected = false
+                do {
+                    let stream = Self.makeSSEChunkStream(session: session, request: req) { [weak self] in
+                        Task { @MainActor [weak self] in
+                            self?.isConnected = true
+                            self?.connectionError = nil
+                            self?.consecutiveReconnectFailures = 0
+                        }
                     }
 
                     var currentEvent = "message"
                     var dataLines: [String] = []
-                    var lineBuffer: [UInt8] = []
-                    lineBuffer.reserveCapacity(512)
-                    var pendingBatch: [LCDecodedSSEMessage] = []
-                    pendingBatch.reserveCapacity(32)
-                    var lastFlushTime = CFAbsoluteTimeGetCurrent()
+                    var lineBuffer = Data()
+                    lineBuffer.reserveCapacity(1024)
 
-                    for try await byte in bytes {
+                    func handleDecodedLine(_ line: String) async {
+                        if line.isEmpty {
+                            if !dataLines.isEmpty {
+                                let joined = dataLines.joined(separator: "\n")
+                                if let decoded = Self.decodeSSEEvent(name: currentEvent, jsonString: joined, decoder: bgDecoder) {
+                                    await batchBuffer.append(decoded)
+                                }
+                            }
+                            currentEvent = "message"
+                            dataLines.removeAll(keepingCapacity: true)
+                        } else if line.hasPrefix(":") {
+                            // SSE comment / keepalive
+                        } else if line.hasPrefix("event:") {
+                            currentEvent = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                        } else if line.hasPrefix("data:") {
+                            var payload = String(line.dropFirst(5))
+                            if payload.hasPrefix(" ") {
+                                payload.removeFirst()
+                            }
+                            dataLines.append(payload)
+                        }
+                    }
+
+                    for try await chunk in stream {
                         if Task.isCancelled { break }
-                        if byte == 0x0A {
-                            if lineBuffer.last == 0x0D {
-                                lineBuffer.removeLast()
-                            }
-                            let line = String(decoding: lineBuffer, as: UTF8.self)
-                            lineBuffer.removeAll(keepingCapacity: true)
+                        if !receivedConnected {
+                            receivedConnected = true
+                            retryAttempt = 0
+                        }
 
-                            if line.isEmpty {
-                                if !dataLines.isEmpty {
-                                    let joined = dataLines.joined(separator: "\n")
-                                    if let decoded = Self.decodeSSEEvent(name: currentEvent, jsonString: joined, decoder: bgDecoder) {
-                                        pendingBatch.append(decoded)
-                                    }
+                        var sliceStart = chunk.startIndex
+                        while let lfIndex = chunk[sliceStart...].firstIndex(of: 0x0A) {
+                            if lineBuffer.isEmpty {
+                                var lineSlice = chunk[sliceStart..<lfIndex]
+                                if lineSlice.last == 0x0D {
+                                    lineSlice = lineSlice.dropLast()
                                 }
-                                currentEvent = "message"
-                                dataLines.removeAll(keepingCapacity: true)
-
-                                let now = CFAbsoluteTimeGetCurrent()
-                                let shouldFlushNow = pendingBatch.count >= 16 || (now - lastFlushTime) >= 0.05 || pendingBatch.last.map({
-                                    if case .telemetry = $0 { return true }
-                                    if case .tap = $0 { return true }
-                                    return false
-                                }) == true
-                                if shouldFlushNow && !pendingBatch.isEmpty {
-                                    let batchToApply = pendingBatch
-                                    pendingBatch.removeAll(keepingCapacity: true)
-                                    lastFlushTime = now
-                                    await MainActor.run { [weak self] in
-                                        self?.applySSEBatch(batchToApply)
-                                    }
+                                await handleDecodedLine(String(decoding: lineSlice, as: UTF8.self))
+                            } else {
+                                lineBuffer.append(contentsOf: chunk[sliceStart..<lfIndex])
+                                if lineBuffer.last == 0x0D {
+                                    lineBuffer.removeLast()
                                 }
-                            } else if line.hasPrefix("event:") {
-                                currentEvent = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-                            } else if line.hasPrefix("data:") {
-                                var payload = String(line.dropFirst(5))
-                                if payload.hasPrefix(" ") {
-                                    payload.removeFirst()
-                                }
-                                dataLines.append(payload)
+                                let line = String(decoding: lineBuffer, as: UTF8.self)
+                                lineBuffer.removeAll(keepingCapacity: true)
+                                await handleDecodedLine(line)
                             }
-                        } else {
-                            lineBuffer.append(byte)
+                            sliceStart = chunk.index(after: lfIndex)
+                        }
+                        if sliceStart < chunk.endIndex {
+                            lineBuffer.append(contentsOf: chunk[sliceStart..<chunk.endIndex])
                         }
                     }
 
-                    if !pendingBatch.isEmpty {
-                        let remaining = pendingBatch
-                        await MainActor.run { [weak self] in
-                            self?.applySSEBatch(remaining)
+                    // Handle any final trailing event if the stream closed cleanly after a non-empty line
+                    if !lineBuffer.isEmpty {
+                        if lineBuffer.last == 0x0D {
+                            lineBuffer.removeLast()
                         }
+                        await handleDecodedLine(String(decoding: lineBuffer, as: UTF8.self))
+                        lineBuffer.removeAll(keepingCapacity: true)
                     }
+                    if !dataLines.isEmpty {
+                        await handleDecodedLine("")
+                    }
+                    await batchBuffer.flushNow()
 
                     if !Task.isCancelled {
                         await MainActor.run { [weak self] in
-                            self?.isConnected = false
-                            self?.connectionError = "Live stream closed. Reconnecting…"
+                            guard let self, !self.guestTerminated else { return }
+                            self.isConnected = false
+                            self.connectionError = "Live stream closed. Reconnecting…"
                         }
                     }
                 } catch {
+                    await batchBuffer.cancel()
                     if Task.isCancelled { break }
                     await MainActor.run { [weak self] in
-                        self?.isConnected = false
-                        self?.connectionError = "Live stream disconnected. Reconnecting…"
+                        guard let self, !self.guestTerminated else { return }
+                        self.isConnected = false
+                        self.connectionError = "Live stream disconnected. Reconnecting…"
                     }
                 }
 
+                await batchBuffer.cancel()
                 if Task.isCancelled { break }
-                try? await Task.sleep(for: .seconds(1))
+
+                retryAttempt += 1
+                let delaySeconds = min(retryAttempt, 4)
+                try? await Task.sleep(for: .seconds(delaySeconds))
+                if Task.isCancelled { break }
+
                 let stillAlive = await self?.refreshForReconnect() ?? false
                 if !stillAlive {
                     break
@@ -642,20 +904,71 @@ final class LCDebugStudioManager {
     }
 
     private func makeStreamRequest() -> URLRequest? {
-        guard let base = baseURL else { return nil }
+        guard !guestTerminated, let base = baseURL else { return nil }
         var req = authorizedRequest(url: base.appendingPathComponent("api/stream"))
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         req.timeoutInterval = 3600
         return req
     }
 
     private func refreshForReconnect() async -> Bool {
-        if expectedPID > 0 && kill(expectedPID, 0) != 0 && errno == ESRCH {
-            isConnected = false
-            connectionError = "Guest process (PID \(expectedPID)) exited."
+        if guestTerminated {
+            stopForDeadGuest(message: "Guest process exited.")
             return false
         }
-        await refreshStatusAndSnapshots()
-        return baseURL != nil
+
+        let targetPID = expectedPID > 0 ? expectedPID : Int32(telemetryStore.pid)
+        if isProcessDead(targetPID) {
+            stopForDeadGuest(message: "Guest process (PID \(targetPID)) exited.")
+            return false
+        }
+
+        if let discovered = discoverSession(expectedPID: targetPID) {
+            if discovered.port > 0 {
+                telemetryStore.localPort = discovered.port
+            }
+            if !discovered.token.isEmpty {
+                telemetryStore.authToken = discovered.token
+            }
+        }
+
+        guard let base = baseURL else {
+            stopForDeadGuest(message: "Debug session closed.")
+            return false
+        }
+
+        if let status: LCDebugStatusSnapshot = await fetchJSON(url: base.appendingPathComponent("api/status")) {
+            if targetPID > 0, let actualPID = status.pid, actualPID != Int(targetPID) {
+                stopForDeadGuest(message: "Guest process (PID \(targetPID)) exited.")
+                return false
+            }
+            consecutiveReconnectFailures = 0
+            apply(status: status)
+            isConnected = true
+            connectionError = nil
+            await fetchInitialCollections(base: base)
+            return baseURL != nil && !guestTerminated
+        }
+
+        consecutiveReconnectFailures += 1
+        if guestTerminated || isProcessDead(targetPID) {
+            stopForDeadGuest(
+                message: targetPID > 0 ? "Guest process (PID \(targetPID)) exited." : "Guest process exited."
+            )
+            return false
+        }
+
+        if consecutiveReconnectFailures >= 5 {
+            stopForDeadGuest(
+                message: targetPID > 0
+                    ? "Guest process (PID \(targetPID)) is no longer reachable. Tap Retry to reconnect."
+                    : "Debug Agent is no longer reachable. Tap Retry to reconnect."
+            )
+            return false
+        }
+
+        return baseURL != nil && !guestTerminated
     }
 
     private nonisolated static func decodeSSEEvent(name: String, jsonString: String, decoder: JSONDecoder) -> LCDecodedSSEMessage? {
@@ -859,6 +1172,12 @@ final class LCDebugStudioManager {
         return await fetchJSON(url: url)
     }
 
+    private static func ensureExportsDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("LCExports", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     func exportHARFileURL(redact: Bool) async -> URL? {
         guard let base = baseURL else { return nil }
         var comp = URLComponents(url: base.appendingPathComponent("api/network/har"), resolvingAgainstBaseURL: false)
@@ -869,7 +1188,7 @@ final class LCDebugStudioManager {
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 return nil
             }
-            let outURL = FileManager.default.temporaryDirectory
+            let outURL = try Self.ensureExportsDirectory()
                 .appendingPathComponent("LiveContainer-Network-\(Int(Date().timeIntervalSince1970)).har")
             try data.write(to: outURL, options: .atomic)
             return outURL
@@ -884,10 +1203,10 @@ final class LCDebugStudioManager {
             let sub = (entry.subsystem?.isEmpty == false) ? ":\(entry.subsystem!)" : ""
             return "\(stamp.isEmpty ? "" : "[\(stamp)] ")[\(entry.stream.uppercased())\(sub)] \(entry.text)"
         }.joined(separator: "\n")
-        let outURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("LiveContainer-Logs-\(Int(Date().timeIntervalSince1970)).log")
         guard let data = content.data(using: .utf8) else { return nil }
         do {
+            let outURL = try Self.ensureExportsDirectory()
+                .appendingPathComponent("LiveContainer-Logs-\(Int(Date().timeIntervalSince1970)).log")
             try data.write(to: outURL, options: .atomic)
             return outURL
         } catch {
@@ -910,10 +1229,12 @@ final class LCDebugStudioManager {
         if !target.body.isEmpty {
             payload["body"] = target.body
         }
-        var req = authorizedRequest(url: base.appendingPathComponent("api/network/replay"))
-        req.httpMethod = "POST"
+        var req = authorizedRequest(
+            url: base.appendingPathComponent("api/network/replay"),
+            method: "POST",
+            contentType: "application/json"
+        )
         req.timeoutInterval = 35
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         do {
             let (data, _) = try await session.data(for: req)
@@ -1006,44 +1327,270 @@ final class LCDebugStudioManager {
         }
     }
 
+    // MARK: - Agent-Ready Screenshot, UI Driver & Test Events API
+
+    func captureScreenshot(includeTree: Bool = true, maxWidth: Int = 720) async throws -> LCDebugScreenshotResult {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        var comp = URLComponents(url: base.appendingPathComponent("api/screenshot"), resolvingAgainstBaseURL: false)
+        comp?.queryItems = [
+            URLQueryItem(name: "tree", value: includeTree ? "1" : "0"),
+            URLQueryItem(name: "maxWidth", value: String(max(64, maxWidth)))
+        ]
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        var req = authorizedRequest(url: url, method: "GET")
+        req.timeoutInterval = 20
+        return try await sendAndDecode(request: req, as: LCDebugScreenshotResult.self)
+    }
+
+    func driveUI(steps: [LCDebugDriveStep]) async throws -> LCDebugDriveResult {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let payload = LCDebugDriveRequestPayload(steps: steps)
+        let bodyData: Data
+        do {
+            bodyData = try encoder.encode(payload)
+        } catch {
+            throw LCDebugClientError.encodingFailed
+        }
+        var req = authorizedRequest(
+            url: base.appendingPathComponent("api/drive"),
+            method: "POST",
+            contentType: "application/json"
+        )
+        req.timeoutInterval = 30
+        req.httpBody = bodyData
+        return try await sendAndDecode(request: req, as: LCDebugDriveResult.self)
+    }
+
+    func fetchTestEvents() async throws -> LCDebugTestEventsResult {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let req = authorizedRequest(url: base.appendingPathComponent("api/tests"), method: "GET")
+        return try await sendAndDecode(request: req, as: LCDebugTestEventsResult.self)
+    }
+
+    // MARK: - JIT Attachment (Child LiveProcess PID)
+
+    private static func encodeQueryValue(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: strictQueryValueAllowed) ?? value
+    }
+
+    private static func buildStrictURL(scheme: String, host: String, queryItems: [(String, String)]) -> URL? {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        if !queryItems.isEmpty {
+            components.percentEncodedQuery = queryItems
+                .map { "\(encodeQueryValue($0.0))=\(encodeQueryValue($0.1))" }
+                .joined(separator: "&")
+        }
+        return components.url
+    }
+
+    private func launchEnablerInSecondaryLC(
+        schemeToMatch: String,
+        innerURL: URL,
+        enablerDisplayName: String
+    ) async -> Bool {
+        let model = DataManager.shared.model
+        var candidateLists = [model.apps]
+        if model.isHiddenAppUnlocked || !LCUtils.appGroupUserDefault.bool(forKey: "LCStrictHiding") {
+            candidateLists.append(model.hiddenApps)
+        }
+
+        var appToLaunch: LCAppModel? = nil
+        appLoop:
+        for appList in candidateLists {
+            for app in appList {
+                if let schemes = app.appInfo.urlSchemes() {
+                    for scheme in schemes {
+                        if let schemeStr = scheme as? String, schemeStr == schemeToMatch {
+                            appToLaunch = app
+                            break appLoop
+                        }
+                    }
+                }
+            }
+        }
+
+        guard let appToLaunch else {
+            jitStatusBanner = "\(enablerDisplayName) is not installed in LiveContainer."
+            return false
+        }
+        guard appToLaunch.uiIsShared else {
+            jitStatusBanner = "\(enablerDisplayName) is installed in LiveContainer, but must be converted to a shared app."
+            return false
+        }
+
+        var freeScheme = LCSharedUtils.getContainerUsingLCScheme(withFolderName: appToLaunch.uiDefaultDataFolder)
+        if freeScheme == nil {
+            LCUtils.forEachInstalledLC(isFree: true) { scheme, shouldBreak in
+                freeScheme = scheme
+                shouldBreak = true
+            }
+        }
+        guard let freeScheme else {
+            jitStatusBanner = "No free LiveContainer is available for \(enablerDisplayName). Close another LiveContainer or choose another JIT method."
+            return false
+        }
+
+        let encodedInner = Data(innerURL.absoluteString.utf8).base64EncodedString()
+        guard let launchURL = Self.buildStrictURL(
+            scheme: freeScheme,
+            host: "open-url",
+            queryItems: [("url", encodedInner)]
+        ) else {
+            jitStatusBanner = "Failed to build \(enablerDisplayName) handoff URL."
+            return false
+        }
+
+        LCUtils.appGroupUserDefault.set(freeScheme, forKey: "LCLaunchExtensionScheme")
+        LCUtils.appGroupUserDefault.set(appToLaunch.appInfo.relativeBundlePath, forKey: "LCLaunchExtensionBundleID")
+        LCUtils.appGroupUserDefault.set(Date.now, forKey: "LCLaunchExtensionLaunchDate")
+        await UIApplication.shared.open(launchURL)
+        return true
+    }
+
     func attachJIT(for appModel: LCAppModel) async {
-        guard telemetryStore.pid > 0 else {
+        let pid = telemetryStore.pid > 0 ? telemetryStore.pid : Int(expectedPID)
+        guard pid > 0 else {
             jitStatusBanner = "Waiting for guest process PID…"
             return
         }
-        let pid = telemetryStore.pid
-        let enabler = JITEnablerType(rawValue: UserDefaults.lcShared().integer(forKey: "LCJITEnablerType"))
-        let bundleId = Bundle.main.bundleIdentifier ?? ""
-        let script = appModel.jitLaunchScriptJs?.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
 
-        if enabler == .StosDebug {
-            let encoded = script.map { "&script=\($0)" } ?? ""
-            let safeName = appModel.displayName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? appModel.displayName
-            if let url = URL(string: "stosdebug://enableJIT?bundleId=\(bundleId)&appName=\(safeName)&pid=\(pid)&forcePID=true\(encoded)") {
-                await UIApplication.shared.open(url)
-                jitStatusBanner = "Requested optional JIT via StosDebug for PID \(pid)."
+        let groupDefaults = UserDefaults.lcShared() ?? LCUtils.appGroupUserDefault
+        let enabler = JITEnablerType(rawValue: groupDefaults.integer(forKey: "LCJITEnablerType")) ?? .SideJITServer
+        let bundleId = Bundle.main.bundleIdentifier ?? ""
+        let rawScript = appModel.jitLaunchScriptJs?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyScript = (rawScript?.isEmpty == false) ? rawScript : nil
+
+        switch enabler {
+        case .StosDebug, .StosDebugLC:
+            var queryItems: [(String, String)] = [
+                ("bundleId", bundleId),
+                ("appName", appModel.displayName),
+                ("pid", String(pid))
+            ]
+            if enabler == .StosDebugLC {
+                queryItems.append(("relaunchApp", "false"))
             }
-            return
-        }
-        if enabler == .StikJIT {
-            let encoded = script.map { "&script-data=\($0)" } ?? ""
-            if let url = URL(string: "stikjit://enable-jit?bundle-id=\(bundleId)&pid=\(pid)\(encoded)") {
-                await UIApplication.shared.open(url)
-                jitStatusBanner = "Requested optional JIT via StikDebug for PID \(pid)."
+            queryItems.append(("forcePID", "true"))
+            if let script = nonEmptyScript {
+                queryItems.append(("script", script))
             }
-            return
-        }
-        _ = await LCUtils.askForJIT(withScript: appModel.jitLaunchScriptJs, appName: appModel.displayName, classicMode: 0) { [weak self] msg in
-            self?.jitStatusBanner = msg
+            guard let url = Self.buildStrictURL(scheme: "stosdebug", host: "enableJIT", queryItems: queryItems) else {
+                jitStatusBanner = "Failed to build StosDebug URL for PID \(pid)."
+                return
+            }
+            if enabler == .StosDebugLC {
+                if await launchEnablerInSecondaryLC(schemeToMatch: "stosdebug", innerURL: url, enablerDisplayName: "StosDebug") {
+                    jitStatusBanner = "Requested JIT via StosDebug (LiveContainer) for PID \(pid)."
+                }
+            } else {
+                await UIApplication.shared.open(url)
+                jitStatusBanner = "Requested JIT via StosDebug for PID \(pid)."
+            }
+
+        case .StikJIT, .StikJITLC:
+            var queryItems: [(String, String)] = [
+                ("bundle-id", bundleId),
+                ("pid", String(pid))
+            ]
+            if let script = nonEmptyScript {
+                queryItems.append(("script-data", script))
+            }
+            guard let url = Self.buildStrictURL(scheme: "stikjit", host: "enable-jit", queryItems: queryItems) else {
+                jitStatusBanner = "Failed to build StikDebug URL for PID \(pid)."
+                return
+            }
+            if enabler == .StikJITLC {
+                if await launchEnablerInSecondaryLC(schemeToMatch: "stikjit", innerURL: url, enablerDisplayName: "StikDebug") {
+                    jitStatusBanner = "Requested JIT via StikDebug (LiveContainer) for PID \(pid)."
+                }
+            } else {
+                await UIApplication.shared.open(url)
+                jitStatusBanner = "Requested JIT via StikDebug for PID \(pid)."
+            }
+
+        case .SideStore:
+            guard let url = Self.buildStrictURL(
+                scheme: "sidestore",
+                host: "enable-jit",
+                queryItems: [
+                    ("bundle-id", bundleId),
+                    ("pid", String(pid))
+                ]
+            ) else {
+                jitStatusBanner = "Failed to build SideStore URL for PID \(pid)."
+                return
+            }
+            await UIApplication.shared.open(url)
+            jitStatusBanner = "Requested JIT via SideStore for PID \(pid)."
+
+        case .SideJITServer:
+            let serverAddress = (groupDefaults.string(forKey: "LCSideJITServerAddress") ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let deviceUDID = (groupDefaults.string(forKey: "LCDeviceUDID") ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !serverAddress.isEmpty, !deviceUDID.isEmpty,
+                  var components = URLComponents(string: serverAddress) else {
+                jitStatusBanner = "Configure SideJITServer address and Device UDID in Settings first."
+                return
+            }
+            let rawBasePath = components.percentEncodedPath
+            let basePath = rawBasePath.hasSuffix("/") ? String(rawBasePath.dropLast()) : rawBasePath
+            let encodedUDID = Self.encodeQueryValue(deviceUDID)
+            let encodedBundle = Self.encodeQueryValue(bundleId)
+            components.percentEncodedPath = "\(basePath)/\(encodedUDID)/\(encodedBundle)"
+            components.percentEncodedQuery = "pid=\(Self.encodeQueryValue(String(pid)))"
+            guard let targetURL = components.url else {
+                jitStatusBanner = "Failed to construct SideJITServer URL."
+                return
+            }
+            jitStatusBanner = "Contacting SideJITServer for PID \(pid)…"
+            do {
+                let (data, _) = try await URLSession.shared.data(for: URLRequest(url: targetURL))
+                let reply = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                jitStatusBanner = reply.isEmpty ? "SideJITServer responded for PID \(pid)." : reply
+            } catch {
+                jitStatusBanner = "Failed to contact SideJITServer: \(error.localizedDescription)"
+            }
+
+        case .JITStreamerEBLegacy:
+            jitStatusBanner = "JitStreamer-EB Legacy only supports relaunch JIT. Switch to StikDebug, StosDebug, SideStore, or SideJITServer to attach to live PID \(pid)."
         }
     }
 
-    private func authorizedRequest(url: URL) -> URLRequest {
+    private func authorizedRequest(url: URL, method: String = "GET", contentType: String? = nil) -> URLRequest {
         var req = URLRequest(url: url)
-        if !telemetryStore.authToken.isEmpty {
-            req.setValue("Bearer \(telemetryStore.authToken)", forHTTPHeaderField: "Authorization")
+        req.httpMethod = method
+        let token = telemetryStore.authToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let contentType {
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
         }
         return req
+    }
+
+    private func sendAndDecode<T: Decodable>(request: URLRequest, as type: T.Type) async throws -> T {
+        let (data, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let bodyPreview = String(decoding: data.prefix(256), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw LCDebugClientError.httpStatus(http.statusCode, bodyPreview.isEmpty ? nil : bodyPreview)
+        }
+        do {
+            return try decoder.decode(type, from: data)
+        } catch {
+            throw LCDebugClientError.decodingFailed(error.localizedDescription)
+        }
     }
 
     private func fetchJSON<T: Decodable>(url: URL) async -> T? {
@@ -1060,9 +1607,11 @@ final class LCDebugStudioManager {
 
     private func postAction(_ body: [String: Any]) async {
         guard let base = baseURL else { return }
-        var req = authorizedRequest(url: base.appendingPathComponent("api/action"))
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var req = authorizedRequest(
+            url: base.appendingPathComponent("api/action"),
+            method: "POST",
+            contentType: "application/json"
+        )
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         _ = try? await session.data(for: req)
     }

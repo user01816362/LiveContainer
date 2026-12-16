@@ -392,12 +392,14 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 Text(errorInfo)
             }
             .betterFileImporter(isPresented: $choosingIPA, types: [.ipa, .tipa], multiple: false, callback: { fileUrls in
-                Task { await startInstallApp(fileUrls[0], forceEdit: false) }
+                guard let fileUrl = fileUrls.first else { return }
+                Task { await startInstallApp(fileUrl, forceEdit: false) }
             }, onDismiss: {
                 choosingIPA = false
             })
             .betterFileImporter(isPresented: $choosingIPAForEdit, types: [.ipa, .tipa], multiple: false, callback: { fileUrls in
-                Task { await startInstallApp(fileUrls[0], forceEdit: true) }
+                guard let fileUrl = fileUrls.first else { return }
+                Task { await startInstallApp(fileUrl, forceEdit: true) }
             }, onDismiss: {
                 choosingIPAForEdit = false
             })
@@ -528,6 +530,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             }
             .onAppear {
                 if !isViewAppeared {
+                    isViewAppeared = true
                     if let webpageUrlStr = UserDefaults.standard.string(forKey: "webPageToOpen") {
                         Task { await openWebView(urlString: webpageUrlStr) }
                         UserDefaults.standard.set(nil, forKey: "webPageToOpen")
@@ -536,7 +539,6 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                     guard sharedModel.selectedTab == .apps, let link = sharedModel.deepLink else { return }
                     sharedModel.deepLink = nil
                     handleURL(url: link)
-                    isViewAppeared = true
                 }
             }
             .onChange(of: sharedModel.deepLink) { _, link in

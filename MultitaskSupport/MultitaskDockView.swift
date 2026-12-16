@@ -323,12 +323,26 @@ final class AppInfoProvider {
         return calculateIconSize(for: dockWidth)
     }
 
+    private var activeWindowScene: UIWindowScene? {
+        let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return windowScenes.first(where: { $0.activationState == .foregroundActive })
+            ?? windowScenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? windowScenes.first
+    }
+
     public var keyWindow: UIWindow? {
-        UIApplication.shared.connectedScenes
+        if let scene = activeWindowScene {
+            if let key = scene.keyWindow ?? scene.windows.first(where: { $0.isKeyWindow }) {
+                return key
+            }
+            if let window = scene.windows.first(where: { !$0.isHidden }) ?? scene.windows.first {
+                return window
+            }
+        }
+        return UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .flatMap { $0.windows }
-            .first(where: { $0.isKeyWindow }) ??
-        (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first
+            .first(where: { $0.isKeyWindow })
     }
 
     public var safeAreaInsets: UIEdgeInsets {
@@ -339,10 +353,22 @@ final class AppInfoProvider {
         let bounds = keyWindow?.bounds ?? .zero
         return max(0, bounds.height - safeAreaInsets.top - safeAreaInsets.bottom)
     }
+
+    @objc public func ensureWindowHostingViewAttached() {
+        guard let rootView = keyWindow?.rootViewController?.view else { return }
+        if windowHostingView.superview !== rootView {
+            windowHostingView.frame = rootView.bounds
+            windowHostingView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            rootView.addSubview(windowHostingView)
+        } else if windowHostingView.frame != rootView.bounds {
+            windowHostingView.frame = rootView.bounds
+        }
+        rootView.bringSubviewToFront(windowHostingView)
+    }
     
     override init() {
         super.init()
-        keyWindow?.rootViewController?.view.subviews.first?.addSubview(self.windowHostingView)
+        ensureWindowHostingViewAttached()
         setupDockView()
         NotificationCenter.default.addObserver(
             self,
@@ -547,15 +573,18 @@ final class AppInfoProvider {
         let currentDockWidth = self.dockWidth
         let initialHeight = Constants.initialDockShowHeight
         
+        ensureWindowHostingViewAttached()
         // If not already in view hierarchy, add it
-        if hostingController.view.superview == nil {
+        if hostingController.view.superview !== keyWindow {
             keyWindow.addSubview(hostingController.view)
-            hostingController.view.frame = CGRect(
-                x: screenBounds.width - currentDockWidth,
-                y: (screenBounds.height - initialHeight) / 2,
-                width: currentDockWidth,
-                height: initialHeight
-            )
+            if hostingController.view.frame.isEmpty {
+                hostingController.view.frame = CGRect(
+                    x: screenBounds.width - currentDockWidth,
+                    y: (screenBounds.height - initialHeight) / 2,
+                    width: currentDockWidth,
+                    height: initialHeight
+                )
+            }
         }
         
         self.updateDockFrame(animated: false) 
@@ -762,19 +791,24 @@ final class AppInfoProvider {
     // Find and bring corresponding multitask view to front
     func bringMultitaskViewToFront(uuid: String, from center: CGPoint? = nil) -> Bool {
         self.noteUserActivity(wakeDock: true)
-        guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
+        ensureWindowHostingViewAttached()
+        guard let windowScene = activeWindowScene else {
             return false
         }
-
-        for window in windowScene.windows {
-            if let targetView = findMultitaskView(in: window, withUUID: uuid) {
-                passURLSchemeToView(targetView)
-                animateViewAppearance(targetView, from: center, in: window)
-                return true
-            }
+        guard let targetView = findMultitaskView(withUUID: uuid) else {
+            return false
         }
-        
-        return false
+        let targetWindow = targetView.window
+            ?? windowScene.keyWindow
+            ?? windowScene.windows.first(where: { $0.isKeyWindow })
+            ?? windowScene.windows.first(where: { !$0.isHidden })
+            ?? windowScene.windows.first
+        guard let window = targetWindow else {
+            return false
+        }
+        passURLSchemeToView(targetView)
+        animateViewAppearance(targetView, from: center, in: window)
+        return true
     }
 
     private func passURLSchemeToView(_ view: UIView) {
@@ -801,8 +835,10 @@ final class AppInfoProvider {
             view.isHidden = true
             view.transform = .identity
             let origFrame = view.frame
-            let pipManager = PiPManager.shared!
-            if let decoratedVC = view._viewDelegate(), pipManager.isPiP(withDecoratedVC: decoratedVC) {
+            if PiPManager.isPiPActive,
+               let pipManager = PiPManager.sharedIfCreated,
+               let decoratedVC = view._viewDelegate(),
+               pipManager.isPiP(withDecoratedVC: decoratedVC) {
                 pipManager.stopPiP()
             } else {
                 view.transform = CGAffineTransform(scaleX: 0.1, y: 0.1)
@@ -848,13 +884,13 @@ final class AppInfoProvider {
         }
     }
     
-    // Recursively find multitask view
-    private func findMultitaskView(in view: UIView, withUUID uuid: String) -> UIView? {
+    private func findMultitaskView(withUUID uuid: String) -> UIView? {
         apps.first { $0.appUUID == uuid }?.view
     }
     
     @objc public func addRunningAppWithInfo(_ appInfo: LCAppInfo?, appUUID: String, view: UIView?) {
         guard isDockEnabled() else { return }
+        ensureWindowHostingViewAttached()
         
         if apps.contains(where: { $0.appUUID == appUUID }) {
             return

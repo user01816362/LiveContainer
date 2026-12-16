@@ -100,6 +100,8 @@
 @property(nonatomic) bool isAppTerminationRequested;
 @property(nonatomic) BOOL isObservingDefaults;
 @property(nonatomic) BOOL isObservingKeyboard;
+@property(nonatomic) BOOL didRemoveFromHierarchy;
+@property(nonatomic) BOOL didShowTerminatedLabel;
 @property(nonatomic) CGFloat keyboardShiftY;
 @end
 
@@ -126,6 +128,7 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
 - (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC {
     self = [super initWithNibName:nil bundle:nil];
     self.view = [[LCDecoratedWindowStackView alloc] initWithFrame:self.view.frame];
+    [MultitaskDockManager.shared ensureWindowHostingViewAttached];
     [MultitaskDockManager.shared.windowHostingView addSubview:self.view];
     [rootVC addChildViewController:self];
     
@@ -153,8 +156,8 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
             [UIAction actionWithTitle:@"lc.multitask.enablePip".loc image:[UIImage systemImageNamed:@"pip.enter"] identifier:nil handler:^(UIAction * _Nonnull action) {
                 __strong typeof(weakSelf) innerSelf = weakSelf;
                 if (!innerSelf) return;
-                if ([PiPManager.shared isPiPWithVC:innerSelf.appSceneVC]) {
-                    [PiPManager.shared stopPiP];
+                if ([PiPManager.sharedIfCreated isPiPWithVC:innerSelf.appSceneVC]) {
+                    [PiPManager.sharedIfCreated stopPiP];
                 } else {
                     [PiPManager.shared startPiPWithVC:innerSelf.appSceneVC];
                 }
@@ -277,7 +280,7 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
     
     CGRect contentFrame = CGRectMake(0, 0, self.view.frame.size.width, self.view.frame.size.height - navBarHeight);
     UIView *fixedPositionContentView = [[UIView alloc] initWithFrame:contentFrame];
-    self.contentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    fixedPositionContentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
         [self.view insertArrangedSubview:fixedPositionContentView atIndex:0];
     } else {
@@ -411,6 +414,14 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
     if (_isObservingKeyboard) {
         _isObservingKeyboard = NO;
         [NSNotificationCenter.defaultCenter removeObserver:self];
+    }
+    if (_pidAvailableHandler) {
+        void (^pendingHandler)(NSNumber * _Nullable, NSError * _Nullable) = _pidAvailableHandler;
+        _pidAvailableHandler = nil;
+        NSError *deallocError = [NSError errorWithDomain:@"LiveProcess" code:3 userInfo:@{NSLocalizedDescriptionKey: @"Window controller was deallocated before initialization completed."}];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            pendingHandler(nil, deallocError);
+        });
     }
 }
 
@@ -582,9 +593,19 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
 }
 
 - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
+    void (^pendingHandler)(NSNumber * _Nullable, NSError * _Nullable) = self.pidAvailableHandler;
+    if (pendingHandler) {
+        self.pidAvailableHandler = nil;
+        NSError *exitError = [NSError errorWithDomain:@"LiveProcess" code:3 userInfo:@{NSLocalizedDescriptionKey: @"App terminated before initialization completed."}];
+        pendingHandler(nil, exitError);
+    }
     BOOL skipTerminationScreen = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCSkipTerminatedScreen"];
     BOOL isManual = _isAppTerminationRequested;
     if(isManual || skipTerminationScreen) {
+        if (self.didRemoveFromHierarchy) {
+            return;
+        }
+        self.didRemoveFromHierarchy = YES;
         
         MultitaskDockManager *dock = [MultitaskDockManager shared];
         [dock removeRunningApp:self.dataUUID];
@@ -598,10 +619,12 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
             [self removeFromParentViewController];
         }];
         
-        if(skipTerminationScreen) {
-            [MultitaskRelaunchManager scheduleRelaunchIfNeededWithBundleId:self.appSceneVC.bundleId dataUUID:self.dataUUID isManualTermination:isManual];
+        NSString *bundleId = vc.bundleId ?: self.appSceneVC.bundleId;
+        if(skipTerminationScreen && bundleId.length > 0 && self.dataUUID.length > 0) {
+            [MultitaskRelaunchManager scheduleRelaunchIfNeededWithBundleId:bundleId dataUUID:self.dataUUID isManualTermination:isManual];
         }
-    } else {
+    } else if (!self.didShowTerminatedLabel) {
+        self.didShowTerminatedLabel = YES;
         UILabel *label = [[UILabel alloc] initWithFrame:self.view.bounds];
         label.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         label.lineBreakMode = NSLineBreakByWordWrapping;
@@ -614,19 +637,51 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
 
 - (void)appSceneVC:(AppSceneViewController*)vc didInitializeWithError:(NSError *)error {
     dispatch_async(dispatch_get_main_queue(), ^{
+        void (^handler)(NSNumber * _Nullable, NSError * _Nullable) = self.pidAvailableHandler;
+        self.pidAvailableHandler = nil;
         if(error) {
-            [vc appTerminationCleanUp];
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"lc.common.error".loc message:error.localizedDescription preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"lc.common.ok".loc style:UIAlertActionStyleCancel handler:nil]];
-            [alert addAction:[UIAlertAction actionWithTitle:@"lc.common.copy".loc style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-                UIPasteboard.generalPasteboard.string = error.localizedDescription;
+            if (handler) {
+                handler(nil, error);
+            }
+            NSString *message = error.localizedDescription ?: @"Unknown error";
+            UIWindow *activeWindow = self.view.window ?: MultitaskDockManager.shared.keyWindow;
+            UIViewController *presenter = activeWindow.rootViewController;
+            while (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed) {
+                presenter = presenter.presentedViewController;
+            }
+            BOOL presentingOnSelf = (presenter == nil || presenter == self || presenter.isBeingDismissed || presenter.viewIfLoaded.window == nil);
+            void (^performCleanup)(void) = ^{
+                if (vc && vc.delegate == self) {
+                    [vc appTerminationCleanUp];
+                } else {
+                    [self appSceneVCAppDidExit:vc];
+                }
+            };
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"lc.common.error".loc message:message preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"lc.common.ok".loc style:UIAlertActionStyleCancel handler:^(UIAlertAction * _Nonnull action) {
+                if (presentingOnSelf) {
+                    performCleanup();
+                }
             }]];
-            [self presentViewController:alert animated:YES completion:nil];
+            [alert addAction:[UIAlertAction actionWithTitle:@"lc.common.copy".loc style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+                UIPasteboard.generalPasteboard.string = message;
+                if (presentingOnSelf) {
+                    performCleanup();
+                }
+            }]];
+            if (!presentingOnSelf) {
+                [presenter presentViewController:alert animated:YES completion:nil];
+                performCleanup();
+            } else if (self.viewIfLoaded.window != nil && !self.isBeingDismissed) {
+                [self presentViewController:alert animated:YES completion:nil];
+            } else {
+                performCleanup();
+            }
         } else {
             self.pid = vc.pid;
             [self updateOriginalFrame];
-            if (self.pidAvailableHandler) {
-                self.pidAvailableHandler(@(self.pid), nil);
+            if (handler) {
+                handler(@(self.pid), nil);
             }
         }
     });
@@ -694,10 +749,14 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
 
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    id newValue = change[NSKeyValueChangeNewKey];
     if ([keyPath isEqualToString:@"LCMultitaskEmulateSpoofViewport"]) {
-        BOOL enabled = [change[NSKeyValueChangeNewKey] boolValue];
+        BOOL enabled = [newValue respondsToSelector:@selector(boolValue)] ? [newValue boolValue] : NO;
+        __weak typeof(self) weakSelf = self;
         dispatch_block_t applyBlock = ^{
-            [self setSpoofViewportEmulationEnabled:enabled];
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf setSpoofViewportEmulationEnabled:enabled];
         };
         if (NSThread.isMainThread) {
             applyBlock();
@@ -706,30 +765,48 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
         }
         return;
     }
-    [self.view layoutIfNeeded];
-    [UIView animateWithDuration:0.3 animations:^{
-        BOOL bottomWindowBar = [change[NSKeyValueChangeNewKey] boolValue];
-        if(bottomWindowBar) {
-            self.navigationItem.leftBarButtonItems = self.navigationItem.rightBarButtonItems;
-            self.navigationItem.rightBarButtonItems = nil;
-            [self.view addArrangedSubview:self.navigationBar];
-        } else {
-            self.navigationItem.rightBarButtonItems = self.navigationItem.leftBarButtonItems;
-            self.navigationItem.leftBarButtonItems = nil;
-            [self.view insertArrangedSubview:self.navigationBar atIndex:0];
-        }
-        
-        [self updateVerticalConstraints];
-        [self updateWindowCornerStylingForMaximized:self.isMaximized];
-        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 rightMargin:-4.0];
-        
-        if(_isMaximized) {
-            [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
-                [self updateMaximizedFrameWithSettings:settings];
+    if ([keyPath isEqualToString:@"LCMultitaskBottomWindowBar"]) {
+        BOOL bottomWindowBar = [newValue respondsToSelector:@selector(boolValue)] ? [newValue boolValue] : NO;
+        __weak typeof(self) weakSelf = self;
+        dispatch_block_t applyBlock = ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf.view layoutIfNeeded];
+            [UIView animateWithDuration:0.3 animations:^{
+                if (bottomWindowBar) {
+                    if (strongSelf.navigationItem.rightBarButtonItems.count > 0) {
+                        strongSelf.navigationItem.leftBarButtonItems = strongSelf.navigationItem.rightBarButtonItems;
+                        strongSelf.navigationItem.rightBarButtonItems = nil;
+                    }
+                    [strongSelf.view addArrangedSubview:strongSelf.navigationBar];
+                } else {
+                    if (strongSelf.navigationItem.leftBarButtonItems.count > 0) {
+                        strongSelf.navigationItem.rightBarButtonItems = strongSelf.navigationItem.leftBarButtonItems;
+                        strongSelf.navigationItem.leftBarButtonItems = nil;
+                    }
+                    [strongSelf.view insertArrangedSubview:strongSelf.navigationBar atIndex:0];
+                }
+                
+                [strongSelf updateVerticalConstraints];
+                [strongSelf updateWindowCornerStylingForMaximized:strongSelf.isMaximized];
+                [strongSelf adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 rightMargin:-4.0];
+                
+                if (strongSelf.isMaximized) {
+                    [strongSelf.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+                        [strongSelf updateMaximizedFrameWithSettings:settings];
+                    }];
+                }
+                [strongSelf.view layoutIfNeeded];
             }];
+        };
+        if (NSThread.isMainThread) {
+            applyBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), applyBlock);
         }
-        [self.view layoutIfNeeded];
-    }];
+        return;
+    }
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
 }
 
 - (void)moveWindow:(UIPanGestureRecognizer*)sender {

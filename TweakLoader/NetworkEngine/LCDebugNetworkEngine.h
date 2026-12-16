@@ -16,17 +16,17 @@ NS_ASSUME_NONNULL_BEGIN
 + (instancetype)shared;
 
 /// Invoked whenever a transaction starts, updates in-flight, or finishes/fails.
-@property (nonatomic, copy, nullable) void (^onNetworkEventUpdate)(NSDictionary<NSString *, id> *entry);
+@property (atomic, copy, nullable) void (^onNetworkEventUpdate)(NSDictionary<NSString *, id> *entry);
 
 /// Invoked when the WKWebView JS bridge captures console output or uncaught page errors.
-@property (nonatomic, copy, nullable) void (^onWebViewConsoleLog)(NSString *level, NSString *text);
+@property (atomic, copy, nullable) void (^onWebViewConsoleLog)(NSString *level, NSString *text);
 
-@property (nonatomic, assign, getter=isRecordingPaused) BOOL recordingPaused;
-@property (nonatomic, assign) BOOL cacheMediaBodies;
-@property (nonatomic, assign) NSInteger cacheLimitMB;
-@property (nonatomic, assign) NSInteger maxTransactions;
-@property (nonatomic, assign) BOOL redactSensitive;
-@property (nonatomic, assign) BOOL redactExports;
+@property (atomic, assign, getter=isRecordingPaused) BOOL recordingPaused;
+@property (atomic, assign) BOOL cacheMediaBodies;
+@property (atomic, assign) NSInteger cacheLimitMB;
+@property (atomic, assign) NSInteger maxTransactions;
+@property (atomic, assign) BOOL redactSensitive;
+@property (atomic, assign) BOOL redactExports;
 @property (nonatomic, readonly) NSUInteger maxSingleBodyBytes;
 
 /// Installs NSURLSession, WebSocket, NSURLConnection, and WKWebView hooks once.

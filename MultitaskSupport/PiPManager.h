@@ -10,13 +10,19 @@
 #import "FoundationPrivate.h"
 #import "AppSceneViewController.h"
 
+NS_ASSUME_NONNULL_BEGIN
+
 NS_SWIFT_UI_ACTOR
 @interface PiPManager : NSObject<AVPictureInPictureControllerDelegate>
 @property (class, nonatomic, readonly) PiPManager *shared;
+@property (class, nonatomic, readonly, nullable) PiPManager *sharedIfCreated;
+@property (class, nonatomic, readonly) BOOL isPiPActive;
 @property (nonatomic, readonly) bool isPiP;
-- (BOOL)isPiPWithVC:(AppSceneViewController*)vc;
-- (BOOL)isPiPWithDecoratedVC:(UIViewController*)vc;
+- (BOOL)isPiPWithVC:(AppSceneViewController *)vc;
+- (BOOL)isPiPWithDecoratedVC:(UIViewController *)vc;
 - (void)stopPiP;
-- (void)startPiPWithVC:(AppSceneViewController*)vc;
+- (void)startPiPWithVC:(AppSceneViewController *)vc;
 
 @end
+
+NS_ASSUME_NONNULL_END

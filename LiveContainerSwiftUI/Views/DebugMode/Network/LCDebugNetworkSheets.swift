@@ -16,6 +16,8 @@ struct LCDebugNetworkSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft: LCDebugNetworkSettings = .default
+    @State private var syncedBaseline: LCDebugNetworkSettings = .default
+    @State private var isLoadingSettings = false
     @State private var newExcludedHost = ""
 
     var body: some View {
@@ -98,12 +100,30 @@ struct LCDebugNetworkSettingsSheet: View {
                             dismiss()
                         }
                     }
+                    .disabled(isLoadingSettings)
                 }
             }
-            .onAppear {
-                draft = manager.networkStore.settings
+            .task {
+                let current = manager.networkStore.settings
+                draft = current
+                syncedBaseline = current
+                isLoadingSettings = true
+                await manager.loadNetworkSettings()
+                isLoadingSettings = false
+                if draft == syncedBaseline {
+                    let latest = manager.networkStore.settings
+                    draft = latest
+                    syncedBaseline = latest
+                }
+            }
+            .onChange(of: manager.networkStore.settings) { _, updated in
+                if draft == syncedBaseline {
+                    draft = updated
+                    syncedBaseline = updated
+                }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -123,14 +143,46 @@ struct LCDebugNetworkReplaySheet: View {
 
     private static let methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
+    private var methodPresetOptions: [String] {
+        let initialUpper = initialTarget.method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !initialUpper.isEmpty && !Self.methods.contains(initialUpper) {
+            return [initialUpper] + Self.methods
+        }
+        return Self.methods
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section("Request") {
-                    Picker("Method", selection: $method) {
-                        ForEach(Self.methods, id: \.self) { m in
-                            Text(m).tag(m)
+                    HStack(spacing: 8) {
+                        Text("Method")
+                            .foregroundStyle(.secondary)
+                        TextField("GET", text: $method)
+                            .font(.callout.weight(.semibold).monospaced())
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .multilineTextAlignment(.trailing)
+                        Menu {
+                            ForEach(methodPresetOptions, id: \.self) { m in
+                                Button {
+                                    method = m
+                                } label: {
+                                    if method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == m {
+                                        Label(m, systemImage: "checkmark")
+                                    } else {
+                                        Text(m)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 32, minHeight: 32)
+                                .contentShape(.rect)
                         }
+                        .accessibilityLabel("Choose HTTP Method")
                     }
                     TextField("URL", text: $url, axis: .vertical)
                         .font(.caption.monospaced())
@@ -192,11 +244,16 @@ struct LCDebugNetworkReplaySheet: View {
                             Text("Send")
                         }
                     }
-                    .disabled(isSending || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(
+                        isSending
+                            || method.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
                 }
             }
             .onAppear {
-                method = initialTarget.method.uppercased()
+                let rawMethod = initialTarget.method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                method = rawMethod.isEmpty ? "GET" : rawMethod
                 url = initialTarget.url
                 headersText = initialTarget.headers.keys
                     .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
@@ -205,10 +262,12 @@ struct LCDebugNetworkReplaySheet: View {
                 bodyText = initialTarget.body
             }
         }
+        .preferredColorScheme(.dark)
     }
 
     private func send() {
-        guard !isSending else { return }
+        let normalizedMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !isSending, !normalizedMethod.isEmpty else { return }
         isSending = true
         var parsedHeaders: [String: String] = [:]
         for line in headersText.components(separatedBy: .newlines) {
@@ -220,7 +279,7 @@ struct LCDebugNetworkReplaySheet: View {
         let target = LCDebugNetworkReplayTarget(
             id: initialTarget.id,
             transactionId: initialTarget.transactionId,
-            method: method,
+            method: normalizedMethod,
             url: url.trimmingCharacters(in: .whitespacesAndNewlines),
             headers: parsedHeaders,
             body: bodyText

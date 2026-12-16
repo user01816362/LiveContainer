@@ -110,6 +110,7 @@ public struct DocModifier: ViewModifier {
                 } else {
                     self.docController = nil
                     self.isPresented = false
+                    self.onDismiss()
                 }
             } else if !newValue, let docController = docController {
                 self.docController = nil
@@ -153,9 +154,15 @@ public struct TextFieldAlertModifier: ViewModifier {
     public func body(content: Content) -> some View {
         content.onChange(of: isPresented) { _, newValue in
             if newValue, alertController == nil {
+                guard let hostVC = UIApplication.shared.lcTopmostViewController(in: sceneDelegate.window) else {
+                    self.alertController = nil
+                    self.isPresented = false
+                    self.actionCancel(nil)
+                    return
+                }
                 let alertController = makeAlertController()
                 self.alertController = alertController
-                UIApplication.shared.lcTopmostViewController(in: sceneDelegate.window)?.present(alertController, animated: true)
+                hostVC.present(alertController, animated: true)
             } else if !newValue, let alertController = alertController {
                 alertController.dismiss(animated: true)
                 self.alertController = nil
@@ -203,7 +210,7 @@ private struct NavigationBarProgressView: UIViewControllerRepresentable {
     @Binding var progress: Float
 
     func makeUIViewController(context: Context) -> ProgressInjectorViewController {
-        ProgressInjectorViewController(progress: progress)
+        ProgressInjectorViewController(hidden: !show, progress: progress)
     }
 
     func updateUIViewController(_ uiViewController: ProgressInjectorViewController, context: Context) {
@@ -212,8 +219,12 @@ private struct NavigationBarProgressView: UIViewControllerRepresentable {
 
     class ProgressInjectorViewController: UIViewController {
         private var progressView: UIProgressView?
+        private var isProgressHidden: Bool
+        private var currentProgress: Float
 
-        init(progress: Float) {
+        init(hidden: Bool = true, progress: Float) {
+            self.isProgressHidden = hidden
+            self.currentProgress = progress
             super.init(nibName: nil, bundle: nil)
         }
 
@@ -227,8 +238,10 @@ private struct NavigationBarProgressView: UIViewControllerRepresentable {
         }
 
         func updateProgress(_ hidden: Bool, _ progress: Float) {
+            isProgressHidden = hidden
+            currentProgress = progress
             progressView?.setProgress(progress, animated: false)
-            progressView?.isHidden = hidden
+            progressView?.isHidden = hidden || progress <= 0
         }
 
         private func injectProgressView() {
@@ -236,6 +249,8 @@ private struct NavigationBarProgressView: UIViewControllerRepresentable {
 
             let barProgress = UIProgressView(progressViewStyle: .bar)
             barProgress.translatesAutoresizingMaskIntoConstraints = false
+            barProgress.progress = currentProgress
+            barProgress.isHidden = isProgressHidden || currentProgress <= 0
             var contentView : UIView? = nil
             for curView in navigationBar.subviews {
                 if NSStringFromClass(curView.classForCoder) == "_UINavigationBarContentView" ||
@@ -251,8 +266,8 @@ private struct NavigationBarProgressView: UIViewControllerRepresentable {
                     barProgress.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
                     barProgress.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
                 ])
+                self.progressView = barProgress
             }
-            self.progressView = barProgress
         }
 
     }
@@ -362,25 +377,30 @@ extension UIViewController {
         confirmTitle: String,
         cancelTitle: String
     ) async -> Bool? {
-        guard viewIfLoaded?.window != nil, presentedViewController == nil else {
-            return nil
+        guard let window = viewIfLoaded?.window,
+              presentedViewController == nil,
+              let topVC = UIApplication.shared.lcTopmostViewController(in: window),
+              !topVC.isBeingDismissed,
+              topVC.presentedViewController == nil else {
+            return false
         }
 
         return await withCheckedContinuation { continuation in
-            let finishConfirmation =  { (result: Bool?, alert: UIAlertController?) in
-                alert?.dismiss(animated: true) {
-                    continuation.resume(returning: result)
-                }
+            var resumed = false
+            let finishConfirmation: @MainActor (Bool) -> Void = { result in
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: result)
             }
 
             let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: confirmTitle, style: .destructive) { [weak alert] _ in
-                finishConfirmation(true, alert)
+            alert.addAction(UIAlertAction(title: confirmTitle, style: .destructive) { _ in
+                finishConfirmation(true)
             })
-            alert.addAction(UIAlertAction(title: cancelTitle, style: .cancel) { [weak alert] _ in
-                finishConfirmation(false, alert)
+            alert.addAction(UIAlertAction(title: cancelTitle, style: .cancel) { _ in
+                finishConfirmation(false)
             })
-            present(alert, animated: true)
+            topVC.present(alert, animated: true)
         }
     }
 

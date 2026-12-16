@@ -21,8 +21,8 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface LCDebugNetworkBodyCache : NSObject
-@property (nonatomic, assign) NSUInteger totalCostLimit;
-@property (nonatomic, assign) NSUInteger maxSingleEntryBytes;
+@property (atomic, assign) NSUInteger totalCostLimit;
+@property (atomic, assign) NSUInteger maxSingleEntryBytes;
 
 - (void)setData:(NSData *)data
        mimeType:(nullable NSString *)mimeType

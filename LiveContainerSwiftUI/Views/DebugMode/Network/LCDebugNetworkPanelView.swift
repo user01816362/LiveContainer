@@ -12,6 +12,7 @@ struct LCDebugNetworkPanelView: View {
     @Bindable var networkStore: LCDebugNetworkStore
     let manager: LCDebugStudioManager
     let onCopyWithFeedback: (String, String) -> Void
+    let onShowToast: (String) -> Void
 
     @State private var shareFileItem: LCDebugShareFileURL? = nil
     @State private var isExportingHAR = false
@@ -31,15 +32,16 @@ struct LCDebugNetworkPanelView: View {
                     let next = !networkStore.settings.redactSensitive
                     Task {
                         await manager.setNetworkRedactSensitive(next)
-                        onCopyWithFeedback(
-                            "",
+                        onShowToast(
                             next ? "Sensitive Redaction Enabled" : "Redaction Disabled (Showing Real Data)"
                         )
                     }
                 },
                 onOpenSettings: {
-                    Task { await manager.loadNetworkSettings() }
-                    networkStore.showSettingsSheet = true
+                    Task {
+                        await manager.loadNetworkSettings()
+                        networkStore.showSettingsSheet = true
+                    }
                 },
                 onExportHAR: { redact in
                     exportHAR(redact: redact)
@@ -93,7 +95,10 @@ struct LCDebugNetworkPanelView: View {
                     onCopyWithFeedback(entry.url, "Copied URL")
                 },
                 onExcludeHost: { host in
-                    Task { await manager.excludeHost(host) }
+                    Task {
+                        await manager.excludeHost(host)
+                        onShowToast("Excluded \(host)")
+                    }
                 }
             )
         }
@@ -160,6 +165,7 @@ private struct LCDebugNetworkToolbar: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Clear Network Search")
                 }
             }
             .padding(.horizontal, 8)
@@ -211,6 +217,7 @@ private struct LCDebugNetworkToolbar: View {
             }
             .buttonStyle(.glass)
             .controlSize(.mini)
+            .accessibilityLabel("Network Actions")
 
             Button {
                 onOpenSettings()
@@ -237,26 +244,26 @@ private struct LCDebugNetworkStatsStrip: View {
     var body: some View {
         HStack(spacing: 8) {
             Text(hasActiveFilters ? "\(shownCount)/\(totalCount) reqs" : "\(totalCount) reqs")
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .font(.caption2.weight(.semibold).monospaced())
                 .foregroundStyle(.secondary)
             Text("·")
                 .foregroundStyle(.tertiary)
             Text(LCDebugFormatting.formatByteCount(totalBytes))
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .font(.caption2.weight(.medium).monospaced())
                 .foregroundStyle(.secondary)
             if inFlightCount > 0 {
                 Text("· \(inFlightCount) live")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .font(.caption2.weight(.semibold).monospaced())
                     .foregroundStyle(.yellow)
             }
             if errorCount > 0 {
                 Text("· \(errorCount) err")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .font(.caption2.weight(.semibold).monospaced())
                     .foregroundStyle(.red)
             }
             if averageDurationMs > 0 {
                 Text("· ~\(averageDurationMs)ms")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .font(.caption2.weight(.medium).monospaced())
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -264,7 +271,7 @@ private struct LCDebugNetworkStatsStrip: View {
                 Button("Reset") {
                     onResetFilters()
                 }
-                .font(.system(size: 10, weight: .bold))
+                .font(.caption2.bold())
                 .foregroundStyle(.cyan)
                 .buttonStyle(.plain)
             }
@@ -360,7 +367,7 @@ private struct LCDebugFilterChipButton: View {
 
     var body: some View {
         Button(title, action: action)
-            .font(.system(size: 10, weight: .semibold))
+            .font(.caption2.weight(.semibold))
             .padding(.horizontal, 8)
             .padding(.vertical, 3.5)
             .background(isSelected ? selectedColor.opacity(0.68) : Color.white.opacity(0.08), in: .capsule)
@@ -378,9 +385,9 @@ private struct LCDebugMenuChipLabel: View {
             Text(title)
                 .lineLimit(1)
             Image(systemName: "chevron.down")
-                .font(.system(size: 8, weight: .bold))
+                .font(.caption2.weight(.bold))
         }
-        .font(.system(size: 10, weight: .semibold))
+        .font(.caption2.weight(.semibold))
         .padding(.horizontal, 8)
         .padding(.vertical, 3.5)
         .background(isActive ? Color.purple.opacity(0.65) : Color.white.opacity(0.08), in: .capsule)
@@ -472,27 +479,29 @@ private struct LCDebugNetworkRow: View {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .center, spacing: 3) {
                     Text(entry.method.uppercased())
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .font(.caption2.bold().monospaced())
                         .foregroundStyle(.cyan)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                     Text(entry.statusBadgeText)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .font(.caption2.bold().monospaced())
                         .foregroundStyle(statusColor)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(statusColor.opacity(0.16), in: .capsule)
                 }
-                .frame(width: 48)
+                .frame(minWidth: 48)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
                         Text(entry.displayEndpoint)
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .font(.caption.weight(.semibold).monospaced())
                             .foregroundStyle(entry.isFailure ? .red : .white)
                             .lineLimit(1)
                         Spacer(minLength: 4)
                         if !entry.shortMimeLabel.isEmpty {
                             Text(entry.shortMimeLabel)
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .font(.caption2.bold().monospaced())
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
@@ -502,13 +511,13 @@ private struct LCDebugNetworkRow: View {
 
                     HStack(spacing: 5) {
                         Text(entry.displayHostAndDir)
-                            .font(.system(size: 10, design: .monospaced))
+                            .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                             .truncationMode(.middle)
                             .lineLimit(1)
                         if entry.isGraphQL == true, let op = entry.graphQLOperation, !op.isEmpty {
                             Text("· \(op)")
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .font(.caption2.weight(.medium).monospaced())
                                 .foregroundStyle(.purple)
                                 .lineLimit(1)
                         }
@@ -530,11 +539,11 @@ private struct LCDebugNetworkRow: View {
                         Text(entry.isInFlight ? "Pending…" : LCDebugFormatting.formatDuration(entry.durationMs))
                             .foregroundStyle(durationColor)
                     }
-                    .font(.system(size: 9.5, design: .monospaced))
+                    .font(.caption2.monospaced())
                 }
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 10)

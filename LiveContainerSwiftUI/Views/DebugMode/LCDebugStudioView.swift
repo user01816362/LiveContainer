@@ -13,6 +13,8 @@ import UIKit
 private struct LCDebugGuestSceneRepresentable: UIViewControllerRepresentable {
     let relativeBundlePath: String
     let dataUUID: String
+    let viewportSize: CGSize
+    let viewportScale: CGFloat
     let terminateSignal: Bool
     let onInitialized: (Int32, Error?) -> Void
     let onExit: () -> Void
@@ -22,6 +24,8 @@ private struct LCDebugGuestSceneRepresentable: UIViewControllerRepresentable {
         let onInitialized: (Int32, Error?) -> Void
         let onExit: () -> Void
         var didTerminate = false
+        var lastViewportSize: CGSize = .zero
+        var lastViewportScale: CGFloat = 0
 
         init(onInitialized: @escaping (Int32, Error?) -> Void, onExit: @escaping () -> Void) {
             self.onInitialized = onInitialized
@@ -38,6 +42,10 @@ private struct LCDebugGuestSceneRepresentable: UIViewControllerRepresentable {
         }
 
         func appSceneVCWillActivateScene(_ vc: AppSceneViewController) {
+            vc.view.clipsToBounds = true
+            let boundsSize = vc.view.bounds.size
+            let targetSize = (boundsSize.width > 1 && boundsSize.height > 1) ? boundsSize : lastViewportSize
+            let orientation = vc.view.window?.windowScene?.effectiveGeometry.interfaceOrientation ?? .portrait
             vc.updateSettings { settings in
                 guard let settings else { return }
                 let safeTop: CGFloat = 12
@@ -45,21 +53,55 @@ private struct LCDebugGuestSceneRepresentable: UIViewControllerRepresentable {
                 settings.peripheryInsets = .zero
                 settings.safeAreaInsetsPortrait = UIEdgeInsets(top: safeTop, left: 0, bottom: safeBottom, right: 0)
                 settings.deviceOrientation = UIDevice.current.orientation
-                let orientation = vc.view.window?.windowScene?.effectiveGeometry.interfaceOrientation ?? .portrait
                 settings.setInterfaceOrientation(orientation)
-                if settings.interfaceOrientation().isLandscape {
-                    settings.setFrame(CGRect(x: 0, y: 0, width: vc.view.frame.size.height, height: vc.view.frame.size.width))
-                } else {
-                    settings.setFrame(CGRect(x: 0, y: 0, width: vc.view.frame.size.width, height: vc.view.frame.size.height))
+                if targetSize.width > 1, targetSize.height > 1 {
+                    if orientation.isLandscape {
+                        settings.setFrame(CGRect(x: 0, y: 0, width: targetSize.height, height: targetSize.width))
+                    } else {
+                        settings.setFrame(CGRect(x: 0, y: 0, width: targetSize.width, height: targetSize.height))
+                    }
                 }
             }
-            vc.contentView?.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         }
 
-        func appSceneVC(_ vc: AppSceneViewController, didUpdateFrom settings: UIMutableApplicationSceneSettings, transitionContext context: Any?, lifecycleActionType actionType: UInt32) {
-            guard !didTerminate, let scene = vc.presenter?.scene else { return }
-            settings.interruptionPolicy = 0
-            scene.updateSettings(settings, withTransitionContext: context, completion: nil)
+        func appSceneVC(_ vc: AppSceneViewController, didUpdateFrom baseSettings: UIMutableApplicationSceneSettings, transitionContext context: Any?, lifecycleActionType actionType: UInt32) {
+            guard !didTerminate else { return }
+            let orientation = baseSettings.interfaceOrientation()
+            let boundsSize = vc.view.bounds.size
+            let targetSize = (boundsSize.width > 1 && boundsSize.height > 1) ? boundsSize : lastViewportSize
+            vc.updateSettings { settings in
+                guard let settings else { return }
+                settings.userInterfaceStyle = baseSettings.userInterfaceStyle
+                settings.setInterfaceOrientation(orientation)
+                settings.deviceOrientation = baseSettings.deviceOrientation
+                settings.peripheryInsets = .zero
+                settings.safeAreaInsetsPortrait = UIEdgeInsets(top: 12, left: 0, bottom: 8, right: 0)
+                settings.interruptionPolicy = 0
+                if targetSize.width > 1, targetSize.height > 1 {
+                    if orientation.isLandscape {
+                        settings.setFrame(CGRect(x: 0, y: 0, width: targetSize.height, height: targetSize.width))
+                    } else {
+                        settings.setFrame(CGRect(x: 0, y: 0, width: targetSize.width, height: targetSize.height))
+                    }
+                }
+            }
+        }
+
+        func applyViewportUpdate(to vc: AppSceneViewController, size: CGSize) {
+            guard !didTerminate else { return }
+            vc.view.setNeedsLayout()
+            guard vc.presenter != nil, size.width > 1, size.height > 1 else { return }
+            let orientation = vc.view.window?.windowScene?.effectiveGeometry.interfaceOrientation ?? .portrait
+            vc.updateSettings { settings in
+                guard let settings else { return }
+                settings.deviceOrientation = UIDevice.current.orientation
+                settings.setInterfaceOrientation(orientation)
+                if orientation.isLandscape {
+                    settings.setFrame(CGRect(x: 0, y: 0, width: size.height, height: size.width))
+                } else {
+                    settings.setFrame(CGRect(x: 0, y: 0, width: size.width, height: size.height))
+                }
+            }
         }
     }
 
@@ -68,6 +110,8 @@ private struct LCDebugGuestSceneRepresentable: UIViewControllerRepresentable {
     }
 
     func makeUIViewController(context: Context) -> UIViewController {
+        context.coordinator.lastViewportSize = viewportSize
+        context.coordinator.lastViewportScale = viewportScale
         guard let vc = AppSceneViewController(bundleId: relativeBundlePath, dataUUID: dataUUID, debugMode: true, delegate: context.coordinator) else {
             return UIViewController()
         }
@@ -75,11 +119,22 @@ private struct LCDebugGuestSceneRepresentable: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        guard let vc = uiViewController as? AppSceneViewController else { return }
         if terminateSignal {
-            if !context.coordinator.didTerminate, let vc = uiViewController as? AppSceneViewController {
+            if !context.coordinator.didTerminate {
                 context.coordinator.didTerminate = true
                 vc.terminate()
             }
+            return
+        }
+
+        let sizeChanged = abs(context.coordinator.lastViewportSize.width - viewportSize.width) > 0.5
+            || abs(context.coordinator.lastViewportSize.height - viewportSize.height) > 0.5
+        let scaleChanged = abs(context.coordinator.lastViewportScale - viewportScale) > 0.001
+        if sizeChanged || scaleChanged {
+            context.coordinator.lastViewportSize = viewportSize
+            context.coordinator.lastViewportScale = viewportScale
+            context.coordinator.applyViewportUpdate(to: vc, size: viewportSize)
         }
     }
 
@@ -193,7 +248,8 @@ struct LCDebugStudioView: View {
                                 }
                                 triggerTabLoad(tab)
                             },
-                            onCopyWithFeedback: copyWithFeedback
+                            onCopyWithFeedback: copyWithFeedback,
+                            onShowToast: showToast
                         )
                         .frame(
                             maxWidth: .infinity,
@@ -225,10 +281,8 @@ struct LCDebugStudioView: View {
         .sheet(item: $inspectorStore.selectedClassDetail) { detail in
             ObjCClassInspectorSheet(detail: detail, onCopyWithFeedback: copyWithFeedback)
         }
-        .sheet(isPresented: $inspectorStore.showSelectedViewSheet) {
-            if let sv = manager.inspectorStore.selectedView {
-                LCDebugViewDetailSheet(info: sv, onCopy: copyWithFeedback)
-            }
+        .sheet(item: $inspectorStore.inspectedViewSheetItem) { sv in
+            LCDebugViewDetailSheet(info: sv, onCopy: copyWithFeedback)
         }
         .overlay(alignment: .top) {
             if let copiedBanner {
@@ -253,7 +307,7 @@ struct LCDebugStudioView: View {
     private func portraitInspectorHeight(totalHeight: CGFloat) -> CGFloat {
         switch drawerDetent {
         case .collapsed:
-            return 52
+            return 64
         case .docked:
             return max(220, min(330, totalHeight * 0.40))
         case .expanded:
@@ -265,9 +319,10 @@ struct LCDebugStudioView: View {
     private var selectedViewBannerIfPresent: some View {
         if let sv = manager.inspectorStore.selectedView {
             LCDebugSelectedViewPill(info: sv) {
-                manager.inspectorStore.showSelectedViewSheet = true
+                manager.inspectorStore.inspectedViewSheetItem = sv
             } onClear: {
                 manager.inspectorStore.selectedView = nil
+                manager.inspectorStore.inspectedViewSheetItem = nil
             }
         }
     }
@@ -287,9 +342,19 @@ struct LCDebugStudioView: View {
                     launchError = error.localizedDescription
                 } else {
                     manager.startConnecting(expectedPID: pid)
+                    #if !targetEnvironment(simulator)
+                    if appModel.appInfo.isJITNeeded && pid > 0 {
+                        Task {
+                            await manager.attachJIT(for: appModel)
+                        }
+                    }
+                    #endif
                 }
             },
-            onExit: stopAndDismiss
+            onExit: {
+                manager.markGuestExited()
+                stopAndDismiss()
+            }
         )
     }
 
@@ -326,6 +391,16 @@ struct LCDebugStudioView: View {
             return
         }
 
+        if appModel.isAppRunning || appModel.isSigningInProgress {
+            launchError = "\(appModel.displayName) is already launching or signing. Wait until it finishes and try again."
+            return
+        }
+
+        if appModel.appInfo.is32bit {
+            launchError = "32-bit apps are not supported in Framed Debug Studio. Launch this app normally with a 32-bit emulator instead."
+            return
+        }
+
         if appModel.appInfo.isLocked && !sharedModel.isHiddenAppUnlocked {
             do {
                 guard try await LCUtils.authenticateUser() else {
@@ -348,7 +423,7 @@ struct LCDebugStudioView: View {
             appModel.appInfo.containers = appModel.uiContainers
             newContainer.makeLCContainerInfoPlist(
                 appIdentifier: appModel.bundleIdentifier,
-                keychainGroupId: LCContainer.allocateKeychainGroupId()
+                keychainGroupId: LCContainer.allocateKeychainGroupId(excluding: appModel.uiContainers)
             )
             appModel.appInfo.dataUUID = newName
             appModel.uiDefaultDataFolder = newName
@@ -365,6 +440,16 @@ struct LCDebugStudioView: View {
             return
         }
 
+        if let runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: dataUUID) {
+            launchError = "This app container is already running in \(runningLC). Close it first to launch Debug Studio."
+            return
+        }
+
+        appModel.isAppRunning = true
+        defer {
+            appModel.isAppRunning = false
+        }
+
         statusText = "Signing & verifying binary…"
         do {
             try await appModel.signApp(force: false)
@@ -374,9 +459,14 @@ struct LCDebugStudioView: View {
         }
         guard !Task.isCancelled else { return }
 
+        #if !targetEnvironment(simulator)
+        if appModel.appInfo.isJITNeeded {
+            manager.jitStatusBanner = "JIT is required for this app — will attach once guest PID starts."
+        }
+        #endif
+
         LCDebugStudioManager.clearStaleSessionMetadata()
-        UserDefaults.lcShared().set(appModel.bundleIdentifier, forKey: "LCDebugPendingBundleID")
-        UserDefaults.lcShared().set(relPath, forKey: "LCDebugPendingRelativePath")
+        appModel.appInfo.lastLaunched = Date()
         statusText = "Launching Debug Process…"
         readyDataUUID = dataUUID
         readyRelativePath = relPath
@@ -390,8 +480,7 @@ struct LCDebugStudioView: View {
         dismiss()
     }
 
-    private func copyWithFeedback(_ value: String, message: String) {
-        UIPasteboard.general.string = value
+    private func showToast(_ message: String) {
         withAnimation { copiedBanner = message }
         Task {
             try? await Task.sleep(for: .seconds(1.5))
@@ -401,6 +490,11 @@ struct LCDebugStudioView: View {
                 }
             }
         }
+    }
+
+    private func copyWithFeedback(_ value: String, message: String) {
+        UIPasteboard.general.string = value
+        showToast(message)
     }
 }
 
@@ -489,6 +583,7 @@ private struct LCDebugStudioHeaderBar: View {
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
+                .accessibilityLabel("Debug Studio Options")
 
                 Button(action: onStopAndDismiss) {
                     Image(systemName: "xmark")
@@ -497,6 +592,7 @@ private struct LCDebugStudioHeaderBar: View {
                 .buttonStyle(.glassProminent)
                 .tint(.red)
                 .controlSize(.small)
+                .accessibilityLabel("Stop and Close Debug Studio")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
@@ -561,12 +657,14 @@ private struct LCDebugGuestViewportContainer: View {
                     LCDebugGuestSceneRepresentable(
                         relativeBundlePath: relPath,
                         dataUUID: dataUUID,
+                        viewportSize: CGSize(width: finalW, height: finalH),
+                        viewportScale: viewportScale,
                         terminateSignal: terminateSignal,
                         onInitialized: onInitialized,
                         onExit: onExit
                     )
                     .frame(width: finalW, height: finalH)
-                    .background(Color.black)
+                    .background { Color.black }
                     .clipShape(.rect(cornerRadius: 28, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 28, style: .continuous)
@@ -688,6 +786,7 @@ private struct LCDebugSelectedViewPill: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Clear Selected View")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -702,19 +801,26 @@ private struct LCDebugInspectorTrayView: View {
     let isSideSplit: Bool
     let onSelectTab: (LCDebugInspectorTab) -> Void
     let onCopyWithFeedback: (String, String) -> Void
+    let onShowToast: (String) -> Void
 
     var body: some View {
         VStack(spacing: 8) {
             if !isSideSplit {
-                Capsule()
-                    .fill(Color.white.opacity(0.28))
-                    .frame(width: 36, height: 4)
-                    .padding(.top, 2)
-                    .onTapGesture {
-                        withAnimation(.spring(duration: 0.25)) {
-                            drawerDetent = (drawerDetent == .docked) ? .expanded : (drawerDetent == .expanded ? .collapsed : .docked)
-                        }
+                Button {
+                    withAnimation(.spring(duration: 0.25)) {
+                        drawerDetent = (drawerDetent == .docked) ? .expanded : (drawerDetent == .expanded ? .collapsed : .docked)
                     }
+                } label: {
+                    Capsule()
+                        .fill(Color.white.opacity(0.28))
+                        .frame(width: 38, height: 4)
+                        .frame(minWidth: 80, minHeight: 44)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .padding(.vertical, -14)
+                .accessibilityLabel("Toggle Inspector Height")
+                .accessibilityHint("Cycles inspector drawer between docked, expanded, and collapsed")
             }
 
             HStack(spacing: 6) {
@@ -751,6 +857,7 @@ private struct LCDebugInspectorTrayView: View {
                     }
                     .buttonStyle(.glass)
                     .controlSize(.mini)
+                    .accessibilityLabel(drawerDetent == .expanded ? "Dock Inspector" : "Expand Inspector")
                 }
             }
 
@@ -778,7 +885,8 @@ private struct LCDebugInspectorTrayView: View {
             LCDebugNetworkPanelView(
                 networkStore: manager.networkStore,
                 manager: manager,
-                onCopyWithFeedback: onCopyWithFeedback
+                onCopyWithFeedback: onCopyWithFeedback,
+                onShowToast: onShowToast
             )
         case .events:
             LCDebugEventsPanel(

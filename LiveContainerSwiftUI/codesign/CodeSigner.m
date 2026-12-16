@@ -103,7 +103,7 @@ static NSArray<NSURL *> *nestedMachOFiles(NSURL *bundleURL, NSError **error) {
         if (isRegularFile.boolValue && isMachOExecutable(url)) [files addObject:url];
     }
     if (enumerationError) {
-        *error = enumerationError;
+        if (error) *error = enumerationError;
         return nil;
     }
 
@@ -248,8 +248,10 @@ static void signFiles(NSArray<NSURL *> *files, NSData *data, NSString *password,
         return nil;
     }
 
-    LCCertWrapper *wrapper = [self alloc];
-    wrapper->_certificate = CFBridgingRelease(certificate);
+    id bridgedCertificate = CFBridgingRelease(certificate);
+    LCCertWrapper *wrapper = [[self alloc] init];
+    if (!wrapper) return nil;
+    wrapper->_certificate = bridgedCertificate;
     return wrapper;
 }
 

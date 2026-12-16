@@ -74,6 +74,7 @@ struct LCDebugRuntimePanel: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear Dylib Search")
                     }
                 }
                 .padding(.horizontal, 8)
@@ -139,6 +140,7 @@ struct LCDebugRuntimePanel: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear Objective-C Class Search")
                     }
                 }
                 .padding(.horizontal, 8)
@@ -158,7 +160,7 @@ struct LCDebugRuntimePanel: View {
                 } label: {
                     HStack {
                         Text(clsName)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(.caption.monospaced())
                         Spacer()
                         Image(systemName: "chevron.right")
                             .font(.caption2)
@@ -280,6 +282,7 @@ struct ObjCClassInspectorSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -328,6 +331,7 @@ struct LCDebugSandboxPanel: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear Sandbox Search")
                     }
                 }
                 .padding(.horizontal, 8)
@@ -341,6 +345,7 @@ struct LCDebugSandboxPanel: View {
                 }
                 .buttonStyle(.glass)
                 .controlSize(.mini)
+                .accessibilityLabel("Refresh Sandbox")
             }
 
             Picker("Sandbox Tab", selection: $subTab) {
@@ -419,13 +424,13 @@ struct LCDebugSandboxPanel: View {
                                         .font(.caption2.bold().monospaced())
                                     if !item.value.isEmpty {
                                         Text(item.value)
-                                            .font(.system(size: 10, design: .monospaced))
+                                            .font(.caption2.monospaced())
                                             .foregroundStyle(.cyan)
                                             .lineLimit(1)
                                     }
                                     if !item.accessGroup.isEmpty {
                                         Text(item.accessGroup)
-                                            .font(.system(size: 9, design: .monospaced))
+                                            .font(.caption2.monospaced())
                                             .foregroundStyle(.secondary)
                                     }
                                 }
@@ -462,6 +467,7 @@ struct LCDebugSandboxPanel: View {
                     }
                 }
             }
+            .preferredColorScheme(.dark)
         }
     }
 }
@@ -534,5 +540,6 @@ struct LCDebugViewDetailSheet: View {
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }

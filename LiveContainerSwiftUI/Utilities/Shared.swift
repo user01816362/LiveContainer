@@ -73,7 +73,70 @@ class SharedModel: ObservableObject {
     @Published var arm32EmuApps : [LCAppModel] = []
     @Published var hiddenApps : [LCAppModel] = []
     
-    @Published var pidCallback : (@Sendable (NSNumber, Error?) -> Void)? = nil
+    typealias PidCallback = @Sendable (NSNumber, Error?) -> Void
+    private struct PendingPidCallback {
+        let token: UUID
+        let callback: PidCallback
+        let timeoutTask: Task<Void, Never>?
+    }
+    private var pidCallbacks: [String: PendingPidCallback] = [:]
+
+    func registerPidCallback(
+        for dataUUID: String,
+        timeout: Duration = .seconds(15),
+        callback: @escaping PidCallback
+    ) {
+        if let existing = pidCallbacks.removeValue(forKey: dataUUID) {
+            existing.timeoutTask?.cancel()
+            let supersededError = NSError(
+                domain: "LiveProcess",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Launch request was superseded by a newer launch."]
+            )
+            existing.callback(NSNumber(value: 0), supersededError)
+        }
+
+        let token = UUID()
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled, let self else { return }
+            guard let pending = self.pidCallbacks[dataUUID], pending.token == token else { return }
+            self.pidCallbacks.removeValue(forKey: dataUUID)
+            let timeoutError = NSError(
+                domain: "LiveProcess",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for multitask app window to initialize."]
+            )
+            pending.callback(NSNumber(value: 0), timeoutError)
+        }
+
+        pidCallbacks[dataUUID] = PendingPidCallback(
+            token: token,
+            callback: callback,
+            timeoutTask: timeoutTask
+        )
+    }
+
+    func resolvePidCallback(for dataUUID: String, pid: Int32, error: Error?) {
+        guard let pending = pidCallbacks.removeValue(forKey: dataUUID) else {
+            return
+        }
+        pending.timeoutTask?.cancel()
+        pending.callback(NSNumber(value: pid), error)
+    }
+
+    func cancelPidCallback(for dataUUID: String) {
+        guard let pending = pidCallbacks.removeValue(forKey: dataUUID) else {
+            return
+        }
+        pending.timeoutTask?.cancel()
+        let cancelledError = NSError(
+            domain: "LiveProcess",
+            code: -3,
+            userInfo: [NSLocalizedDescriptionKey: "Multitask app launch was cancelled."]
+        )
+        pending.callback(NSNumber(value: 0), cancelledError)
+    }
     @Published var activeDebugApp : LCAppModel? = nil
     var appModelDelegate : LCAppModelDelegate? = nil
     

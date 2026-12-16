@@ -15,6 +15,7 @@
 static _Atomic uint16_t gLCNetExcludedLocalPort = 0;
 static _Atomic uint16_t gLCNetExcludedLANPort = 0;
 static _Atomic BOOL gLCNetRecordingPaused = NO;
+static _Atomic BOOL gLCNetRedactSensitive = NO;
 
 static os_unfair_lock gLCHookedSelectorLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableSet<NSString *> *gLCHookedSelectors = nil;
@@ -25,6 +26,14 @@ BOOL LCDebugNetworkIsPausedAtomic(void) {
 
 void LCDebugNetworkSetPausedAtomic(BOOL paused) {
     atomic_store(&gLCNetRecordingPaused, paused);
+}
+
+BOOL LCDebugNetworkIsRedactSensitiveAtomic(void) {
+    return atomic_load(&gLCNetRedactSensitive);
+}
+
+void LCDebugNetworkSetRedactSensitiveAtomic(BOOL redact) {
+    atomic_store(&gLCNetRedactSensitive, redact);
 }
 
 BOOL LCDebugIsSafeObjCClass(Class _Nullable cls) {
@@ -213,6 +222,149 @@ NSString * _Nullable LCDebugHeaderValueCaseInsensitive(NSDictionary * _Nullable 
         }
     }
     return nil;
+}
+
+static BOOL LCNetIsSensitiveFieldName(NSString * _Nullable name) {
+    if (name.length == 0) return NO;
+    NSString *lower = name.lowercaseString;
+    if ([lower isEqualToString:@"key"] ||
+        [lower isEqualToString:@"pwd"] ||
+        [lower isEqualToString:@"auth"] ||
+        [lower isEqualToString:@"cvv"] ||
+        [lower isEqualToString:@"ssn"] ||
+        [lower isEqualToString:@"sig"] ||
+        [lower isEqualToString:@"signature"]) {
+        return YES;
+    }
+    return [lower containsString:@"password"] ||
+           [lower containsString:@"passwd"] ||
+           [lower containsString:@"secret"] ||
+           [lower containsString:@"token"] ||
+           [lower containsString:@"api_key"] ||
+           [lower containsString:@"apikey"] ||
+           [lower containsString:@"authorization"] ||
+           [lower containsString:@"oauth"] ||
+           [lower hasPrefix:@"auth_"] ||
+           [lower hasSuffix:@"_auth"] ||
+           [lower containsString:@"session"] ||
+           [lower containsString:@"cookie"] ||
+           [lower containsString:@"private_key"] ||
+           [lower containsString:@"privatekey"] ||
+           [lower containsString:@"credit_card"] ||
+           [lower containsString:@"card_number"];
+}
+
+BOOL LCDebugIsSensitiveQueryParam(NSString * _Nullable name) {
+    return LCNetIsSensitiveFieldName(name);
+}
+
+NSString *LCDebugRedactURLString(NSString * _Nullable urlString) {
+    if (urlString.length == 0) return @"";
+    NSURLComponents *comp = [NSURLComponents componentsWithString:urlString];
+    if (!comp || comp.queryItems.count == 0) {
+        return urlString;
+    }
+    BOOL changed = NO;
+    NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray arrayWithCapacity:comp.queryItems.count];
+    for (NSURLQueryItem *qi in comp.queryItems) {
+        if (LCDebugIsSensitiveQueryParam(qi.name)) {
+            [items addObject:[NSURLQueryItem queryItemWithName:(qi.name ?: @"") value:@"<redacted>"]];
+            changed = YES;
+        } else {
+            [items addObject:qi];
+        }
+    }
+    if (!changed) return urlString;
+    comp.queryItems = items;
+    return comp.string ?: urlString;
+}
+
+static id LCRedactJSONObject(id obj) {
+    if ([obj isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dict = (NSDictionary *)obj;
+        NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:dict.count];
+        [dict enumerateKeysAndObjectsUsingBlock:^(id key, id val, BOOL *stop) {
+            NSString *kStr = [key isKindOfClass:NSString.class] ? key : [key description];
+            if (kStr && LCNetIsSensitiveFieldName(kStr)) {
+                out[key] = @"<redacted>";
+            } else {
+                out[key] = LCRedactJSONObject(val);
+            }
+        }];
+        return out;
+    }
+    if ([obj isKindOfClass:NSArray.class]) {
+        NSArray *arr = (NSArray *)obj;
+        NSMutableArray *out = [NSMutableArray arrayWithCapacity:arr.count];
+        for (id item in arr) {
+            [out addObject:LCRedactJSONObject(item)];
+        }
+        return out;
+    }
+    return obj;
+}
+
+NSString *LCDebugRedactBodyText(NSString * _Nullable text) {
+    if (text.length == 0) return @"";
+
+    static NSRegularExpression *jsonFieldRegex = nil;
+    static NSRegularExpression *formFieldRegex = nil;
+    static NSRegularExpression *bearerRegex = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        jsonFieldRegex = [NSRegularExpression regularExpressionWithPattern:
+            @"\"([A-Za-z0-9_\\-]*(?:password|passwd|secret|token|api_?key|authorization|oauth|session|cookie|private_?key|credit_?card|card_?number|cvv|ssn)|key|auth|pwd)\"\\s*:\\s*(?:\"(?:[^\"\\\\]|\\\\.)*\"|true|false|null|-?\\d+(?:\\.\\d+)?)"
+            options:NSRegularExpressionCaseInsensitive error:nil];
+        formFieldRegex = [NSRegularExpression regularExpressionWithPattern:
+            @"(^|[&\\s;])([A-Za-z0-9_\\-]*(?:password|passwd|secret|token|api_?key|authorization|oauth|session|cookie|private_?key)|key|auth|pwd)=([^&\\s;]+)"
+            options:NSRegularExpressionCaseInsensitive error:nil];
+        bearerRegex = [NSRegularExpression regularExpressionWithPattern:
+            @"\\b(Bearer|Basic)\\s+[A-Za-z0-9\\-._~+/=]+"
+            options:NSRegularExpressionCaseInsensitive error:nil];
+    });
+
+    NSString *result = text;
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    BOOL didStructuredJSON = NO;
+    if (trimmed.length <= 512 * 1024 && ([trimmed hasPrefix:@"{"] || [trimmed hasPrefix:@"["])) {
+        NSData *jsonData = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
+        if (jsonData) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
+            if ([parsed isKindOfClass:NSDictionary.class] || [parsed isKindOfClass:NSArray.class]) {
+                id redactedObj = LCRedactJSONObject(parsed);
+                NSData *outData = [NSJSONSerialization dataWithJSONObject:redactedObj options:0 error:nil];
+                if (outData) {
+                    NSString *serialized = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding];
+                    if (serialized) {
+                        result = serialized;
+                        didStructuredJSON = YES;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!didStructuredJSON) {
+        if (jsonFieldRegex) {
+            result = [jsonFieldRegex stringByReplacingMatchesInString:result
+                                                              options:0
+                                                                range:NSMakeRange(0, result.length)
+                                                         withTemplate:@"\"$1\":\"<redacted>\""];
+        }
+        if (formFieldRegex) {
+            result = [formFieldRegex stringByReplacingMatchesInString:result
+                                                              options:0
+                                                                range:NSMakeRange(0, result.length)
+                                                         withTemplate:@"$1$2=<redacted>"];
+        }
+    }
+    if (bearerRegex) {
+        result = [bearerRegex stringByReplacingMatchesInString:result
+                                                       options:0
+                                                         range:NSMakeRange(0, result.length)
+                                                  withTemplate:@"$1 <redacted>"];
+    }
+    return result;
 }
 
 // MARK: - Safe Streaming Decompression
@@ -576,7 +728,8 @@ NSString *LCDebugBuildCurlCommand(NSURLRequest * _Nullable request,
         if (body.length <= 65536) {
             NSString *utf8 = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
             if (utf8 && [utf8 rangeOfString:@"\0"].location == NSNotFound) {
-                [curl appendFormat:@"  --data-raw '%@' \\\n", LCEscapeSingleQuotes(utf8)];
+                NSString *bodyArg = redactSensitive ? LCDebugRedactBodyText(utf8) : utf8;
+                [curl appendFormat:@"  --data-raw '%@' \\\n", LCEscapeSingleQuotes(bodyArg)];
             } else {
                 NSString *b64 = [body base64EncodedStringWithOptions:0];
                 prefix = [NSString stringWithFormat:@"echo -n '%@' | base64 -D | ", b64];
@@ -587,7 +740,9 @@ NSString *LCDebugBuildCurlCommand(NSURLRequest * _Nullable request,
         }
     }
 
-    [curl appendFormat:@"  '%@'", LCEscapeSingleQuotes(request.URL.absoluteString ?: @"")];
+    NSString *rawURL = request.URL.absoluteString ?: @"";
+    NSString *finalURL = redactSensitive ? LCDebugRedactURLString(rawURL) : rawURL;
+    [curl appendFormat:@"  '%@'", LCEscapeSingleQuotes(finalURL)];
     return prefix.length > 0 ? [prefix stringByAppendingString:curl] : [curl copy];
 }
 
@@ -659,6 +814,25 @@ NSString *LCDebugBuildCurlCommand(NSURLRequest * _Nullable request,
 @implementation LCDebugNetworkTransaction
 
 - (NSDictionary<NSString *, id> *)toCompactDictionary {
+    return [self toCompactDictionaryWithRedact:LCDebugNetworkIsRedactSensitiveAtomic()];
+}
+
+- (NSDictionary<NSString *, id> *)toCompactDictionaryWithRedact:(BOOL)redact {
+    NSString *outURL = redact ? LCDebugRedactURLString(self.urlString) : (self.urlString ?: @"");
+    NSDictionary<NSString *, NSString *> *outReqHeaders = redact
+        ? LCDebugSanitizeHeaders(self.requestHeaders, YES)
+        : (self.requestHeaders ?: @{});
+    NSDictionary<NSString *, NSString *> *outRespHeaders = redact
+        ? LCDebugSanitizeHeaders(self.responseHeaders, YES)
+        : (self.responseHeaders ?: @{});
+    NSString *outReqPreview = redact
+        ? LCDebugRedactBodyText(self.requestBodyPreview)
+        : (self.requestBodyPreview ?: @"");
+    NSString *outRespPreview = redact
+        ? LCDebugRedactBodyText(self.responseBodyPreview)
+        : (self.responseBodyPreview ?: @"");
+    NSString *outCurl = redact ? (self.redactedCurl ?: @"") : (self.curl ?: @"");
+
     NSMutableDictionary *d = [NSMutableDictionary dictionaryWithDictionary:@{
         @"id": self.txId ?: @"",
         @"redirectFromId": self.redirectFromId ?: @"",
@@ -667,7 +841,7 @@ NSString *LCDebugBuildCurlCommand(NSURLRequest * _Nullable request,
         @"source": self.source ?: @"urlsession",
         @"mechanism": self.mechanism ?: @"",
         @"method": self.method ?: @"GET",
-        @"url": self.urlString ?: @"",
+        @"url": outURL,
         @"host": self.host ?: @"",
         @"path": self.path ?: @"",
         @"statusCode": @(self.statusCode),
@@ -677,15 +851,15 @@ NSString *LCDebugBuildCurlCommand(NSURLRequest * _Nullable request,
         @"requestBytes": @(self.requestBytes),
         @"responseBytes": @(self.responseBytes),
         @"bytes": @(MAX(self.responseBytes, self.requestBytes)),
-        @"requestHeaders": self.requestHeaders ?: @{},
-        @"responseHeaders": self.responseHeaders ?: @{},
-        @"requestBodyPreview": self.requestBodyPreview ?: @"",
-        @"responseBodyPreview": self.responseBodyPreview ?: @"",
+        @"requestHeaders": outReqHeaders,
+        @"responseHeaders": outRespHeaders,
+        @"requestBodyPreview": outReqPreview,
+        @"responseBodyPreview": outRespPreview,
         @"hasRequestBody": @(self.hasRequestBody),
         @"hasResponseBody": @(self.hasResponseBody),
         @"isGraphQL": @(self.isGraphQL),
         @"graphQLOperation": self.graphQLOperation ?: @"",
-        @"curl": self.curl ?: @"",
+        @"curl": outCurl,
         @"error": self.errorText ?: @""
     }];
     if (self.metrics) {

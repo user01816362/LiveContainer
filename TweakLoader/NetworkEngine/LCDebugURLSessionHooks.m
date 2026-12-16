@@ -16,6 +16,22 @@
 static os_unfair_lock gLCTaskContextLock = OS_UNFAIR_LOCK_INIT;
 static char kLCNetTaskContextKey;
 
+@interface LCDebugURLConnTracker : NSObject {
+@public
+    _Atomic BOOL _spawnedSessionTask;
+}
+@end
+
+@implementation LCDebugURLConnTracker
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        atomic_init(&_spawnedSessionTask, NO);
+    }
+    return self;
+}
+@end
+
 static _Thread_local BOOL gLCInTaskCreate = NO;
 static _Thread_local BOOL gLCInDidReceiveResponse = NO;
 static _Thread_local BOOL gLCInDidReceiveData = NO;
@@ -23,6 +39,15 @@ static _Thread_local BOOL gLCInDidComplete = NO;
 static _Thread_local BOOL gLCInDidRedirect = NO;
 static _Thread_local BOOL gLCInWebSocketOp = NO;
 static _Thread_local uint64_t gLCThreadTaskCreateSeq = 0;
+static _Thread_local LCDebugURLConnTracker * __unsafe_unretained gLCActiveURLConnTracker = nil;
+
+static inline void LCNetNoteThreadTaskCreated(void) {
+    gLCThreadTaskCreateSeq++;
+    LCDebugURLConnTracker *tracker = gLCActiveURLConnTracker;
+    if (tracker) {
+        atomic_store(&tracker->_spawnedSessionTask, YES);
+    }
+}
 
 static NSURLRequest * _Nullable LCNetSafeTaskRequest(NSURLSessionTask * _Nullable task) {
     if (!task || LCDebugIsAVAggregateAssetTask(task)) return nil;
@@ -135,10 +160,37 @@ static NSDictionary<NSString *, id> * _Nullable LCNetSerializeMetrics(NSURLSessi
 
 // MARK: - Session & Task Delegate Class Interception
 
+static BOOL LCNetCanSafelyAddDelegateMethod(Class _Nullable cls) {
+    if (!LCDebugIsSafeObjCClass(cls) || cls == NSObject.class || cls == NSProxy.class) {
+        return NO;
+    }
+    const char *img = class_getImageName(cls);
+    if (img && (strncmp(img, "/System/", 8) == 0 || strncmp(img, "/usr/lib/", 9) == 0)) {
+        return NO;
+    }
+    return YES;
+}
+
+static const char *LCNetProtocolMethodTypes(Protocol *proto, SEL sel, const char *fallback) {
+    struct objc_method_description desc = protocol_getMethodDescription(proto, sel, NO, YES);
+    return (desc.types && desc.types[0] != '\0') ? desc.types : fallback;
+}
+
 static void LCNetHookDelegateClass(Class _Nullable cls) {
-    if (!LCDebugIsSafeObjCClass(cls) || LCDebugClassOverridesForwarding(cls)) {
+    if (!LCDebugIsSafeObjCClass(cls) || cls == NSObject.class || cls == NSProxy.class || LCDebugClassOverridesForwarding(cls)) {
         return;
     }
+    BOOL canAddMethods = LCNetCanSafelyAddDelegateMethod(cls);
+    SEL dataSel = @selector(URLSession:dataTask:didReceiveData:);
+    SEL dlFinishSel = @selector(URLSession:downloadTask:didFinishDownloadingToURL:);
+    SEL respSel = @selector(URLSession:dataTask:didReceiveResponse:completionHandler:);
+    SEL completeSel = @selector(URLSession:task:didCompleteWithError:);
+    BOOL handlesDataDelegate = (LCDebugOwningClassForSelector(cls, dataSel) != Nil);
+    BOOL handlesDownloadDelegate = (LCDebugOwningClassForSelector(cls, dlFinishSel) != Nil);
+    BOOL handlesAnyTaskCallback = handlesDataDelegate ||
+                                  handlesDownloadDelegate ||
+                                  (LCDebugOwningClassForSelector(cls, respSel) != Nil) ||
+                                  (LCDebugOwningClassForSelector(cls, completeSel) != Nil);
 
     // 1. willPerformHTTPRedirection
     SEL redirSel = @selector(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:);
@@ -191,7 +243,6 @@ static void LCNetHookDelegateClass(Class _Nullable cls) {
     }
 
     // 2. dataTask:didReceiveResponse:completionHandler:
-    SEL respSel = @selector(URLSession:dataTask:didReceiveResponse:completionHandler:);
     Class respOwner = LCDebugOwningClassForSelector(cls, respSel);
     if (respOwner) {
         if (LCDebugMarkSelectorHooked(respOwner, respSel)) {
@@ -223,7 +274,7 @@ static void LCNetHookDelegateClass(Class _Nullable cls) {
                 class_replaceMethod(respOwner, respSel, imp_implementationWithBlock(block), method_getTypeEncoding(m));
             }
         }
-    } else if (LCDebugMarkSelectorHooked(cls, respSel)) {
+    } else if (canAddMethods && handlesDataDelegate && class_getInstanceMethod(cls, respSel) == NULL && LCDebugMarkSelectorHooked(cls, respSel)) {
         id block = ^(id selfObj, NSURLSession *session, NSURLSessionDataTask *dataTask, NSURLResponse *response, void (^completionHandler)(NSURLSessionResponseDisposition)) {
             BOOL entered = NO;
             if (!gLCInDidReceiveResponse && !LCDebugNetworkIsPausedAtomic()) {
@@ -248,11 +299,11 @@ static void LCNetHookDelegateClass(Class _Nullable cls) {
                 if (entered) gLCInDidReceiveResponse = NO;
             }
         };
-        class_addMethod(cls, respSel, imp_implementationWithBlock(block), "v@:@@@@?");
+        const char *types = LCNetProtocolMethodTypes(@protocol(NSURLSessionDataDelegate), respSel, "v@:@@@@?");
+        class_addMethod(cls, respSel, imp_implementationWithBlock(block), types);
     }
 
     // 3. dataTask:didReceiveData:
-    SEL dataSel = @selector(URLSession:dataTask:didReceiveData:);
     Class dataOwner = LCDebugOwningClassForSelector(cls, dataSel);
     if (dataOwner && LCDebugMarkSelectorHooked(dataOwner, dataSel)) {
         Method m = class_getInstanceMethod(dataOwner, dataSel);
@@ -331,7 +382,6 @@ static void LCNetHookDelegateClass(Class _Nullable cls) {
     }
 
     // 6. downloadTask:didFinishDownloadingToURL:
-    SEL dlFinishSel = @selector(URLSession:downloadTask:didFinishDownloadingToURL:);
     Class dlFinishOwner = LCDebugOwningClassForSelector(cls, dlFinishSel);
     if (dlFinishOwner && LCDebugMarkSelectorHooked(dlFinishOwner, dlFinishSel)) {
         Method m = class_getInstanceMethod(dlFinishOwner, dlFinishSel);
@@ -392,7 +442,7 @@ static void LCNetHookDelegateClass(Class _Nullable cls) {
                 class_replaceMethod(metricsOwner, metricsSel, imp_implementationWithBlock(block), method_getTypeEncoding(m));
             }
         }
-    } else if (LCDebugMarkSelectorHooked(cls, metricsSel)) {
+    } else if (canAddMethods && handlesAnyTaskCallback && class_getInstanceMethod(cls, metricsSel) == NULL && LCDebugMarkSelectorHooked(cls, metricsSel)) {
         id block = ^(id selfObj, NSURLSession *session, NSURLSessionTask *task, NSURLSessionTaskMetrics *metrics) {
             if (!LCDebugNetworkIsPausedAtomic()) {
                 LCDebugNetTaskContext *ctx = LCNetGetTaskContext(task);
@@ -404,11 +454,11 @@ static void LCNetHookDelegateClass(Class _Nullable cls) {
                 }
             }
         };
-        class_addMethod(cls, metricsSel, imp_implementationWithBlock(block), "v@:@@@");
+        const char *types = LCNetProtocolMethodTypes(@protocol(NSURLSessionTaskDelegate), metricsSel, "v@:@@@");
+        class_addMethod(cls, metricsSel, imp_implementationWithBlock(block), types);
     }
 
     // 8. task:didCompleteWithError:
-    SEL completeSel = @selector(URLSession:task:didCompleteWithError:);
     Class completeOwner = LCDebugOwningClassForSelector(cls, completeSel);
     if (completeOwner) {
         if (LCDebugMarkSelectorHooked(completeOwner, completeSel)) {
@@ -445,7 +495,7 @@ static void LCNetHookDelegateClass(Class _Nullable cls) {
                 class_replaceMethod(completeOwner, completeSel, imp_implementationWithBlock(block), method_getTypeEncoding(m));
             }
         }
-    } else if (LCDebugMarkSelectorHooked(cls, completeSel)) {
+    } else if (canAddMethods && (handlesDataDelegate || handlesDownloadDelegate) && class_getInstanceMethod(cls, completeSel) == NULL && LCDebugMarkSelectorHooked(cls, completeSel)) {
         id block = ^(id selfObj, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
             if (!LCDebugNetworkIsPausedAtomic()) {
                 LCDebugNetTaskContext *ctx = LCNetGetTaskContext(task);
@@ -465,7 +515,8 @@ static void LCNetHookDelegateClass(Class _Nullable cls) {
                 }
             }
         };
-        class_addMethod(cls, completeSel, imp_implementationWithBlock(block), "v@:@@@");
+        const char *types = LCNetProtocolMethodTypes(@protocol(NSURLSessionTaskDelegate), completeSel, "v@:@@@");
+        class_addMethod(cls, completeSel, imp_implementationWithBlock(block), types);
     }
 }
 
@@ -617,7 +668,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                             return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))orig)(selfObj, sel, req, completion);
                         }
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             if (!completion) {
                                 NSURLSessionDataTask *t = ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))orig)(selfObj, sel, req, nil);
@@ -662,7 +713,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                             return ((NSURLSessionDataTask *(*)(id, SEL, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *)))orig)(selfObj, sel, url, completion);
                         }
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLRequest *req = url ? [NSURLRequest requestWithURL:url] : nil;
                             if (!completion) {
@@ -708,7 +759,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                             return ((NSURLSessionUploadTask *(*)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *)))orig)(selfObj, sel, req, bodyData, completion);
                         }
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             if (!completion) {
                                 NSURLSessionUploadTask *t = ((NSURLSessionUploadTask *(*)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *)))orig)(selfObj, sel, req, bodyData, nil);
@@ -754,7 +805,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                             return ((NSURLSessionUploadTask *(*)(id, SEL, NSURLRequest *, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *)))orig)(selfObj, sel, req, fileURL, completion);
                         }
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSNumber *fSize = nil;
                             if (fileURL.isFileURL) [fileURL getResourceValue:&fSize forKey:NSURLFileSizeKey error:nil];
@@ -810,7 +861,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                             return ((NSURLSessionDownloadTask *(*)(id, SEL, NSURLRequest *, void (^)(NSURL *, NSURLResponse *, NSError *)))orig)(selfObj, sel, req, completion);
                         }
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             if (!completion) {
                                 NSURLSessionDownloadTask *t = ((NSURLSessionDownloadTask *(*)(id, SEL, NSURLRequest *, void (^)(NSURL *, NSURLResponse *, NSError *)))orig)(selfObj, sel, req, nil);
@@ -880,7 +931,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                             return ((NSURLSessionDownloadTask *(*)(id, SEL, NSURL *, void (^)(NSURL *, NSURLResponse *, NSError *)))orig)(selfObj, sel, url, completion);
                         }
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLRequest *req = url ? [NSURLRequest requestWithURL:url] : nil;
                             if (!completion) {
@@ -951,7 +1002,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                             return ((NSURLSessionDownloadTask *(*)(id, SEL, NSData *, void (^)(NSURL *, NSURLResponse *, NSError *)))orig)(selfObj, sel, resumeData, completion);
                         }
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             if (!completion) {
                                 NSURLSessionDownloadTask *t = ((NSURLSessionDownloadTask *(*)(id, SEL, NSData *, void (^)(NSURL *, NSURLResponse *, NSError *)))orig)(selfObj, sel, resumeData, nil);
@@ -1014,7 +1065,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                     id block = ^NSURLSessionDataTask *(NSURLSession *selfObj, NSURLRequest *req) {
                         BOOL wasIn = gLCInTaskCreate;
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLSessionDataTask *t = ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *))orig)(selfObj, sel, req);
                             if (!wasIn && !LCDebugNetworkIsPausedAtomic() && !LCDebugIsOwnDebugRequestURL(req.URL)) {
@@ -1040,7 +1091,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                     id block = ^NSURLSessionDataTask *(NSURLSession *selfObj, NSURL *url) {
                         BOOL wasIn = gLCInTaskCreate;
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLSessionDataTask *t = ((NSURLSessionDataTask *(*)(id, SEL, NSURL *))orig)(selfObj, sel, url);
                             if (!wasIn && !LCDebugNetworkIsPausedAtomic() && url && !LCDebugIsOwnDebugRequestURL(url)) {
@@ -1066,7 +1117,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                     id block = ^NSURLSessionUploadTask *(NSURLSession *selfObj, NSURLRequest *req, NSData *bodyData) {
                         BOOL wasIn = gLCInTaskCreate;
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLSessionUploadTask *t = ((NSURLSessionUploadTask *(*)(id, SEL, NSURLRequest *, NSData *))orig)(selfObj, sel, req, bodyData);
                             if (!wasIn && !LCDebugNetworkIsPausedAtomic() && !LCDebugIsOwnDebugRequestURL(req.URL)) {
@@ -1092,7 +1143,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                     id block = ^NSURLSessionUploadTask *(NSURLSession *selfObj, NSURLRequest *req, NSURL *fileURL) {
                         BOOL wasIn = gLCInTaskCreate;
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLSessionUploadTask *t = ((NSURLSessionUploadTask *(*)(id, SEL, NSURLRequest *, NSURL *))orig)(selfObj, sel, req, fileURL);
                             if (!wasIn && !LCDebugNetworkIsPausedAtomic() && !LCDebugIsOwnDebugRequestURL(req.URL)) {
@@ -1127,7 +1178,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                     id block = ^NSURLSessionUploadTask *(NSURLSession *selfObj, NSURLRequest *req) {
                         BOOL wasIn = gLCInTaskCreate;
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLSessionUploadTask *t = ((NSURLSessionUploadTask *(*)(id, SEL, NSURLRequest *))orig)(selfObj, sel, req);
                             if (!wasIn && !LCDebugNetworkIsPausedAtomic() && !LCDebugIsOwnDebugRequestURL(req.URL)) {
@@ -1153,7 +1204,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                     id block = ^NSURLSessionDownloadTask *(NSURLSession *selfObj, NSURLRequest *req) {
                         BOOL wasIn = gLCInTaskCreate;
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLSessionDownloadTask *t = ((NSURLSessionDownloadTask *(*)(id, SEL, NSURLRequest *))orig)(selfObj, sel, req);
                             if (!wasIn && !LCDebugNetworkIsPausedAtomic() && !LCDebugIsOwnDebugRequestURL(req.URL)) {
@@ -1179,7 +1230,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                     id block = ^NSURLSessionDownloadTask *(NSURLSession *selfObj, NSURL *url) {
                         BOOL wasIn = gLCInTaskCreate;
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLSessionDownloadTask *t = ((NSURLSessionDownloadTask *(*)(id, SEL, NSURL *))orig)(selfObj, sel, url);
                             if (!wasIn && !LCDebugNetworkIsPausedAtomic() && url && !LCDebugIsOwnDebugRequestURL(url)) {
@@ -1205,7 +1256,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                     id block = ^NSURLSessionDownloadTask *(NSURLSession *selfObj, NSData *resumeData) {
                         BOOL wasIn = gLCInTaskCreate;
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLSessionDownloadTask *t = ((NSURLSessionDownloadTask *(*)(id, SEL, NSData *))orig)(selfObj, sel, resumeData);
                             if (!wasIn && !LCDebugNetworkIsPausedAtomic() && t && !LCDebugIsAVAggregateAssetTask(t)) {
@@ -1235,7 +1286,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                     id block = ^NSURLSessionWebSocketTask *(NSURLSession *selfObj, NSURLRequest *req) {
                         BOOL wasIn = gLCInTaskCreate;
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLSessionWebSocketTask *t = ((NSURLSessionWebSocketTask *(*)(id, SEL, NSURLRequest *))orig)(selfObj, sel, req);
                             if (!wasIn && !LCDebugNetworkIsPausedAtomic() && !LCDebugIsOwnDebugRequestURL(req.URL)) {
@@ -1261,7 +1312,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                     id block = ^NSURLSessionWebSocketTask *(NSURLSession *selfObj, NSURL *url) {
                         BOOL wasIn = gLCInTaskCreate;
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLSessionWebSocketTask *t = ((NSURLSessionWebSocketTask *(*)(id, SEL, NSURL *))orig)(selfObj, sel, url);
                             if (!wasIn && !LCDebugNetworkIsPausedAtomic() && url && !LCDebugIsOwnDebugRequestURL(url)) {
@@ -1287,7 +1338,7 @@ static void LCNetInstallSessionFactoryHooks(void) {
                     id block = ^NSURLSessionWebSocketTask *(NSURLSession *selfObj, NSURL *url, NSArray<NSString *> *protocols) {
                         BOOL wasIn = gLCInTaskCreate;
                         gLCInTaskCreate = YES;
-                        gLCThreadTaskCreateSeq++;
+                        LCNetNoteThreadTaskCreated();
                         @try {
                             NSURLSessionWebSocketTask *t = ((NSURLSessionWebSocketTask *(*)(id, SEL, NSURL *, NSArray<NSString *> *))orig)(selfObj, sel, url, protocols);
                             if (!wasIn && !LCDebugNetworkIsPausedAtomic() && url && !LCDebugIsOwnDebugRequestURL(url)) {
@@ -1462,11 +1513,10 @@ static void LCNetInstallTaskClusterAndWebSocketHooks(void) {
 + (void)lcNet_sendAsynchronousRequest:(NSURLRequest *)request
                                   queue:(NSOperationQueue *)queue
                       completionHandler:(void (^)(NSURLResponse *, NSData *, NSError *))handler {
-    uint64_t seqBefore = gLCThreadTaskCreateSeq;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-    __block _Atomic BOOL spawnedSessionTask = NO;
+    LCDebugURLConnTracker *tracker = [[LCDebugURLConnTracker alloc] init];
     void (^wrapped)(NSURLResponse *, NSData *, NSError *) = ^(NSURLResponse *resp, NSData *data, NSError *err) {
-        if (!atomic_load(&spawnedSessionTask) && !LCDebugNetworkIsPausedAtomic() && request && !LCDebugIsOwnDebugRequestURL(request.URL)) {
+        if (!atomic_load(&tracker->_spawnedSessionTask) && !LCDebugNetworkIsPausedAtomic() && request && !LCDebugIsOwnDebugRequestURL(request.URL)) {
             [LCDebugNetworkEngine.shared recordURLConnectionRequest:request
                                                            response:resp
                                                                data:data
@@ -1476,9 +1526,12 @@ static void LCNetInstallTaskClusterAndWebSocketHooks(void) {
         }
         if (handler) handler(resp, data, err);
     };
-    [self lcNet_sendAsynchronousRequest:request queue:queue completionHandler:wrapped];
-    if (gLCThreadTaskCreateSeq != seqBefore) {
-        atomic_store(&spawnedSessionTask, YES);
+    LCDebugURLConnTracker * __unsafe_unretained prevTracker = gLCActiveURLConnTracker;
+    gLCActiveURLConnTracker = tracker;
+    @try {
+        [self lcNet_sendAsynchronousRequest:request queue:queue completionHandler:wrapped];
+    } @finally {
+        gLCActiveURLConnTracker = prevTracker;
     }
 }
 

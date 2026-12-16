@@ -282,7 +282,10 @@ struct LCDebugUIEventEntry: Identifiable, Decodable, Hashable, Equatable, Sendab
     let window: String
 }
 
-struct LCDebugSelectedView: Decodable, Hashable, Equatable, Sendable {
+struct LCDebugSelectedView: Identifiable, Decodable, Hashable, Equatable, Sendable {
+    var id: String {
+        "\(viewClass)|\(viewController)|\(frame)|\(bounds)|\(tag)|\(accessibilityIdentifier)"
+    }
     let viewClass: String
     let viewController: String
     let windowClass: String?
@@ -512,6 +515,215 @@ struct LCDebugFridaInfo: Decodable, Equatable, Sendable {
     let fridaAttachCmd: String
     let fridaGadgetTip: String
     let lldbCmd: String
+}
+
+// MARK: - Agent-Ready Automation & Test Introspection Models
+
+struct LCDebugAccessibilityElement: Codable, Sendable, Equatable, Identifiable {
+    var id: Int { index }
+    let index: Int
+    let role: String
+    let label: String
+    let identifier: String?
+    let value: String?
+    let frame: [Double]
+    let enabled: Bool
+    let interactive: Bool
+}
+
+struct LCDebugScreenshotResult: Codable, Sendable, Equatable {
+    let ok: Bool
+    let width: Int
+    let height: Int
+    let scale: Double
+    let pngBase64: String
+    let elements: [LCDebugAccessibilityElement]?
+}
+
+struct LCDebugDriveStep: Codable, Sendable, Equatable {
+    let action: String
+    let index: Int?
+    let label: String?
+    let text: String?
+    let direction: String?
+    let ms: Int?
+
+    init(
+        action: String,
+        index: Int? = nil,
+        label: String? = nil,
+        text: String? = nil,
+        direction: String? = nil,
+        ms: Int? = nil
+    ) {
+        self.action = action
+        self.index = index
+        self.label = label
+        self.text = text
+        self.direction = direction
+        self.ms = ms
+    }
+}
+
+struct LCDebugDriveStepResult: Codable, Sendable, Equatable {
+    let index: Int
+    let action: String
+    let ok: Bool
+    let detail: String?
+}
+
+struct LCDebugDriveResult: Codable, Sendable, Equatable {
+    let ok: Bool
+    let results: [LCDebugDriveStepResult]
+    let elements: [LCDebugAccessibilityElement]?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, results, elements
+    }
+
+    init(ok: Bool, results: [LCDebugDriveStepResult], elements: [LCDebugAccessibilityElement]? = nil) {
+        self.ok = ok
+        self.results = results
+        self.elements = elements
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
+        results = (try? c.decode([LCDebugDriveStepResult].self, forKey: .results)) ?? []
+        elements = try? c.decodeIfPresent([LCDebugAccessibilityElement].self, forKey: .elements)
+    }
+}
+
+private enum LCDebugFlexibleJSONScalar: Decodable, Sendable {
+    case string(String)
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case array([LCDebugFlexibleJSONScalar])
+    case object([String: LCDebugFlexibleJSONScalar])
+    case null
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? container.decode(Int64.self) {
+            self = .int(i)
+        } else if let d = try? container.decode(Double.self) {
+            self = .double(d)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let arr = try? container.decode([LCDebugFlexibleJSONScalar].self) {
+            self = .array(arr)
+        } else if let obj = try? container.decode([String: LCDebugFlexibleJSONScalar].self) {
+            self = .object(obj)
+        } else {
+            self = .null
+        }
+    }
+
+    var stringValue: String {
+        switch self {
+        case .string(let s):
+            return s
+        case .bool(let b):
+            return b ? "true" : "false"
+        case .int(let i):
+            return String(i)
+        case .double(let d):
+            if d.rounded() == d, d >= Double(Int64.min), d <= Double(Int64.max) {
+                return String(Int64(d))
+            }
+            return String(d)
+        case .array(let arr):
+            return "[" + arr.map(\.stringValue).joined(separator: ", ") + "]"
+        case .object(let obj):
+            let pairs = obj.keys.sorted().map { "\($0)=\(obj[$0]?.stringValue ?? "")" }
+            return "{" + pairs.joined(separator: ", ") + "}"
+        case .null:
+            return ""
+        }
+    }
+}
+
+struct LCDebugTestEventsResult: Codable, Sendable, Equatable {
+    let ok: Bool
+    let available: Bool
+    let events: [[String: String]]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, available, events
+    }
+
+    init(ok: Bool, available: Bool, events: [[String: String]]) {
+        self.ok = ok
+        self.available = available
+        self.events = events
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
+        available = (try? c.decode(Bool.self, forKey: .available)) ?? false
+
+        if let typed = try? c.decode([[String: String]].self, forKey: .events) {
+            events = typed
+        } else if let flexibleObjects = try? c.decode([[String: LCDebugFlexibleJSONScalar]].self, forKey: .events) {
+            events = flexibleObjects.map { dict in
+                var coerced: [String: String] = [:]
+                coerced.reserveCapacity(dict.count)
+                for (k, v) in dict {
+                    coerced[k] = v.stringValue
+                }
+                return coerced
+            }
+        } else if let lines = try? c.decode([String].self, forKey: .events) {
+            let lineDecoder = JSONDecoder()
+            events = lines.map { line in
+                if let data = line.data(using: .utf8),
+                   let parsed = try? lineDecoder.decode([String: LCDebugFlexibleJSONScalar].self, from: data) {
+                    var coerced: [String: String] = [:]
+                    coerced.reserveCapacity(parsed.count)
+                    for (k, v) in parsed {
+                        coerced[k] = v.stringValue
+                    }
+                    return coerced
+                }
+                return ["raw": line]
+            }
+        } else {
+            events = []
+        }
+    }
+}
+
+enum LCDebugClientError: LocalizedError, Sendable, Equatable {
+    case notConnected
+    case invalidURL
+    case httpStatus(Int, String?)
+    case encodingFailed
+    case decodingFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notConnected:
+            return "Debug Studio is not connected to the guest Debug Agent."
+        case .invalidURL:
+            return "Failed to construct Debug Agent request URL."
+        case .httpStatus(let code, let body):
+            if let body, !body.isEmpty {
+                return "Debug Agent returned HTTP \(code): \(body)"
+            }
+            return "Debug Agent returned HTTP \(code)."
+        case .encodingFailed:
+            return "Failed to encode Debug Agent request payload."
+        case .decodingFailed(let detail):
+            return "Failed to decode Debug Agent response: \(detail)"
+        }
+    }
 }
 
 // MARK: - View Hierarchy Parsed Tree

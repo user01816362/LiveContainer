@@ -22,6 +22,8 @@
     __weak LCDebugBodyCacheNode *_head;
     __weak LCDebugBodyCacheNode *_tail;
     NSUInteger _currentCost;
+    NSUInteger _totalCostLimit;
+    NSUInteger _maxSingleEntryBytes;
     id _memWarnObserver;
 }
 
@@ -49,10 +51,30 @@
     }
 }
 
+- (NSUInteger)totalCostLimit {
+    os_unfair_lock_lock(&_lock);
+    NSUInteger val = _totalCostLimit;
+    os_unfair_lock_unlock(&_lock);
+    return val;
+}
+
 - (void)setTotalCostLimit:(NSUInteger)totalCostLimit {
     os_unfair_lock_lock(&_lock);
     _totalCostLimit = totalCostLimit;
     [self evictToLimitLocked];
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (NSUInteger)maxSingleEntryBytes {
+    os_unfair_lock_lock(&_lock);
+    NSUInteger val = _maxSingleEntryBytes;
+    os_unfair_lock_unlock(&_lock);
+    return val;
+}
+
+- (void)setMaxSingleEntryBytes:(NSUInteger)maxSingleEntryBytes {
+    os_unfair_lock_lock(&_lock);
+    _maxSingleEntryBytes = maxSingleEntryBytes;
     os_unfair_lock_unlock(&_lock);
 }
 

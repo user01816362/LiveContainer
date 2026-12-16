@@ -45,9 +45,9 @@ struct LCDebugTelemetryBar: View {
                                 .fill(Color.green)
                                 .frame(width: 6, height: 6)
                             Text("LAN \(telemetryStore.lanIP):\(telemetryStore.lanPort)")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .font(.caption2.weight(.semibold).monospaced())
                             Image(systemName: "doc.on.doc")
-                                .font(.system(size: 9))
+                                .font(.caption2)
                         }
                         .foregroundStyle(.green)
                         .padding(.horizontal, 8)
@@ -55,6 +55,7 @@ struct LCDebugTelemetryBar: View {
                         .background(Color.green.opacity(0.14), in: .capsule)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Copy Mac LAN URL \(telemetryStore.lanIP):\(telemetryStore.lanPort)")
                 }
 
                 if telemetryStore.isXRayEnabled {
@@ -81,7 +82,7 @@ private struct LCDebugTelemetryBadge: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .font(.caption2.weight(.semibold).monospaced())
             .foregroundStyle(tint == .secondary ? Color.white.opacity(0.88) : tint)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
