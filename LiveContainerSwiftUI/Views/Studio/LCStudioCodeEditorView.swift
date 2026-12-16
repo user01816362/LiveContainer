@@ -646,7 +646,7 @@ final class LCCodeTextView: UITextView {
     private var isApplyingSyntaxHighlight = false
     private var cachedGutterWidth: CGFloat = 46
 
-    var language: LCCodeSyntaxLanguage = .swift
+    fileprivate var language: LCCodeSyntaxLanguage = .swift
     var diagnostics: [LCStudioDiagnostic] = [] {
         didSet {
             rebuildDiagnosticIndex()
