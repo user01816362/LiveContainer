@@ -72,7 +72,6 @@ jobs:
     env:
       SWIFT_TAG: ${{ inputs.swift_tag }}
       IOS_MIN_VERSION: ${{ inputs.ios_min_version }}
-      TOOLCHAIN_WORK: ${{ runner.temp }}/lc-toolchain-work
       FRAMEWORK_NAME: LCToolchain
     steps:
       - name: Select Xcode ${{ inputs.xcode_version }}
@@ -85,6 +84,8 @@ jobs:
 
       - name: Verify host toolchain & install build prerequisites
         run: |
+          TOOLCHAIN_WORK="$RUNNER_TEMP/lc-toolchain-work"
+          echo "TOOLCHAIN_WORK=$TOOLCHAIN_WORK" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos --show-sdk-version
@@ -92,16 +93,16 @@ jobs:
           mkdir -p "$TOOLCHAIN_WORK/src" "$TOOLCHAIN_WORK/build" "$TOOLCHAIN_WORK/stage"
 
       - name: Clone Swift & LLVM sources (${{ inputs.swift_tag }})
-        working-directory: ${{ env.TOOLCHAIN_WORK }}/src
         run: |
+          cd "$TOOLCHAIN_WORK/src"
           git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/swift.git swift
           git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/llvm-project.git llvm-project
           git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/swift-cmark.git cmark
           git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/swift-syntax.git swift-syntax
 
       - name: Apply Appwright in-process iOS patches (swift-frontend & ld64.lld)
-        working-directory: ${{ env.TOOLCHAIN_WORK }}/src
         run: |
+          cd "$TOOLCHAIN_WORK/src"
           cat <<'EOF' > "$TOOLCHAIN_WORK/otc_shims.cpp"
           // In-process C ABI bridge exported by LCToolchain.framework:
           //   int otc_frontend(int argc, const char * const *argv);
@@ -182,8 +183,8 @@ jobs:
           PY
 
       - name: Cross-compile LLVM/Clang/LLD + Swift Frontend for iOS arm64
-        working-directory: ${{ env.TOOLCHAIN_WORK }}/build
         run: |
+          cd "$TOOLCHAIN_WORK/build"
           IOS_SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
           IOS_SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
           HOST_TRIPLE="arm64-apple-darwin"
