@@ -1,0 +1,2455 @@
+//
+//  LCStudioToolchain.swift
+//  LiveContainerSwiftUI
+//
+//  Compiler adapter seam (on-device dynamic `LCToolchain.framework` + LAN/HTTPS
+//  Remote Mac Xcode Builder), pristine `MH_EXECUTE` bundle packager & standalone
+//  IPA exporter, project ZIP/GitHub import-export, and `@MainActor @Observable`
+//  `LCStudioBuildManager` conforming to `LCAgentBuildBridge`.
+//
+
+import Darwin
+import Foundation
+import MachO
+import Observation
+import os
+
+// MARK: - Build Errors
+
+enum LCStudioBuildError: LocalizedError, Sendable {
+    case projectNotFound(String)
+    case buildAlreadyInProgress
+    case noBuildArtifact(String)
+    case invalidExecutable(String)
+    case patchedDylibExecutableRejected
+    case remoteBuilderNotConfigured
+    case remoteBuilderFailed(String)
+    case packagingFailed(String)
+    case importFailed(String)
+    case invalidGitHubURL(String)
+    case installFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .projectNotFound(let id):
+            return "Studio project '\(id)' was not found."
+        case .buildAlreadyInProgress:
+            return "Another Studio build is already in progress."
+        case .noBuildArtifact(let detail):
+            return "No compiled build artifact available: \(detail)"
+        case .invalidExecutable(let detail):
+            return "Invalid Mach-O executable: \(detail)"
+        case .patchedDylibExecutableRejected:
+            return "Refused to export standalone IPA: main executable is MH_DYLIB (LiveContainer-patched) instead of pristine MH_EXECUTE. Rebuild the project cleanly before exporting."
+        case .remoteBuilderNotConfigured:
+            return "Remote Mac Xcode Builder URL is not configured. Open Build Settings to set a LAN/HTTPS builder URL."
+        case .remoteBuilderFailed(let detail):
+            return "Remote builder failed: \(detail)"
+        case .packagingFailed(let detail):
+            return "Bundle/IPA packaging failed: \(detail)"
+        case .importFailed(let detail):
+            return "Project import failed: \(detail)"
+        case .invalidGitHubURL(let detail):
+            return "Invalid GitHub repository URL: \(detail)"
+        case .installFailed(let detail):
+            return "Compiled app installation failed: \(detail)"
+        }
+    }
+}
+
+// MARK: - Toolchain Availability & Compiler Adapter Protocol
+
+struct LCStudioToolchainAvailability: Equatable, Sendable {
+    let onDeviceFrameworkPresent: Bool
+    let onDevicePath: String?
+    let description: String
+
+    static func detect() -> LCStudioToolchainAvailability {
+        let fm = FileManager.default
+        var candidateURLs: [URL] = []
+
+        if let privateFrameworks = Bundle.main.privateFrameworksURL {
+            candidateURLs.append(privateFrameworks.appendingPathComponent("LCToolchain.framework/LCToolchain"))
+            candidateURLs.append(privateFrameworks.appendingPathComponent("libToolchainKit.dylib"))
+        }
+
+        let bundleFrameworks = Bundle.main.bundleURL.appendingPathComponent("Frameworks", isDirectory: true)
+        candidateURLs.append(bundleFrameworks.appendingPathComponent("LCToolchain.framework/LCToolchain"))
+        candidateURLs.append(bundleFrameworks.appendingPathComponent("libToolchainKit.dylib"))
+
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let toolchainDir = appSupport.appendingPathComponent("Toolchain", isDirectory: true)
+            candidateURLs.append(toolchainDir.appendingPathComponent("LCToolchain.framework/LCToolchain"))
+            candidateURLs.append(toolchainDir.appendingPathComponent("libToolchainKit.dylib"))
+        }
+
+        for candidate in candidateURLs {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue {
+                return LCStudioToolchainAvailability(
+                    onDeviceFrameworkPresent: true,
+                    onDevicePath: candidate.path,
+                    description: "On-device Swift + ld64.lld toolchain available (\(candidate.lastPathComponent))."
+                )
+            }
+        }
+
+        return LCStudioToolchainAvailability(
+            onDeviceFrameworkPresent: false,
+            onDevicePath: nil,
+            description: "Lean IPA build (no embedded LCToolchain.framework). Use a Remote Mac Xcode Builder over LAN or build the Studio IPA flavor via build-toolchain.yml."
+        )
+    }
+}
+
+protocol LCStudioCompilerAdapter: Sendable {
+    var name: String { get }
+    func compile(
+        project: LCStudioProjectInfo,
+        projectDir: URL,
+        settings: LCStudioBuildSettings,
+        sdk: LCInstalledSDK?
+    ) async throws -> LCStudioBuildResult
+}
+
+// MARK: - On-Device Dynamic Toolchain Adapter
+
+struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
+    let name = "On-Device Toolchain"
+
+    private typealias OTCToolEntry = @convention(c) (Int32, UnsafePointer<UnsafePointer<CChar>?>?) -> Int32
+
+    private static let executionQueue = DispatchQueue(
+        label: "com.livecontainer.studio.ondevice-toolchain",
+        qos: .userInitiated
+    )
+
+    func compile(
+        project: LCStudioProjectInfo,
+        projectDir: URL,
+        settings: LCStudioBuildSettings,
+        sdk: LCInstalledSDK?
+    ) async throws -> LCStudioBuildResult {
+        let startTime = Date()
+        let availability = LCStudioToolchainAvailability.detect()
+
+        guard availability.onDeviceFrameworkPresent, let dylibPath = availability.onDevicePath else {
+            let guidance = """
+            On-device Swift compiler (`LCToolchain.framework` / `libToolchainKit.dylib`) is not bundled in this lean LiveContainer IPA.
+
+            Choose either option to build Studio projects:
+            1. Remote Mac Xcode Builder (recommended for lean IPAs):
+               Open Build Settings, copy the Mac Companion Server Python script, run it on any Mac with Xcode 27 on your LAN, and enter its `http://<mac-ip>:8787` URL.
+            2. Studio IPA with Embedded On-Device Toolchain:
+               Trigger the manual `build-toolchain.yml` GitHub Actions workflow (`workflow_dispatch`) to compile `LCToolchain.xcframework` and package `LiveContainer+Toolchain.ipa`.
+            """
+            let diag = LCStudioDiagnostic(
+                severity: .error,
+                message: "On-device toolchain not bundled in this lean IPA. Configure Remote Mac Xcode Builder in Build Settings or install the Studio IPA flavor from build-toolchain.yml."
+            )
+            return LCStudioBuildResult(
+                projectId: project.id,
+                succeeded: false,
+                durationSeconds: Date().timeIntervalSince(startTime),
+                backendUsed: name,
+                sdkVersion: sdk?.version ?? settings.sdkVersion,
+                minimumIOSVersion: settings.minimumIOSVersion,
+                diagnostics: [diag],
+                rawLog: guidance
+            )
+        }
+
+        guard let sdk else {
+            let msg = "No iOS SDK installed or resolved for SDK \(settings.sdkVersion). Open SDK Manager to import an iPhoneOS .sdk.zip archive."
+            return LCStudioBuildResult(
+                projectId: project.id,
+                succeeded: false,
+                durationSeconds: Date().timeIntervalSince(startTime),
+                backendUsed: name,
+                sdkVersion: settings.sdkVersion,
+                minimumIOSVersion: settings.minimumIOSVersion,
+                diagnostics: [LCStudioDiagnostic(severity: .error, message: msg)],
+                rawLog: msg
+            )
+        }
+
+        let moduleCacheURL = await MainActor.run {
+            LCSDKManager.shared.moduleCacheURL(for: sdk.version)
+        }
+
+        let adapterName = self.name
+        return try await withCheckedThrowingContinuation { continuation in
+            Self.executionQueue.async {
+                let result = Self.executeSynchronously(
+                    adapterName: adapterName,
+                    dylibPath: dylibPath,
+                    project: project,
+                    projectDir: projectDir,
+                    settings: settings,
+                    sdk: sdk,
+                    moduleCacheURL: moduleCacheURL,
+                    startTime: startTime
+                )
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    private static func executeSynchronously(
+        adapterName: String,
+        dylibPath: String,
+        project: LCStudioProjectInfo,
+        projectDir: URL,
+        settings: LCStudioBuildSettings,
+        sdk: LCInstalledSDK,
+        moduleCacheURL: URL,
+        startTime: Date
+    ) -> LCStudioBuildResult {
+        let fm = FileManager.default
+        let minOS = settings.minimumIOSVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? project.minimumIOSVersion
+            : settings.minimumIOSVersion
+
+        func fail(_ message: String, rawLog: String? = nil) -> LCStudioBuildResult {
+            let fullLog = rawLog ?? message
+            var diagnostics = LCDiagnosticsParser.parse(fullLog, projectRootPath: projectDir.path)
+            if !diagnostics.contains(where: { $0.severity == .error }) {
+                diagnostics.insert(LCStudioDiagnostic(severity: .error, message: message), at: 0)
+            }
+            return LCStudioBuildResult(
+                projectId: project.id,
+                succeeded: false,
+                durationSeconds: Date().timeIntervalSince(startTime),
+                backendUsed: adapterName,
+                sdkVersion: sdk.version,
+                minimumIOSVersion: minOS,
+                diagnostics: diagnostics,
+                rawLog: fullLog
+            )
+        }
+
+        // Collect Swift sources safely (no symlinks, excluding .build/ and agent/)
+        let swiftFiles = collectSwiftSources(
+            in: projectDir,
+            includeTests: settings.targetType == .swiftTests,
+            fileManager: fm
+        )
+        guard !swiftFiles.isEmpty else {
+            return fail("No .swift source files found in project '\(project.name)'.")
+        }
+
+        // Load LCToolchain.framework / libToolchainKit.dylib (RTLD_NODELETE avoids unsafe C++ static teardown)
+        guard let handle = dlopen(dylibPath, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE) else {
+            let dlErr = dlerror().map { String(cString: $0) } ?? "Unknown dlopen failure"
+            return fail("Failed to load on-device toolchain at '\(dylibPath)': \(dlErr)")
+        }
+
+        guard let frontendSym = dlsym(handle, "otc_frontend"),
+              let linkSym = dlsym(handle, "otc_link") else {
+            let dlErr = dlerror().map { String(cString: $0) } ?? "Missing otc_frontend / otc_link symbols"
+            return fail("On-device toolchain binary is missing required C symbols (otc_frontend / otc_link): \(dlErr)")
+        }
+
+        let otcFrontend = unsafeBitCast(frontendSym, to: OTCToolEntry.self)
+        let otcLink = unsafeBitCast(linkSym, to: OTCToolEntry.self)
+
+        let buildDir = projectDir.appendingPathComponent(".build", isDirectory: true)
+        let objDir = buildDir.appendingPathComponent("obj", isDirectory: true)
+        do {
+            try fm.createDirectory(at: objDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: moduleCacheURL, withIntermediateDirectories: true)
+        } catch {
+            return fail("Failed to prepare build or module cache directory: \(error.localizedDescription)")
+        }
+
+        let moduleName = LCStudioBundlePackager.makeExecutableName(from: project.name)
+        let objectFileURL = objDir.appendingPathComponent("\(moduleName).o")
+        try? fm.removeItem(at: objectFileURL)
+
+        let pluginPaths = discoverMacroPluginPaths(toolchainBinaryPath: dylibPath, fileManager: fm)
+        let frontendArgs = buildFrontendArguments(
+            moduleName: moduleName,
+            swiftFiles: swiftFiles,
+            objectFileURL: objectFileURL,
+            settings: settings,
+            minOS: minOS,
+            sdk: sdk,
+            moduleCacheURL: moduleCacheURL,
+            macroPluginPaths: pluginPaths
+        )
+
+        var combinedLog = "=== swift-frontend (\(sdk.displayName), arm64-apple-ios\(minOS)) ===\n"
+        let (compileExit, compileOutput) = invokeCapturingStdIO(entry: otcFrontend, arguments: frontendArgs)
+        if !compileOutput.isEmpty {
+            combinedLog += compileOutput
+            if !combinedLog.hasSuffix("\n") { combinedLog += "\n" }
+        }
+
+        guard compileExit == 0, fm.fileExists(atPath: objectFileURL.path) else {
+            return fail("Swift compilation failed with exit code \(compileExit).", rawLog: combinedLog)
+        }
+
+        let linkedOutputURL: URL
+        switch settings.targetType {
+        case .tweakDylib:
+            linkedOutputURL = buildDir.appendingPathComponent("\(moduleName).dylib")
+        case .app, .swiftTests:
+            linkedOutputURL = buildDir.appendingPathComponent(moduleName)
+        }
+        try? fm.removeItem(at: linkedOutputURL)
+
+        let linkArgs = buildLinkerArguments(
+            moduleName: moduleName,
+            objectFileURLs: [objectFileURL],
+            outputURL: linkedOutputURL,
+            settings: settings,
+            minOS: minOS,
+            sdk: sdk
+        )
+
+        combinedLog += "\n=== ld64.lld ===\n"
+        let (linkExit, linkOutput) = invokeCapturingStdIO(entry: otcLink, arguments: linkArgs)
+        if !linkOutput.isEmpty {
+            combinedLog += linkOutput
+            if !combinedLog.hasSuffix("\n") { combinedLog += "\n" }
+        }
+
+        guard linkExit == 0, fm.fileExists(atPath: linkedOutputURL.path) else {
+            return fail("Linking failed with exit code \(linkExit).", rawLog: combinedLog)
+        }
+
+        let diagnostics = LCDiagnosticsParser.parse(combinedLog, projectRootPath: projectDir.path)
+
+        switch settings.targetType {
+        case .app:
+            let appBundleURL = buildDir.appendingPathComponent("\(moduleName).app", isDirectory: true)
+            do {
+                try LCStudioBundlePackager.assembleAppBundle(
+                    executableURL: linkedOutputURL,
+                    project: project,
+                    projectDir: projectDir,
+                    settings: settings,
+                    destinationAppURL: appBundleURL
+                )
+            } catch {
+                combinedLog += "\nPackaging error: \(error.localizedDescription)\n"
+                return fail("Failed to package .app bundle: \(error.localizedDescription)", rawLog: combinedLog)
+            }
+            return LCStudioBuildResult(
+                projectId: project.id,
+                succeeded: true,
+                durationSeconds: Date().timeIntervalSince(startTime),
+                backendUsed: adapterName,
+                sdkVersion: sdk.version,
+                minimumIOSVersion: minOS,
+                diagnostics: diagnostics,
+                rawLog: combinedLog,
+                outputAppPath: appBundleURL.path
+            )
+
+        case .tweakDylib:
+            return LCStudioBuildResult(
+                projectId: project.id,
+                succeeded: true,
+                durationSeconds: Date().timeIntervalSince(startTime),
+                backendUsed: adapterName,
+                sdkVersion: sdk.version,
+                minimumIOSVersion: minOS,
+                diagnostics: diagnostics,
+                rawLog: combinedLog,
+                outputDylibPath: linkedOutputURL.path
+            )
+
+        case .swiftTests:
+            return LCStudioBuildResult(
+                projectId: project.id,
+                succeeded: true,
+                durationSeconds: Date().timeIntervalSince(startTime),
+                backendUsed: adapterName,
+                sdkVersion: sdk.version,
+                minimumIOSVersion: minOS,
+                diagnostics: diagnostics,
+                rawLog: combinedLog
+            )
+        }
+    }
+
+    private static func buildFrontendArguments(
+        moduleName: String,
+        swiftFiles: [URL],
+        objectFileURL: URL,
+        settings: LCStudioBuildSettings,
+        minOS: String,
+        sdk: LCInstalledSDK,
+        moduleCacheURL: URL,
+        macroPluginPaths: [String]
+    ) -> [String] {
+        var args: [String] = [
+            "swift-frontend",
+            "-c",
+            "-module-name", moduleName,
+            "-target", "arm64-apple-ios\(minOS)",
+            "-sdk", sdk.rootPath,
+            "-module-cache-path", moduleCacheURL.path,
+            "-parse-as-library",
+            "-enable-cross-import-overlays",
+        ]
+
+        let swiftVer = settings.swiftLanguageVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !swiftVer.isEmpty {
+            args.append(contentsOf: ["-swift-version", swiftVer])
+        }
+
+        let strictMode = settings.strictConcurrency.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if strictMode == "minimal" || strictMode == "targeted" || strictMode == "complete" {
+            args.append("-strict-concurrency=\(strictMode)")
+        }
+
+        let isRelease = settings.optimizationLevel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "release"
+        if isRelease {
+            args.append("-O")
+        } else {
+            args.append("-Onone")
+            args.append("-g")
+        }
+
+        if swiftFiles.count > 1 {
+            args.append("-whole-module-optimization")
+        }
+
+        var conditions = settings.customCompilationConditions
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !isRelease && !conditions.contains("DEBUG") {
+            conditions.insert("DEBUG", at: 0)
+        }
+        for condition in conditions {
+            args.append(contentsOf: ["-D", condition])
+        }
+
+        if settings.targetType == .swiftTests {
+            args.append("-enable-testing")
+        }
+
+        for pluginPath in macroPluginPaths {
+            args.append(contentsOf: ["-load-plugin-library", pluginPath])
+        }
+
+        for file in swiftFiles {
+            args.append(file.path)
+        }
+
+        args.append(contentsOf: ["-o", objectFileURL.path])
+        return args
+    }
+
+    private static func buildLinkerArguments(
+        moduleName: String,
+        objectFileURLs: [URL],
+        outputURL: URL,
+        settings: LCStudioBuildSettings,
+        minOS: String,
+        sdk: LCInstalledSDK
+    ) -> [String] {
+        var args: [String] = [
+            "ld64.lld",
+            "-arch", "arm64",
+            "-platform_version", "ios", minOS, sdk.version,
+            "-syslibroot", sdk.rootPath,
+            "-L", "\(sdk.rootPath)/usr/lib",
+            "-L", "\(sdk.rootPath)/usr/lib/swift",
+            "-F", "\(sdk.rootPath)/System/Library/Frameworks",
+            "-fixup_chains",
+            "-adhoc_codesign",
+            "-ObjC",
+        ]
+
+        if settings.targetType == .tweakDylib {
+            args.append("-dylib")
+            args.append(contentsOf: ["-install_name", "@rpath/\(moduleName).dylib"])
+            args.append(contentsOf: ["-rpath", "@loader_path"])
+            args.append(contentsOf: ["-rpath", "@executable_path/Frameworks"])
+        } else {
+            args.append(contentsOf: ["-rpath", "@executable_path/Frameworks"])
+            args.append(contentsOf: ["-rpath", "/usr/lib/swift"])
+        }
+
+        for objURL in objectFileURLs {
+            args.append(objURL.path)
+        }
+
+        args.append(contentsOf: [
+            "-lSystem",
+            "-lobjc",
+            "-framework", "Foundation",
+            "-framework", "UIKit",
+            "-framework", "SwiftUI",
+        ])
+
+        for flag in settings.extraLinkerFlags {
+            let trimmed = flag.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                args.append(trimmed)
+            }
+        }
+
+        args.append(contentsOf: ["-o", outputURL.path])
+        return args
+    }
+
+    private static func discoverMacroPluginPaths(toolchainBinaryPath: String, fileManager fm: FileManager) -> [String] {
+        let toolchainDir = URL(fileURLWithPath: toolchainBinaryPath).deletingLastPathComponent()
+        let pluginsDir = toolchainDir.appendingPathComponent("Plugins", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: pluginsDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        return entries
+            .filter { url in
+                let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                return vals?.isRegularFile == true && vals?.isSymbolicLink != true && url.pathExtension.lowercased() == "dylib"
+            }
+            .map(\.path)
+            .sorted()
+    }
+
+    private static func collectSwiftSources(
+        in projectDir: URL,
+        includeTests: Bool,
+        fileManager fm: FileManager
+    ) -> [URL] {
+        let canonicalRoot = projectDir.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+
+        guard let enumerator = fm.enumerator(
+            at: projectDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsPackageDescendants]
+        ) else {
+            return []
+        }
+
+        var files: [URL] = []
+        for case let itemURL as URL in enumerator {
+            let name = itemURL.lastPathComponent
+            let vals = try? itemURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
+            if vals?.isSymbolicLink == true {
+                if vals?.isDirectory == true { enumerator.skipDescendants() }
+                continue
+            }
+            if vals?.isDirectory == true {
+                if name == ".build" || name == "agent" || name == ".git" || name == "Resources" || (!includeTests && name == "Tests") {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            guard vals?.isRegularFile == true, itemURL.pathExtension.lowercased() == "swift" else {
+                continue
+            }
+            let resolved = itemURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolved.hasPrefix(rootPrefix) else { continue }
+            files.append(itemURL)
+        }
+        return files.sorted { $0.path < $1.path }
+    }
+
+    private static func invokeCapturingStdIO(
+        entry: OTCToolEntry,
+        arguments: [String]
+    ) -> (exitCode: Int32, output: String) {
+        var pipeFDs: [Int32] = [0, 0]
+        guard pipe(&pipeFDs) == 0 else {
+            let code = callCEntry(entry, arguments: arguments)
+            return (code, "")
+        }
+
+        let readFD = pipeFDs[0]
+        let writeFD = pipeFDs[1]
+
+        let savedOut = dup(STDOUT_FILENO)
+        let savedErr = dup(STDERR_FILENO)
+        guard savedOut >= 0, savedErr >= 0 else {
+            if savedOut >= 0 { close(savedOut) }
+            if savedErr >= 0 { close(savedErr) }
+            close(readFD)
+            close(writeFD)
+            let code = callCEntry(entry, arguments: arguments)
+            return (code, "")
+        }
+
+        let outputBuffer = OSAllocatedUnfairLock(initialState: Data())
+        let doneSemaphore = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global(qos: .utility).async {
+            var chunk = [UInt8](repeating: 0, count: 8192)
+            while true {
+                let bytesRead = read(readFD, &chunk, chunk.count)
+                if bytesRead > 0 {
+                    let bytes = Data(chunk[0..<bytesRead])
+                    outputBuffer.withLock { data in
+                        if data.count < 4 * 1024 * 1024 {
+                            data.append(bytes)
+                        }
+                    }
+                } else if bytesRead == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+            close(readFD)
+            doneSemaphore.signal()
+        }
+
+        fflush(stdout)
+        fflush(stderr)
+        dup2(writeFD, STDOUT_FILENO)
+        dup2(writeFD, STDERR_FILENO)
+        close(writeFD)
+
+        let exitCode = callCEntry(entry, arguments: arguments)
+
+        fflush(stdout)
+        fflush(stderr)
+        dup2(savedOut, STDOUT_FILENO)
+        dup2(savedErr, STDERR_FILENO)
+        close(savedOut)
+        close(savedErr)
+
+        _ = doneSemaphore.wait(timeout: .now() + .seconds(5))
+        let capturedData = outputBuffer.withLock { $0 }
+        let text = String(decoding: capturedData, as: UTF8.self)
+        return (exitCode, text)
+    }
+
+    private static func callCEntry(_ entry: OTCToolEntry, arguments: [String]) -> Int32 {
+        let dupStrings: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) }
+        defer {
+            for ptr in dupStrings {
+                if let ptr { free(ptr) }
+            }
+        }
+        var constPointers: [UnsafePointer<CChar>?] = dupStrings.map { ptr in
+            ptr.map { UnsafePointer($0) }
+        }
+        constPointers.append(nil)
+
+        return constPointers.withUnsafeBufferPointer { buffer in
+            entry(Int32(arguments.count), buffer.baseAddress)
+        }
+    }
+}
+
+// MARK: - Remote Mac Xcode Builder Adapter
+
+struct LCRemoteBuilderAdapter: LCStudioCompilerAdapter {
+    let name = "Remote Mac Xcode Builder"
+
+    private struct RemoteFileEntry: Codable, Sendable {
+        let relativePath: String
+        let base64Content: String
+    }
+
+    private struct RemoteBuildRequest: Codable, Sendable {
+        let project: LCStudioProjectInfo
+        let settings: LCStudioBuildSettings
+        let files: [RemoteFileEntry]
+    }
+
+    private struct RemoteBuildResponse: Codable, Sendable {
+        let succeeded: Bool
+        let rawLog: String?
+        let diagnostics: [LCStudioDiagnostic]?
+        let appZipBase64: String?
+        let dylibBase64: String?
+        let ipaBase64: String?
+        let backendUsed: String?
+        let sdkVersion: String?
+        let minimumIOSVersion: String?
+        let error: String?
+    }
+
+    private static let maxUploadedFileBytes: Int64 = 32 * 1024 * 1024
+
+    func compile(
+        project: LCStudioProjectInfo,
+        projectDir: URL,
+        settings: LCStudioBuildSettings,
+        sdk: LCInstalledSDK?
+    ) async throws -> LCStudioBuildResult {
+        let startTime = Date()
+        let rawEndpoint = settings.remoteBuilderURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawEndpoint.isEmpty else {
+            throw LCStudioBuildError.remoteBuilderNotConfigured
+        }
+
+        // Validate endpoint with LCAgentEndpointValidator so LAN http://192.168.x.x / *.local and https:// work cleanly.
+        let validatedBaseURL = try LCAgentEndpointValidator.validate(rawEndpoint)
+        let buildEndpointURL = Self.resolveBuildEndpointURL(from: validatedBaseURL)
+
+        let payloadData: Data = try await lcRunOffMain {
+            let files = try Self.collectUploadFiles(in: projectDir)
+            let requestBody = RemoteBuildRequest(project: project, settings: settings, files: files)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            return try encoder.encode(requestBody)
+        }
+
+        var urlRequest = URLRequest(url: buildEndpointURL)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = 300
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let trimmedToken = settings.remoteBuilderToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedToken.isEmpty {
+            urlRequest.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
+        }
+        urlRequest.httpBody = payloadData
+
+        let (responseData, response) = try await URLSession.shared.data(for: urlRequest)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw LCStudioBuildError.remoteBuilderFailed("Server returned a non-HTTP response.")
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        if !(200...299).contains(httpResponse.statusCode) {
+            if let decodedErr = try? decoder.decode(RemoteBuildResponse.self, from: responseData) {
+                let rawLog = decodedErr.rawLog ?? decodedErr.error ?? "HTTP \(httpResponse.statusCode)"
+                let diagnostics = (decodedErr.diagnostics?.isEmpty == false)
+                    ? decodedErr.diagnostics!
+                    : LCDiagnosticsParser.parse(rawLog, projectRootPath: projectDir.path)
+                return LCStudioBuildResult(
+                    projectId: project.id,
+                    succeeded: false,
+                    durationSeconds: Date().timeIntervalSince(startTime),
+                    backendUsed: decodedErr.backendUsed ?? name,
+                    sdkVersion: decodedErr.sdkVersion ?? sdk?.version ?? settings.sdkVersion,
+                    minimumIOSVersion: decodedErr.minimumIOSVersion ?? settings.minimumIOSVersion,
+                    diagnostics: diagnostics.isEmpty
+                        ? [LCStudioDiagnostic(severity: .error, message: rawLog)]
+                        : diagnostics,
+                    rawLog: rawLog
+                )
+            }
+            let snippet = String(decoding: responseData.prefix(2048), as: UTF8.self)
+            throw LCStudioBuildError.remoteBuilderFailed("HTTP \(httpResponse.statusCode): \(snippet)")
+        }
+
+        let remoteResult: RemoteBuildResponse
+        do {
+            remoteResult = try decoder.decode(RemoteBuildResponse.self, from: responseData)
+        } catch {
+            let snippet = String(decoding: responseData.prefix(1024), as: UTF8.self)
+            throw LCStudioBuildError.remoteBuilderFailed("Invalid JSON response from builder (\(error.localizedDescription)): \(snippet)")
+        }
+
+        let rawLog = remoteResult.rawLog ?? remoteResult.error ?? ""
+        let parsedDiagnostics: [LCStudioDiagnostic]
+        if let serverDiags = remoteResult.diagnostics, !serverDiags.isEmpty {
+            parsedDiagnostics = serverDiags
+        } else {
+            parsedDiagnostics = LCDiagnosticsParser.parse(rawLog, projectRootPath: projectDir.path)
+        }
+
+        let unpacked = try await lcRunOffMain {
+            try Self.unpackRemoteArtifacts(
+                response: remoteResult,
+                project: project,
+                projectDir: projectDir
+            )
+        }
+
+        let finalBackend = remoteResult.backendUsed?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? remoteResult.backendUsed!
+            : name
+
+        return LCStudioBuildResult(
+            projectId: project.id,
+            succeeded: remoteResult.succeeded,
+            durationSeconds: Date().timeIntervalSince(startTime),
+            backendUsed: finalBackend,
+            sdkVersion: remoteResult.sdkVersion ?? sdk?.version ?? settings.sdkVersion,
+            minimumIOSVersion: remoteResult.minimumIOSVersion ?? settings.minimumIOSVersion,
+            diagnostics: parsedDiagnostics,
+            rawLog: rawLog,
+            outputAppPath: unpacked.appPath,
+            outputDylibPath: unpacked.dylibPath,
+            outputIPAPath: unpacked.ipaPath
+        )
+    }
+
+    private static func resolveBuildEndpointURL(from baseURL: URL) -> URL {
+        let normalizedPath = baseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if normalizedPath.hasSuffix("api/build") {
+            return baseURL
+        }
+        return baseURL.appendingPathComponent("api").appendingPathComponent("build")
+    }
+
+    private static func collectUploadFiles(in projectDir: URL) throws -> [RemoteFileEntry] {
+        let fm = FileManager.default
+        let canonicalRoot = projectDir.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+
+        guard let enumerator = fm.enumerator(
+            at: projectDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey],
+            options: [.skipsPackageDescendants]
+        ) else {
+            return []
+        }
+
+        var entries: [RemoteFileEntry] = []
+        for case let fileURL as URL in enumerator {
+            let name = fileURL.lastPathComponent
+            let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
+            if vals?.isSymbolicLink == true {
+                if vals?.isDirectory == true { enumerator.skipDescendants() }
+                continue
+            }
+            if vals?.isDirectory == true {
+                if name == ".build" || name == "agent" || name == ".git" || name == "__MACOSX" {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            guard vals?.isRegularFile == true, name != ".DS_Store" else { continue }
+            let size = Int64(vals?.fileSize ?? 0)
+            guard size <= maxUploadedFileBytes else { continue }
+
+            let resolved = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolved.hasPrefix(rootPrefix) else { continue }
+            let relPath = String(resolved.dropFirst(rootPrefix.count))
+            guard !relPath.isEmpty else { continue }
+
+            let data = try Data(contentsOf: fileURL)
+            entries.append(RemoteFileEntry(
+                relativePath: relPath,
+                base64Content: data.base64EncodedString()
+            ))
+        }
+
+        return entries.sorted { $0.relativePath < $1.relativePath }
+    }
+
+    private struct UnpackedArtifacts: Sendable {
+        let appPath: String?
+        let dylibPath: String?
+        let ipaPath: String?
+    }
+
+    private static func unpackRemoteArtifacts(
+        response: RemoteBuildResponse,
+        project: LCStudioProjectInfo,
+        projectDir: URL
+    ) throws -> UnpackedArtifacts {
+        let fm = FileManager.default
+        let buildDir = projectDir.appendingPathComponent(".build", isDirectory: true)
+        try fm.createDirectory(at: buildDir, withIntermediateDirectories: true)
+
+        let moduleName = LCStudioBundlePackager.makeExecutableName(from: project.name)
+        var appPath: String? = nil
+        var dylibPath: String? = nil
+        var ipaPath: String? = nil
+
+        if let appZipB64 = response.appZipBase64, !appZipB64.isEmpty,
+           let zipData = Data(base64Encoded: appZipB64, options: .ignoreUnknownCharacters) {
+            appPath = try extractAppBundle(fromArchiveData: zipData, moduleName: moduleName, into: buildDir, fileManager: fm)
+        }
+
+        if let dylibB64 = response.dylibBase64, !dylibB64.isEmpty,
+           let dylibData = Data(base64Encoded: dylibB64, options: .ignoreUnknownCharacters) {
+            let destURL = buildDir.appendingPathComponent("\(moduleName).dylib")
+            try dylibData.write(to: destURL, options: .atomic)
+            dylibPath = destURL.path
+        }
+
+        if let ipaB64 = response.ipaBase64, !ipaB64.isEmpty,
+           let ipaData = Data(base64Encoded: ipaB64, options: .ignoreUnknownCharacters) {
+            let destURL = buildDir.appendingPathComponent("\(moduleName).ipa")
+            try ipaData.write(to: destURL, options: .atomic)
+            ipaPath = destURL.path
+
+            // If the builder only returned an IPA, also extract Payload/*.app for zero-zip install.
+            if appPath == nil {
+                appPath = try? extractAppBundle(fromArchiveData: ipaData, moduleName: moduleName, into: buildDir, fileManager: fm)
+            }
+        }
+
+        return UnpackedArtifacts(appPath: appPath, dylibPath: dylibPath, ipaPath: ipaPath)
+    }
+
+    private static func extractAppBundle(
+        fromArchiveData archiveData: Data,
+        moduleName: String,
+        into buildDir: URL,
+        fileManager fm: FileManager
+    ) throws -> String? {
+        let tempWork = fm.temporaryDirectory.appendingPathComponent("LCRemoteApp-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempWork, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempWork) }
+
+        let tempZip = tempWork.appendingPathComponent("artifact.zip")
+        let extractDir = tempWork.appendingPathComponent("extracted", isDirectory: true)
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        try archiveData.write(to: tempZip, options: .atomic)
+
+        if let extractError = LCExtractArchiveAtPath(
+            tempZip.path,
+            extractDir.path,
+            [.skipUnsafeLinks, .normalizePermissions],
+            nil
+        ) {
+            throw LCStudioBuildError.remoteBuilderFailed("Failed to extract compiled app archive: \(extractError)")
+        }
+
+        guard let foundApp = findFirstAppBundle(in: extractDir, fileManager: fm) else {
+            return nil
+        }
+
+        let targetName = foundApp.lastPathComponent.hasSuffix(".app")
+            ? foundApp.lastPathComponent
+            : "\(moduleName).app"
+        let destAppURL = buildDir.appendingPathComponent(targetName, isDirectory: true)
+        if fm.fileExists(atPath: destAppURL.path) {
+            try fm.removeItem(at: destAppURL)
+        }
+        try fm.copyItem(at: foundApp, to: destAppURL)
+
+        if let execURL = LCBoundedFileReader.resolveMachOExecutableURL(for: destAppURL) {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+        }
+        return destAppURL.path
+    }
+
+    private static func findFirstAppBundle(in root: URL, fileManager fm: FileManager) -> URL? {
+        let payloadDir = root.appendingPathComponent("Payload", isDirectory: true)
+        for searchDir in [payloadDir, root] {
+            guard let items = try? fm.contentsOfDirectory(
+                at: searchDir,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            if let match = items.first(where: { item in
+                let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                return vals?.isDirectory == true
+                    && vals?.isSymbolicLink != true
+                    && item.lastPathComponent.hasSuffix(".app")
+                    && !item.lastPathComponent.hasPrefix("._")
+            }) {
+                return match
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Bundle Packager & Pristine MH_EXECUTE Verifier
+
+enum LCStudioBundlePackager {
+    /// Assembles a clean, unpatched `.app` bundle from a compiled `MH_EXECUTE` binary,
+    /// writes a standard `Info.plist`, copies `Resources/`, and verifies the packaged
+    /// executable remains a pristine `MH_EXECUTE` Mach-O binary.
+    static func assembleAppBundle(
+        executableURL: URL,
+        project: LCStudioProjectInfo,
+        projectDir: URL,
+        settings: LCStudioBuildSettings,
+        destinationAppURL: URL
+    ) throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: executableURL.path) else {
+            throw LCStudioBuildError.invalidExecutable("Compiled executable does not exist at \(executableURL.lastPathComponent).")
+        }
+
+        // Verify source executable is a pristine MH_EXECUTE binary before packaging.
+        try verifyPristineMachOExecutable(at: executableURL)
+
+        let executableName = makeExecutableName(from: project.name)
+        let parentDir = destinationAppURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+
+        if fm.fileExists(atPath: destinationAppURL.path) {
+            try fm.removeItem(at: destinationAppURL)
+        }
+        try fm.createDirectory(at: destinationAppURL, withIntermediateDirectories: true)
+
+        // Copy executable and ensure POSIX 0755 permissions.
+        let destExecURL = destinationAppURL.appendingPathComponent(executableName)
+        try fm.copyItem(at: executableURL, to: destExecURL)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destExecURL.path)
+
+        // Merge any custom Resources/Info.plist and copy other resources safely.
+        var infoDict: [String: Any] = [:]
+        let resourcesDir = projectDir.appendingPathComponent("Resources", isDirectory: true)
+        var isResDir: ObjCBool = false
+        if fm.fileExists(atPath: resourcesDir.path, isDirectory: &isResDir), isResDir.boolValue {
+            let resourceItems = try fm.contentsOfDirectory(
+                at: resourcesDir,
+                includingPropertiesForKeys: [.isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            )
+            for item in resourceItems {
+                let vals = try? item.resourceValues(forKeys: [.isSymbolicLinkKey])
+                if vals?.isSymbolicLink == true { continue }
+
+                let name = item.lastPathComponent
+                if name == ".DS_Store" { continue }
+                if name == "Info.plist" {
+                    if let data = try? Data(contentsOf: item),
+                       let parsed = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                        infoDict = parsed
+                    }
+                    continue
+                }
+
+                let destItemURL = destinationAppURL.appendingPathComponent(name)
+                if fm.fileExists(atPath: destItemURL.path) {
+                    try fm.removeItem(at: destItemURL)
+                }
+                try fm.copyItem(at: item, to: destItemURL)
+            }
+        }
+
+        let marketingVersion = settings.marketingVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let minOS = settings.minimumIOSVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sdkVer = settings.sdkVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if infoDict["CFBundleDevelopmentRegion"] == nil {
+            infoDict["CFBundleDevelopmentRegion"] = "en"
+        }
+        infoDict["CFBundleDisplayName"] = project.name
+        infoDict["CFBundleExecutable"] = executableName
+        infoDict["CFBundleIdentifier"] = project.bundleIdentifier
+        infoDict["CFBundleInfoDictionaryVersion"] = "6.0"
+        infoDict["CFBundleName"] = executableName
+        infoDict["CFBundlePackageType"] = "APPL"
+        infoDict["CFBundleShortVersionString"] = marketingVersion.isEmpty ? "1.0" : marketingVersion
+        infoDict["CFBundleVersion"] = String(max(1, settings.buildNumber))
+        infoDict["LSRequiresIPhoneOS"] = true
+        infoDict["MinimumOSVersion"] = minOS.isEmpty ? project.minimumIOSVersion : minOS
+        infoDict["DTPlatformName"] = "iphoneos"
+        if !sdkVer.isEmpty {
+            infoDict["DTSDKName"] = "iphoneos\(sdkVer)"
+        }
+        if infoDict["UIDeviceFamily"] == nil {
+            infoDict["UIDeviceFamily"] = [1, 2]
+        }
+        if infoDict["UILaunchScreen"] == nil && infoDict["UILaunchStoryboardName"] == nil {
+            infoDict["UILaunchScreen"] = [String: Any]()
+        }
+        if infoDict["UISupportedInterfaceOrientations"] == nil {
+            infoDict["UISupportedInterfaceOrientations"] = [
+                "UIInterfaceOrientationPortrait",
+                "UIInterfaceOrientationLandscapeLeft",
+                "UIInterfaceOrientationLandscapeRight",
+            ]
+        }
+
+        for (key, value) in settings.usageDescriptions {
+            let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty && !trimmedValue.isEmpty {
+                infoDict[trimmedKey] = trimmedValue
+            }
+        }
+
+        let plistData = try PropertyListSerialization.data(
+            fromPropertyList: infoDict,
+            format: .xml,
+            options: 0
+        )
+        try plistData.write(to: destinationAppURL.appendingPathComponent("Info.plist"), options: .atomic)
+
+        // Final integrity check on the packaged executable.
+        try verifyPristineMachOExecutable(at: destExecURL)
+    }
+
+    /// Reads the Mach-O header(s) via bounded POSIX `pread(2)` (`LCBoundedFileReader`)
+    /// and verifies every slice has `filetype == MH_EXECUTE`, rejecting LiveContainer-patched
+    /// `MH_DYLIB` binaries and non-Mach-O files.
+    static func verifyPristineMachOExecutable(at executableURL: URL) throws {
+        let reader: LCBoundedFileReader
+        do {
+            reader = try LCBoundedFileReader(url: executableURL)
+        } catch {
+            throw LCStudioBuildError.invalidExecutable(error.localizedDescription)
+        }
+
+        guard reader.fileSize >= 28 else {
+            throw LCStudioBuildError.invalidExecutable("File is too small (\(reader.fileSize) bytes) to be a valid Mach-O binary.")
+        }
+
+        let magicLE = try reader.readUInt32(offset: 0, bigEndian: false)
+        let magicBE = try reader.readUInt32(offset: 0, bigEndian: true)
+
+        if magicBE == FAT_MAGIC || magicBE == FAT_MAGIC_64 {
+            let nfat = try reader.readUInt32(offset: 4, bigEndian: true)
+            guard nfat >= 1 && nfat <= 32 else {
+                throw LCStudioBuildError.invalidExecutable("Invalid universal Mach-O architecture count (\(nfat)).")
+            }
+
+            let isFat64 = (magicBE == FAT_MAGIC_64)
+            let entrySize: UInt64 = isFat64 ? 32 : 20
+
+            for index in 0..<UInt64(nfat) {
+                let entryOffset = 8 + index * entrySize
+                let sliceOffset: UInt64
+                if isFat64 {
+                    sliceOffset = try reader.readUInt64(offset: entryOffset + 8, bigEndian: true)
+                } else {
+                    sliceOffset = UInt64(try reader.readUInt32(offset: entryOffset + 8, bigEndian: true))
+                }
+                try verifyThinMachOSlice(reader: reader, sliceOffset: sliceOffset, sliceDescription: "slice \(index)")
+            }
+            return
+        }
+
+        if magicLE == MH_MAGIC_64 || magicLE == MH_MAGIC || magicLE == MH_CIGAM_64 || magicLE == MH_CIGAM {
+            try verifyThinMachOSlice(reader: reader, sliceOffset: 0, sliceDescription: "main binary")
+            return
+        }
+
+        throw LCStudioBuildError.invalidExecutable("Unrecognized Mach-O magic header (0x\(String(format: "%08X", magicLE))).")
+    }
+
+    private static func verifyThinMachOSlice(
+        reader: LCBoundedFileReader,
+        sliceOffset: UInt64,
+        sliceDescription: String
+    ) throws {
+        let sliceMagicLE = try reader.readUInt32(offset: sliceOffset, bigEndian: false)
+        let isBigEndianSlice: Bool
+        switch sliceMagicLE {
+        case MH_MAGIC_64, MH_MAGIC:
+            isBigEndianSlice = false
+        case MH_CIGAM_64, MH_CIGAM:
+            isBigEndianSlice = true
+        default:
+            throw LCStudioBuildError.invalidExecutable("Invalid Mach-O magic in \(sliceDescription).")
+        }
+
+        let fileType = try reader.readUInt32(offset: sliceOffset + 12, bigEndian: isBigEndianSlice)
+        if fileType == UInt32(MH_DYLIB) {
+            throw LCStudioBuildError.patchedDylibExecutableRejected
+        }
+        guard fileType == UInt32(MH_EXECUTE) else {
+            throw LCStudioBuildError.invalidExecutable(
+                "Mach-O \(sliceDescription) has filetype \(fileType), expected MH_EXECUTE (\(MH_EXECUTE))."
+            )
+        }
+    }
+
+    static func makeExecutableName(from projectName: String) -> String {
+        let parts = projectName
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        let joined = parts.map { part -> String in
+            guard let first = part.first else { return "" }
+            return String(first).uppercased() + part.dropFirst()
+        }.joined()
+        if joined.isEmpty {
+            return "StudioApp"
+        }
+        if let first = joined.first, first.isNumber {
+            return "App\(joined)"
+        }
+        return String(joined.prefix(64))
+    }
+
+    static func sanitizeExportComponent(_ raw: String, fallback: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>").union(.controlCharacters)
+        let cleaned = raw
+            .components(separatedBy: invalid)
+            .joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "-")
+        return cleaned.isEmpty ? fallback : String(cleaned.prefix(80))
+    }
+}
+
+// MARK: - Standalone IPA Exporter
+
+enum LCStudioIPAExporter {
+    /// Verifies the `.app` bundle's main executable is a pristine `MH_EXECUTE` binary
+    /// (rejecting LiveContainer-patched `MH_DYLIB` executables) and zips `Payload/<App>.app`
+    /// into `tmp/LCExports/<SafeName>-v<ver>.ipa` via `LCCreateZipArchive`.
+    static func exportStandaloneIPA(
+        appBundleURL: URL,
+        project: LCStudioProjectInfo,
+        settings: LCStudioBuildSettings
+    ) throws -> URL {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: appBundleURL.path, isDirectory: &isDir), isDir.boolValue else {
+            throw LCStudioBuildError.noBuildArtifact("Compiled .app bundle not found at \(appBundleURL.lastPathComponent).")
+        }
+        let bundleVals = try? appBundleURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+        guard bundleVals?.isSymbolicLink != true else {
+            throw LCStudioBuildError.packagingFailed("App bundle cannot be a symbolic link.")
+        }
+
+        guard let executableURL = LCBoundedFileReader.resolveMachOExecutableURL(for: appBundleURL) else {
+            throw LCStudioBuildError.invalidExecutable("Unable to locate main Mach-O executable inside \(appBundleURL.lastPathComponent).")
+        }
+
+        // Strict guarantee: reject LiveContainer-patched MH_DYLIB executables!
+        try LCStudioBundlePackager.verifyPristineMachOExecutable(at: executableURL)
+
+        let safeName = LCStudioBundlePackager.sanitizeExportComponent(project.name, fallback: "StudioApp")
+        let safeVersion = LCStudioBundlePackager.sanitizeExportComponent(settings.marketingVersion, fallback: "1.0")
+        let exportURL = try lcExportArtifactFileURL(fileName: "\(safeName)-v\(safeVersion).ipa", fileManager: fm)
+
+        if fm.fileExists(atPath: exportURL.path) {
+            try fm.removeItem(at: exportURL)
+        }
+
+        let appFolderName = appBundleURL.lastPathComponent.hasSuffix(".app")
+            ? appBundleURL.lastPathComponent
+            : "\(safeName).app"
+
+        let mappings: [[String: Any]] = [[
+            "sourcePath": appBundleURL.path,
+            "archivePrefix": "Payload/\(appFolderName)",
+            "skipSymlinks": false,
+            "excludedNames": [
+                "LCAppInfo.plist",
+                "LCAppIconLight.png",
+                "LCAppIconDark.png",
+                "LiveContainer.tmp",
+                "LCUserData",
+                ".DS_Store",
+            ],
+        ]]
+
+        if let archiveError = LCCreateZipArchive(exportURL.path, mappings) {
+            try? fm.removeItem(at: exportURL)
+            throw LCStudioBuildError.packagingFailed(archiveError)
+        }
+
+        guard fm.fileExists(atPath: exportURL.path) else {
+            throw LCStudioBuildError.packagingFailed("IPA archive was not written to \(exportURL.lastPathComponent).")
+        }
+
+        return exportURL
+    }
+}
+
+// MARK: - Studio Build Manager
+
+@MainActor
+@Observable
+final class LCStudioBuildManager: LCAgentBuildBridge {
+    static let shared = LCStudioBuildManager()
+
+    private(set) var isBuilding = false
+    private(set) var buildStatus = ""
+    private(set) var lastBuildByProject: [String: LCStudioBuildResult] = [:]
+    private(set) var toolchainAvailability: LCStudioToolchainAvailability
+
+    private init() {
+        self.toolchainAvailability = LCStudioToolchainAvailability.detect()
+
+        // Register asynchronously as LCAgentSessionManager's buildBridge to avoid any singleton init cycle.
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if LCAgentSessionManager.shared.buildBridge == nil {
+                LCAgentSessionManager.shared.buildBridge = self
+            }
+        }
+    }
+
+    func refreshToolchainAvailability() {
+        toolchainAvailability = LCStudioToolchainAvailability.detect()
+    }
+
+    // MARK: - Mac Companion LAN Build Server Script
+
+    /// Self-contained Python 3 LAN build daemon users can copy and run on any Mac
+    /// with Xcode 27 installed to compile, sign, and stream `.app`/`.dylib`/`.ipa`
+    /// artifacts straight back to LiveContainer Studio on iPhone.
+    var macCompanionServerScript: String {
+        #"""
+        #!/usr/bin/env python3
+        """LiveContainer Studio — Mac Companion LAN Xcode Builder
+        Run on any Mac with Xcode 27 installed:
+            python3 lc_studio_builder.py --port 8787 --token my-secret
+        Then enter http://<your-mac-lan-ip>:8787 in LiveContainer Studio Build Settings.
+        """
+        import argparse
+        import base64
+        import json
+        import os
+        import plistlib
+        import re
+        import shutil
+        import socket
+        import subprocess
+        import tempfile
+        import zipfile
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from pathlib import Path
+
+
+        def sanitize_ident(name: str) -> str:
+            parts = [p for p in re.split(r"[^A-Za-z0-9]+", name) if p]
+            joined = "".join(p[0].upper() + p[1:] for p in parts) or "StudioApp"
+            return ("App" + joined) if joined[0].isdigit() else joined[:64]
+
+
+        def safe_join(root: Path, rel: str) -> Path:
+            rel_clean = rel.strip().lstrip("/")
+            if not rel_clean or "\\" in rel_clean or "\x00" in rel_clean:
+                raise ValueError(f"Unsafe relative path: {rel}")
+            target = (root / rel_clean).resolve()
+            root_resolved = root.resolve()
+            if root_resolved != target and root_resolved not in target.parents:
+                raise ValueError(f"Path traversal blocked: {rel}")
+            return target
+
+
+        def zip_directory(src_dir: Path, zip_path: Path, prefix: str) -> None:
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for path in sorted(src_dir.rglob("*")):
+                    if path.is_symlink() or path.name == ".DS_Store":
+                        continue
+                    arcname = f"{prefix}/{path.relative_to(src_dir).as_posix()}"
+                    if path.is_dir():
+                        zf.writestr(arcname + "/", "")
+                    else:
+                        zf.write(path, arcname)
+
+
+        def build_project(payload: dict) -> dict:
+            project = payload.get("project") or {}
+            settings = payload.get("settings") or {}
+            files = payload.get("files") or []
+
+            app_name = project.get("name") or "StudioApp"
+            bundle_id = project.get("bundleIdentifier") or "com.livecontainer.studio.app"
+            exec_name = sanitize_ident(app_name)
+            target_type = settings.get("targetType") or "app"
+            min_ios = (settings.get("minimumIOSVersion") or project.get("minimumIOSVersion") or "17.0").strip()
+            swift_ver = (settings.get("swiftLanguageVersion") or "6").strip()
+            strict_conc = (settings.get("strictConcurrency") or "complete").strip().lower()
+            opt_level = (settings.get("optimizationLevel") or "debug").strip().lower()
+            conditions = [c.strip() for c in (settings.get("customCompilationConditions") or []) if str(c).strip()]
+            extra_ld = [f.strip() for f in (settings.get("extraLinkerFlags") or []) if str(f).strip()]
+            marketing_ver = (settings.get("marketingVersion") or "1.0").strip() or "1.0"
+            build_num = str(max(1, int(settings.get("buildNumber") or 1)))
+            usage_descs = settings.get("usageDescriptions") or {}
+
+            sdk_path = subprocess.check_output(
+                ["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True
+            ).strip()
+            sdk_ver = subprocess.check_output(
+                ["xcrun", "--sdk", "iphoneos", "--show-sdk-version"], text=True
+            ).strip()
+
+            with tempfile.TemporaryDirectory(prefix="lc_studio_build_") as tmp:
+                work = Path(tmp)
+                src_root = work / "project"
+                out_dir = work / "out"
+                src_root.mkdir()
+                out_dir.mkdir()
+
+                for item in files:
+                    rel = item.get("relativePath") or ""
+                    b64 = item.get("base64Content") or ""
+                    dest = safe_join(src_root, rel)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(base64.b64decode(b64))
+
+                include_tests = target_type == "swift_tests"
+                swift_files = sorted(
+                    str(p)
+                    for p in src_root.rglob("*.swift")
+                    if ".build" not in p.parts
+                    and "agent" not in p.parts
+                    and (include_tests or "Tests" not in p.parts)
+                )
+                if not swift_files:
+                    return {
+                        "succeeded": False,
+                        "rawLog": "error: No .swift source files uploaded for compilation.\n",
+                        "sdkVersion": sdk_ver,
+                        "minimumIOSVersion": min_ios,
+                        "backendUsed": f"Mac Xcode Builder (SDK {sdk_ver})",
+                    }
+
+                is_dylib = target_type == "tweak_dylib"
+                out_bin = out_dir / (f"{exec_name}.dylib" if is_dylib else exec_name)
+
+                cmd = [
+                    "xcrun", "--sdk", "iphoneos", "swiftc",
+                    "-sdk", sdk_path,
+                    "-target", f"arm64-apple-ios{min_ios}",
+                    "-module-name", exec_name,
+                    "-parse-as-library",
+                    "-swift-version", swift_ver,
+                ]
+                if strict_conc in ("minimal", "targeted", "complete"):
+                    cmd += ["-strict-concurrency=" + strict_conc]
+                if opt_level == "release":
+                    cmd += ["-O"]
+                else:
+                    cmd += ["-Onone", "-g", "-D", "DEBUG"]
+                for cond in conditions:
+                    if cond != "DEBUG" or opt_level == "release":
+                        cmd += ["-D", cond]
+                if is_dylib:
+                    cmd += ["-emit-library", "-Xlinker", "-install_name", "-Xlinker", f"@rpath/{exec_name}.dylib"]
+                elif include_tests:
+                    cmd += ["-enable-testing"]
+                for flag in extra_ld:
+                    cmd += ["-Xlinker", flag]
+                cmd += swift_files + ["-o", str(out_bin)]
+
+                proc = subprocess.run(cmd, cwd=str(src_root), capture_output=True, text=True)
+                raw_log = (proc.stdout or "") + (proc.stderr or "")
+                # Normalize temporary build directory prefix back to project-relative paths
+                raw_log = raw_log.replace(str(src_root.resolve()) + "/", "").replace(str(src_root) + "/", "")
+
+                if proc.returncode != 0 or not out_bin.exists():
+                    return {
+                        "succeeded": False,
+                        "rawLog": raw_log or f"swiftc exited with status {proc.returncode}\n",
+                        "sdkVersion": sdk_ver,
+                        "minimumIOSVersion": min_ios,
+                        "backendUsed": f"Mac Xcode Builder (SDK {sdk_ver})",
+                    }
+
+                if is_dylib:
+                    subprocess.run(["codesign", "--force", "--sign", "-", str(out_bin)], check=False)
+                    return {
+                        "succeeded": True,
+                        "rawLog": raw_log + f"\nBuilt {exec_name}.dylib (SDK {sdk_ver}).\n",
+                        "dylibBase64": base64.b64encode(out_bin.read_bytes()).decode("ascii"),
+                        "sdkVersion": sdk_ver,
+                        "minimumIOSVersion": min_ios,
+                        "backendUsed": f"Mac Xcode Builder (SDK {sdk_ver})",
+                    }
+
+                app_dir = out_dir / f"{exec_name}.app"
+                app_dir.mkdir()
+                dest_exec = app_dir / exec_name
+                shutil.copy2(out_bin, dest_exec)
+                os.chmod(dest_exec, 0o755)
+
+                info: dict = {}
+                res_dir = src_root / "Resources"
+                if res_dir.is_dir():
+                    for item in res_dir.iterdir():
+                        if item.name == ".DS_Store" or item.is_symlink():
+                            continue
+                        if item.name == "Info.plist":
+                            try:
+                                info = plistlib.loads(item.read_bytes())
+                            except Exception:
+                                info = {}
+                            continue
+                        dest_item = app_dir / item.name
+                        if item.is_dir():
+                            shutil.copytree(item, dest_item, dirs_exist_ok=True)
+                        else:
+                            shutil.copy2(item, dest_item)
+
+                info.setdefault("CFBundleDevelopmentRegion", "en")
+                info["CFBundleDisplayName"] = app_name
+                info["CFBundleExecutable"] = exec_name
+                info["CFBundleIdentifier"] = bundle_id
+                info["CFBundleInfoDictionaryVersion"] = "6.0"
+                info["CFBundleName"] = exec_name
+                info["CFBundlePackageType"] = "APPL"
+                info["CFBundleShortVersionString"] = marketing_ver
+                info["CFBundleVersion"] = build_num
+                info["LSRequiresIPhoneOS"] = True
+                info["MinimumOSVersion"] = min_ios
+                info["DTPlatformName"] = "iphoneos"
+                info["DTSDKName"] = f"iphoneos{sdk_ver}"
+                info.setdefault("UIDeviceFamily", [1, 2])
+                if "UILaunchScreen" not in info and "UILaunchStoryboardName" not in info:
+                    info["UILaunchScreen"] = {}
+                for k, v in usage_descs.items():
+                    if str(k).strip() and str(v).strip():
+                        info[str(k).strip()] = str(v).strip()
+
+                (app_dir / "Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML))
+                subprocess.run(["codesign", "--force", "--sign", "-", str(app_dir)], check=False)
+
+                app_zip = out_dir / f"{exec_name}.app.zip"
+                ipa_zip = out_dir / f"{exec_name}.ipa"
+                zip_directory(app_dir, app_zip, f"{exec_name}.app")
+                zip_directory(app_dir, ipa_zip, f"Payload/{exec_name}.app")
+
+                return {
+                    "succeeded": True,
+                    "rawLog": raw_log + f"\nBuilt {exec_name}.app & IPA with Xcode iPhoneOS SDK {sdk_ver}.\n",
+                    "appZipBase64": base64.b64encode(app_zip.read_bytes()).decode("ascii"),
+                    "ipaBase64": base64.b64encode(ipa_zip.read_bytes()).decode("ascii"),
+                    "sdkVersion": sdk_ver,
+                    "minimumIOSVersion": min_ios,
+                    "backendUsed": f"Mac Xcode Builder (SDK {sdk_ver})",
+                }
+
+
+        def make_handler(expected_token: str):
+            class Handler(BaseHTTPRequestHandler):
+                def _send_json(self, status: int, body: dict):
+                    raw = json.dumps(body).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def _authorized(self) -> bool:
+                    if not expected_token:
+                        return True
+                    auth = self.headers.get("Authorization", "")
+                    return auth == f"Bearer {expected_token}"
+
+                def do_GET(self):
+                    if self.path.rstrip("/") == "/health":
+                        self._send_json(200, {"ok": True, "service": "livecontainer-studio-builder"})
+                        return
+                    self._send_json(404, {"error": "Not found"})
+
+                def do_POST(self):
+                    if self.path.rstrip("/") != "/api/build":
+                        self._send_json(404, {"error": "Not found"})
+                        return
+                    if not self._authorized():
+                        self._send_json(401, {"succeeded": False, "error": "Unauthorized token"})
+                        return
+                    try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                        result = build_project(payload)
+                        self._send_json(200, result)
+                    except Exception as exc:
+                        self._send_json(500, {"succeeded": False, "rawLog": f"error: {exc}\n", "error": str(exc)})
+
+            return Handler
+
+
+        def detect_lan_ip() -> str:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.connect(("8.8.8.8", 80))
+                ip = s.getsockname()[0]
+                s.close()
+                return ip
+            except Exception:
+                return "127.0.0.1"
+
+
+        if __name__ == "__main__":
+            parser = argparse.ArgumentParser(description="LiveContainer Studio Mac Companion Builder")
+            parser.add_argument("--host", default="0.0.0.0")
+            parser.add_argument("--port", type=int, default=8787)
+            parser.add_argument("--token", default="", help="Optional Bearer token")
+            args = parser.parse_args()
+            lan_ip = detect_lan_ip()
+            print(f"LiveContainer Studio Mac Companion Builder listening on http://{lan_ip}:{args.port}")
+            print("Enter that URL in LiveContainer Studio -> Build Settings -> Remote Mac Xcode Builder.")
+            ThreadingHTTPServer((args.host, args.port), make_handler(args.token)).serve_forever()
+        """#
+    }
+
+    // MARK: - Per-Project Build Settings Persistence
+
+    private static let settingsFilename = "build-settings.json"
+
+    func loadSettings(for projectId: String) -> LCStudioBuildSettings {
+        let settingsURL = LCStudioProjectStore.projectDirectory(id: projectId)
+            .appendingPathComponent(Self.settingsFilename)
+        if let data = try? Data(contentsOf: settingsURL),
+           let decoded = try? JSONDecoder().decode(LCStudioBuildSettings.self, from: data) {
+            return decoded
+        }
+
+        let project = LCStudioProjectStore.loadProject(id: projectId)
+        let defaultSDK = LCSDKManager.shared.defaultSDKVersion
+        var settings = LCStudioBuildSettings()
+        if let projectSDK = project?.sdkVersion.trimmingCharacters(in: .whitespacesAndNewlines),
+           !projectSDK.isEmpty {
+            settings.sdkVersion = projectSDK
+        } else if !defaultSDK.isEmpty {
+            settings.sdkVersion = defaultSDK
+        }
+        if let projectMin = project?.minimumIOSVersion.trimmingCharacters(in: .whitespacesAndNewlines),
+           !projectMin.isEmpty {
+            settings.minimumIOSVersion = projectMin
+        }
+        return settings
+    }
+
+    func saveSettings(_ settings: LCStudioBuildSettings, for projectId: String) {
+        let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
+        guard FileManager.default.fileExists(atPath: projectDir.path) else { return }
+
+        let settingsURL = projectDir.appendingPathComponent(Self.settingsFilename)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(settings) {
+            try? data.write(to: settingsURL, options: .atomic)
+            LCStudioProjectStore.touchProjectUpdatedAt(id: projectId)
+        }
+    }
+
+    // MARK: - Diagnostics Queries
+
+    func diagnostics(for projectId: String, filePath: String? = nil) -> [LCStudioDiagnostic] {
+        guard let result = lastBuildByProject[projectId] else {
+            return []
+        }
+        guard let filePath else {
+            return result.diagnostics
+        }
+        let target = Self.normalizeRelativeFilterPath(filePath)
+        guard !target.isEmpty else {
+            return result.diagnostics
+        }
+        return result.diagnostics.filter { diag in
+            guard let diagPath = diag.filePath else { return false }
+            let normalized = Self.normalizeRelativeFilterPath(diagPath)
+            return normalized == target || normalized.hasSuffix("/\(target)")
+        }
+    }
+
+    // MARK: - Build, Install & Launch Pipeline
+
+    func build(
+        projectId: String,
+        launchMode: LCStudioLaunchMode = .buildOnly
+    ) async -> LCStudioBuildResult {
+        await performBuild(projectId: projectId, launchMode: launchMode, optimizationOverride: nil)
+    }
+
+    private func performBuild(
+        projectId: String,
+        launchMode: LCStudioLaunchMode,
+        optimizationOverride: String?
+    ) async -> LCStudioBuildResult {
+        let startTime = Date()
+        guard !isBuilding else {
+            return LCStudioBuildResult(
+                projectId: projectId,
+                succeeded: false,
+                durationSeconds: 0,
+                backendUsed: "Studio Build Manager",
+                sdkVersion: LCSDKManager.shared.defaultSDKVersion,
+                minimumIOSVersion: "17.0",
+                diagnostics: [LCStudioDiagnostic(severity: .error, message: LCStudioBuildError.buildAlreadyInProgress.localizedDescription)],
+                rawLog: LCStudioBuildError.buildAlreadyInProgress.localizedDescription
+            )
+        }
+
+        guard let project = LCStudioProjectStore.loadProject(id: projectId) else {
+            let msg = LCStudioBuildError.projectNotFound(projectId).localizedDescription
+            return LCStudioBuildResult(
+                projectId: projectId,
+                succeeded: false,
+                durationSeconds: 0,
+                backendUsed: "Studio Build Manager",
+                sdkVersion: LCSDKManager.shared.defaultSDKVersion,
+                minimumIOSVersion: "17.0",
+                diagnostics: [LCStudioDiagnostic(severity: .error, message: msg)],
+                rawLog: msg
+            )
+        }
+
+        isBuilding = true
+        defer { isBuilding = false }
+
+        let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
+        var settings = loadSettings(for: projectId)
+        var effectiveSettings = settings
+        if let optimizationOverride, !optimizationOverride.isEmpty {
+            effectiveSettings.optimizationLevel = optimizationOverride
+        }
+
+        let resolvedSDK = LCSDKManager.shared.resolveSDK(version: effectiveSettings.sdkVersion)
+        toolchainAvailability = LCStudioToolchainAvailability.detect()
+
+        let adapter = selectAdapter(for: effectiveSettings)
+        buildStatus = "Compiling \(project.name) with \(adapter.name)…"
+
+        var buildResult: LCStudioBuildResult
+        do {
+            buildResult = try await adapter.compile(
+                project: project,
+                projectDir: projectDir,
+                settings: effectiveSettings,
+                sdk: resolvedSDK
+            )
+        } catch {
+            let errText = error.localizedDescription
+            var diags = LCDiagnosticsParser.parse(errText, projectRootPath: projectDir.path)
+            if diags.isEmpty {
+                diags = [LCStudioDiagnostic(severity: .error, message: errText)]
+            }
+            buildResult = LCStudioBuildResult(
+                projectId: projectId,
+                succeeded: false,
+                durationSeconds: Date().timeIntervalSince(startTime),
+                backendUsed: adapter.name,
+                sdkVersion: resolvedSDK?.version ?? effectiveSettings.sdkVersion,
+                minimumIOSVersion: effectiveSettings.minimumIOSVersion,
+                diagnostics: diags,
+                rawLog: errText
+            )
+        }
+
+        // Post-build actions on success
+        if buildResult.succeeded {
+            settings.buildNumber = max(1, settings.buildNumber) + 1
+            saveSettings(settings, for: projectId)
+
+            if effectiveSettings.targetType == .tweakDylib, let dylibPath = buildResult.outputDylibPath {
+                buildResult = await installCompiledTweakDylib(
+                    dylibPath: dylibPath,
+                    priorResult: buildResult
+                )
+            } else if effectiveSettings.targetType == .app,
+                      let appPath = buildResult.outputAppPath,
+                      (launchMode == .installAndMultitask || launchMode == .installAndDebugStudio) {
+                buildResult = await installAndLaunchCompiledApp(
+                    appPath: appPath,
+                    project: project,
+                    launchMode: launchMode,
+                    priorResult: buildResult
+                )
+            }
+        }
+
+        lastBuildByProject[projectId] = buildResult
+        buildStatus = buildResult.summaryText
+        return buildResult
+    }
+
+    private func selectAdapter(for settings: LCStudioBuildSettings) -> any LCStudioCompilerAdapter {
+        switch settings.preferredBackend {
+        case .onDevice:
+            return LCOnDeviceToolchainAdapter()
+        case .remoteBuilder:
+            return LCRemoteBuilderAdapter()
+        case .auto:
+            if toolchainAvailability.onDeviceFrameworkPresent {
+                return LCOnDeviceToolchainAdapter()
+            }
+            if !settings.remoteBuilderURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return LCRemoteBuilderAdapter()
+            }
+            return LCOnDeviceToolchainAdapter()
+        }
+    }
+
+    private func installCompiledTweakDylib(
+        dylibPath: String,
+        priorResult: LCStudioBuildResult
+    ) async -> LCStudioBuildResult {
+        buildStatus = "Signing & installing tweak dylib…"
+        let sourceURL = URL(fileURLWithPath: dylibPath)
+        let tweaksRoot = LCPath.tweakPath
+
+        var updatedDiagnostics = priorResult.diagnostics
+        var updatedLog = priorResult.rawLog
+
+        do {
+            let installedURL: URL = try await lcRunOffMain {
+                let fm = FileManager.default
+                try fm.createDirectory(at: tweaksRoot, withIntermediateDirectories: true)
+                let destURL = tweaksRoot.appendingPathComponent(sourceURL.lastPathComponent)
+                if fm.fileExists(atPath: destURL.path) {
+                    try fm.removeItem(at: destURL)
+                }
+                try fm.copyItem(at: sourceURL, to: destURL)
+                return destURL
+            }
+
+            do {
+                let patchWarnings = try await LCTweakInstallService.patchAndSignCopiedTweaks(
+                    at: [installedURL],
+                    in: tweaksRoot
+                )
+                for warning in patchWarnings {
+                    updatedDiagnostics.append(LCStudioDiagnostic(severity: .warning, message: warning))
+                }
+                updatedLog += "\nInstalled & signed tweak dylib at Tweaks/\(installedURL.lastPathComponent)\n"
+            } catch {
+                let warnMsg = "Copied tweak to Tweaks/\(installedURL.lastPathComponent), but signing reported: \(error.localizedDescription)"
+                updatedDiagnostics.append(LCStudioDiagnostic(severity: .warning, message: warnMsg))
+                updatedLog += "\n\(warnMsg)\n"
+            }
+
+            return LCStudioBuildResult(
+                id: priorResult.id,
+                projectId: priorResult.projectId,
+                succeeded: true,
+                durationSeconds: priorResult.durationSeconds,
+                backendUsed: priorResult.backendUsed,
+                sdkVersion: priorResult.sdkVersion,
+                minimumIOSVersion: priorResult.minimumIOSVersion,
+                diagnostics: updatedDiagnostics,
+                rawLog: updatedLog,
+                outputAppPath: priorResult.outputAppPath,
+                outputDylibPath: installedURL.path,
+                outputIPAPath: priorResult.outputIPAPath,
+                installedBundleId: priorResult.installedBundleId,
+                timestamp: priorResult.timestamp
+            )
+        } catch {
+            let errMsg = "Failed to install tweak dylib into Tweaks/: \(error.localizedDescription)"
+            updatedDiagnostics.append(LCStudioDiagnostic(severity: .error, message: errMsg))
+            updatedLog += "\n\(errMsg)\n"
+            return LCStudioBuildResult(
+                id: priorResult.id,
+                projectId: priorResult.projectId,
+                succeeded: false,
+                durationSeconds: priorResult.durationSeconds,
+                backendUsed: priorResult.backendUsed,
+                sdkVersion: priorResult.sdkVersion,
+                minimumIOSVersion: priorResult.minimumIOSVersion,
+                diagnostics: updatedDiagnostics,
+                rawLog: updatedLog,
+                outputAppPath: priorResult.outputAppPath,
+                outputDylibPath: priorResult.outputDylibPath,
+                outputIPAPath: priorResult.outputIPAPath,
+                installedBundleId: priorResult.installedBundleId,
+                timestamp: priorResult.timestamp
+            )
+        }
+    }
+
+    private func installAndLaunchCompiledApp(
+        appPath: String,
+        project: LCStudioProjectInfo,
+        launchMode: LCStudioLaunchMode,
+        priorResult: LCStudioBuildResult
+    ) async -> LCStudioBuildResult {
+        buildStatus = "Installing \(project.name)…"
+        let appURL = URL(fileURLWithPath: appPath, isDirectory: true)
+        var updatedDiagnostics = priorResult.diagnostics
+        var updatedLog = priorResult.rawLog
+
+        do {
+            let installedApp = try await LCAppInstaller.installCompiledAppBundle(
+                at: appURL,
+                replacingBundleId: project.bundleIdentifier
+            ) { [weak self] _, phase in
+                self?.buildStatus = phase
+            }
+
+            updatedLog += "\nInstalled \(installedApp.displayName) (\(installedApp.bundleIdentifier)) directly into LiveContainer.\n"
+
+            switch launchMode {
+            case .buildOnly:
+                break
+            case .installAndMultitask:
+                buildStatus = "Launching \(installedApp.displayName) in Multitask…"
+                try await installedApp.runApp(multitask: true)
+            case .installAndDebugStudio:
+                buildStatus = "Opening \(installedApp.displayName) in Debug Studio…"
+                DataManager.shared.model.activeDebugApp = installedApp
+            }
+
+            return LCStudioBuildResult(
+                id: priorResult.id,
+                projectId: priorResult.projectId,
+                succeeded: true,
+                durationSeconds: priorResult.durationSeconds,
+                backendUsed: priorResult.backendUsed,
+                sdkVersion: priorResult.sdkVersion,
+                minimumIOSVersion: priorResult.minimumIOSVersion,
+                diagnostics: updatedDiagnostics,
+                rawLog: updatedLog,
+                outputAppPath: priorResult.outputAppPath,
+                outputDylibPath: priorResult.outputDylibPath,
+                outputIPAPath: priorResult.outputIPAPath,
+                installedBundleId: installedApp.bundleIdentifier,
+                timestamp: priorResult.timestamp
+            )
+        } catch {
+            let errMsg = "Install/launch failed: \(error.localizedDescription)"
+            updatedDiagnostics.append(LCStudioDiagnostic(severity: .error, message: errMsg))
+            updatedLog += "\n\(errMsg)\n"
+            return LCStudioBuildResult(
+                id: priorResult.id,
+                projectId: priorResult.projectId,
+                succeeded: false,
+                durationSeconds: priorResult.durationSeconds,
+                backendUsed: priorResult.backendUsed,
+                sdkVersion: priorResult.sdkVersion,
+                minimumIOSVersion: priorResult.minimumIOSVersion,
+                diagnostics: updatedDiagnostics,
+                rawLog: updatedLog,
+                outputAppPath: priorResult.outputAppPath,
+                outputDylibPath: priorResult.outputDylibPath,
+                outputIPAPath: priorResult.outputIPAPath,
+                installedBundleId: nil,
+                timestamp: priorResult.timestamp
+            )
+        }
+    }
+
+    // MARK: - Standalone IPA Export
+
+    func exportIPA(projectId: String) async throws -> URL {
+        guard let project = LCStudioProjectStore.loadProject(id: projectId) else {
+            throw LCStudioBuildError.projectNotFound(projectId)
+        }
+
+        let settings = loadSettings(for: projectId)
+        let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
+
+        var appBundleURL = locateBuiltAppBundle(projectId: projectId, projectDir: projectDir)
+        if appBundleURL == nil {
+            let buildResult = await build(projectId: projectId, launchMode: .buildOnly)
+            guard buildResult.succeeded else {
+                let firstErr = buildResult.diagnostics.first(where: { $0.severity == .error })?.message
+                throw LCStudioBuildError.noBuildArtifact(firstErr ?? buildResult.summaryText)
+            }
+            if let builtPath = buildResult.outputAppPath {
+                appBundleURL = URL(fileURLWithPath: builtPath, isDirectory: true)
+            } else {
+                appBundleURL = locateBuiltAppBundle(projectId: projectId, projectDir: projectDir)
+            }
+        }
+
+        guard let resolvedAppURL = appBundleURL else {
+            throw LCStudioBuildError.noBuildArtifact("Build produced no .app bundle (target type: \(settings.targetType.displayName)).")
+        }
+
+        let ipaURL: URL = try await lcRunOffMain {
+            try LCStudioIPAExporter.exportStandaloneIPA(
+                appBundleURL: resolvedAppURL,
+                project: project,
+                settings: settings
+            )
+        }
+
+        if let prior = lastBuildByProject[projectId] {
+            lastBuildByProject[projectId] = LCStudioBuildResult(
+                id: prior.id,
+                projectId: prior.projectId,
+                succeeded: prior.succeeded,
+                durationSeconds: prior.durationSeconds,
+                backendUsed: prior.backendUsed,
+                sdkVersion: prior.sdkVersion,
+                minimumIOSVersion: prior.minimumIOSVersion,
+                diagnostics: prior.diagnostics,
+                rawLog: prior.rawLog,
+                outputAppPath: prior.outputAppPath,
+                outputDylibPath: prior.outputDylibPath,
+                outputIPAPath: ipaURL.path,
+                installedBundleId: prior.installedBundleId,
+                timestamp: prior.timestamp
+            )
+        }
+
+        return ipaURL
+    }
+
+    private func locateBuiltAppBundle(projectId: String, projectDir: URL) -> URL? {
+        let fm = FileManager.default
+        if let lastPath = lastBuildByProject[projectId]?.outputAppPath {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: lastPath, isDirectory: &isDir), isDir.boolValue {
+                return URL(fileURLWithPath: lastPath, isDirectory: true)
+            }
+        }
+        let buildDir = projectDir.appendingPathComponent(".build", isDirectory: true)
+        guard let items = try? fm.contentsOfDirectory(
+            at: buildDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        return items.first { url in
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            return vals?.isDirectory == true
+                && vals?.isSymbolicLink != true
+                && url.lastPathComponent.hasSuffix(".app")
+        }
+    }
+
+    // MARK: - LCAgentBuildBridge Conformance
+
+    func buildProject(projectId: String, configuration: String) async throws -> String {
+        let normalizedConfig = configuration.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let optOverride = normalizedConfig.contains("release") ? "release" : "debug"
+        let result = await performBuild(
+            projectId: projectId,
+            launchMode: .buildOnly,
+            optimizationOverride: optOverride
+        )
+
+        var lines: [String] = [
+            result.summaryText,
+            "Backend: \(result.backendUsed) | SDK: iOS \(result.sdkVersion) (min iOS \(result.minimumIOSVersion))",
+        ]
+        if let appPath = result.outputAppPath {
+            lines.append("App Bundle: \(appPath)")
+        }
+        if let dylibPath = result.outputDylibPath {
+            lines.append("Tweak Dylib: \(dylibPath)")
+        }
+        if !result.diagnostics.isEmpty {
+            lines.append("Diagnostics (\(result.errorCount) error(s), \(result.warningCount) warning(s)):")
+            for diag in result.diagnostics.prefix(30) {
+                let loc = diag.locationText.map { "\($0): " } ?? ""
+                lines.append("  [\(diag.severity.rawValue)] \(loc)\(diag.message)")
+            }
+            if result.diagnostics.count > 30 {
+                lines.append("  … and \(result.diagnostics.count - 30) more diagnostic(s).")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    @_disfavoredOverload
+    func exportIPA(projectId: String) async throws -> String {
+        let ipaURL: URL = try await exportIPA(projectId: projectId)
+        return "Exported standalone IPA (verified pristine MH_EXECUTE) to \(ipaURL.path)"
+    }
+
+    // MARK: - Project ZIP Export & Import
+
+    func exportProjectZip(projectId: String) async throws -> URL {
+        guard let project = LCStudioProjectStore.loadProject(id: projectId) else {
+            throw LCStudioBuildError.projectNotFound(projectId)
+        }
+        let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
+
+        return try await lcRunOffMain {
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: projectDir.path) else {
+                throw LCStudioBuildError.projectNotFound(projectId)
+            }
+            let safeName = LCStudioBundlePackager.sanitizeExportComponent(project.name, fallback: "StudioProject")
+            let destURL = try lcExportArtifactFileURL(fileName: "\(safeName)-Project.zip", fileManager: fm)
+            if fm.fileExists(atPath: destURL.path) {
+                try fm.removeItem(at: destURL)
+            }
+
+            let mappings: [[String: Any]] = [[
+                "sourcePath": projectDir.path,
+                "archivePrefix": safeName,
+                "skipSymlinks": true,
+                "excludedNames": [".build", ".git", ".DS_Store", "__MACOSX"],
+            ]]
+            if let archiveError = LCCreateZipArchive(destURL.path, mappings) {
+                try? fm.removeItem(at: destURL)
+                throw LCStudioBuildError.packagingFailed(archiveError)
+            }
+            guard fm.fileExists(atPath: destURL.path) else {
+                throw LCStudioBuildError.packagingFailed("Project ZIP archive was not created.")
+            }
+            return destURL
+        }
+    }
+
+    func importProjectZip(from zipURL: URL) async throws -> LCStudioProjectInfo {
+        let importedProject: LCStudioProjectInfo = try await lcRunOffMain {
+            let didAccess = zipURL.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess {
+                    zipURL.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: zipURL.path) else {
+                throw LCStudioBuildError.importFailed("Selected ZIP file does not exist.")
+            }
+
+            let tempRoot = fm.temporaryDirectory.appendingPathComponent("LCProjectImport-\(UUID().uuidString)", isDirectory: true)
+            let extractDir = tempRoot.appendingPathComponent("extracted", isDirectory: true)
+            try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tempRoot) }
+
+            if let extractError = LCExtractArchiveAtPath(
+                zipURL.path,
+                extractDir.path,
+                [.skipUnsafeLinks, .normalizePermissions],
+                nil
+            ) {
+                throw LCStudioBuildError.importFailed("Failed to extract ZIP archive: \(extractError)")
+            }
+
+            let sourceRoot = Self.unwrapSingleWrapperDirectory(at: extractDir, fileManager: fm)
+
+            // Inspect optional project.json inside archive for metadata defaults.
+            let importedManifestURL = sourceRoot.appendingPathComponent("project.json")
+            let importedMeta = Self.decodeProjectInfo(at: importedManifestURL)
+
+            let fallbackName: String = {
+                let candidate = (sourceRoot == extractDir)
+                    ? zipURL.deletingPathExtension().lastPathComponent
+                    : sourceRoot.lastPathComponent
+                let cleaned = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                return cleaned.isEmpty ? "Imported Studio App" : cleaned
+            }()
+
+            let projectName = importedMeta?.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? importedMeta!.name
+                : fallbackName
+            let bundleId = importedMeta?.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? importedMeta!.bundleIdentifier
+                : nil
+
+            var newProject = try LCStudioProjectStore.createProject(
+                name: projectName,
+                bundleIdentifier: bundleId
+            )
+            let destProjectDir = LCStudioProjectStore.projectDirectory(id: newProject.id)
+
+            do {
+                try Self.populateImportedProject(
+                    from: sourceRoot,
+                    into: destProjectDir,
+                    fileManager: fm
+                )
+            } catch {
+                try? LCStudioProjectStore.deleteProject(id: newProject.id)
+                throw error
+            }
+
+            if let importedMeta {
+                if !importedMeta.sdkVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    newProject.sdkVersion = importedMeta.sdkVersion
+                }
+                if !importedMeta.minimumIOSVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    newProject.minimumIOSVersion = importedMeta.minimumIOSVersion
+                }
+                newProject.updatedAt = Date()
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                encoder.dateEncodingStrategy = .iso8601
+                if let manifestData = try? encoder.encode(newProject) {
+                    try? manifestData.write(to: destProjectDir.appendingPathComponent("project.json"), options: .atomic)
+                }
+            }
+
+            return newProject
+        }
+
+        LCAgentSessionManager.shared.reloadAll()
+        LCAgentSessionManager.shared.selectProject(id: importedProject.id)
+        return importedProject
+    }
+
+    // MARK: - GitHub Repository Zipball Import
+
+    func importProjectFromGitHub(
+        repoURLString: String,
+        branch: String? = "main",
+        token: String? = nil
+    ) async throws -> LCStudioProjectInfo {
+        let parsed = try Self.parseGitHubRepository(repoURLString, defaultBranch: branch ?? "main")
+        let trimmedToken = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let branchesToTry: [String]
+        if parsed.branchExplicit || parsed.branch != "main" {
+            branchesToTry = [parsed.branch]
+        } else {
+            branchesToTry = ["main", "master"]
+        }
+
+        var lastError: Error = LCStudioBuildError.importFailed("Unable to download repository archive.")
+
+        for candidateBranch in branchesToTry {
+            let encodedBranch = candidateBranch.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? candidateBranch
+            let urlString: String
+            if !trimmedToken.isEmpty {
+                urlString = "https://api.github.com/repos/\(parsed.owner)/\(parsed.repo)/zipball/\(encodedBranch)"
+            } else {
+                urlString = "https://codeload.github.com/\(parsed.owner)/\(parsed.repo)/zip/refs/heads/\(encodedBranch)"
+            }
+
+            let validatedURL = try LCAgentEndpointValidator.validate(urlString)
+            var request = URLRequest(url: validatedURL)
+            request.httpMethod = "GET"
+            request.timeoutInterval = 120
+            request.setValue("LiveContainer-Studio", forHTTPHeaderField: "User-Agent")
+            if !trimmedToken.isEmpty {
+                request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
+                request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            }
+
+            do {
+                let (downloadedTempURL, response) = try await URLSession.shared.download(for: request)
+                defer { try? FileManager.default.removeItem(at: downloadedTempURL) }
+
+                guard let http = response as? HTTPURLResponse else {
+                    throw LCStudioBuildError.importFailed("GitHub returned a non-HTTP response.")
+                }
+                if http.statusCode == 404 && candidateBranch != branchesToTry.last {
+                    continue
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    throw LCStudioBuildError.importFailed("GitHub download failed with HTTP \(http.statusCode) for \(parsed.owner)/\(parsed.repo)@\(candidateBranch).")
+                }
+
+                let fileAttrs = try? FileManager.default.attributesOfItem(atPath: downloadedTempURL.path)
+                let fileSize = (fileAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+                let maxZipBytes: Int64 = 128 * 1024 * 1024
+                guard fileSize > 0, fileSize <= maxZipBytes else {
+                    throw LCStudioBuildError.importFailed("GitHub archive size (\(fileSize) bytes) is outside allowed bounds.")
+                }
+
+                let namedTempZip = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("\(parsed.repo)-\(UUID().uuidString.prefix(8)).zip")
+                try FileManager.default.moveItem(at: downloadedTempURL, to: namedTempZip)
+                defer { try? FileManager.default.removeItem(at: namedTempZip) }
+
+                return try await importProjectZip(from: namedTempZip)
+            } catch {
+                lastError = error
+            }
+        }
+
+        throw lastError
+    }
+
+    // MARK: - Private Import & Parsing Helpers
+
+    private struct ParsedGitHubRepo: Sendable {
+        let owner: String
+        let repo: String
+        let branch: String
+        let branchExplicit: Bool
+    }
+
+    private nonisolated static func parseGitHubRepository(
+        _ input: String,
+        defaultBranch: String
+    ) throws -> ParsedGitHubRepo {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LCStudioBuildError.invalidGitHubURL("Repository URL cannot be empty.")
+        }
+
+        let cleanDefaultBranch = defaultBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackBranch = cleanDefaultBranch.isEmpty ? "main" : cleanDefaultBranch
+
+        let pathSegments: [String]
+        if trimmed.contains("://") {
+            guard let url = URL(string: trimmed),
+                  let host = url.host?.lowercased(),
+                  host == "github.com" || host == "www.github.com" else {
+                throw LCStudioBuildError.invalidGitHubURL("Expected a github.com URL (e.g. https://github.com/owner/repo).")
+            }
+            pathSegments = url.path
+                .split(separator: "/")
+                .map(String.init)
+                .filter { !$0.isEmpty }
+        } else {
+            let withoutHost = trimmed
+                .replacingOccurrences(of: "github.com/", with: "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            pathSegments = withoutHost
+                .split(separator: "/")
+                .map(String.init)
+                .filter { !$0.isEmpty }
+        }
+
+        guard pathSegments.count >= 2 else {
+            throw LCStudioBuildError.invalidGitHubURL("Could not parse owner/repo from '\(trimmed)'.")
+        }
+
+        let owner = pathSegments[0]
+        var repo = pathSegments[1]
+        if repo.hasSuffix(".git") {
+            repo = String(repo.dropLast(4))
+        }
+
+        guard isValidGitHubToken(owner), isValidGitHubToken(repo) else {
+            throw LCStudioBuildError.invalidGitHubURL("Invalid owner or repository name '\(owner)/\(repo)'.")
+        }
+
+        if pathSegments.count >= 4 && pathSegments[2] == "tree" {
+            let urlBranch = pathSegments[3...].joined(separator: "/")
+            if !urlBranch.isEmpty {
+                return ParsedGitHubRepo(owner: owner, repo: repo, branch: urlBranch, branchExplicit: true)
+            }
+        }
+
+        return ParsedGitHubRepo(
+            owner: owner,
+            repo: repo,
+            branch: fallbackBranch,
+            branchExplicit: fallbackBranch != "main"
+        )
+    }
+
+    private nonisolated static func isValidGitHubToken(_ token: String) -> Bool {
+        guard !token.isEmpty, token != ".", token != "..", !token.contains("..") else { return false }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        return token.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    private nonisolated static func unwrapSingleWrapperDirectory(at extractDir: URL, fileManager fm: FileManager) -> URL {
+        guard let topItems = try? fm.contentsOfDirectory(
+            at: extractDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return extractDir
+        }
+
+        let meaningful = topItems.filter { item in
+            let name = item.lastPathComponent
+            return name != "__MACOSX" && name != ".DS_Store"
+        }
+
+        if meaningful.count == 1,
+           let only = meaningful.first,
+           let vals = try? only.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+           vals.isDirectory == true,
+           vals.isSymbolicLink != true {
+            return only
+        }
+        return extractDir
+    }
+
+    private nonisolated static func decodeProjectInfo(at url: URL) -> LCStudioProjectInfo? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let isoDecoder = JSONDecoder()
+        isoDecoder.dateDecodingStrategy = .iso8601
+        if let info = try? isoDecoder.decode(LCStudioProjectInfo.self, from: data) {
+            return info
+        }
+        return try? JSONDecoder().decode(LCStudioProjectInfo.self, from: data)
+    }
+
+    private nonisolated static func populateImportedProject(
+        from sourceRoot: URL,
+        into destProjectDir: URL,
+        fileManager fm: FileManager
+    ) throws {
+        let canonicalSource = sourceRoot.resolvingSymlinksInPath().standardizedFileURL.path
+        let sourcePrefix = canonicalSource.hasSuffix("/") ? canonicalSource : canonicalSource + "/"
+
+        let topItems = try fm.contentsOfDirectory(
+            at: sourceRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        )
+
+        let hasImportedSwiftFiles: Bool = {
+            guard let enumerator = fm.enumerator(
+                at: sourceRoot,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                options: [.skipsPackageDescendants]
+            ) else { return false }
+            for case let fileURL as URL in enumerator {
+                let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                if vals?.isSymbolicLink != true && vals?.isRegularFile == true && fileURL.pathExtension.lowercased() == "swift" {
+                    return true
+                }
+            }
+            return false
+        }()
+
+        // Replace starter scaffold sources/tests if the imported archive brings its own Swift files.
+        if hasImportedSwiftFiles {
+            let starterSources = destProjectDir.appendingPathComponent("Sources", isDirectory: true)
+            let starterTests = destProjectDir.appendingPathComponent("Tests", isDirectory: true)
+            try? fm.removeItem(at: starterSources)
+            try? fm.removeItem(at: starterTests)
+            try fm.createDirectory(at: starterSources, withIntermediateDirectories: true)
+            try fm.createDirectory(at: starterTests, withIntermediateDirectories: true)
+        }
+
+        let hasSourcesFolder = topItems.contains { item in
+            let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            return item.lastPathComponent == "Sources" && vals?.isDirectory == true && vals?.isSymbolicLink != true
+        }
+
+        let skipNames: Set<String> = [".build", ".git", "__MACOSX", ".DS_Store", "project.json"]
+
+        for item in topItems {
+            let name = item.lastPathComponent
+            if skipNames.contains(name) { continue }
+
+            let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if vals?.isSymbolicLink == true { continue }
+
+            let resolvedItem = item.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolvedItem.hasPrefix(sourcePrefix) else { continue }
+
+            let destURL: URL
+            if !hasSourcesFolder && vals?.isDirectory != true && item.pathExtension.lowercased() == "swift" {
+                destURL = destProjectDir.appendingPathComponent("Sources", isDirectory: true).appendingPathComponent(name)
+            } else {
+                destURL = destProjectDir.appendingPathComponent(name, isDirectory: vals?.isDirectory == true)
+            }
+
+            if vals?.isDirectory == true {
+                try copyDirectoryWithoutSymlinks(from: item, to: destURL, sourcePrefix: sourcePrefix, fileManager: fm)
+            } else {
+                try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: destURL.path) {
+                    try fm.removeItem(at: destURL)
+                }
+                try fm.copyItem(at: item, to: destURL)
+            }
+        }
+    }
+
+    private nonisolated static func copyDirectoryWithoutSymlinks(
+        from sourceDir: URL,
+        to destDir: URL,
+        sourcePrefix: String,
+        fileManager fm: FileManager
+    ) throws {
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        let children = try fm.contentsOfDirectory(
+            at: sourceDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        )
+        for child in children {
+            let name = child.lastPathComponent
+            if name == ".DS_Store" || name == ".git" || name == ".build" || name == "__MACOSX" {
+                continue
+            }
+            let vals = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if vals?.isSymbolicLink == true { continue }
+
+            let resolved = child.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolved.hasPrefix(sourcePrefix) else { continue }
+
+            let target = destDir.appendingPathComponent(name, isDirectory: vals?.isDirectory == true)
+            if vals?.isDirectory == true {
+                try copyDirectoryWithoutSymlinks(from: child, to: target, sourcePrefix: sourcePrefix, fileManager: fm)
+            } else {
+                if fm.fileExists(atPath: target.path) {
+                    try fm.removeItem(at: target)
+                }
+                try fm.copyItem(at: child, to: target)
+            }
+        }
+    }
+
+    private nonisolated static func normalizeRelativeFilterPath(_ path: String) -> String {
+        var clean = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        while clean.hasPrefix("./") {
+            clean = String(clean.dropFirst(2))
+        }
+        return clean
+    }
+}

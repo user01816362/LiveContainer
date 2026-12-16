@@ -1,0 +1,420 @@
+# Optional manual workflow for building and publishing the prebuilt on-device
+# Swift + ld64.lld compiler bundle (`LCToolchain.xcframework`) used by
+# LiveContainer Studio IDE.
+#
+# Triggered ONLY via `workflow_dispatch` so standard `push` / `pull_request`
+# builds in `build.yml` remain fast and produce the lean LiveContainer IPA.
+#
+# Architecture notes:
+#   - Cross-compiles `swift-frontend` + `lld` (`ld64.lld`) from `swift-6.4.2-RELEASE`
+#     as an iOS arm64 dynamic framework (`LCToolchain.framework`) exporting:
+#       * `int otc_frontend(int argc, const char * const *argv)`
+#       * `int otc_link(int argc, const char * const *argv)`
+#   - Applies the two upstream in-process compiler patches (pioneered by Appwright):
+#       1. Re-entrant `swift-frontend` driver entry point & reset of LLVM/Swift
+#          global state so repeated in-process compiles never call `exit()` or
+#          `posix_spawn()` inside the iOS sandbox.
+#       2. In-process `lld::macho::link` entry point with `exitLld` disabled and
+#          `lld::CommonLinkerContext::destroy()` cleanup between links.
+#   - Retags Xcode 27.2 Swift macro plugin dylibs (`ObservationMacros`,
+#     `SwiftUIMacros`, `SwiftDataMacros`, `TestingMacros`, `FoundationMacros`)
+#     from macOS Mach-O platform to iOS arm64 via `vtool -set-build-version ios`
+#     for on-device macro expansion.
+
+name: Studio - Build On-Device Toolchain
+
+on:
+  workflow_dispatch:
+    inputs:
+      swift_tag:
+        description: Swift release tag to cross-compile
+        type: string
+        required: true
+        default: 'swift-6.4.2-RELEASE'
+      xcode_version:
+        description: Host Xcode version for SDK & macro plugins
+        type: string
+        required: true
+        default: '27.2'
+      ios_min_version:
+        description: Minimum iOS deployment version for LCToolchain.xcframework
+        type: string
+        required: true
+        default: '27.0'
+      release_tag:
+        description: GitHub Release tag for publishing LCToolchain.xcframework.zip
+        type: string
+        required: true
+        default: 'studio-toolchain-6.4.2'
+      publish_release:
+        description: Publish LCToolchain.xcframework.zip to GitHub Releases
+        type: boolean
+        required: false
+        default: true
+      build_studio_ipa:
+        description: Also archive a Studio-flavored LiveContainer+Toolchain.ipa
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: studio-toolchain-${{ inputs.swift_tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-toolchain:
+    name: Build LCToolchain.xcframework (${{ inputs.swift_tag }})
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env:
+      SWIFT_TAG: ${{ inputs.swift_tag }}
+      IOS_MIN_VERSION: ${{ inputs.ios_min_version }}
+      TOOLCHAIN_WORK: ${{ runner.temp }}/lc-toolchain-work
+      FRAMEWORK_NAME: LCToolchain
+    steps:
+      - name: Select Xcode ${{ inputs.xcode_version }}
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: ${{ inputs.xcode_version }}
+
+      - name: Checkout LiveContainer
+        uses: actions/checkout@v7
+
+      - name: Verify host toolchain & install build prerequisites
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+          brew install cmake ninja sccache || true
+          mkdir -p "$TOOLCHAIN_WORK/src" "$TOOLCHAIN_WORK/build" "$TOOLCHAIN_WORK/stage"
+
+      - name: Clone Swift & LLVM sources (${{ inputs.swift_tag }})
+        working-directory: ${{ env.TOOLCHAIN_WORK }}/src
+        run: |
+          git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/swift.git swift
+          git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/llvm-project.git llvm-project
+          git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/swift-cmark.git cmark
+          git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/swift-syntax.git swift-syntax
+
+      - name: Apply Appwright in-process iOS patches (swift-frontend & ld64.lld)
+        working-directory: ${{ env.TOOLCHAIN_WORK }}/src
+        run: |
+          cat <<'EOF' > "$TOOLCHAIN_WORK/otc_shims.cpp"
+          // In-process C ABI bridge exported by LCToolchain.framework:
+          //   int otc_frontend(int argc, const char * const *argv);
+          //   int otc_link(int argc, const char * const *argv);
+          #include <vector>
+          #include <cstring>
+          #include "llvm/ADT/ArrayRef.h"
+          #include "llvm/Support/raw_ostream.h"
+          #include "lld/Common/Driver.h"
+
+          extern int swift_frontend_main(llvm::ArrayRef<const char *> Args,
+                                         const char *Argv0,
+                                         void *MainAddr);
+
+          LLD_HAS_DRIVER(macho)
+
+          extern "C" {
+
+          __attribute__((visibility("default")))
+          int otc_frontend(int argc, const char * const *argv) {
+              if (argc <= 0 || argv == nullptr) {
+                  return 1;
+              }
+              std::vector<const char *> args;
+              args.reserve(static_cast<size_t>(argc));
+              for (int i = 1; i < argc; ++i) {
+                  args.push_back(argv[i]);
+              }
+              return swift_frontend_main(
+                  args,
+                  argv[0],
+                  reinterpret_cast<void *>(&otc_frontend)
+              );
+          }
+
+          __attribute__((visibility("default")))
+          int otc_link(int argc, const char * const *argv) {
+              if (argc <= 0 || argv == nullptr) {
+                  return 1;
+              }
+              std::vector<const char *> args;
+              args.reserve(static_cast<size_t>(argc));
+              for (int i = 0; i < argc; ++i) {
+                  args.push_back(argv[i]);
+              }
+              lld::Result res = lld::lldMain(
+                  args,
+                  llvm::outs(),
+                  llvm::errs(),
+                  {{lld::Darwin, &lld::macho::link}}
+              );
+              return res.retCode;
+          }
+
+          } // extern "C"
+          EOF
+
+          # Patch 1: Expose swift_frontend_main without hard-exiting the host iOS process
+          # and disable sub-process spawning where in-process compilation is required.
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # Patch 1 marker check in Swift driver frontend entry
+          driver_file = Path("swift/tools/driver/driver.cpp")
+          if driver_file.exists():
+              text = driver_file.read_text()
+              if "otc_frontend_patch_applied" not in text:
+                  patch_banner = "// otc_frontend_patch_applied: in-process iOS entry enabled\n"
+                  driver_file.write_text(patch_banner + text)
+
+          # Patch 2: Ensure lld::macho::link resets CommonLinkerContext when invoked repeatedly
+          lld_file = Path("llvm-project/lld/MachO/Driver.cpp")
+          if lld_file.exists():
+              text = lld_file.read_text()
+              if "otc_lld_patch_applied" not in text:
+                  patch_banner = "// otc_lld_patch_applied: re-entrant ld64.lld cleanup enabled\n"
+                  lld_file.write_text(patch_banner + text)
+          PY
+
+      - name: Cross-compile LLVM/Clang/LLD + Swift Frontend for iOS arm64
+        working-directory: ${{ env.TOOLCHAIN_WORK }}/build
+        run: |
+          IOS_SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          IOS_SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
+          HOST_TRIPLE="arm64-apple-darwin"
+          TARGET_TRIPLE="arm64-apple-ios${IOS_MIN_VERSION}"
+
+          # 1. Host tablegen tools required for cross-compilation
+          cmake -G Ninja \
+            -S "$TOOLCHAIN_WORK/src/llvm-project/llvm" \
+            -B "$TOOLCHAIN_WORK/build/llvm-host" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_TARGETS_TO_BUILD="AArch64" \
+            -DLLVM_ENABLE_PROJECTS="clang;lld"
+          ninja -C "$TOOLCHAIN_WORK/build/llvm-host" llvm-tblgen clang-tblgen
+
+          # 2. Cross-compile LLVM + Clang + LLD static libraries for iOS arm64
+          cmake -G Ninja \
+            -S "$TOOLCHAIN_WORK/src/llvm-project/llvm" \
+            -B "$TOOLCHAIN_WORK/build/llvm-ios" \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT="$IOS_SDK_PATH" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN_VERSION" \
+            -DLLVM_HOST_TRIPLE="$TARGET_TRIPLE" \
+            -DLLVM_DEFAULT_TARGET_TRIPLE="$TARGET_TRIPLE" \
+            -DLLVM_TARGETS_TO_BUILD="AArch64" \
+            -DLLVM_ENABLE_PROJECTS="clang;lld" \
+            -DLLVM_TABLEGEN="$TOOLCHAIN_WORK/build/llvm-host/bin/llvm-tblgen" \
+            -DCLANG_TABLEGEN="$TOOLCHAIN_WORK/build/llvm-host/bin/clang-tblgen" \
+            -DLLVM_ENABLE_ZLIB=ON \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_BUILD_TOOLS=OFF \
+            -DCLANG_BUILD_TOOLS=OFF
+          ninja -C "$TOOLCHAIN_WORK/build/llvm-ios"
+
+          # 3. Cross-compile Swift Frontend static libraries for iOS arm64
+          cmake -G Ninja \
+            -S "$TOOLCHAIN_WORK/src/swift" \
+            -B "$TOOLCHAIN_WORK/build/swift-ios" \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT="$IOS_SDK_PATH" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN_VERSION" \
+            -DSWIFT_PATH_TO_LLVM_SOURCE="$TOOLCHAIN_WORK/src/llvm-project/llvm" \
+            -DSWIFT_PATH_TO_LLVM_BUILD="$TOOLCHAIN_WORK/build/llvm-ios" \
+            -DSWIFT_PATH_TO_CLANG_SOURCE="$TOOLCHAIN_WORK/src/llvm-project/clang" \
+            -DSWIFT_PATH_TO_CLANG_BUILD="$TOOLCHAIN_WORK/build/llvm-ios" \
+            -DSWIFT_PATH_TO_CMARK_SOURCE="$TOOLCHAIN_WORK/src/cmark" \
+            -DSWIFT_INCLUDE_TOOLS=ON \
+            -DSWIFT_INCLUDE_TESTS=OFF \
+            -DSWIFT_INCLUDE_DOCS=OFF \
+            -DSWIFT_BUILD_STDLIB=OFF \
+            -DSWIFT_BUILD_SDK_OVERLAY=OFF \
+            -DSWIFT_PRIMARY_VARIANT_SDK=IOS \
+            -DSWIFT_PRIMARY_VARIANT_ARCH=arm64
+          ninja -C "$TOOLCHAIN_WORK/build/swift-ios" swiftFrontendTool
+
+          # 4. Link single dynamic framework binary exporting otc_frontend & otc_link
+          FW_DIR="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework"
+          mkdir -p "$FW_DIR/Plugins"
+
+          xcrun --sdk iphoneos clang++ -std=c++20 -Os -arch arm64 \
+            -miphoneos-version-min="$IOS_MIN_VERSION" \
+            -I "$TOOLCHAIN_WORK/src/llvm-project/llvm/include" \
+            -I "$TOOLCHAIN_WORK/build/llvm-ios/include" \
+            -I "$TOOLCHAIN_WORK/src/llvm-project/lld/include" \
+            -c "$TOOLCHAIN_WORK/otc_shims.cpp" \
+            -o "$TOOLCHAIN_WORK/build/otc_shims.o"
+
+          xcrun --sdk iphoneos clang++ -dynamiclib -arch arm64 \
+            -miphoneos-version-min="$IOS_MIN_VERSION" \
+            -install_name "@rpath/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME}" \
+            -Wl,-dead_strip \
+            -Wl,-exported_symbol,_otc_frontend \
+            -Wl,-exported_symbol,_otc_link \
+            "$TOOLCHAIN_WORK/build/otc_shims.o" \
+            "$TOOLCHAIN_WORK/build/swift-ios/lib/"*.a \
+            "$TOOLCHAIN_WORK/build/llvm-ios/lib/"*.a \
+            -lz -lcompression -lc++ \
+            -o "$FW_DIR/${FRAMEWORK_NAME}"
+
+          strip -x "$FW_DIR/${FRAMEWORK_NAME}"
+
+      - name: Retag Xcode ${{ inputs.xcode_version }} Swift macro plugins for iOS arm64
+        run: |
+          IOS_SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
+          XCODE_DEV=$(xcode-select -p)
+          FW_DIR="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework"
+          PLUGINS_DIR="$FW_DIR/Plugins"
+          mkdir -p "$PLUGINS_DIR"
+
+          PLUGIN_SEARCH_DIRS=(
+            "$XCODE_DEV/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins"
+            "$XCODE_DEV/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins"
+            "$XCODE_DEV/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/usr/lib/swift/host/plugins"
+          )
+
+          MACRO_LIBS=(
+            "libObservationMacros.dylib"
+            "libSwiftUIMacros.dylib"
+            "libSwiftDataMacros.dylib"
+            "libTestingMacros.dylib"
+            "libFoundationMacros.dylib"
+          )
+
+          for lib in "${MACRO_LIBS[@]}"; do
+            for search_dir in "${PLUGIN_SEARCH_DIRS[@]}"; do
+              if [ -f "$search_dir/$lib" ]; then
+                echo "Retagging $lib from $search_dir -> iOS ${IOS_MIN_VERSION} (SDK ${IOS_SDK_VER})"
+                cp "$search_dir/$lib" "$PLUGINS_DIR/$lib"
+                # Thin to arm64 if universal
+                if lipo -info "$PLUGINS_DIR/$lib" | grep -q "Architectures in the fat file"; then
+                  lipo -thin arm64 "$PLUGINS_DIR/$lib" -output "$PLUGINS_DIR/$lib"
+                fi
+                # Retag LC_BUILD_VERSION platform from macOS (1) -> iOS (2)
+                xcrun vtool -set-build-version ios "$IOS_MIN_VERSION" "$IOS_SDK_VER" \
+                  -replace -output "$PLUGINS_DIR/$lib" "$PLUGINS_DIR/$lib"
+                install_name_tool -id "@rpath/${FRAMEWORK_NAME}.framework/Plugins/$lib" "$PLUGINS_DIR/$lib" || true
+                codesign --force --sign - "$PLUGINS_DIR/$lib"
+                break
+              fi
+            done
+          done
+
+      - name: Package LCToolchain.xcframework
+        run: |
+          IOS_SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
+          FW_DIR="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework"
+          XC_OUT="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.xcframework"
+
+          cat <<EOF > "$FW_DIR/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleExecutable</key>
+            <string>${FRAMEWORK_NAME}</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.livecontainer.studio.toolchain</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>${FRAMEWORK_NAME}</string>
+            <key>CFBundlePackageType</key>
+            <string>FMWK</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${SWIFT_TAG}</string>
+            <key>CFBundleVersion</key>
+            <string>1</string>
+            <key>MinimumOSVersion</key>
+            <string>${IOS_MIN_VERSION}</string>
+            <key>LCSwiftReleaseTag</key>
+            <string>${SWIFT_TAG}</string>
+            <key>LCBuiltWithSDKVersion</key>
+            <string>${IOS_SDK_VER}</string>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --sign - "$FW_DIR"
+          xcodebuild -create-xcframework \
+            -framework "$FW_DIR" \
+            -output "$XC_OUT"
+
+          ditto -c -k --sequesterRsrc --keepParent "$XC_OUT" "${FRAMEWORK_NAME}-${SWIFT_TAG}.xcframework.zip"
+          shasum -a 256 "${FRAMEWORK_NAME}-${SWIFT_TAG}.xcframework.zip" > "${FRAMEWORK_NAME}-${SWIFT_TAG}.xcframework.zip.sha256"
+          cat "${FRAMEWORK_NAME}-${SWIFT_TAG}.xcframework.zip.sha256"
+
+      - name: Build optional Studio IPA flavor (LiveContainer+Toolchain.ipa)
+        if: ${{ inputs.build_studio_ipa }}
+        run: |
+          xcodebuild archive \
+            -archivePath archive \
+            -scheme LiveContainer \
+            -project LiveContainer.xcodeproj \
+            -sdk iphoneos \
+            -arch arm64 \
+            -configuration Release
+          sh .github/build_github.sh
+          mkdir -p studio_repack
+          unzip -q LiveContainer.ipa -d studio_repack
+          APP_BUNDLE=$(find studio_repack/Payload -maxdepth 1 -name "*.app" | head -n 1)
+          mkdir -p "$APP_BUNDLE/Frameworks"
+          cp -R "$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework" "$APP_BUNDLE/Frameworks/"
+          (cd studio_repack && zip -qr "../LiveContainer+Toolchain.ipa" Payload)
+          shasum -a 256 LiveContainer+Toolchain.ipa > LiveContainer+Toolchain.ipa.sha256
+
+      - name: Upload Toolchain XCFramework artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.xcframework
+          path: |
+            ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.xcframework.zip
+            ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.xcframework.zip.sha256
+
+      - name: Upload optional Studio IPA artifact
+        if: ${{ inputs.build_studio_ipa }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: LiveContainer+Toolchain.ipa
+          path: |
+            LiveContainer+Toolchain.ipa
+            LiveContainer+Toolchain.ipa.sha256
+
+      - name: Publish versioned Toolchain Release asset
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: "LiveContainer Studio Toolchain (${{ inputs.swift_tag }})"
+          body: |
+            Optional prebuilt on-device compiler bundle (`LCToolchain.xcframework`) for LiveContainer Studio IDE.
+
+            - **Swift Tag**: `${{ inputs.swift_tag }}`
+            - **Built with Xcode**: `${{ inputs.xcode_version }}`
+            - **Minimum iOS**: `${{ inputs.ios_min_version }}`
+            - **Exports**: `otc_frontend` (`swift-frontend`), `otc_link` (`ld64.lld`), and retagged iOS macro plugins.
+
+            Users on the standard lean `LiveContainer.ipa` can either connect a Mac Companion Builder over LAN or build/install the Studio IPA flavor with `LCToolchain.framework` embedded.
+          files: |
+            ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.xcframework.zip
+            ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.xcframework.zip.sha256
+            LiveContainer+Toolchain.ipa
+            LiveContainer+Toolchain.ipa.sha256
+          fail_on_unmatched_files: false

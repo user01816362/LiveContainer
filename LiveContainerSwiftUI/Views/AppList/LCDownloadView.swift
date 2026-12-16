@@ -336,6 +336,79 @@ final class LCAppInstaller {
         )
     }
 
+    static func installCompiledAppBundle(
+        at appBundleURL: URL,
+        replacingBundleId: String? = nil,
+        progressHandler: (@MainActor (Double, String) -> Void)? = nil
+    ) async throws -> LCAppModel {
+        progressHandler?(0.05, "Staging app bundle…")
+        let sourceBundleURL = appBundleURL
+
+        let session: LCPackageStagingSession = try await lcRunOffMain {
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: sourceBundleURL.path, isDirectory: &isDir), isDir.boolValue else {
+                throw "Compiled app bundle not found at \(sourceBundleURL.lastPathComponent)."
+            }
+            let values = try? sourceBundleURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+            guard values?.isSymbolicLink != true else {
+                throw "Compiled app bundle cannot be a symbolic link."
+            }
+            let infoPlistURL = sourceBundleURL.appendingPathComponent("Info.plist")
+            guard fm.fileExists(atPath: infoPlistURL.path) else {
+                throw "lc.appList.infoPlistCannotReadError".loc
+            }
+
+            let stagingDir = try LCPackageStagingManager.makeSessionDirectory(fileManager: fm)
+            do {
+                let rawName = sourceBundleURL.lastPathComponent
+                let baseName = rawName.hasSuffix(".app") ? rawName : "\(LCPackageStagingManager.sanitizedStem(rawName)).app"
+                let stagedAppURL = stagingDir.appendingPathComponent(baseName, isDirectory: true)
+                try fm.copyItem(at: sourceBundleURL, to: stagedAppURL)
+
+                if let execURL = LCBoundedFileReader.resolveMachOExecutableURL(for: stagedAppURL) {
+                    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+                }
+
+                try lcSanitizeStagedAppBundle(at: stagedAppURL, unpatchExecutables: false, fileManager: fm)
+
+                return LCPackageStagingSession(
+                    mode: .preInstall,
+                    stagingRootURL: stagingDir,
+                    stagedAppURL: stagedAppURL,
+                    importedDataURL: nil,
+                    sourceIPAURLToDelete: nil
+                )
+            } catch {
+                LCPackageStagingManager.unregisterActiveSession(stagingDir.lastPathComponent)
+                try? fm.removeItem(at: stagingDir)
+                throw error
+            }
+        }
+        defer { session.cleanup(deleteSourceIPA: false) }
+
+        progressHandler?(0.45, "Installing…")
+
+        var preferredTargetRelativePath: String? = nil
+        if let replacingBundleId, !replacingBundleId.isEmpty {
+            let sharedModel = DataManager.shared.model
+            let allInstalled = sharedModel.apps + sharedModel.hiddenApps
+            if let existing = allInstalled.first(where: { $0.appInfo.bundleIdentifier() == replacingBundleId }) {
+                preferredTargetRelativePath = existing.appInfo.relativeBundlePath
+            }
+        }
+
+        let outcome = try await finalizeStagedInstall(
+            session: session,
+            preferredTargetRelativePath: preferredTargetRelativePath,
+            progressHandler: progressHandler
+        )
+        guard let installedApp = outcome.installedApp else {
+            throw outcome.warningMessage ?? "Failed to install compiled app bundle."
+        }
+        return installedApp
+    }
+
     static func finalizeStagedInstall(
         session: LCPackageStagingSession,
         sourceURL: String? = nil,

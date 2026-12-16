@@ -22,6 +22,8 @@ struct LCPath {
     public static let tweakPath = docPath.appendingPathComponent("Tweaks")
     public static let dumpsPath = docPath.appendingPathComponent("Dumps")
     public static let studioProjectsPath = docPath.appendingPathComponent("StudioProjects")
+    public static let studioSDKsPath = docPath.appendingPathComponent("StudioSDKs")
+    public static let studioModuleCachePath = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).last!.appendingPathComponent("StudioModuleCache")
     public static let agentDataPath = docPath.appendingPathComponent("AgentData")
     
     public static let lcGroupDocPath = {

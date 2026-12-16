@@ -1,0 +1,289 @@
+//
+//  LCSDKModels.swift
+//  LiveContainerSwiftUI
+//
+//  Data models for LiveContainer Studio's Multi-SDK Manager, build settings,
+//  legal SDK catalog, zero-Apple-bytes range index manifest, and error types.
+//
+
+import Foundation
+
+// MARK: - Studio Target & Toolchain Backend Kinds
+
+enum LCStudioTargetType: String, CaseIterable, Identifiable, Codable, Sendable {
+    case app = "app"
+    case tweakDylib = "tweak_dylib"
+    case swiftTests = "swift_tests"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .app:
+            return "iOS App (.app / .ipa)"
+        case .tweakDylib:
+            return "LiveContainer Tweak (.dylib)"
+        case .swiftTests:
+            return "Swift Tests"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .app:
+            return "app.badge.checkmark"
+        case .tweakDylib:
+            return "wrench.and.screwdriver"
+        case .swiftTests:
+            return "checkmark.diamond"
+        }
+    }
+}
+
+enum LCStudioToolchainBackendKind: String, CaseIterable, Identifiable, Codable, Sendable {
+    case auto = "auto"
+    case onDevice = "on_device"
+    case remoteBuilder = "remote_builder"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto:
+            return "Automatic (On-Device → Remote)"
+        case .onDevice:
+            return "On-Device Toolchain"
+        case .remoteBuilder:
+            return "Remote Mac Xcode Builder"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .auto:
+            return "sparkles"
+        case .onDevice:
+            return "iphone.gen3"
+        case .remoteBuilder:
+            return "desktopcomputer"
+        }
+    }
+}
+
+// MARK: - Project Build Settings
+
+struct LCStudioBuildSettings: Codable, Equatable, Sendable {
+    var sdkVersion: String = "27.2"
+    var minimumIOSVersion: String = "17.0"
+    var swiftLanguageVersion: String = "6"
+    var strictConcurrency: String = "complete"
+    var optimizationLevel: String = "debug"
+    var customCompilationConditions: [String] = []
+    var extraLinkerFlags: [String] = []
+    var targetType: LCStudioTargetType = .app
+    var buildNumber: Int = 1
+    var marketingVersion: String = "1.0"
+    var usageDescriptions: [String: String] = [:]
+    var remoteBuilderURL: String = ""
+    var remoteBuilderToken: String = ""
+    var preferredBackend: LCStudioToolchainBackendKind = .auto
+
+    init(
+        sdkVersion: String = "27.2",
+        minimumIOSVersion: String = "17.0",
+        swiftLanguageVersion: String = "6",
+        strictConcurrency: String = "complete",
+        optimizationLevel: String = "debug",
+        customCompilationConditions: [String] = [],
+        extraLinkerFlags: [String] = [],
+        targetType: LCStudioTargetType = .app,
+        buildNumber: Int = 1,
+        marketingVersion: String = "1.0",
+        usageDescriptions: [String: String] = [:],
+        remoteBuilderURL: String = "",
+        remoteBuilderToken: String = "",
+        preferredBackend: LCStudioToolchainBackendKind = .auto
+    ) {
+        self.sdkVersion = sdkVersion
+        self.minimumIOSVersion = minimumIOSVersion
+        self.swiftLanguageVersion = swiftLanguageVersion
+        self.strictConcurrency = strictConcurrency
+        self.optimizationLevel = optimizationLevel
+        self.customCompilationConditions = customCompilationConditions
+        self.extraLinkerFlags = extraLinkerFlags
+        self.targetType = targetType
+        self.buildNumber = buildNumber
+        self.marketingVersion = marketingVersion
+        self.usageDescriptions = usageDescriptions
+        self.remoteBuilderURL = remoteBuilderURL
+        self.remoteBuilderToken = remoteBuilderToken
+        self.preferredBackend = preferredBackend
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sdkVersion
+        case minimumIOSVersion
+        case swiftLanguageVersion
+        case strictConcurrency
+        case optimizationLevel
+        case customCompilationConditions
+        case extraLinkerFlags
+        case targetType
+        case buildNumber
+        case marketingVersion
+        case usageDescriptions
+        case remoteBuilderURL
+        case remoteBuilderToken
+        case preferredBackend
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.sdkVersion = try container.decodeIfPresent(String.self, forKey: .sdkVersion) ?? "27.2"
+        self.minimumIOSVersion = try container.decodeIfPresent(String.self, forKey: .minimumIOSVersion) ?? "17.0"
+        self.swiftLanguageVersion = try container.decodeIfPresent(String.self, forKey: .swiftLanguageVersion) ?? "6"
+        self.strictConcurrency = try container.decodeIfPresent(String.self, forKey: .strictConcurrency) ?? "complete"
+        self.optimizationLevel = try container.decodeIfPresent(String.self, forKey: .optimizationLevel) ?? "debug"
+        self.customCompilationConditions = try container.decodeIfPresent([String].self, forKey: .customCompilationConditions) ?? []
+        self.extraLinkerFlags = try container.decodeIfPresent([String].self, forKey: .extraLinkerFlags) ?? []
+        self.targetType = try container.decodeIfPresent(LCStudioTargetType.self, forKey: .targetType) ?? .app
+        self.buildNumber = try container.decodeIfPresent(Int.self, forKey: .buildNumber) ?? 1
+        self.marketingVersion = try container.decodeIfPresent(String.self, forKey: .marketingVersion) ?? "1.0"
+        self.usageDescriptions = try container.decodeIfPresent([String: String].self, forKey: .usageDescriptions) ?? [:]
+        self.remoteBuilderURL = try container.decodeIfPresent(String.self, forKey: .remoteBuilderURL) ?? ""
+        self.remoteBuilderToken = try container.decodeIfPresent(String.self, forKey: .remoteBuilderToken) ?? ""
+        self.preferredBackend = try container.decodeIfPresent(LCStudioToolchainBackendKind.self, forKey: .preferredBackend) ?? .auto
+    }
+}
+
+// MARK: - SDK Catalog & Installed Metadata
+
+struct LCSDKCatalogEntry: Identifiable, Codable, Hashable, Sendable {
+    var id: String { version }
+
+    let version: String
+    let displayName: String
+    let minimumDeploymentTarget: String
+    let validDeploymentTargets: [String]
+    let estimatedDownloadMB: Int
+    let installedSizeMB: Int
+    let supportsSwiftTesting: Bool
+    let xcodeVersionLabel: String
+    let notes: String
+
+    static let builtInCatalog: [LCSDKCatalogEntry] = [
+        LCSDKCatalogEntry(
+            version: "27.3",
+            displayName: "iOS 27.3 SDK",
+            minimumDeploymentTarget: "17.0",
+            validDeploymentTargets: ["17.0", "17.5", "18.0", "18.5", "26.0", "26.2", "27.0", "27.2", "27.3"],
+            estimatedDownloadMB: 76,
+            installedSizeMB: 260,
+            supportsSwiftTesting: true,
+            xcodeVersionLabel: "Xcode 27.3",
+            notes: "Latest iOS 27.3 SDK with Swift 6.4, Liquid Glass APIs, and Swift Testing. Stubs are automatically normalized for arm64 linking."
+        ),
+        LCSDKCatalogEntry(
+            version: "27.2",
+            displayName: "iOS 27.2 SDK",
+            minimumDeploymentTarget: "17.0",
+            validDeploymentTargets: ["17.0", "17.5", "18.0", "18.5", "26.0", "26.2", "27.0", "27.2"],
+            estimatedDownloadMB: 75,
+            installedSizeMB: 255,
+            supportsSwiftTesting: true,
+            xcodeVersionLabel: "Xcode 27.2",
+            notes: "Recommended baseline SDK matching Xcode 27.2. Supports Swift 6 strict concurrency, Swift Testing, and automatic arm64e.x1-ios .tbd normalization."
+        ),
+        LCSDKCatalogEntry(
+            version: "26.2",
+            displayName: "iOS 26.2 SDK",
+            minimumDeploymentTarget: "16.0",
+            validDeploymentTargets: ["16.0", "17.0", "17.5", "18.0", "18.5", "26.0", "26.2"],
+            estimatedDownloadMB: 72,
+            installedSizeMB: 240,
+            supportsSwiftTesting: true,
+            xcodeVersionLabel: "Xcode 26.2",
+            notes: "iOS 26.2 SDK with Liquid Glass and Swift 6.2 support for building and testing against iOS 26 devices."
+        ),
+        LCSDKCatalogEntry(
+            version: "18.5",
+            displayName: "iOS 18.5 SDK",
+            minimumDeploymentTarget: "15.0",
+            validDeploymentTargets: ["15.0", "16.0", "17.0", "17.5", "18.0", "18.5"],
+            estimatedDownloadMB: 66,
+            installedSizeMB: 215,
+            supportsSwiftTesting: true,
+            xcodeVersionLabel: "Xcode 16.4",
+            notes: "Pre-Liquid Glass iOS 18.5 SDK for legacy compatibility targets and older device deployments."
+        )
+    ]
+}
+
+struct LCInstalledSDK: Identifiable, Codable, Hashable, Sendable {
+    var id: String { version }
+
+    let version: String
+    let displayName: String
+    let rootPath: String
+    let platformName: String
+    let validDeploymentTargets: [String]
+    let hasSwiftTesting: Bool
+    let tbdNormalizedForArm64: Bool
+    let installedBytes: Int64
+    let installedAt: Date
+    let sourceKind: String
+
+    var rootURL: URL {
+        URL(fileURLWithPath: rootPath, isDirectory: true)
+    }
+}
+
+// MARK: - Zero-Apple-Bytes SDK Range Index Manifest
+
+/// Zero-Apple-bytes JSON range index schema matching Appwright's `sdk-index`
+/// format, enabling verified HTTP byte-range extraction directly from Apple's
+/// official Xcode XIP archives without redistributing any Apple SDK bytes.
+struct LCSDKIndexManifest: Codable, Equatable, Sendable {
+    struct Entry: Codable, Equatable, Hashable, Sendable {
+        let path: String
+        let sha256: String
+        let offset: Int64
+        let length: Int64
+    }
+
+    let sdkVersion: String
+    let xipURL: String
+    let totalBytes: Int64
+    let files: [Entry]
+}
+
+// MARK: - SDK Manager Errors
+
+enum LCSDKManagerError: LocalizedError, Equatable, Sendable {
+    case invalidArchive(String)
+    case sdkRootNotFound
+    case missingLibSystem
+    case extractionFailed(String)
+    case invalidIndex(String)
+    case networkError(String)
+    case notFound(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidArchive(let detail):
+            return "Invalid SDK archive: \(detail)"
+        case .sdkRootNotFound:
+            return "Could not find an iPhoneOS .sdk directory containing SDKSettings.json or SDKSettings.plist."
+        case .missingLibSystem:
+            return "The imported SDK is incomplete: usr/lib/libSystem.tbd was not found."
+        case .extractionFailed(let detail):
+            return "SDK extraction failed: \(detail)"
+        case .invalidIndex(let detail):
+            return "Invalid SDK range index manifest: \(detail)"
+        case .networkError(let detail):
+            return "SDK download network error: \(detail)"
+        case .notFound(let detail):
+            return "SDK not found: \(detail)"
+        }
+    }
+}
