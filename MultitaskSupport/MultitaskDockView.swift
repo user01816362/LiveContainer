@@ -330,7 +330,7 @@ final class AppInfoProvider {
             ?? windowScenes.first
     }
 
-    public var keyWindow: UIWindow? {
+    @objc public var keyWindow: UIWindow? {
         if let scene = activeWindowScene {
             if let key = scene.keyWindow ?? scene.windows.first(where: { $0.isKeyWindow }) {
                 return key
