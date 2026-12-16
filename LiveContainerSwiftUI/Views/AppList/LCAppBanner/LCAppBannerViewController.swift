@@ -274,6 +274,18 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
                     self?.openBinaryInspector()
                 },
                 UIAction(
+                    title: "Save Organized Dump…",
+                    image: UIImage(systemName: "archivebox.fill")
+                ) { [weak self] _ in
+                    self?.openOrganizedDumpSheet()
+                },
+                UIAction(
+                    title: "Binary Dump Library",
+                    image: UIImage(systemName: "books.vertical.fill")
+                ) { [weak self] _ in
+                    self?.openDumpLibrary()
+                },
+                UIAction(
                     title: "Browse App Bundle",
                     image: UIImage(systemName: "folder.fill")
                 ) { [weak self] _ in
@@ -404,6 +416,60 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
         delegate.openNavigationView(view: AnyView(
             LCBinaryInspectorView(bundleURL: bundleURL, title: title)
         ))
+    }
+
+    private func openOrganizedDumpSheet() {
+        let appInfo = configuration.model.appInfo
+        guard let bundlePath = appInfo.bundlePath() else {
+            showError("Cannot locate app bundle path.")
+            return
+        }
+        let presenter = UIApplication.shared.lcTopmostViewController() ?? self
+        guard presenter.presentedViewController == nil else {
+            return
+        }
+        let bundleURL = URL(fileURLWithPath: bundlePath, isDirectory: true)
+        let displayName = appInfo.displayName() ?? configuration.model.displayName
+        let source = LCDumpSourceTarget(
+            sourceURL: bundleURL,
+            displayName: displayName,
+            bundleIdentifier: LCDumpDisplayHelpers.nonEmpty(appInfo.bundleIdentifier()),
+            version: LCDumpDisplayHelpers.nonEmpty(appInfo.version()),
+            rootURL: nil,
+            needsSecurityScope: false
+        )
+        let rootView = LCDumpCreateSheet(
+            fixedSource: source,
+            autoDismissOnCreate: false,
+            onDumpCreated: { [weak self, weak presenter] manifest in
+                let openDetail = { [weak self] in
+                    self?.delegate.openNavigationView(view: AnyView(
+                        LCDumpDetailView(dumpId: manifest.dumpId, initialTitle: manifest.displayName)
+                    ))
+                }
+                if let presented = presenter?.presentedViewController {
+                    presented.dismiss(animated: true, completion: openDetail)
+                } else {
+                    openDetail()
+                }
+            }
+        )
+        let controller = UIHostingController(rootView: rootView)
+        controller.modalPresentationStyle = .formSheet
+        presenter.present(controller, animated: true)
+    }
+
+    private func openDumpLibrary() {
+        let presenter = UIApplication.shared.lcTopmostViewController() ?? self
+        guard presenter.presentedViewController == nil else {
+            return
+        }
+        let rootView = NavigationStack {
+            LCDumpLibraryView(showsDoneButton: true)
+        }
+        let controller = UIHostingController(rootView: rootView)
+        controller.modalPresentationStyle = .formSheet
+        presenter.present(controller, animated: true)
     }
 
     private func openAppBundleExplorer() {

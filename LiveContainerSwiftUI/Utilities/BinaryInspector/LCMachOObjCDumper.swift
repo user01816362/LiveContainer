@@ -12,9 +12,6 @@ import Foundation
 
 /// Pure nonisolated Objective-C metadata reader and `.h` header formatter.
 enum LCMachOObjCDumper {
-    private static let maxClasses = 25_000
-    private static let maxProtocols = 8_000
-    private static let maxCategories = 8_000
     private static let maxEntriesPerList = 4_096
 
     // objc_class data pointer mask (arm64 / x86_64)
@@ -28,7 +25,10 @@ enum LCMachOObjCDumper {
     static func dumpMetadata(
         context: LCMachOParsedSliceContext,
         rootURL: URL? = nil,
-        needsSecurityScope: Bool = false
+        needsSecurityScope: Bool = false,
+        maxClasses: Int = 25_000,
+        maxProtocols: Int = 8_000,
+        maxCategories: Int = 8_000
     ) throws -> LCObjCDumpResult {
         if context.overview.header.isEncrypted {
             throw LCMachOInspectorError.encryptedBinaryCannotDump
@@ -36,6 +36,10 @@ enum LCMachOObjCDumper {
         guard context.overview.selectedSlice.is64Bit, !context.overview.selectedSlice.isByteSwapped else {
             throw LCMachOInspectorError.unsupportedArchitecture(context.overview.selectedSlice.architectureName)
         }
+
+        let classLimit = max(0, maxClasses)
+        let protocolLimit = max(0, maxProtocols)
+        let categoryLimit = max(0, maxCategories)
 
         let scopeRoot = rootURL ?? context.overview.fileURL
         return try LCFileExplorerService.withSecurityScope(rootURL: scopeRoot, needsSecurityScope: needsSecurityScope) {
@@ -49,6 +53,7 @@ enum LCMachOObjCDumper {
                 reader: reader,
                 vmMap: vmMap,
                 fixups: fixups,
+                maxClasses: classLimit,
                 diagnostics: &diagnostics,
                 truncated: &truncated
             )
@@ -56,6 +61,7 @@ enum LCMachOObjCDumper {
                 reader: reader,
                 vmMap: vmMap,
                 fixups: fixups,
+                maxProtocols: protocolLimit,
                 diagnostics: &diagnostics,
                 truncated: &truncated
             )
@@ -63,6 +69,7 @@ enum LCMachOObjCDumper {
                 reader: reader,
                 vmMap: vmMap,
                 fixups: fixups,
+                maxCategories: categoryLimit,
                 diagnostics: &diagnostics,
                 truncated: &truncated
             )
@@ -88,6 +95,7 @@ enum LCMachOObjCDumper {
         reader: LCBoundedFileReader,
         vmMap: LCMachOVMMap,
         fixups: LCMachOChainedFixupsDecoder,
+        maxClasses: Int,
         diagnostics: inout [String],
         truncated: inout Bool
     ) -> [LCObjCClassInfo] {
@@ -212,6 +220,7 @@ enum LCMachOObjCDumper {
         reader: LCBoundedFileReader,
         vmMap: LCMachOVMMap,
         fixups: LCMachOChainedFixupsDecoder,
+        maxProtocols: Int,
         diagnostics: inout [String],
         truncated: inout Bool
     ) -> [LCObjCProtocolInfo] {
@@ -293,6 +302,7 @@ enum LCMachOObjCDumper {
         reader: LCBoundedFileReader,
         vmMap: LCMachOVMMap,
         fixups: LCMachOChainedFixupsDecoder,
+        maxCategories: Int,
         diagnostics: inout [String],
         truncated: inout Bool
     ) -> [LCObjCCategoryInfo] {
@@ -841,8 +851,11 @@ enum LCMachOObjCDumper {
 
     // MARK: - `.h` Header Formatting
 
-    static func renderHeader(for cls: LCObjCClassInfo) -> String {
+    static func renderHeader(for cls: LCObjCClassInfo, includeAddresses: Bool = false) -> String {
         var lines: [String] = []
+        if includeAddresses && cls.vmAddress != 0 {
+            lines.append(String(format: "// VM: 0x%llX", cls.vmAddress))
+        }
         let superPart = cls.superclassName.map { " : \($0)" } ?? ""
         let protoPart = cls.protocols.isEmpty ? "" : " <\(cls.protocols.joined(separator: ", "))>"
         lines.append("@interface \(cls.name)\(superPart)\(protoPart)")
@@ -865,14 +878,14 @@ enum LCMachOObjCDumper {
         if !cls.classMethods.isEmpty {
             lines.append("")
             for method in cls.classMethods {
-                lines.append(method.formattedDeclaration)
+                appendMethod(method, includeAddresses: includeAddresses, to: &lines)
             }
         }
 
         if !cls.instanceMethods.isEmpty {
             lines.append("")
             for method in cls.instanceMethods {
-                lines.append(method.formattedDeclaration)
+                appendMethod(method, includeAddresses: includeAddresses, to: &lines)
             }
         }
 
@@ -881,8 +894,11 @@ enum LCMachOObjCDumper {
         return lines.joined(separator: "\n")
     }
 
-    static func renderHeader(for proto: LCObjCProtocolInfo) -> String {
+    static func renderHeader(for proto: LCObjCProtocolInfo, includeAddresses: Bool = false) -> String {
         var lines: [String] = []
+        if includeAddresses && proto.vmAddress != 0 {
+            lines.append(String(format: "// VM: 0x%llX", proto.vmAddress))
+        }
         let adopted = proto.adoptedProtocols.isEmpty ? "" : " <\(proto.adoptedProtocols.joined(separator: ", "))>"
         lines.append("@protocol \(proto.name)\(adopted)")
 
@@ -894,14 +910,22 @@ enum LCMachOObjCDumper {
         }
         if !proto.requiredClassMethods.isEmpty || !proto.requiredInstanceMethods.isEmpty {
             lines.append("")
-            for m in proto.requiredClassMethods { lines.append(m.formattedDeclaration) }
-            for m in proto.requiredInstanceMethods { lines.append(m.formattedDeclaration) }
+            for m in proto.requiredClassMethods {
+                appendMethod(m, includeAddresses: includeAddresses, to: &lines)
+            }
+            for m in proto.requiredInstanceMethods {
+                appendMethod(m, includeAddresses: includeAddresses, to: &lines)
+            }
         }
         if !proto.optionalClassMethods.isEmpty || !proto.optionalInstanceMethods.isEmpty {
             lines.append("")
             lines.append("@optional")
-            for m in proto.optionalClassMethods { lines.append(m.formattedDeclaration) }
-            for m in proto.optionalInstanceMethods { lines.append(m.formattedDeclaration) }
+            for m in proto.optionalClassMethods {
+                appendMethod(m, includeAddresses: includeAddresses, to: &lines)
+            }
+            for m in proto.optionalInstanceMethods {
+                appendMethod(m, includeAddresses: includeAddresses, to: &lines)
+            }
         }
 
         lines.append("")
@@ -909,22 +933,29 @@ enum LCMachOObjCDumper {
         return lines.joined(separator: "\n")
     }
 
-    static func renderHeader(for category: LCObjCCategoryInfo) -> String {
+    static func renderHeader(for cat: LCObjCCategoryInfo, includeAddresses: Bool = false) -> String {
         var lines: [String] = []
-        let protos = category.protocols.isEmpty ? "" : " <\(category.protocols.joined(separator: ", "))>"
-        lines.append("@interface \(category.className) (\(category.name))\(protos)")
+        if includeAddresses && cat.vmAddress != 0 {
+            lines.append(String(format: "// VM: 0x%llX", cat.vmAddress))
+        }
+        let protos = cat.protocols.isEmpty ? "" : " <\(cat.protocols.joined(separator: ", "))>"
+        lines.append("@interface \(cat.className) (\(cat.name))\(protos)")
 
-        if !category.properties.isEmpty {
+        if !cat.properties.isEmpty {
             lines.append("")
-            for prop in category.properties { lines.append(prop.formattedDeclaration) }
+            for prop in cat.properties { lines.append(prop.formattedDeclaration) }
         }
-        if !category.classMethods.isEmpty {
+        if !cat.classMethods.isEmpty {
             lines.append("")
-            for m in category.classMethods { lines.append(m.formattedDeclaration) }
+            for m in cat.classMethods {
+                appendMethod(m, includeAddresses: includeAddresses, to: &lines)
+            }
         }
-        if !category.instanceMethods.isEmpty {
+        if !cat.instanceMethods.isEmpty {
             lines.append("")
-            for m in category.instanceMethods { lines.append(m.formattedDeclaration) }
+            for m in cat.instanceMethods {
+                appendMethod(m, includeAddresses: includeAddresses, to: &lines)
+            }
         }
 
         lines.append("")
@@ -932,7 +963,34 @@ enum LCMachOObjCDumper {
         return lines.joined(separator: "\n")
     }
 
-    static func renderCombinedHeader(binaryName: String, dump: LCObjCDumpResult) -> String {
+    static func renderUmbrellaHeader(binaryName: String, headerRelativePaths: [String]) -> String {
+        var lines: [String] = [
+            "//",
+            "//  \(binaryName)-Umbrella.h",
+            "//  Generated by LiveContainer Binary Inspector",
+            "//",
+            "",
+            "#import <Foundation/Foundation.h>",
+            ""
+        ]
+
+        var seen = Set<String>()
+        for rawPath in headerRelativePaths {
+            let cleaned = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty, seen.insert(cleaned).inserted else { continue }
+            let escaped = cleaned.replacingOccurrences(of: "\"", with: "\\\"")
+            lines.append("#import \"\(escaped)\"")
+        }
+
+        lines.append("")
+        return lines.joined(separator: "\n")
+    }
+
+    static func renderCombinedHeader(
+        binaryName: String,
+        dump: LCObjCDumpResult,
+        includeAddresses: Bool = false
+    ) -> String {
         var out: [String] = [
             "//",
             "//  \(binaryName)-Headers.h",
@@ -950,24 +1008,31 @@ enum LCMachOObjCDumper {
         if !dump.protocols.isEmpty {
             out.append("// MARK: - Protocols\n")
             for proto in dump.protocols {
-                out.append(renderHeader(for: proto))
+                out.append(renderHeader(for: proto, includeAddresses: includeAddresses))
                 out.append("")
             }
         }
         if !dump.classes.isEmpty {
             out.append("// MARK: - Classes\n")
             for cls in dump.classes {
-                out.append(renderHeader(for: cls))
+                out.append(renderHeader(for: cls, includeAddresses: includeAddresses))
                 out.append("")
             }
         }
         if !dump.categories.isEmpty {
             out.append("// MARK: - Categories\n")
             for cat in dump.categories {
-                out.append(renderHeader(for: cat))
+                out.append(renderHeader(for: cat, includeAddresses: includeAddresses))
                 out.append("")
             }
         }
         return out.joined(separator: "\n")
+    }
+
+    private static func appendMethod(_ method: LCObjCMethodInfo, includeAddresses: Bool, to lines: inout [String]) {
+        if includeAddresses && method.implementationAddress != 0 {
+            lines.append(String(format: "// IMP: 0x%llX", method.implementationAddress))
+        }
+        lines.append(method.formattedDeclaration)
     }
 }

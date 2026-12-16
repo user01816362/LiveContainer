@@ -71,6 +71,11 @@ struct LCBinaryInspectorView: View {
     @State private var exportedShareURL: URL?
     @State private var exportErrorMessage: String?
 
+    private let dumpStore = LCDumpStore.shared
+    @State private var savedDumpTarget: LCDumpNavigationTarget?
+    @State private var viewingSavedDumpTarget: LCDumpNavigationTarget?
+    @State private var showDumpLibrarySheet = false
+
     init(
         binaryURL: URL,
         title: String? = nil,
@@ -129,6 +134,27 @@ struct LCBinaryInspectorView: View {
                     selectedSliceIndex = index
                 }
             )
+
+            if dumpStore.isDumping {
+                LCDumpProgressBanner(progress: dumpStore.activeProgress, compact: true)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+            } else if let savedDumpTarget {
+                LCBinaryDumpSavedBanner(
+                    displayName: savedDumpTarget.displayName,
+                    onViewDump: {
+                        viewingSavedDumpTarget = savedDumpTarget
+                    },
+                    onOpenLibrary: {
+                        showDumpLibrarySheet = true
+                    },
+                    onDismiss: {
+                        self.savedDumpTarget = nil
+                    }
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+            }
 
             Group {
                 if isLoadingOverview && sliceContext == nil {
@@ -192,6 +218,23 @@ struct LCBinaryInspectorView: View {
                     ProgressView()
                 } else if let context = sliceContext {
                     Menu {
+                        Menu("Save Organized Dump", systemImage: "archivebox.fill") {
+                            ForEach(LCDumpProfile.allCases) { profile in
+                                Button {
+                                    Task { await saveOrganizedDump(profile: profile, context: context) }
+                                } label: {
+                                    Text(profile.displayName)
+                                }
+                                .disabled(dumpStore.isDumping)
+                            }
+                        }
+
+                        Button("Open Dump Library", systemImage: "books.vertical") {
+                            showDumpLibrarySheet = true
+                        }
+
+                        Divider()
+
                         Button("Export Combined Header (.h)", systemImage: "doc.plaintext") {
                             Task { await performExport(.combinedHeader, context: context) }
                         }
@@ -227,6 +270,20 @@ struct LCBinaryInspectorView: View {
             set: { if $0 == nil { exportedShareURL = nil } }
         )) { item in
             ActivityViewController(activityItems: [item.url])
+        }
+        .sheet(item: $viewingSavedDumpTarget) { target in
+            NavigationStack {
+                LCDumpDetailView(
+                    dumpId: target.dumpId,
+                    initialTitle: target.displayName,
+                    showsDoneButton: true
+                )
+            }
+        }
+        .sheet(isPresented: $showDumpLibrarySheet) {
+            NavigationStack {
+                LCDumpLibraryView(showsDoneButton: true)
+            }
         }
         .alert("Export Failed", isPresented: Binding(
             get: { exportErrorMessage != nil },
@@ -496,6 +553,116 @@ struct LCBinaryInspectorView: View {
         } catch {
             exportErrorMessage = error.localizedDescription
         }
+    }
+
+    private func saveOrganizedDump(profile: LCDumpProfile, context: LCMachOParsedSliceContext) async {
+        let sourceURL = bundleRootURL ?? context.overview.fileURL
+        let bRoot = bundleRootURL
+        let sRoot = rootURL
+        let scope = needsSecurityScope
+        let fallbackIdentifier = context.overview.codeSign.identifier
+
+        do {
+            let resolvedBundleId: String? = try await lcRunOffMain {
+                guard let bRoot else { return fallbackIdentifier }
+                let scopeRoot = sRoot ?? bRoot
+                return try LCFileExplorerService.withSecurityScope(rootURL: scopeRoot, needsSecurityScope: scope) {
+                    let infoURL = bRoot.appendingPathComponent("Info.plist")
+                    guard let data = try? Data(contentsOf: infoURL),
+                          let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                          let bundleId = dict["CFBundleIdentifier"] as? String,
+                          !bundleId.isEmpty else {
+                        return fallbackIdentifier
+                    }
+                    return bundleId
+                }
+            }
+
+            let manifest = try await dumpStore.createDump(
+                sourceURL: sourceURL,
+                displayName: displayTitle,
+                bundleIdentifier: resolvedBundleId,
+                profile: profile,
+                rootURL: sRoot,
+                needsSecurityScope: scope,
+                preservingNotesFrom: nil
+            )
+            savedDumpTarget = LCDumpNavigationTarget(
+                dumpId: manifest.dumpId,
+                displayName: manifest.displayName
+            )
+        } catch {
+            exportErrorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct LCBinaryDumpSavedBanner: View {
+    let displayName: String
+    let onViewDump: () -> Void
+    let onOpenLibrary: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .accessibilityHidden(true)
+
+                Text("Saved \(displayName)")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Button("Dump Saved — View", action: onViewDump)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.glassProminent)
+
+                Button("Library", action: onOpenLibrary)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.glass)
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Dismiss saved dump banner")
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .accessibilityHidden(true)
+                    Text("Saved \(displayName)")
+                        .font(.caption.weight(.semibold))
+                    Spacer(minLength: 4)
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Dismiss saved dump banner")
+                }
+
+                HStack(spacing: 8) {
+                    Button("Dump Saved — View", action: onViewDump)
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.glassProminent)
+                    Button("Library", action: onOpenLibrary)
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.glass)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .glassEffect(.regular, in: .rect(cornerRadius: 14))
     }
 }
 

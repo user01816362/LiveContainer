@@ -195,9 +195,46 @@ struct LCMachOCodeSignInfo: Sendable {
     let entitlementsSummary: [(key: String, value: String)]
     let hasDEREntitlements: Bool
     let derEntitlementsSize: Int
+    let derEntitlementsXML: String?
     let hasCMSSignature: Bool
     let cmsSignatureSize: Int
     let kernelSignatureValid: Bool?
+
+    init(
+        isSigned: Bool,
+        isAdHoc: Bool,
+        identifier: String?,
+        teamIdentifier: String?,
+        cdHashHex: String?,
+        hashTypeName: String?,
+        flags: UInt32,
+        flagNames: [String],
+        entitlementsXML: String?,
+        entitlementsSummary: [(key: String, value: String)],
+        hasDEREntitlements: Bool,
+        derEntitlementsSize: Int,
+        derEntitlementsXML: String? = nil,
+        hasCMSSignature: Bool,
+        cmsSignatureSize: Int,
+        kernelSignatureValid: Bool?
+    ) {
+        self.isSigned = isSigned
+        self.isAdHoc = isAdHoc
+        self.identifier = identifier
+        self.teamIdentifier = teamIdentifier
+        self.cdHashHex = cdHashHex
+        self.hashTypeName = hashTypeName
+        self.flags = flags
+        self.flagNames = flagNames
+        self.entitlementsXML = entitlementsXML
+        self.entitlementsSummary = entitlementsSummary
+        self.hasDEREntitlements = hasDEREntitlements
+        self.derEntitlementsSize = derEntitlementsSize
+        self.derEntitlementsXML = derEntitlementsXML
+        self.hasCMSSignature = hasCMSSignature
+        self.cmsSignatureSize = cmsSignatureSize
+        self.kernelSignatureValid = kernelSignatureValid
+    }
 
     static let unsigned = LCMachOCodeSignInfo(
         isSigned: false,
@@ -212,6 +249,7 @@ struct LCMachOCodeSignInfo: Sendable {
         entitlementsSummary: [],
         hasDEREntitlements: false,
         derEntitlementsSize: 0,
+        derEntitlementsXML: nil,
         hasCMSSignature: false,
         cmsSignatureSize: 0,
         kernelSignatureValid: nil
@@ -354,10 +392,50 @@ struct LCSwiftTypeInfo: Identifiable, Hashable, Sendable {
     let fields: [LCSwiftFieldInfo]
 }
 
+struct LCSwiftConformanceInfo: Identifiable, Codable, Hashable, Sendable {
+    var id: String { "\(typeName):\(protocolName)@\(vmAddress)" }
+    let typeName: String
+    let protocolName: String
+    let vmAddress: UInt64
+}
+
+struct LCSwiftAssociatedTypeInfo: Identifiable, Codable, Hashable, Sendable {
+    var id: String { "\(conformingTypeName):\(protocolName)@\(vmAddress)" }
+    let conformingTypeName: String
+    let protocolName: String
+    let mappings: [String: String]
+    let vmAddress: UInt64
+}
+
 struct LCSwiftMetadataResult: Sendable {
     let types: [LCSwiftTypeInfo]
+    let conformances: [LCSwiftConformanceInfo]
+    let associatedTypes: [LCSwiftAssociatedTypeInfo]
     let diagnostics: [String]
     let wasTruncated: Bool
+
+    init(
+        types: [LCSwiftTypeInfo],
+        conformances: [LCSwiftConformanceInfo] = [],
+        associatedTypes: [LCSwiftAssociatedTypeInfo] = [],
+        diagnostics: [String],
+        wasTruncated: Bool
+    ) {
+        self.types = types
+        self.conformances = conformances
+        self.associatedTypes = associatedTypes
+        self.diagnostics = diagnostics
+        self.wasTruncated = wasTruncated
+    }
+}
+
+// MARK: - Function Starts Models
+
+struct LCMachOFunctionStart: Identifiable, Codable, Hashable, Sendable {
+    var id: UInt64 { startAddress }
+    let startAddress: UInt64
+    let endAddress: UInt64?
+    let size: UInt64?
 }
 
 // MARK: - Symbol & String Models

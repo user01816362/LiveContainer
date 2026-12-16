@@ -5,6 +5,7 @@ private enum LCStorageSummaryCategory {
     case containers
     case appGroup
     case tweaks
+    case dumps
     case temporaryFiles
     case other
 }
@@ -25,6 +26,8 @@ private struct LCStorageSummaryDisplayItem: Identifiable {
             return "lc.storage.appGroupData".loc
         case .tweaks:
             return "lc.storage.tweaks".loc
+        case .dumps:
+            return "Binary Dumps"
         case .temporaryFiles:
             return "lc.storage.temporaryFiles".loc
         case .other:
@@ -42,6 +45,8 @@ private struct LCStorageSummaryDisplayItem: Identifiable {
             return .purple
         case .tweaks:
             return .pink
+        case .dumps:
+            return .indigo
         case .temporaryFiles:
             return .orange
         case .other:
@@ -184,6 +189,15 @@ struct LCStorageSummarySection: View {
                 LCStorageSummaryDisplayItem(
                     category: .tweaks,
                     size: breakdown.tweaksSize
+                )
+            )
+        }
+
+        if breakdown.dumpsSize > 0 {
+            items.append(
+                LCStorageSummaryDisplayItem(
+                    category: .dumps,
+                    size: breakdown.dumpsSize
                 )
             )
         }

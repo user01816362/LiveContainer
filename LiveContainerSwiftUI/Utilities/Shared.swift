@@ -20,6 +20,7 @@ struct LCPath {
     public static let dataPath = docPath.appendingPathComponent("Data/Application")
     public static let appGroupPath = docPath.appendingPathComponent("Data/AppGroup")
     public static let tweakPath = docPath.appendingPathComponent("Tweaks")
+    public static let dumpsPath = docPath.appendingPathComponent("Dumps")
     
     public static let lcGroupDocPath = {
         let fm = FileManager()
@@ -37,6 +38,7 @@ struct LCPath {
     public static let lcGroupDataPath = lcGroupDocPath.appendingPathComponent("Data/Application")
     public static let lcGroupAppGroupPath = lcGroupDocPath.appendingPathComponent("Data/AppGroup")
     public static let lcGroupTweakPath = lcGroupDocPath.appendingPathComponent("Tweaks")
+    public static let lcGroupDumpsPath = lcGroupDocPath.appendingPathComponent("Dumps")
     
     public static func ensureAppGroupPaths() throws {
         let fm = FileManager()

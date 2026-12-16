@@ -27,6 +27,7 @@ struct LCStorageBreakdown: Sendable {
     let temporaryFilesSize: Int64
     let appGroupSize: Int64
     let tweaksSize: Int64
+    let dumpsSize: Int64
     let otherSize: Int64
 
     let appItems: [LCAppStorageItem]
@@ -98,6 +99,7 @@ final class LCStorageManagementModel: ObservableObject {
         case temporaryFiles
         case appGroup
         case tweaks
+        case dumps
     }
 
     nonisolated private static func calculateBreakdown(from snapshots: [AppSnapshot]) async throws -> LCStorageBreakdown {
@@ -108,6 +110,7 @@ final class LCStorageManagementModel: ObservableObject {
         let knownRoots = uniquePaths([LCPath.docPath, LCPath.lcGroupDocPath])
         let appGroupRoots = uniquePaths([LCPath.appGroupPath, LCPath.lcGroupAppGroupPath])
         let tweakRoots = uniquePaths([LCPath.tweakPath, LCPath.lcGroupTweakPath])
+        let dumpRoots = uniquePaths([LCPath.dumpsPath, LCPath.lcGroupDumpsPath])
         
         
         sizesByCategory[.appBundle] = 0
@@ -142,6 +145,10 @@ final class LCStorageManagementModel: ObservableObject {
                 (.tweaks, try await calculateCombinedSize(of: tweakRoots))
             }
 
+            group.addTask(priority: .utility) {
+                (.dumps, try await calculateCombinedSize(of: dumpRoots))
+            }
+
             for try await (category, size) in group {
                 sizesByCategory[category] = size
             }
@@ -152,22 +159,24 @@ final class LCStorageManagementModel: ObservableObject {
         let temporaryFilesSize = sizesByCategory[.temporaryFiles] ?? 0
         let appGroupSize = sizesByCategory[.appGroup] ?? 0
         let tweaksSize = sizesByCategory[.tweaks] ?? 0
+        let dumpsSize = sizesByCategory[.dumps] ?? 0
         let knownRootsSize = try await calculateCombinedSize(of: knownRoots)
         var librarySize: Int64 = 0
         if let libraryPath = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first {
             librarySize = try await calculateSize(at: libraryPath)
         }
         // Other is the residual after explicit categories are removed from the known storage roots, plus loose root-level files.
-        let residualOtherSize = knownRootsSize - appBundleSize - containersSize - appGroupSize - tweaksSize
+        let residualOtherSize = max(0, knownRootsSize - appBundleSize - containersSize - appGroupSize - tweaksSize - dumpsSize)
         let otherSize = residualOtherSize + librarySize
 
         return LCStorageBreakdown(
-            totalSize: appBundleSize + containersSize + temporaryFilesSize + appGroupSize + tweaksSize + otherSize,
+            totalSize: appBundleSize + containersSize + temporaryFilesSize + appGroupSize + tweaksSize + dumpsSize + otherSize,
             appBundleSize: appBundleSize,
             containersSize: containersSize,
             temporaryFilesSize: temporaryFilesSize,
             appGroupSize: appGroupSize,
             tweaksSize: tweaksSize,
+            dumpsSize: dumpsSize,
             otherSize: otherSize,
             appItems: appItems
         )
