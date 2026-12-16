@@ -191,7 +191,7 @@ struct LCAgentChatView: View {
     private func addDumpAttachment(_ entry: LCDumpIndexEntry) {
         let id = "context.dump.\(entry.dumpId)"
         guard !attachments.contains(where: { $0.id == id }) else { return }
-        let bundleId = entry.bundleIdentifier ?? "unknown"
+        let bundleId = entry.bundleIdentifier.isEmpty ? "unknown" : entry.bundleIdentifier
         let payload = "Attached Binary Dump: \(entry.displayName) (dumpId=\(entry.dumpId), bundleId=\(bundleId), targets=\(entry.targetCount), objcClasses=\(entry.totalObjCClasses), swiftTypes=\(entry.totalSwiftTypes)). Use dump_* tools to query symbols, headers, and strings."
         attachments.append(
             LCAgentComposerAttachment(
@@ -1078,8 +1078,8 @@ private struct LCAgentDumpContextPickerSheet: View {
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.primary)
                                 HStack(spacing: 6) {
-                                    if let bundleId = entry.bundleIdentifier, !bundleId.isEmpty {
-                                        Text(bundleId)
+                                    if !entry.bundleIdentifier.isEmpty {
+                                        Text(entry.bundleIdentifier)
                                             .lineLimit(1)
                                             .truncationMode(.middle)
                                     }
