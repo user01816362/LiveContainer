@@ -1808,11 +1808,175 @@ struct LCAgentToolCallCard: View {
     let isRunning: Bool
     let isError: Bool
     let durationSeconds: Double?
+    var dumpId: String? = nil
+    var onOpenDump: ((String) -> Void)? = nil
 
     @State private var isExpanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private static let dumpInspectorToolNames: Set<String> = [
+        "dump_create_from_app",
+        "dump_summary",
+        "dump_search",
+        "dump_read_file"
+    ]
+
+    static func extractedDumpId(
+        from toolCall: LCAgentToolCall,
+        result: LCAgentToolResultPayload?
+    ) -> String? {
+        guard dumpInspectorToolNames.contains(toolCall.name),
+              result?.isError == false else {
+            return nil
+        }
+
+        if let args = toolCall.decodedArguments() {
+            if let raw = args["dump_id"]?.stringValue ?? args["dumpId"]?.stringValue,
+               let cleaned = sanitizeDumpIdCandidate(raw) {
+                return cleaned
+            }
+        }
+
+        if let content = result?.content,
+           let parsed = extractDumpId(fromContent: content) {
+            return parsed
+        }
+
+        return nil
+    }
+
+    static func extractedDumpId(
+        toolName: String,
+        argumentsText: String,
+        outputText: String?,
+        isError: Bool
+    ) -> String? {
+        guard dumpInspectorToolNames.contains(toolName),
+              !isError,
+              let outputText else {
+            return nil
+        }
+
+        if !argumentsText.isEmpty,
+           let data = argumentsText.data(using: .utf8),
+           let value = try? JSONDecoder().decode(LCJSONValue.self, from: data),
+           case .object(let args) = value {
+            if let raw = args["dump_id"]?.stringValue ?? args["dumpId"]?.stringValue,
+               let cleaned = sanitizeDumpIdCandidate(raw) {
+                return cleaned
+            }
+        }
+
+        return extractDumpId(fromContent: outputText)
+    }
+
+    private static func extractDumpId(fromContent content: String) -> String? {
+        guard !content.isEmpty else { return nil }
+        let lines = content.split(whereSeparator: \.isNewline)
+
+        // Pass 1: explicit key-value lines (e.g. "- dump_id: <id>", "dumpId: <id>", "dump_id=<id>")
+        for rawLine in lines.prefix(40) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+
+            for marker in ["dump_id:", "dumpid:", "dump_id=", "dumpid="] {
+                if let range = line.range(of: marker, options: .caseInsensitive) {
+                    let tail = String(line[range.upperBound...])
+                    if let candidate = firstTokenCandidate(in: tail) {
+                        return candidate
+                    }
+                }
+            }
+        }
+
+        // Pass 2: tool header conventions ("Created organized dump ...", "Manifest for <id>:", "Dump '<id>' ...")
+        for rawLine in lines.prefix(12) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+
+            if let range = line.range(of: "created organized dump", options: .caseInsensitive) {
+                var tail = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                if tail.hasPrefix(":") {
+                    tail = String(tail.dropFirst()).trimmingCharacters(in: .whitespaces)
+                }
+                if let candidate = firstTokenCandidate(in: tail) {
+                    return candidate
+                }
+            }
+
+            if line.hasPrefix("Manifest for ") {
+                let tail = String(line.dropFirst("Manifest for ".count))
+                if let candidate = firstTokenCandidate(in: tail) {
+                    return candidate
+                }
+            }
+
+            if line.hasPrefix("Dump '") {
+                let afterQuote = line.dropFirst("Dump '".count)
+                if let endQuote = afterQuote.firstIndex(of: "'") {
+                    let raw = String(afterQuote[..<endQuote])
+                    if let candidate = sanitizeDumpIdCandidate(raw) {
+                        return candidate
+                    }
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private static func firstTokenCandidate(in text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        let delimiters = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",;|()[]{}"))
+        let token: String
+        if let range = trimmed.rangeOfCharacter(from: delimiters) {
+            token = String(trimmed[..<range.lowerBound])
+        } else {
+            token = trimmed
+        }
+        return sanitizeDumpIdCandidate(token)
+    }
+
+    private static func sanitizeDumpIdCandidate(_ raw: String) -> String? {
+        let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`():,.;"))
+        let cleaned = raw.trimmingCharacters(in: trimChars)
+        guard !cleaned.isEmpty,
+              !cleaned.contains("/"),
+              !cleaned.contains("\\"),
+              cleaned.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            return nil
+        }
+        let lower = cleaned.lowercased()
+        guard lower != "nil",
+              lower != "null",
+              lower != "none",
+              lower != "for",
+              lower != "from",
+              lower != "of",
+              lower != "in" else {
+            return nil
+        }
+        return cleaned
+    }
+
+    private var resolvedDumpId: String? {
+        guard !isRunning, !isError else { return nil }
+        if let explicit = LCAgentDisplayHelpers.nonEmpty(dumpId) {
+            return explicit
+        }
+        return Self.extractedDumpId(
+            toolName: toolName,
+            argumentsText: argumentsText,
+            outputText: outputText,
+            isError: isError
+        )
+    }
+
     var body: some View {
+        let actionDumpId = resolvedDumpId
+        let showsOpenDumpAction = actionDumpId != nil && onOpenDump != nil
+
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 if reduceMotion {
@@ -1875,6 +2039,26 @@ struct LCAgentToolCallCard: View {
                             tint: isError ? .red : .primary
                         )
                     }
+                }
+                .padding(.bottom, showsOpenDumpAction ? 2 : 6)
+            }
+
+            if let actionDumpId, let onOpenDump {
+                HStack {
+                    Spacer(minLength: 0)
+                    Button {
+                        onOpenDump(actionDumpId)
+                    } label: {
+                        Label("Open in Dumps", systemImage: "archivebox.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .fixedSize()
+                    .accessibilityLabel("Open in Dumps")
+                    .accessibilityHint("Opens organized binary dump \(actionDumpId) in the Dumps tab.")
                 }
                 .padding(.bottom, 6)
             }

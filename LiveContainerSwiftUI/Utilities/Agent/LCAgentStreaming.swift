@@ -1343,16 +1343,24 @@ enum LCAgentLLMClient {
         }
 
         if !systemPrompt.isEmpty {
+            let parts = splitSystemPrompt(systemPrompt)
             if enablePromptCaching {
-                body["system"] = [
+                var systemBlocks: [[String: Any]] = [
                     [
                         "type": "text",
-                        "text": systemPrompt,
+                        "text": parts.stablePrefix,
                         "cache_control": ["type": "ephemeral"]
                     ]
                 ]
+                if let dynamicSuffix = parts.dynamicSuffix {
+                    systemBlocks.append([
+                        "type": "text",
+                        "text": dynamicSuffix
+                    ])
+                }
+                body["system"] = systemBlocks
             } else {
-                body["system"] = systemPrompt
+                body["system"] = parts.joinedPlain
             }
         }
 
@@ -1776,25 +1784,43 @@ enum LCAgentLLMClient {
             appendContent(role: mappedRole, blocks: mappedBlocks)
         }
 
-        // Attach ephemeral cache_control breakpoint on the penultimate user/tool message
-        // when >= 2 messages (keeping total breakpoints <= 3 of Anthropic's 4-breakpoint limit).
-        if enablePromptCaching && result.count >= 2 {
+        // Sliding prompt-cache breakpoints on up to the last two user/tool turns
+        // (1 tools + 1 static system + up to 2 user/tool turns <= Anthropic's 4-breakpoint limit),
+        // ensuring Turn 2+ of every multi-step tool loop reads the entire prior prefix from cache.
+        if enablePromptCaching && !result.isEmpty {
             let userIndices = result.indices.filter { (result[$0]["role"] as? String) == "user" }
-            let targetIndex: Int?
-            if userIndices.count >= 2 {
-                targetIndex = userIndices[userIndices.count - 2]
-            } else {
-                targetIndex = userIndices.last
-            }
-            if let targetIndex,
-               var blocks = result[targetIndex]["content"] as? [[String: Any]],
-               !blocks.isEmpty {
-                blocks[blocks.count - 1]["cache_control"] = ["type": "ephemeral"]
-                result[targetIndex]["content"] = blocks
+            let targetIndices = Array(userIndices.suffix(2))
+            for targetIndex in targetIndices {
+                guard var blocks = result[targetIndex]["content"] as? [[String: Any]], !blocks.isEmpty else {
+                    continue
+                }
+                if let cacheableIdx = blocks.lastIndex(where: { block in
+                    let type = (block["type"] as? String) ?? ""
+                    return type != "thinking" && type != "redacted_thinking"
+                }) {
+                    blocks[cacheableIdx]["cache_control"] = ["type": "ephemeral"]
+                    result[targetIndex]["content"] = blocks
+                }
             }
         }
 
         return result
+    }
+
+    static let runtimeContextSplitMarker = "\n\n<!-- LIVE_RUNTIME_CONTEXT -->\n\n"
+
+    private static func splitSystemPrompt(_ systemPrompt: String) -> (stablePrefix: String, dynamicSuffix: String?, joinedPlain: String) {
+        if let range = systemPrompt.range(of: runtimeContextSplitMarker) {
+            let stable = String(systemPrompt[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let dynamic = String(systemPrompt[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let joined = dynamic.isEmpty ? stable : "\(stable)\n\n\(dynamic)"
+            return (
+                stablePrefix: stable.isEmpty ? joined : stable,
+                dynamicSuffix: dynamic.isEmpty ? nil : dynamic,
+                joinedPlain: joined
+            )
+        }
+        return (stablePrefix: systemPrompt, dynamicSuffix: nil, joinedPlain: systemPrompt)
     }
 
     // MARK: - 2. OpenAI Chat Completions (OpenAI, Azure, OpenRouter, DeepSeek, xAI, Groq, Mistral, Custom)
@@ -1916,10 +1942,9 @@ enum LCAgentLLMClient {
             )
         ]
 
-        // Omit stream_options for .custom and .mistral (many custom gateways and Mistral reject it with 400/422).
-        if config.activeProvider != .custom && config.activeProvider != .mistral {
-            body["stream_options"] = ["include_usage": true]
-        }
+        // Request streaming token & cache usage across ALL OpenAI-compatible providers (including custom/proxies/Mistral).
+        // If a strict custom gateway rejects `stream_options` with 400/422, we automatically retry once without it below.
+        body["stream_options"] = ["include_usage": true]
 
         // Send reasoning_effort ONLY on OpenAI/Azure reasoning models (never on gpt-4.1 or grok-4-1-fast).
         // Temperature and top_p are intentionally omitted on reasoning models.
@@ -1947,11 +1972,34 @@ enum LCAgentLLMClient {
         request.httpBody = try serializeJSON(body)
         let preparedRequest = request
 
+        var bodyWithoutStreamOptions = body
+        bodyWithoutStreamOptions.removeValue(forKey: "stream_options")
+        var fallbackRequest = request
+        fallbackRequest.httpBody = try? serializeJSON(bodyWithoutStreamOptions)
+        let preparedFallbackRequest = fallbackRequest
+
         try await executeWithStreamRetry(continuation: continuation) { deltaTracker in
-            let (bytes, _) = try await RetryingBackend.openStreamOnce(
-                for: preparedRequest,
-                provider: config.activeProvider
-            )
+            let bytes: URLSession.AsyncBytes
+            do {
+                let opened = try await RetryingBackend.openStreamOnce(
+                    for: preparedRequest,
+                    provider: config.activeProvider
+                )
+                bytes = opened.0
+            } catch let err as LCAgentError {
+                if case .httpError(let code, let detail) = err,
+                   (code == 400 || code == 422),
+                   detail.lowercased().contains("stream_options") || detail.lowercased().contains("include_usage"),
+                   preparedFallbackRequest.httpBody != nil {
+                    let opened = try await RetryingBackend.openStreamOnce(
+                        for: preparedFallbackRequest,
+                        provider: config.activeProvider
+                    )
+                    bytes = opened.0
+                } else {
+                    throw err
+                }
+            }
 
             struct PendingOpenAIToolCall {
                 var id: String
@@ -2148,19 +2196,29 @@ enum LCAgentLLMClient {
     }
 
     private static func applyOpenAIChatUsage(_ rawUsage: [String: Any], to usage: inout LCAgentTokenUsage) {
-        if let promptTokens = intValue(rawUsage["prompt_tokens"]) {
+        if let promptTokens = intValue(rawUsage["prompt_tokens"]) ?? intValue(rawUsage["input_tokens"]) {
             usage.inputTokens = promptTokens
         }
-        if let completionTokens = intValue(rawUsage["completion_tokens"]) {
+        if let completionTokens = intValue(rawUsage["completion_tokens"]) ?? intValue(rawUsage["output_tokens"]) {
             usage.outputTokens = completionTokens
         }
-        if let details = rawUsage["prompt_tokens_details"] as? [String: Any],
-           let cached = intValue(details["cached_tokens"]) {
+        let details = rawUsage["prompt_tokens_details"] as? [String: Any]
+            ?? rawUsage["input_tokens_details"] as? [String: Any]
+        if let cached = intValue(details?["cached_tokens"]) {
             usage.cachedTokens = cached
             usage.cacheReadTokens = cached
         } else if let cacheHit = intValue(rawUsage["prompt_cache_hit_tokens"]) {
             usage.cachedTokens = cacheHit
             usage.cacheReadTokens = cacheHit
+        } else if let cacheRead = intValue(rawUsage["cache_read_input_tokens"]) {
+            usage.cachedTokens = cacheRead
+            usage.cacheReadTokens = cacheRead
+            if usage.inputTokens < cacheRead {
+                usage.inputTokens += cacheRead + (intValue(rawUsage["cache_creation_input_tokens"]) ?? 0)
+            }
+        }
+        if let cacheWrite = intValue(details?["cache_write_tokens"]) ?? intValue(rawUsage["cache_creation_input_tokens"]) {
+            usage.cacheWriteTokens = cacheWrite
         }
         if let completionDetails = rawUsage["completion_tokens_details"] as? [String: Any],
            let reasoningTokens = intValue(completionDetails["reasoning_tokens"]) {
@@ -2236,14 +2294,36 @@ enum LCAgentLLMClient {
     ) -> [[String: Any]] {
         var result: [[String: Any]] = []
 
+        let useOpenRouterClaudeCaching = config.activeProvider == .openRouter
+            && config.enableAnthropicPromptCaching
+            && bareModelName(config.selectedModelID).contains("claude")
+
         if !systemPrompt.isEmpty {
             let systemRole = usesOpenAIDeveloperRole(config.selectedModelID, provider: config.activeProvider)
                 ? "developer"
                 : "system"
-            result.append([
-                "role": systemRole,
-                "content": systemPrompt
-            ])
+            let parts = splitSystemPrompt(systemPrompt)
+            if useOpenRouterClaudeCaching {
+                var contentBlocks: [[String: Any]] = [
+                    [
+                        "type": "text",
+                        "text": parts.stablePrefix,
+                        "cache_control": ["type": "ephemeral"]
+                    ]
+                ]
+                if let dynamicSuffix = parts.dynamicSuffix {
+                    contentBlocks.append(["type": "text", "text": dynamicSuffix])
+                }
+                result.append([
+                    "role": systemRole,
+                    "content": contentBlocks
+                ])
+            } else {
+                result.append([
+                    "role": systemRole,
+                    "content": parts.joinedPlain
+                ])
+            }
         }
 
         // For DeepSeek multi-step tool loops, find the index of the LAST genuine user message.
@@ -2414,6 +2494,27 @@ enum LCAgentLLMClient {
             }
         }
 
+        if useOpenRouterClaudeCaching {
+            let cacheableIndices = result.indices.filter { idx in
+                let role = (result[idx]["role"] as? String) ?? ""
+                return role == "user" || role == "tool"
+            }
+            for targetIndex in cacheableIndices.suffix(2) {
+                if var parts = result[targetIndex]["content"] as? [[String: Any]], !parts.isEmpty {
+                    parts[parts.count - 1]["cache_control"] = ["type": "ephemeral"]
+                    result[targetIndex]["content"] = parts
+                } else if let text = result[targetIndex]["content"] as? String, !text.isEmpty {
+                    result[targetIndex]["content"] = [
+                        [
+                            "type": "text",
+                            "text": text,
+                            "cache_control": ["type": "ephemeral"]
+                        ]
+                    ]
+                }
+            }
+        }
+
         return result
     }
 
@@ -2447,7 +2548,7 @@ enum LCAgentLLMClient {
         ]
 
         if !systemPrompt.isEmpty {
-            body["instructions"] = systemPrompt
+            body["instructions"] = splitSystemPrompt(systemPrompt).joinedPlain
         }
 
         if config.enableThinking && isReasoningCapableOpenAIModel(modelID) {
@@ -3111,10 +3212,13 @@ enum LCAgentLLMClient {
         ]
 
         if !systemPrompt.isEmpty {
+            let parts = splitSystemPrompt(systemPrompt)
+            var sysParts: [[String: Any]] = [["text": parts.stablePrefix]]
+            if let dynamicSuffix = parts.dynamicSuffix {
+                sysParts.append(["text": dynamicSuffix])
+            }
             body["systemInstruction"] = [
-                "parts": [
-                    ["text": systemPrompt]
-                ]
+                "parts": sysParts
             ]
         }
 
@@ -3417,7 +3521,7 @@ enum LCAgentLLMClient {
                 throw LCAgentError.appleOnDeviceUnavailable(appleUnavailableDescription(for: reason))
             }
 
-            let instructionsText = buildAppleInstructions(systemPrompt: systemPrompt, tools: tools)
+            let instructionsText = buildAppleInstructions(systemPrompt: splitSystemPrompt(systemPrompt).joinedPlain, tools: tools)
             let promptText = buildAppleTranscriptPrompt(messages: messages)
 
             let session = LanguageModelSession(

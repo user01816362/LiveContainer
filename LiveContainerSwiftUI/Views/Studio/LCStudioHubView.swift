@@ -19,6 +19,7 @@ struct LCStudioHubView: View {
     private let manager = LCAgentSessionManager.shared
 
     @State private var requestedIDEFilePath: String?
+    @State private var pendingDumpIdToOpen: String? = nil
     @State private var navigationPath = NavigationPath()
     @State private var lastOpenFileByProject: [String: String] = [:]
 
@@ -27,10 +28,16 @@ struct LCStudioHubView: View {
             Group {
                 switch sharedModel.activeStudioSection {
                 case .agent:
-                    LCAgentChatView { filePath in
-                        requestedIDEFilePath = filePath
-                        sharedModel.activeStudioSection = .ide
-                    }
+                    LCAgentChatView(
+                        onOpenFileInIDE: { filePath in
+                            requestedIDEFilePath = filePath
+                            sharedModel.activeStudioSection = .ide
+                        },
+                        onOpenDump: { dumpId in
+                            pendingDumpIdToOpen = dumpId
+                            sharedModel.activeStudioSection = .dumps
+                        }
+                    )
                     .navigationTitle("")
                     .navigationBarTitleDisplayMode(.inline)
                 case .ide:
@@ -55,6 +62,10 @@ struct LCStudioHubView: View {
                         onAskAgent: { prompt in
                             sharedModel.studioInitialPrompt = prompt
                             sharedModel.activeStudioSection = .agent
+                        },
+                        initialDumpIdToOpen: pendingDumpIdToOpen,
+                        onConsumedInitialDumpId: {
+                            pendingDumpIdToOpen = nil
                         }
                     )
                 }
@@ -82,8 +93,11 @@ struct LCStudioHubView: View {
                 }
             }
         }
-        .onChange(of: sharedModel.activeStudioSection) { _, _ in
+        .onChange(of: sharedModel.activeStudioSection) { _, newSection in
             navigationPath = NavigationPath()
+            if newSection != .dumps {
+                pendingDumpIdToOpen = nil
+            }
         }
         .fullScreenCover(item: $sharedModel.activeDebugApp) { debugApp in
             LCDebugStudioView(appModel: debugApp)

@@ -407,6 +407,8 @@ private struct LCDumpDiffRequest: Identifiable {
 struct LCDumpLibraryView: View {
     let showsDoneButton: Bool
     let onAskAgent: ((String) -> Void)?
+    let initialDumpIdToOpen: String?
+    let onConsumedInitialDumpId: (() -> Void)?
 
     private let store = LCDumpStore.shared
     @Environment(\.dismiss) private var dismiss
@@ -425,14 +427,21 @@ struct LCDumpLibraryView: View {
     @State private var diffRequest: LCDumpDiffRequest?
     @State private var pendingDeleteRow: LCDumpLibraryRowModel?
     @State private var pendingMaintenance: LCDumpMaintenanceAction?
-    @State private var newlyCreatedDump: LCDumpNavigationTarget?
+    @State private var selectedDumpForNavigation: LCDumpNavigationTarget?
     @State private var isRunningMaintenance = false
     @State private var toastMessage: String?
     @State private var errorAlertMessage: String?
 
-    init(showsDoneButton: Bool = false, onAskAgent: ((String) -> Void)? = nil) {
+    init(
+        showsDoneButton: Bool = false,
+        onAskAgent: ((String) -> Void)? = nil,
+        initialDumpIdToOpen: String? = nil,
+        onConsumedInitialDumpId: (() -> Void)? = nil
+    ) {
         self.showsDoneButton = showsDoneButton
         self.onAskAgent = onAskAgent
+        self.initialDumpIdToOpen = initialDumpIdToOpen
+        self.onConsumedInitialDumpId = onConsumedInitialDumpId
     }
 
     private var entriesSignature: String {
@@ -643,7 +652,7 @@ struct LCDumpLibraryView: View {
                 }
             }
         }
-        .navigationDestination(item: $newlyCreatedDump) { target in
+        .navigationDestination(item: $selectedDumpForNavigation) { target in
             LCDumpDetailView(
                 dumpId: target.dumpId,
                 initialTitle: target.displayName,
@@ -654,7 +663,7 @@ struct LCDumpLibraryView: View {
             LCDumpCreateSheet(
                 fixedSource: nil,
                 onDumpCreated: { manifest in
-                    newlyCreatedDump = LCDumpNavigationTarget(
+                    selectedDumpForNavigation = LCDumpNavigationTarget(
                         dumpId: manifest.dumpId,
                         displayName: manifest.displayName
                     )
@@ -709,6 +718,9 @@ struct LCDumpLibraryView: View {
         .task {
             await store.reloadIndex()
             rebuildSections()
+        }
+        .task(id: initialDumpIdToOpen) {
+            await consumeInitialDumpIdIfNeeded()
         }
         .task(id: "\(entriesSignature)#\(searchQuery)") {
             rebuildSections()
@@ -827,6 +839,27 @@ struct LCDumpLibraryView: View {
     }
 
     // MARK: - Actions
+
+    private func consumeInitialDumpIdIfNeeded() async {
+        guard let targetId = initialDumpIdToOpen?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !targetId.isEmpty else {
+            return
+        }
+
+        await store.reloadIndex()
+        guard !Task.isCancelled else { return }
+        rebuildSections()
+
+        if let entry = store.entries.first(where: { $0.dumpId == targetId }) {
+            selectedDumpForNavigation = LCDumpNavigationTarget(
+                dumpId: entry.dumpId,
+                displayName: entry.displayName
+            )
+        } else {
+            showToast("Dump not found")
+        }
+        onConsumedInitialDumpId?()
+    }
 
     private func askAgentPrompt(for row: LCDumpLibraryRowModel) -> String {
         let bundlePart = row.bundleIdentifier.map { " (`\($0)`)" } ?? ""

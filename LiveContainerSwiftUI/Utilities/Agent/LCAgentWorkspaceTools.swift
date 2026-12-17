@@ -954,14 +954,15 @@ enum LCAgentToolRegistry {
                 required: []
             )
         )
-    ]
+    ] + LCAgentLiveContainerTools.toolDefinitions + LCAgentBinaryPatchTools.toolDefinitions
 
     // MARK: - Execution Dispatcher
 
     static func execute(
         call: LCAgentToolCall,
         activeProjectId: String?,
-        buildBridge: (any LCAgentBuildBridge)? = nil
+        buildBridge: (any LCAgentBuildBridge)? = nil,
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)? = nil
     ) async -> LCAgentToolExecutionOutcome {
         let args = call.decodedArguments() ?? [:]
 
@@ -1014,7 +1015,7 @@ enum LCAgentToolRegistry {
 
         // Binary Dump Manager
         case "dump_create_from_app":
-            return await executeDumpCreateFromApp(args: args)
+            return await executeDumpCreateFromApp(args: args, progressHandler: progressHandler)
         case "dumps_list":
             return await executeDumpsList(args: args)
         case "dump_summary":
@@ -1041,10 +1042,23 @@ enum LCAgentToolRegistry {
             return await executeBuildProject(
                 args: args,
                 activeProjectId: activeProjectId,
-                buildBridge: buildBridge
+                buildBridge: buildBridge,
+                progressHandler: progressHandler
             )
 
         default:
+            if let liveContainerOutcome = await LCAgentLiveContainerTools.execute(
+                toolCall: call,
+                progressHandler: progressHandler
+            ) {
+                return liveContainerOutcome
+            }
+            if let binaryPatchOutcome = await LCAgentBinaryPatchTools.execute(
+                toolCall: call,
+                progressHandler: progressHandler
+            ) {
+                return binaryPatchOutcome
+            }
             return LCAgentToolExecutionOutcome(
                 content: "Unknown tool '\(call.name)'.",
                 isError: true
@@ -1642,7 +1656,7 @@ enum LCAgentToolRegistry {
     }
 
     @MainActor
-    private static func findInstalledApp(
+    static func findInstalledApp(
         in model: SharedModel,
         bundleId: String,
         name: String
@@ -2696,7 +2710,10 @@ enum LCAgentToolRegistry {
     // MARK: - Organized Binary Dump Manager Tool Implementations
 
     @MainActor
-    private static func executeDumpCreateFromApp(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+    private static func executeDumpCreateFromApp(
+        args: [String: LCJSONValue],
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)? = nil
+    ) async -> LCAgentToolExecutionOutcome {
         let bundleId = args["bundle_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let name = args["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let includeEmbedded = args["include_embedded_frameworks"]?.boolValue ?? false
@@ -2739,6 +2756,33 @@ enum LCAgentToolRegistry {
 
         do {
             let store = LCDumpStore.shared
+            let progressTask: Task<Void, Never>?
+            if let progressHandler {
+                progressHandler("Dumping \(displayName)…", "0% · Starting static dump…")
+                progressTask = Task { @MainActor in
+                    var lastDetail = ""
+                    while !Task.isCancelled {
+                        if let prog = store.activeProgress {
+                            let pct = Int((min(max(prog.fraction, 0), 1) * 100).rounded())
+                            let targetPart = prog.totalTargets > 1
+                                ? " (\(prog.completedTargets)/\(prog.totalTargets): \(prog.currentTargetName))"
+                                : ""
+                            let detail = "\(pct)% · \(prog.phase)\(targetPart)"
+                            if detail != lastDetail {
+                                lastDetail = detail
+                                progressHandler("Dumping \(displayName)…", detail)
+                            }
+                        }
+                        try? await Task.sleep(for: .milliseconds(200))
+                    }
+                }
+            } else {
+                progressTask = nil
+            }
+            defer {
+                progressTask?.cancel()
+            }
+
             let manifest = try await store.createDump(
                 sourceURL: sourceURL,
                 displayName: displayName,
@@ -2748,6 +2792,7 @@ enum LCAgentToolRegistry {
                 needsSecurityScope: false,
                 preservingNotesFrom: nil
             )
+            progressHandler?("Dumping \(displayName)…", "100% · Dump complete")
 
             let dumpDir = store.dumpDirectoryURL(for: manifest.dumpId)
             let sizeText = ByteCountFormatter.string(fromByteCount: manifest.storage.totalBytes, countStyle: .file)
@@ -2784,8 +2829,8 @@ enum LCAgentToolRegistry {
 
             let mainSlug = manifest.targets.first?.slug ?? "main"
             var lines: [String] = [
+                "dump_id: \(manifest.dumpId)",
                 "Created Organized Static Binary Dump:",
-                "- dump_id: \(manifest.dumpId)",
                 "- folder: Dumps/\(dumpDir.lastPathComponent)/ (\(manifest.storage.fileCount) file(s), \(sizeText))",
                 "- app: \(manifest.displayName) (\(manifest.bundleIdentifier) v\(manifest.version) build \(manifest.build))",
                 "- profile: \(manifest.profile.displayName) (include_embedded_frameworks=\(includeEmbedded))",
@@ -3228,7 +3273,8 @@ enum LCAgentToolRegistry {
     private static func executeBuildProject(
         args: [String: LCJSONValue],
         activeProjectId: String?,
-        buildBridge: (any LCAgentBuildBridge)?
+        buildBridge: (any LCAgentBuildBridge)?,
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)? = nil
     ) async -> LCAgentToolExecutionOutcome {
         let projectId: String
         switch resolveProjectId(args: args, activeProjectId: activeProjectId) {
@@ -3254,6 +3300,14 @@ enum LCAgentToolRegistry {
             )
         }
 
+        let configLabel = configuration.isEmpty ? "debug" : configuration
+        await MainActor.run {
+            progressHandler?(
+                action == "export_ipa" ? "Exporting IPA…" : "Building project…",
+                "\(projectId) (\(configLabel))"
+            )
+        }
+
         do {
             let output: String
             if action == "export_ipa" {
@@ -3261,7 +3315,7 @@ enum LCAgentToolRegistry {
             } else {
                 output = try await bridge.buildProject(
                     projectId: projectId,
-                    configuration: configuration.isEmpty ? "debug" : configuration
+                    configuration: configLabel
                 )
             }
             return LCAgentToolExecutionOutcome(content: truncateOutput(output))
@@ -3550,7 +3604,7 @@ enum LCAgentToolRegistry {
         return ranges
     }
 
-    private static func truncateOutput(_ text: String, limit: Int = maxToolOutputChars) -> String {
+    static func truncateOutput(_ text: String, limit: Int = maxToolOutputChars) -> String {
         guard text.count > limit else { return text }
         let kept = String(text.prefix(limit))
         return "\(kept)\n… [truncated \(text.count - limit) chars]"

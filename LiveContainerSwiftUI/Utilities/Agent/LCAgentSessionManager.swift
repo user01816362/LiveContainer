@@ -185,11 +185,53 @@ final class LCAgentSessionManager {
             ?? 128_000
     }
 
+    var lastTurnUsage: LCAgentTokenUsage? {
+        currentThread.messages.reversed().compactMap(\.usage).first { usage in
+            usage.inputTokens > 0 || usage.outputTokens > 0
+        }
+    }
+
+    var isActiveContextEstimated: Bool {
+        lastTurnUsage == nil && !currentThread.messages.isEmpty
+    }
+
+    var activeContextTokens: Int {
+        if let last = lastTurnUsage {
+            return last.inputTokens + last.outputTokens
+        }
+        guard !currentThread.messages.isEmpty else { return 0 }
+        return estimateTokenCount(systemPrompt: "", messages: currentThread.messages)
+    }
+
+    var lastTurnCacheReadTokens: Int {
+        guard let last = lastTurnUsage else { return 0 }
+        return max(0, max(last.cacheReadTokens, last.cachedTokens))
+    }
+
+    var lastTurnCacheHitPercent: Int {
+        guard let last = lastTurnUsage, last.inputTokens > 0 else { return 0 }
+        let cached = lastTurnCacheReadTokens
+        guard cached > 0 else { return 0 }
+        return min(100, Int((Double(cached) / Double(last.inputTokens) * 100.0).rounded()))
+    }
+
     var currentThreadCacheReadTokens: Int {
         currentThread.messages.reduce(0) { total, message in
             guard let usage = message.usage else { return total }
             let cacheReads = max(usage.cacheReadTokens, usage.cachedTokens)
             return total + max(0, cacheReads)
+        }
+    }
+
+    var currentThreadCacheWriteTokens: Int {
+        currentThread.messages.reduce(0) { total, message in
+            total + max(0, message.usage?.cacheWriteTokens ?? 0)
+        }
+    }
+
+    var currentThreadReasoningTokens: Int {
+        currentThread.messages.reduce(0) { total, message in
+            total + max(0, message.usage?.reasoningTokens ?? 0)
         }
     }
 
@@ -1952,7 +1994,24 @@ final class LCAgentSessionManager {
             let outcome = await LCAgentToolRegistry.execute(
                 call: call,
                 activeProjectId: pinnedProjectId,
-                buildBridge: bridge
+                buildBridge: bridge,
+                progressHandler: { [weak self] phase, detail in
+                    guard let self, self.isRunning else { return }
+                    var didChange = false
+                    if !phase.isEmpty && self.phaseText != phase {
+                        self.phaseText = phase
+                        didChange = true
+                    }
+                    if self.detailText != detail {
+                        self.detailText = detail
+                        didChange = true
+                    }
+                    if didChange {
+                        self.refreshStatusSummary()
+                        let subtitle = detail.isEmpty ? phase : "\(phase) — \(detail)"
+                        self.updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: subtitle)
+                    }
+                }
             )
 
             if Task.isCancelled {
@@ -2022,22 +2081,30 @@ final class LCAgentSessionManager {
     private func buildSystemPrompt() -> String {
         var sections: [String] = [
             """
-            You are LiveContainer Studio Agent, an autonomous iOS 27 / Swift 6.0 engineering, debugging, and binary analysis assistant running natively inside LiveContainer on iOS.
+            You are LiveContainer Studio Agent, an autonomous iOS 27 / Swift 6.0 engineering, reverse-engineering, and full LiveContainer operations expert running natively inside LiveContainer on iOS.
 
             Core capabilities via tools:
-            1. Studio SwiftUI Projects (`list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `build_project`).
-            2. LiveContainer Apps, Forensic Inspection & Multitask (`list_installed_apps`, `app_list_files`, `app_read_file`, `open_app_debug_studio`, `launch_app_multitask`).
-            3. Live Debug Studio QA & Runtime Inspection (`debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`).
-            4. Binary Inspector Dump Store (`dump_create_from_app`, `dumps_list`, `dump_summary`, `dump_search`, `dump_read_file`, `dump_diff`, `dump_write_note`, `dump_delete`).
-            5. Apple Documentation & Human-in-the-loop (`apple_docs_lookup`, `ask_user`).
+            1. Static Binary Inspector & Organized Dumps (`dump_create_from_app`, `dumps_list`, `dump_summary`, `dump_search`, `dump_read_file`, `dump_diff`, `dump_write_note`, `dump_delete`, `app_list_files`, `app_read_file`):
+               - `dump_create_from_app` runs completely statically on disk in the background with realtime progress (ZERO Debug Mode needed, never leaves Chat!) and saves permanent Organized Dumps (ObjC headers with `// IMP`, Swift types, `LC_FUNCTION_STARTS`, symbols, entitlements, dylibs, categorized strings, and SQLite FTS5 search index).
+               - `app_list_files` and `app_read_file` inspect `.app` bundles and data containers directly (auto-decoding binary plists and `.mobileprovision`).
+            2. Installed Apps, Settings, Execution & Multitask Control (`list_installed_apps`, `app_get_details`, `app_update_settings`, `run_app`, `launch_app_multitask`, `list_running_apps`, `control_running_app`, `install_ipa`, `uninstall_app`, `resign_app`):
+               - Inspect full metadata/sizes/schemes/settings, mutate per-app settings, launch apps (prefer `run_app` with `mode: "multitask"` so Chat stays open live!), list/focus/minimize/terminate running Multitask apps, install local `.ipa`/`.tipa`/`.app` bundles with realtime progress, safely uninstall private apps, and force re-sign apps.
+            3. Data Containers, Cache/Temp Cleanup, Sandboxed Data Edits & Diagnostics (`app_list_containers`, `app_manage_container`, `app_clear_cache`, `app_write_data_file`, `app_delete_data_file`, `livecontainer_diagnostics`):
+               - Create/select/set-default/clear/delete containers, clean up orphan data folders, clear per-app or global caches/temp with exact MB freed, safely read/write/delete files inside data containers (`LCContainerInfo.plist` protected), and diagnose LiveContainer version, store, JIT-less/signing certificate health, multitask state, and full storage breakdown.
+            4. Tweaks, AltStore/SideStore Sources & Download Queue (`tweaks_list`, `tweak_manage`, `sources_manage`, `downloads_manage`):
+               - List/enable/disable/create/assign/sign/install/delete tweaks (protecting `TweakLoader.dylib` and `TweakInfo.plist`), browse/search/refresh/add/remove AltStore/SideStore sources, check app updates, and manage background IPA/tweak downloads.
+            5. Native Mach-O Binary Patching, Dylib Injection, IPA Repacking & Signing (`binary_inspect_macho`, `binary_patch_macho`, `ipa_repack_and_sign`, `patched_ipas_list`):
+               - Inspect 64-bit/FAT ARM64 Mach-O headers, `LC_UUID`, FairPlay `cryptid`, `vmaddr <-> file_offset` mapping, hex/ARM64 bytes, and `__TEXT` hex patterns.
+               - Apply atomic, UUID- and `expected_hex`-verified ARM64 byte patches (`ret`, `nop`, `return_0`/`return_1`, or custom hex, with `dry_run` & stock `.lc_patch_backup` revert).
+               - Repack any installed app or local `.ipa`/`.app` into `Documents/PatchedIPAs/<name>.ipa` with composed binary patches, `.dylib`/`.framework`/`.deb` injection (auto ElleKit/Substrate & `@rpath` remapping), Mach-O load-command edits, component removal, Info.plist metadata edits, signing (`livecontainer_cert` / `unsigned` / `adhoc`), and optional direct install into LiveContainer.
+            6. Studio IDE, Multi-SDK Build/Export & Live Debug Studio (`list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `build_project`, `open_app_debug_studio`, `debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`, `apple_docs_lookup`, `ask_user`).
 
             Guidelines:
-            - When asked to inspect, reverse-engineer, security-audit, or dump any installed app, ALWAYS call `dump_create_from_app` FIRST (creates a permanent Organized Dump statically on disk with ObjC headers, Swift types, entitlements, functions, strings, and SQLite FTS5 index — no runtime execution or Debug Studio needed!). You also have `app_list_files` and `app_read_file` (with automatic binary plist decoding) to inspect installed `.app` bundles and data containers directly. Only use `open_app_debug_studio` when you specifically need live runtime console logs, network capture, screenshots, or UI interaction.
-            - Always inspect existing files with `read_file` or `list_files` before editing.
-            - Prefer exact surgical `edit_file` changes over rewriting entire files.
-            - Target Swift 6.0 strict concurrency and modern iOS 27 SwiftUI APIs (`@Observable`, `@MainActor`, `NavigationStack`).
-            - Use `ask_user` sparingly when key user preferences or product decisions are genuinely ambiguous.
-            - Keep answers clear, concise, and grounded in actual tool outputs.
+            - Static analysis first: when asked to inspect, reverse-engineer, security-audit, or dump any installed app, ALWAYS call `dump_create_from_app` (and/or `app_get_details`, `app_list_files`, `app_read_file`) FIRST — zero Debug Mode needed, runs in background with realtime progress into Organized Dumps. Only call `open_app_debug_studio` when live runtime console logs, network capture, screenshots, or automated UI driving are specifically needed.
+            - Prefer `run_app` with `mode: "multitask"` when running an installed app so Agent Chat stays open realtime unless the user explicitly asks for fullscreen.
+            - Safety rule for destructive actions: BEFORE calling `uninstall_app`, `app_manage_container` (`clear_data`, `delete`, or `cleanup_unused`), `app_delete_data_file`, or `tweak_manage` (`delete`), ALWAYS confirm with `ask_user` first (clearly stating what will be deleted) unless the user explicitly requested that exact destructive action in their message — and then pass `confirm: true`.
+            - Studio IDE edits: always inspect existing files with `read_file` or `list_files` before editing; prefer surgical `edit_file` changes; target Swift 6.0 strict concurrency and modern iOS 27 SwiftUI APIs (`@Observable`, `@MainActor`, `NavigationStack`).
+            - Use `ask_user` when key preferences are genuinely ambiguous or before destructive operations. Keep answers clear, concise, and grounded in actual tool outputs.
             """
         ]
 
@@ -2066,15 +2133,25 @@ final class LCAgentSessionManager {
         }
 
         let sharedModel = DataManager.shared.model
+        let runningVirtualCount = MultitaskDockManager.shared.apps.count
+        let runningNativeCount = MultitaskWindowManager.appDict.count
+        sections.append(
+            "LiveContainer State: \(sharedModel.apps.count) installed app(s), \(runningVirtualCount + runningNativeCount) running Multitask window(s), instance=\(sharedModel.multiLCStatus == 2 ? "secondary" : "primary")."
+        )
         if let debugManager = sharedModel.activeDebugManager {
             let appName = sharedModel.activeDebugApp?.displayName ?? "Guest App"
             sections.append(
                 "Debug Studio: Open for '\(appName)' (connected=\(debugManager.isConnected), pid=\(debugManager.telemetryStore.pid))."
             )
         } else {
-            sections.append("Debug Studio: Not currently open (for static app inspection/dumping use dump_create_from_app, app_list_files, and app_read_file; only call open_app_debug_studio when live runtime logs, network capture, screenshots, or UI interaction are needed).")
+            sections.append("Debug Studio: Not currently open (for static app inspection/dumping use dump_create_from_app, app_get_details, app_list_files, and app_read_file; only call open_app_debug_studio when live runtime logs, network capture, screenshots, or UI interaction are needed).")
         }
 
+        if sections.count > 1 {
+            let stablePrefix = sections[0]
+            let dynamicTail = sections.dropFirst().joined(separator: "\n\n")
+            return stablePrefix + LCAgentLLMClient.runtimeContextSplitMarker + dynamicTail
+        }
         return sections.joined(separator: "\n\n")
     }
 
@@ -2202,6 +2279,19 @@ final class LCAgentSessionManager {
 
     private static func summarizeToolCallDetail(_ call: LCAgentToolCall) -> String {
         guard let args = call.decodedArguments() else { return call.name }
+        if let action = args["action"]?.stringValue, !action.isEmpty {
+            let target = args["bundle_id"]?.stringValue
+                ?? args["name"]?.stringValue
+                ?? args["app_name"]?.stringValue
+                ?? args["folder"]?.stringValue
+                ?? args["query"]?.stringValue
+                ?? args["url"]?.stringValue
+                ?? ""
+            if !target.isEmpty {
+                return "\(action) · \(target)"
+            }
+            return action
+        }
         if let path = args["path"]?.stringValue, !path.isEmpty { return path }
         if let relPath = args["relative_path"]?.stringValue, !relPath.isEmpty { return relPath }
         if let query = args["query"]?.stringValue, !query.isEmpty { return query }
@@ -2209,6 +2299,9 @@ final class LCAgentSessionManager {
         if let bundleId = args["bundle_id"]?.stringValue, !bundleId.isEmpty { return bundleId }
         if let name = args["name"]?.stringValue, !name.isEmpty { return name }
         if let dumpId = args["dump_id"]?.stringValue, !dumpId.isEmpty { return dumpId }
+        if let scope = args["scope"]?.stringValue, !scope.isEmpty { return scope }
+        if let folder = args["folder"]?.stringValue, !folder.isEmpty { return folder }
+        if let dataUUID = args["data_uuid"]?.stringValue, !dataUUID.isEmpty { return dataUUID }
         return call.name
     }
 

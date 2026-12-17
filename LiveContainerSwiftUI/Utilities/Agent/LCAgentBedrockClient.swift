@@ -715,9 +715,7 @@ enum LCAgentBedrockClient {
 
             case "metadata":
                 if let rawUsage = json["usage"] as? [String: Any] {
-                    if let input = intValue(rawUsage["inputTokens"]) {
-                        usage.inputTokens = input
-                    }
+                    let uncachedInput = intValue(rawUsage["inputTokens"]) ?? 0
                     if let output = intValue(rawUsage["outputTokens"]) {
                         usage.outputTokens = output
                     }
@@ -725,7 +723,11 @@ enum LCAgentBedrockClient {
                     let cacheWrite = intValue(rawUsage["cacheWriteInputTokens"]) ?? usage.cacheWriteTokens
                     usage.cacheReadTokens = cacheRead
                     usage.cacheWriteTokens = cacheWrite
-                    usage.cachedTokens = cacheRead + cacheWrite
+                    usage.cachedTokens = cacheRead
+                    let totalPrompt = uncachedInput + cacheRead + cacheWrite
+                    if totalPrompt > 0 {
+                        usage.inputTokens = totalPrompt
+                    }
                 }
 
             default:
@@ -902,15 +904,31 @@ enum LCAgentBedrockClient {
         let cachingEnabled = config.enableAnthropicPromptCaching && supportsCachePoint(modelID)
         var body: [String: Any] = [:]
 
-        // 1. System prompt
+        // 1. System prompt (split static prefix before cachePoint so volatile runtime context never busts cache)
         if !systemPrompt.isEmpty {
-            var systemBlocks: [[String: Any]] = [
-                ["text": systemPrompt]
-            ]
-            if cachingEnabled {
-                systemBlocks.append(["cachePoint": ["type": "default"]])
+            let marker = LCAgentLLMClient.runtimeContextSplitMarker
+            var systemBlocks: [[String: Any]] = []
+            if let range = systemPrompt.range(of: marker) {
+                let stable = String(systemPrompt[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let dynamic = String(systemPrompt[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stable.isEmpty {
+                    systemBlocks.append(["text": stable])
+                    if cachingEnabled {
+                        systemBlocks.append(["cachePoint": ["type": "default"]])
+                    }
+                }
+                if !dynamic.isEmpty {
+                    systemBlocks.append(["text": dynamic])
+                }
+            } else {
+                systemBlocks.append(["text": systemPrompt])
+                if cachingEnabled {
+                    systemBlocks.append(["cachePoint": ["type": "default"]])
+                }
             }
-            body["system"] = systemBlocks
+            if !systemBlocks.isEmpty {
+                body["system"] = systemBlocks
+            }
         }
 
         // 2. Messages (strict alternating user / assistant turns)

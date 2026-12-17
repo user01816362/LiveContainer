@@ -44,6 +44,20 @@ private struct LCAgentImageBlockItem: Identifiable {
 
 struct LCAgentChatView: View {
     var onOpenFileInIDE: ((String) -> Void)? = nil
+    var onOpenDump: ((String) -> Void)? = nil
+
+    init(
+        onOpenFileInIDE: ((String) -> Void)? = nil,
+        onOpenDump: ((String) -> Void)? = nil
+    ) {
+        self.onOpenFileInIDE = onOpenFileInIDE
+        self.onOpenDump = onOpenDump
+    }
+
+    init(_ onOpenFileInIDE: @escaping (String) -> Void) {
+        self.onOpenFileInIDE = onOpenFileInIDE
+        self.onOpenDump = nil
+    }
 
     @EnvironmentObject private var sharedModel: SharedModel
     private let manager = LCAgentSessionManager.shared
@@ -71,6 +85,7 @@ struct LCAgentChatView: View {
 
     var body: some View {
         let thread = LCAgentDisplayHelpers.unwrapThread(manager.currentThread)
+        let sessionTitle = LCAgentDisplayHelpers.nonEmpty(thread?.title) ?? "New Session"
         let activeProject = manager.projects.first { $0.id == manager.activeProjectId }
         let needsConfiguration = !manager.hasConfiguredCredentials
         let activeModelName = manager.activeModelOption?.displayName ?? manager.config.selectedModelID
@@ -98,6 +113,7 @@ struct LCAgentChatView: View {
                 manager.createNewSession(projectId: manager.activeProjectId)
             },
             onOpenFileInIDE: onOpenFileInIDE,
+            onOpenDump: onOpenDump,
             onPreviewImage: { image, caption in
                 previewImageItem = LCAgentImagePreviewItem(image: image, caption: caption)
             },
@@ -127,17 +143,9 @@ struct LCAgentChatView: View {
             }
         ) {
             LCAgentChatHeaderBar(
-                providerName: manager.config.activeProvider.displayName,
-                modelDisplayName: activeModelName,
+                sessionTitle: sessionTitle,
                 activeProjectName: activeProject?.name,
-                inputTokens: thread?.totalInputTokens ?? 0,
-                outputTokens: thread?.totalOutputTokens ?? 0,
-                cacheReadTokens: manager.currentThreadCacheReadTokens,
-                estimatedCostUSD: manager.currentThreadCostUSD,
-                contextWindow: manager.activeContextWindow,
                 reviewFindingsCount: manager.reviewFindings.count,
-                needsConfiguration: needsConfiguration,
-                onOpenModelSwitcher: { showModelSwitcherSheet = true },
                 onOpenSessions: { showSessionsSheet = true },
                 onOpenCheckpoints: { showCheckpointsSheet = true },
                 onOpenReview: { showReviewSheet = true },
@@ -150,6 +158,20 @@ struct LCAgentChatView: View {
             LCAgentComposerBar(
                 text: $composerText,
                 isFocused: $isComposerFocused,
+                providerName: manager.config.activeProvider.displayName,
+                modelDisplayName: activeModelName,
+                activeContextTokens: manager.activeContextTokens,
+                isActiveContextEstimated: manager.isActiveContextEstimated,
+                lastTurnCacheReadTokens: manager.lastTurnCacheReadTokens,
+                lastTurnCacheHitPercent: manager.lastTurnCacheHitPercent,
+                inputTokens: thread?.totalInputTokens ?? 0,
+                outputTokens: thread?.totalOutputTokens ?? 0,
+                cacheReadTokens: manager.currentThreadCacheReadTokens,
+                cacheWriteTokens: manager.currentThreadCacheWriteTokens,
+                reasoningTokens: manager.currentThreadReasoningTokens,
+                estimatedCostUSD: manager.currentThreadCostUSD,
+                contextWindow: manager.activeContextWindow,
+                needsConfiguration: needsConfiguration,
                 attachments: attachments,
                 imageAttachments: imageAttachments,
                 queuedSteers: manager.queuedSteers,
@@ -160,6 +182,10 @@ struct LCAgentChatView: View {
                 hasActiveDebugApp: (DataManager.shared.model.activeDebugManager ?? sharedModel.activeDebugManager) != nil,
                 activeDebugAppName: sharedModel.activeDebugApp?.displayName,
                 activeProject: activeProject,
+                onOpenModelSwitcher: { showModelSwitcherSheet = true },
+                onNewSession: {
+                    manager.createNewSession(projectId: manager.activeProjectId)
+                },
                 onCaptureDebugScreenshot: {
                     Task { await captureDebugAppScreenshot() }
                 },
@@ -553,87 +579,46 @@ private enum LCAgentImageProcessor {
 
 private struct LCAgentChatHeaderBar: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    let providerName: String
-    let modelDisplayName: String
+    let sessionTitle: String
     let activeProjectName: String?
-    let inputTokens: Int
-    let outputTokens: Int
-    let cacheReadTokens: Int
-    let estimatedCostUSD: Double
-    let contextWindow: Int
     let reviewFindingsCount: Int
-    let needsConfiguration: Bool
-    let onOpenModelSwitcher: () -> Void
     let onOpenSessions: () -> Void
     let onOpenCheckpoints: () -> Void
     let onOpenReview: () -> Void
     let onOpenSettings: () -> Void
     let onNewSession: () -> Void
 
-    @State private var showContextPopover = false
-
-    private var totalTokens: Int {
-        inputTokens + outputTokens
-    }
-
-    private var usageRatio: Double {
-        let window = max(contextWindow, 1)
-        return min(1.0, Double(totalTokens) / Double(window))
-    }
-
-    private var usagePercent: Int {
-        Int((usageRatio * 100).rounded())
-    }
-
-    private var usageTint: Color {
-        if usageRatio >= 0.90 {
-            return .red
-        }
-        if usageRatio >= 0.75 {
-            return .orange
-        }
-        return .accentColor
-    }
-
     var body: some View {
+        let trimmedProjectName = LCAgentDisplayHelpers.nonEmpty(activeProjectName)
+
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
-                // Tappable Quick Model & Provider Switcher Pill
-                Button(action: onOpenModelSwitcher) {
-                    HStack(spacing: 6) {
-                        Image(systemName: needsConfiguration ? "key.fill" : "sparkles")
+                // Spacious Session Title Pill
+                Button(action: onOpenSessions) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "bubble.left.and.bubble.right.fill")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(needsConfiguration ? AnyShapeStyle(.orange) : AnyShapeStyle(.tint))
+                            .foregroundStyle(Color.accentColor)
                             .accessibilityHidden(true)
 
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(modelDisplayName)
-                                .font(.caption.weight(.semibold))
+                            Text(sessionTitle)
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
-                                .truncationMode(.middle)
+                                .truncationMode(.tail)
 
-                            HStack(spacing: 4) {
-                                Text(providerName)
-                                    .layoutPriority(1)
+                            if let trimmedProjectName {
+                                Text("Project: \(trimmedProjectName)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                                     .lineLimit(1)
-                                if !dynamicTypeSize.isAccessibilitySize,
-                                   let activeProjectName,
-                                   !activeProjectName.isEmpty {
-                                    Text("·")
-                                        .accessibilityHidden(true)
-                                    Text(activeProjectName)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                }
+                                    .truncationMode(.tail)
                             }
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                         }
 
-                        Image(systemName: "chevron.up.chevron.down")
+                        Image(systemName: "chevron.down")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
@@ -645,68 +630,13 @@ private struct LCAgentChatHeaderBar: View {
                 }
                 .buttonStyle(.plain)
                 .layoutPriority(1)
-                .accessibilityLabel("Active model \(modelDisplayName) on \(providerName)")
-                .accessibilityHint("Opens quick model and provider switcher.")
+                .accessibilityLabel(trimmedProjectName.map { "\(sessionTitle), Project \($0)" } ?? sessionTitle)
+                .accessibilityHint("Opens agent session history.")
                 .accessibilityShowsLargeContentViewer {
-                    Label(modelDisplayName, systemImage: needsConfiguration ? "key.fill" : "sparkles")
+                    Label(sessionTitle, systemImage: "bubble.left.and.bubble.right.fill")
                 }
 
-                Spacer(minLength: 2)
-
-                // Context Usage Pill & Popover
-                Button {
-                    showContextPopover = true
-                } label: {
-                    HStack(spacing: 5) {
-                        ZStack {
-                            Circle()
-                                .stroke(Color.primary.opacity(0.14), lineWidth: 2.2)
-                            Circle()
-                                .trim(from: 0, to: max(usageRatio, totalTokens > 0 ? 0.04 : 0))
-                                .stroke(usageTint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                                .rotationEffect(.degrees(-90))
-                        }
-                        .frame(width: 14, height: 14)
-                        .accessibilityHidden(true)
-
-                        Text(
-                            totalTokens > 0
-                                ? LCAgentDisplayHelpers.formatTokenCount(totalTokens, includeUnit: false)
-                                : LCAgentDisplayHelpers.formatContextWindow(contextWindow)
-                        )
-                        .font(.caption2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(usageRatio >= 0.75 ? usageTint : Color.primary)
-                        .lineLimit(1)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .accessibilityLabel("Context usage \(usagePercent) percent, \(totalTokens) of \(contextWindow) tokens")
-                .accessibilityHint("Shows detailed token breakdown and session reset options.")
-                .accessibilityShowsLargeContentViewer {
-                    Label("Context \(usagePercent)%", systemImage: "gauge.with.dots.needle.67percent")
-                }
-                .popover(isPresented: $showContextPopover, arrowEdge: .top) {
-                    LCAgentContextUsagePopover(
-                        modelDisplayName: modelDisplayName,
-                        inputTokens: inputTokens,
-                        outputTokens: outputTokens,
-                        cacheReadTokens: cacheReadTokens,
-                        estimatedCostUSD: estimatedCostUSD,
-                        contextWindow: contextWindow,
-                        usageRatio: usageRatio,
-                        usageTint: usageTint,
-                        onStartFreshSession: {
-                            showContextPopover = false
-                            onNewSession()
-                        }
-                    )
-                    .presentationCompactAdaptation(.popover)
-                }
+                Spacer(minLength: 8)
 
                 // Right Action Cluster (44x44 touch targets)
                 HStack(spacing: 0) {
@@ -827,16 +757,22 @@ private struct LCAgentChatHeaderBar: View {
 
 private struct LCAgentContextUsagePopover: View {
     let modelDisplayName: String
+    let activeContextTokens: Int
+    let isActiveContextEstimated: Bool
+    let lastTurnCacheReadTokens: Int
+    let lastTurnCacheHitPercent: Int
     let inputTokens: Int
     let outputTokens: Int
     let cacheReadTokens: Int
+    let cacheWriteTokens: Int
+    let reasoningTokens: Int
     let estimatedCostUSD: Double
     let contextWindow: Int
     let usageRatio: Double
     let usageTint: Color
     let onStartFreshSession: () -> Void
 
-    private var totalTokens: Int {
+    private var sessionTotalTokens: Int {
         inputTokens + outputTokens
     }
 
@@ -859,12 +795,33 @@ private struct LCAgentContextUsagePopover: View {
             VStack(alignment: .leading, spacing: 6) {
                 popoverRow(label: "Model", value: modelDisplayName)
                 popoverRow(label: "Context Limit", value: "\(LCAgentDisplayHelpers.formatContextWindow(contextWindow)) tokens")
-                popoverRow(label: "Input Tokens", value: inputTokens.formatted())
-                popoverRow(label: "Output Tokens", value: outputTokens.formatted())
-                if cacheReadTokens > 0 {
-                    popoverRow(label: "Cached Reads", value: cacheReadTokens.formatted(), valueTint: .green)
+                popoverRow(
+                    label: isActiveContextEstimated ? "Active Context (Est.)" : "Active Context",
+                    value: isActiveContextEstimated ? "~\(activeContextTokens.formatted())" : activeContextTokens.formatted()
+                )
+                if lastTurnCacheReadTokens > 0 {
+                    popoverRow(
+                        label: "Last Turn Cache Hit",
+                        value: "\(lastTurnCacheReadTokens.formatted()) (\(lastTurnCacheHitPercent)%)",
+                        valueTint: .green
+                    )
                 }
-                popoverRow(label: "Total Used", value: totalTokens.formatted())
+
+                Divider()
+                    .padding(.vertical, 2)
+
+                popoverRow(label: "Session Input", value: inputTokens.formatted())
+                popoverRow(label: "Session Output", value: outputTokens.formatted())
+                if cacheReadTokens > 0 {
+                    popoverRow(label: "Saved Cache Reads", value: cacheReadTokens.formatted(), valueTint: .green)
+                }
+                if cacheWriteTokens > 0 {
+                    popoverRow(label: "Cache Writes", value: cacheWriteTokens.formatted())
+                }
+                if reasoningTokens > 0 {
+                    popoverRow(label: "Reasoning Tokens", value: reasoningTokens.formatted())
+                }
+                popoverRow(label: "Session Total", value: sessionTotalTokens.formatted())
                 if estimatedCostUSD > 0 {
                     popoverRow(label: "Est. Cost", value: String(format: "$%.4f", estimatedCostUSD))
                 }
@@ -1366,6 +1323,7 @@ private struct LCAgentTranscriptScrollView<HeaderContent: View, ComposerContent:
     let onOpenModelSwitcher: () -> Void
     let onNewSession: () -> Void
     let onOpenFileInIDE: ((String) -> Void)?
+    let onOpenDump: ((String) -> Void)?
     let onPreviewImage: (UIImage, String?) -> Void
     let onEditMessage: (UUID, String) -> Void
     let onRegenerateLast: () -> Void
@@ -1402,6 +1360,7 @@ private struct LCAgentTranscriptScrollView<HeaderContent: View, ComposerContent:
                             fileChanges: fileChanges,
                             isRunning: isRunning,
                             onOpenFileInIDE: onOpenFileInIDE,
+                            onOpenDump: onOpenDump,
                             onPreviewImage: onPreviewImage,
                             onEditMessage: onEditMessage,
                             onRegenerateLast: onRegenerateLast,
@@ -1550,15 +1509,17 @@ private struct LCAgentLiveStreamingSection: View {
             let maxTurns = max(1, manager.config.maxTurns)
 
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
+                        .padding(.top, 2)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(manager.phaseText.isEmpty ? "Working…" : manager.phaseText)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
 
                             Spacer(minLength: 4)
 
@@ -1566,14 +1527,16 @@ private struct LCAgentLiveStreamingSection: View {
                                 Text("\(LCAgentDisplayHelpers.formatElapsed(from: startedAt, to: context.date)) · Turn \(turnIndex)/\(maxTurns)")
                                     .font(.caption2.monospacedDigit().weight(.medium))
                                     .foregroundStyle(.secondary)
+                                    .fixedSize()
                             }
                         }
 
                         if !manager.detailText.isEmpty {
                             Text(manager.detailText)
-                                .font(.caption)
+                                .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -1604,6 +1567,11 @@ private struct LCAgentLiveStreamingSection: View {
 
                 if !manager.liveText.isEmpty {
                     LCAgentAssistantTextCard(text: manager.liveText)
+                }
+            }
+            .onChange(of: manager.phaseText) { _, _ in
+                if isFollowingBottom {
+                    onAutoFollowTick()
                 }
             }
             .onChange(of: manager.liveText.count) { _, _ in
@@ -1830,6 +1798,7 @@ private struct LCAgentMessageHistorySection: View {
     let fileChanges: [LCAgentFileChangeSummary]
     let isRunning: Bool
     let onOpenFileInIDE: ((String) -> Void)?
+    let onOpenDump: ((String) -> Void)?
     let onPreviewImage: (UIImage, String?) -> Void
     let onEditMessage: (UUID, String) -> Void
     let onRegenerateLast: () -> Void
@@ -1848,6 +1817,7 @@ private struct LCAgentMessageHistorySection: View {
                 pairedToolUseIDs: pairedToolUseIDs,
                 isLatestAssistant: message.id == lastAssistantID,
                 isRunning: isRunning,
+                onOpenDump: onOpenDump,
                 onPreviewImage: onPreviewImage,
                 onEditMessage: onEditMessage,
                 onRegenerateLast: onRegenerateLast,
@@ -1932,6 +1902,7 @@ private struct LCAgentMessageRow: View {
     let pairedToolUseIDs: Set<String>
     let isLatestAssistant: Bool
     let isRunning: Bool
+    let onOpenDump: ((String) -> Void)?
     let onPreviewImage: (UIImage, String?) -> Void
     let onEditMessage: (UUID, String) -> Void
     let onRegenerateLast: () -> Void
@@ -1966,6 +1937,7 @@ private struct LCAgentMessageRow: View {
                     toolResultsByCallID: toolResultsByCallID,
                     isLatestAssistant: isLatestAssistant,
                     isRunning: isRunning,
+                    onOpenDump: onOpenDump,
                     onPreviewImage: onPreviewImage,
                     onRegenerateLast: onRegenerateLast,
                     onDelete: {
@@ -1987,7 +1959,8 @@ private struct LCAgentMessageRow: View {
                         outputText: payload.content,
                         isRunning: false,
                         isError: payload.isError,
-                        durationSeconds: nil
+                        durationSeconds: nil,
+                        onOpenDump: onOpenDump
                     )
                 }
             }
@@ -2102,6 +2075,7 @@ private struct LCAgentAssistantMessageBody: View {
     let toolResultsByCallID: [String: LCAgentToolResultPayload]
     let isLatestAssistant: Bool
     let isRunning: Bool
+    let onOpenDump: ((String) -> Void)?
     let onPreviewImage: (UIImage, String?) -> Void
     let onRegenerateLast: () -> Void
     let onDelete: () -> Void
@@ -2156,14 +2130,17 @@ private struct LCAgentAssistantMessageBody: View {
                     }
                 case .toolUse(let call):
                     let result = toolResultsByCallID[call.id]
+                    let dumpId = LCAgentToolCallCard.extractedDumpId(from: call, result: result)
                     LCAgentToolCallCard(
                         toolName: call.name,
-                        summary: toolCallSummary(call: call, result: result),
+                        summary: toolCallSummary(call: call, result: result, extractedDumpId: dumpId),
                         argumentsText: call.inputJSON,
                         outputText: result?.content,
                         isRunning: result == nil,
                         isError: result?.isError ?? false,
-                        durationSeconds: nil
+                        durationSeconds: nil,
+                        dumpId: dumpId,
+                        onOpenDump: onOpenDump
                     )
                     if let base64 = result?.imageBase64, !base64.isEmpty {
                         LCAgentCachedBase64ImageView(
@@ -2263,7 +2240,11 @@ private struct LCAgentAssistantMessageBody: View {
         }
     }
 
-    private func toolCallSummary(call: LCAgentToolCall, result: LCAgentToolResultPayload?) -> String {
+    private func toolCallSummary(
+        call: LCAgentToolCall,
+        result: LCAgentToolResultPayload?,
+        extractedDumpId: String? = nil
+    ) -> String {
         if let args = call.decodedArguments() {
             if let path = args["path"]?.stringValue ?? args["file_path"]?.stringValue {
                 return path
@@ -2274,6 +2255,16 @@ private struct LCAgentAssistantMessageBody: View {
             if let dumpId = args["dump_id"]?.stringValue ?? args["dumpId"]?.stringValue {
                 return dumpId
             }
+            if let extractedDumpId {
+                return extractedDumpId
+            }
+            if let appLabel = args["name"]?.stringValue ?? args["bundle_id"]?.stringValue,
+               !appLabel.isEmpty {
+                return appLabel
+            }
+        }
+        if let extractedDumpId {
+            return extractedDumpId
         }
         if let result {
             return result.isError ? "Failed" : "Completed"
@@ -2399,6 +2390,20 @@ private struct LCAgentFileChangesSection: View {
 private struct LCAgentComposerBar: View {
     @Binding var text: String
     var isFocused: FocusState<Bool>.Binding
+    let providerName: String
+    let modelDisplayName: String
+    let activeContextTokens: Int
+    let isActiveContextEstimated: Bool
+    let lastTurnCacheReadTokens: Int
+    let lastTurnCacheHitPercent: Int
+    let inputTokens: Int
+    let outputTokens: Int
+    let cacheReadTokens: Int
+    let cacheWriteTokens: Int
+    let reasoningTokens: Int
+    let estimatedCostUSD: Double
+    let contextWindow: Int
+    let needsConfiguration: Bool
     let attachments: [LCAgentComposerAttachment]
     let imageAttachments: [LCAgentImageAttachment]
     let queuedSteers: [LCAgentQueuedSteer]
@@ -2410,6 +2415,8 @@ private struct LCAgentComposerBar: View {
     let activeDebugAppName: String?
     let activeProject: LCStudioProjectInfo?
 
+    let onOpenModelSwitcher: () -> Void
+    let onNewSession: () -> Void
     let onCaptureDebugScreenshot: () -> Void
     let onPickPhotos: () -> Void
     let onPasteClipboardImage: () -> Void
@@ -2424,12 +2431,52 @@ private struct LCAgentComposerBar: View {
     let onSend: () -> Void
     let onCancel: () -> Void
 
+    @State private var showContextPopover = false
+    @ScaledMetric(relativeTo: .caption) private var contextRingSize: CGFloat = 14
+
     private var hasText: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var canSend: Bool {
         hasText || !imageAttachments.isEmpty
+    }
+
+    private var usageRatio: Double {
+        let window = max(contextWindow, 1)
+        return min(1.0, Double(activeContextTokens) / Double(window))
+    }
+
+    private var usagePercent: Int {
+        Int((usageRatio * 100).rounded())
+    }
+
+    private var usageTint: Color {
+        if usageRatio >= 0.90 {
+            return .red
+        }
+        if usageRatio >= 0.75 {
+            return .orange
+        }
+        return .accentColor
+    }
+
+    private var compactContextLabel: String {
+        let usedText: String
+        if activeContextTokens == 0 {
+            usedText = "0"
+        } else {
+            let raw = LCAgentDisplayHelpers.formatTokenCount(activeContextTokens, includeUnit: false)
+            let formatted = raw
+                .replacingOccurrences(of: ".0k", with: "k")
+                .replacingOccurrences(of: ".0M", with: "M")
+            usedText = isActiveContextEstimated ? "~\(formatted)" : formatted
+        }
+        guard contextWindow > 0 else {
+            return usedText
+        }
+        let limitText = LCAgentDisplayHelpers.formatContextWindow(contextWindow)
+        return "\(usedText)/\(limitText)"
     }
 
     var body: some View {
@@ -2533,6 +2580,148 @@ private struct LCAgentComposerBar: View {
                 let dumpAttachments = attachments.filter { $0.id.hasPrefix("context.dump.") }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
+                        // 1. Model Picker Pill
+                        Button(action: onOpenModelSwitcher) {
+                            HStack(spacing: 5) {
+                                Image(systemName: needsConfiguration ? "key.fill" : "sparkles")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(needsConfiguration ? Color.orange : Color.accentColor)
+                                    .accessibilityHidden(true)
+
+                                Text(modelDisplayName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background {
+                                ZStack {
+                                    Capsule()
+                                        .fill(Color(.secondarySystemGroupedBackground))
+                                    Capsule()
+                                        .fill(needsConfiguration ? Color.orange.opacity(0.12) : Color.accentColor.opacity(0.06))
+                                }
+                            }
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(
+                                        needsConfiguration ? Color.orange.opacity(0.38) : Color.primary.opacity(0.10),
+                                        lineWidth: 0.75
+                                    )
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityLabel("Active model \(modelDisplayName) on \(providerName)")
+                        .accessibilityHint("Opens quick model and provider switcher.")
+                        .accessibilityShowsLargeContentViewer {
+                            Label(modelDisplayName, systemImage: needsConfiguration ? "key.fill" : "sparkles")
+                        }
+
+                        // 2. Context Window Pill & Upward Popover
+                        Button {
+                            showContextPopover = true
+                        } label: {
+                            let ringDiameter = min(contextRingSize, 22)
+                            HStack(spacing: 5) {
+                                ZStack {
+                                    Circle()
+                                        .stroke(Color.primary.opacity(0.14), lineWidth: 2.2)
+                                    Circle()
+                                        .trim(from: 0, to: max(usageRatio, activeContextTokens > 0 ? 0.04 : 0))
+                                        .stroke(usageTint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                                        .rotationEffect(.degrees(-90))
+                                }
+                                .frame(width: ringDiameter, height: ringDiameter)
+                                .accessibilityHidden(true)
+
+                                Text(compactContextLabel)
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(usageRatio >= 0.75 ? usageTint : Color.primary)
+                                    .lineLimit(1)
+
+                                if lastTurnCacheHitPercent > 0 {
+                                    Text("· \(lastTurnCacheHitPercent)%")
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(.green)
+                                        .lineLimit(1)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background {
+                                ZStack {
+                                    Capsule()
+                                        .fill(Color(.secondarySystemGroupedBackground))
+                                    if usageRatio >= 0.75 {
+                                        Capsule()
+                                            .fill(usageTint.opacity(0.12))
+                                    }
+                                }
+                            }
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(
+                                        usageRatio >= 0.75 ? usageTint.opacity(0.38) : Color.primary.opacity(0.10),
+                                        lineWidth: 0.75
+                                    )
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityLabel(
+                            lastTurnCacheHitPercent > 0
+                                ? "Active context \(usagePercent) percent, \(activeContextTokens) of \(contextWindow) tokens, \(lastTurnCacheHitPercent) percent cached"
+                                : "Active context \(usagePercent) percent, \(activeContextTokens) of \(contextWindow) tokens"
+                        )
+                        .accessibilityHint("Shows active context window, prompt cache savings, and session totals.")
+                        .accessibilityShowsLargeContentViewer {
+                            Label("Context \(usagePercent)%", systemImage: "gauge.with.dots.needle.67percent")
+                        }
+                        .popover(isPresented: $showContextPopover, arrowEdge: .bottom) {
+                            LCAgentContextUsagePopover(
+                                modelDisplayName: modelDisplayName,
+                                activeContextTokens: activeContextTokens,
+                                isActiveContextEstimated: isActiveContextEstimated,
+                                lastTurnCacheReadTokens: lastTurnCacheReadTokens,
+                                lastTurnCacheHitPercent: lastTurnCacheHitPercent,
+                                inputTokens: inputTokens,
+                                outputTokens: outputTokens,
+                                cacheReadTokens: cacheReadTokens,
+                                cacheWriteTokens: cacheWriteTokens,
+                                reasoningTokens: reasoningTokens,
+                                estimatedCostUSD: estimatedCostUSD,
+                                contextWindow: contextWindow,
+                                usageRatio: usageRatio,
+                                usageTint: usageTint,
+                                onStartFreshSession: {
+                                    showContextPopover = false
+                                    onNewSession()
+                                }
+                            )
+                            .presentationCompactAdaptation(.popover)
+                        }
+
+                        // 3. Pick Dump Pill
+                        LCAgentQuickContextPill(
+                            title: "Pick Dump",
+                            systemImage: "cpu.fill",
+                            isSelected: !dumpAttachments.isEmpty,
+                            action: onPickDump
+                        )
+
+                        // 4. Active Debug App Pill
                         if hasActiveDebugApp {
                             let isAttached = attachments.contains { $0.id == "context.debug.active" }
                             LCAgentQuickContextPill(
@@ -2543,13 +2732,7 @@ private struct LCAgentComposerBar: View {
                             )
                         }
 
-                        LCAgentQuickContextPill(
-                            title: "Pick Dump",
-                            systemImage: "cpu.fill",
-                            isSelected: !dumpAttachments.isEmpty,
-                            action: onPickDump
-                        )
-
+                        // 5. Active Project Pill
                         if let activeProject {
                             let isAttached = attachments.contains { $0.id == "context.project.\(activeProject.id)" }
                             LCAgentQuickContextPill(
@@ -2560,13 +2743,14 @@ private struct LCAgentComposerBar: View {
                             )
                         }
 
+                        // 6. Removable Attached Dump Chips
                         ForEach(dumpAttachments) { attachment in
                             HStack(spacing: 2) {
                                 Image(systemName: attachment.systemImage)
-                                    .font(.caption2)
+                                    .font(.caption.weight(.semibold))
                                     .accessibilityHidden(true)
                                 Text(attachment.label)
-                                    .font(.caption2.weight(.semibold))
+                                    .font(.caption.weight(.semibold))
                                     .lineLimit(1)
                                 Button {
                                     onRemoveAttachment(attachment.id)
@@ -2586,6 +2770,7 @@ private struct LCAgentComposerBar: View {
                                     .fill(Color.accentColor.opacity(0.14))
                                     .padding(.vertical, 6)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     .padding(.horizontal, 14)
@@ -2744,10 +2929,10 @@ private struct LCAgentQuickContextPill: View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: systemImage)
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .lineLimit(1)
             }
             .foregroundStyle(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
@@ -2765,9 +2950,10 @@ private struct LCAgentQuickContextPill: View {
                     )
             }
             .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel("\(title) context")
         .accessibilityValue(isSelected ? "Attached" : "Not attached")
     }
