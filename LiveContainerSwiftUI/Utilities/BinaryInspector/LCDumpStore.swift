@@ -69,13 +69,14 @@ final class LCDumpStore {
         let baseDir = LCPath.dumpsPath
         let shouldSweepStaging = !isDumping
         let coordinator = indexCoordinator
-        let loaded = await Task.detached(priority: .utility) {
-            (try? await coordinator.runSerialized { activeStaging in
+        let loaded: [LCDumpIndexEntry] = await Task.detached(priority: .utility) { () async -> [LCDumpIndexEntry] in
+            let entries: [LCDumpIndexEntry]? = try? await coordinator.runSerialized { activeStaging -> [LCDumpIndexEntry] in
                 if shouldSweepStaging {
                     _ = Self.sweepOrphanedStagingDirectories(in: baseDir, excluding: activeStaging)
                 }
                 return Self.loadOrRebuildIndex(baseDir: baseDir)
-            }) ?? []
+            }
+            return entries ?? []
         }.value
         self.entries = loaded
     }

@@ -2265,9 +2265,9 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
 
         var appBundleURL = locateBuiltAppBundle(projectId: projectId, projectDir: projectDir)
         if let existingAppURL = appBundleURL {
-            let isFresh: Bool = await lcRunOffMain {
+            let isFresh: Bool = (try? await lcRunOffMain {
                 Self.isBuiltAppBundleUpToDate(existingAppURL, in: projectDir)
-            }
+            }) ?? false
             if !isFresh {
                 appBundleURL = nil
             }
