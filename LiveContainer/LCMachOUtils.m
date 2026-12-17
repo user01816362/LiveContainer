@@ -502,26 +502,22 @@ NSString *LCUnpatchMachOExecutableAtPath(const char *path) {
     if (!path || path[0] == '\0') {
         return @"Invalid Mach-O path.";
     }
-    return LCParseMachO(path, false, ^(const char *slicePath, struct mach_header_64 *header, int fd, void *filePtr) {
-        if (!header || header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64 || !filePtr) {
+    return LCParseMachOWithSliceSize(path, false, ^(const char *slicePath, struct mach_header_64 *header, int fd, void *filePtr, uint64_t sliceSize) {
+        if (!header || header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64 || sliceSize < sizeof(struct mach_header_64)) {
             return;
         }
-        struct stat st;
-        if (fstat(fd, &st) != 0 || st.st_size <= 0) {
-            return;
-        }
-        uintptr_t baseAddr = (uintptr_t)filePtr;
-        uintptr_t hdrAddr = (uintptr_t)header;
-        uint64_t totalSize = (uint64_t)st.st_size;
-        if (hdrAddr < baseAddr || (uint64_t)(hdrAddr - baseAddr) >= totalSize) {
-            return;
-        }
-        uint64_t availableBytes = totalSize - (uint64_t)(hdrAddr - baseAddr);
-        LCUnpatchExecSliceBounded(slicePath, header, availableBytes);
+        LCUnpatchExecSliceBounded(slicePath, header, sliceSize);
     });
 }
 
 NSString *LCParseMachO(const char *path, bool readOnly, LCParseMachOCallback callback) {
+    return LCParseMachOWithSliceSize(path, readOnly, ^(const char *slicePath, struct mach_header_64 *header, int fd, void *filePtr, uint64_t sliceSize) {
+        (void)sliceSize;
+        callback(slicePath, header, fd, filePtr);
+    });
+}
+
+NSString *LCParseMachOWithSliceSize(const char *path, bool readOnly, LCParseMachOSliceCallback callback) {
     NSString *error = nil;
     int fd = open(path, readOnly ? O_RDONLY : O_RDWR, readOnly ? 0400 : 0600);
     if (fd < 0) {
@@ -571,13 +567,13 @@ NSString *LCParseMachO(const char *path, bool readOnly, LCParseMachOCallback cal
                 sliceSize >= sizeof(struct mach_header) &&
                 (cputype != CPU_TYPE_ARM64 || sliceSize >= sizeof(struct mach_header_64))) {
                 if (cputype == CPU_TYPE_ARM64 || cputype == CPU_TYPE_ARM) {
-                    callback(path, (struct mach_header_64 *)((uint8_t *)map + sliceOff), fd, map);
+                    callback(path, (struct mach_header_64 *)((uint8_t *)map + sliceOff), fd, map, sliceSize);
                 }
             }
         }
     } else if ((magic == MH_MAGIC_64 && fileSize >= sizeof(struct mach_header_64)) ||
                (magic == MH_MAGIC && fileSize >= sizeof(struct mach_header))) {
-        callback(path, (struct mach_header_64 *)map, fd, map);
+        callback(path, (struct mach_header_64 *)map, fd, map, fileSize);
     } else {
         error = @"Not a Mach-O file";
         goto cleanup_map;
@@ -592,6 +588,56 @@ cleanup_map:
 cleanup_fd:
     close(fd);
     return error;
+}
+
+void LCFixMachOCodeSignatureForSigning(const char *path) {
+    if (!path || path[0] == '\0') {
+        return;
+    }
+    LCParseMachOWithSliceSize(path, false, ^(const char *slicePath, struct mach_header_64 *header, int fd, void *filePtr, uint64_t sliceSize) {
+        (void)slicePath;
+        (void)fd;
+        (void)filePtr;
+        if (!header || sliceSize < sizeof(struct mach_header)) {
+            return;
+        }
+
+        size_t headerSize = 0;
+        if (header->magic == MH_MAGIC_64) {
+            headerSize = sizeof(struct mach_header_64);
+        } else if (header->magic == MH_MAGIC) {
+            headerSize = sizeof(struct mach_header);
+        } else {
+            return;
+        }
+
+        if (sliceSize < headerSize || (uint64_t)header->sizeofcmds > sliceSize - headerSize) {
+            return;
+        }
+
+        uint8_t *cmdPtr = (uint8_t *)header + headerSize;
+        uint8_t *cmdEnd = cmdPtr + header->sizeofcmds;
+        for (uint32_t i = 0; i < header->ncmds && cmdPtr + sizeof(struct load_command) <= cmdEnd; i++) {
+            struct load_command *command = (struct load_command *)cmdPtr;
+            if (command->cmdsize < sizeof(struct load_command) || cmdPtr + command->cmdsize > cmdEnd) {
+                break;
+            }
+            if (command->cmd == LC_CODE_SIGNATURE && command->cmdsize >= sizeof(struct linkedit_data_command)) {
+                // Fix malformed Mach-O binaries whose LC_CODE_SIGNATURE does not reach the end of the slice
+                // (required by Apple Security codesign_alloc.cpp, LiveContainer upstream #1794).
+                struct linkedit_data_command *csCmd = (struct linkedit_data_command *)command;
+                if ((uint64_t)csCmd->dataoff <= sliceSize) {
+                    uint64_t remaining = sliceSize - (uint64_t)csCmd->dataoff;
+                    uint64_t sigEnd = (uint64_t)csCmd->dataoff + (uint64_t)csCmd->datasize;
+                    uint64_t minEnd = sliceSize >= 7 ? (sliceSize - 7) : 0;
+                    if ((sigEnd < minEnd || sigEnd > sliceSize) && remaining <= UINT32_MAX) {
+                        csCmd->datasize = (uint32_t)remaining;
+                    }
+                }
+            }
+            cmdPtr += command->cmdsize;
+        }
+    });
 }
 
 NSString *LCPatchMachOFixupARM64eSlice(const char *path) {

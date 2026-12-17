@@ -676,6 +676,191 @@ struct LCRemoteBuilderAdapter: LCStudioCompilerAdapter {
 
     private static let maxUploadedFileBytes: Int64 = 32 * 1024 * 1024
 
+    private static let builderSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        configuration.waitsForConnectivity = false
+        configuration.httpAdditionalHeaders = [
+            "User-Agent": "LiveContainerStudio/1.0 (iOS; LiveContainer)"
+        ]
+        return URLSession(configuration: configuration)
+    }()
+
+    static func resolveEndpointURL(from baseURL: URL, targetPath: String) -> URL {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return baseURL
+        }
+
+        var path = components.path
+        while path.contains("//") {
+            path = path.replacingOccurrences(of: "//", with: "/")
+        }
+        while path.hasSuffix("/") {
+            path.removeLast()
+        }
+
+        let suffixesToStrip = ["/api/build", "/api", "/health"]
+        var stripped = true
+        while stripped {
+            stripped = false
+            let lower = path.lowercased()
+            for suffix in suffixesToStrip {
+                if lower.hasSuffix(suffix) {
+                    path = String(path.dropLast(suffix.count))
+                    while path.hasSuffix("/") {
+                        path.removeLast()
+                    }
+                    stripped = true
+                    break
+                }
+            }
+        }
+
+        let cleanTarget = targetPath.hasPrefix("/") ? targetPath : "/\(targetPath)"
+        components.path = path + cleanTarget
+        return components.url ?? baseURL
+    }
+
+    static func applyAuthHeaders(
+        to request: inout URLRequest,
+        settings: LCStudioBuildSettings,
+        token: String?
+    ) {
+        let cleanedToken = token.map { LCAgentKeychain.sanitizeSecret($0) } ?? ""
+        switch settings.remoteBuilderAuthMode {
+        case .none:
+            break
+        case .bearer, .oauthPKCE:
+            if !cleanedToken.isEmpty {
+                request.setValue("Bearer \(cleanedToken)", forHTTPHeaderField: "Authorization")
+            }
+        case .xAPIKey:
+            if !cleanedToken.isEmpty {
+                request.setValue(cleanedToken, forHTTPHeaderField: "x-api-key")
+            }
+        case .customHeader:
+            if !cleanedToken.isEmpty {
+                let headerName = LCAgentKeychain.sanitizeHeaderName(
+                    settings.remoteBuilderAuthHeaderName,
+                    fallback: "X-API-Key"
+                )
+                request.setValue(cleanedToken, forHTTPHeaderField: headerName)
+            }
+        }
+    }
+
+    static func testConnection(
+        settings: LCStudioBuildSettings,
+        projectId: String,
+        tokenOverride: String? = nil
+    ) async throws -> LCRemoteBuilderTestResult {
+        let startTime = Date()
+        let rawEndpoint = settings.remoteBuilderURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawEndpoint.isEmpty else {
+            throw LCStudioBuildError.remoteBuilderNotConfigured
+        }
+
+        let validatedBaseURL = try LCAgentEndpointValidator.validate(rawEndpoint)
+        let healthURL = Self.resolveEndpointURL(from: validatedBaseURL, targetPath: "/health")
+
+        let resolvedToken: String?
+        if let tokenOverride {
+            resolvedToken = tokenOverride
+        } else if let keychainToken = LCAgentKeychain.loadRemoteBuilderToken(for: projectId) {
+            resolvedToken = keychainToken
+        } else {
+            resolvedToken = settings.remoteBuilderToken
+        }
+
+        var request = URLRequest(url: healthURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        Self.applyAuthHeaders(to: &request, settings: settings, token: resolvedToken)
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await Self.builderSession.data(for: request)
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            let scrubbed = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
+            throw LCStudioBuildError.remoteBuilderFailed("Could not reach \(healthURL.host ?? rawEndpoint): \(scrubbed)")
+        }
+
+        let latencyMs = max(0, Int(Date().timeIntervalSince(startTime) * 1000))
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw LCStudioBuildError.remoteBuilderFailed("Server returned a non-HTTP response.")
+        }
+
+        let jsonObject = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+
+        if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
+            let serverError = (jsonObject?["error"] as? String)
+                ?? (jsonObject?["message"] as? String)
+                ?? String(decoding: data.prefix(512), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            let scrubbed = LCAgentKeychain.scrubSecrets(from: serverError)
+            let detail = scrubbed.isEmpty ? "" : " Server said: \(scrubbed)"
+            throw LCStudioBuildError.remoteBuilderFailed(
+                "Authentication rejected (HTTP \(httpResponse.statusCode)). Verify your Remote Builder token and Authentication Mode (\(settings.remoteBuilderAuthMode.displayName)).\(detail)"
+            )
+        }
+
+        guard (200...299).contains(httpResponse.statusCode) else {
+            let snippet = LCAgentKeychain.scrubSecrets(
+                from: String(decoding: data.prefix(1024), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            throw LCStudioBuildError.remoteBuilderFailed("Health check failed with HTTP \(httpResponse.statusCode): \(snippet)")
+        }
+
+        let ok = (jsonObject?["ok"] as? Bool) ?? true
+        let xcodeVersion = ((jsonObject?["xcode"] as? String)
+            ?? (jsonObject?["xcodeVersion"] as? String)
+            ?? (jsonObject?["xcode_version"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedXcode = (xcodeVersion?.isEmpty == false) ? xcodeVersion : nil
+
+        let rawSDKs = (jsonObject?["sdks"] as? [String])
+            ?? (jsonObject?["availableSDKs"] as? [String])
+            ?? (jsonObject?["available_sdks"] as? [String])
+            ?? []
+        let availableSDKs = rawSDKs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        let message: String
+        if ok {
+            var details: [String] = []
+            if let normalizedXcode {
+                details.append(normalizedXcode)
+            }
+            if !availableSDKs.isEmpty {
+                details.append("SDKs: \(availableSDKs.joined(separator: ", "))")
+            }
+            if details.isEmpty {
+                message = "Connected to Remote Mac Builder (\(latencyMs) ms)."
+            } else {
+                message = "Connected to Remote Mac Builder (\(details.joined(separator: " • ")))."
+            }
+        } else {
+            let errText = (jsonObject?["error"] as? String)
+                ?? (jsonObject?["message"] as? String)
+                ?? "Remote builder reported not ready."
+            message = LCAgentKeychain.scrubSecrets(from: errText)
+        }
+
+        return LCRemoteBuilderTestResult(
+            ok: ok,
+            message: message,
+            xcodeVersion: normalizedXcode,
+            availableSDKs: availableSDKs,
+            latencyMs: latencyMs
+        )
+    }
+
     func compile(
         project: LCStudioProjectInfo,
         projectDir: URL,
@@ -688,13 +873,19 @@ struct LCRemoteBuilderAdapter: LCStudioCompilerAdapter {
             throw LCStudioBuildError.remoteBuilderNotConfigured
         }
 
-        // Validate endpoint with LCAgentEndpointValidator so LAN http://192.168.x.x / *.local and https:// work cleanly.
+        // Validate endpoint with LCAgentEndpointValidator so LAN/Tailscale http:// and public https:// work cleanly.
         let validatedBaseURL = try LCAgentEndpointValidator.validate(rawEndpoint)
-        let buildEndpointURL = Self.resolveBuildEndpointURL(from: validatedBaseURL)
+        let buildEndpointURL = Self.resolveEndpointURL(from: validatedBaseURL, targetPath: "/api/build")
+
+        let resolvedToken = LCAgentKeychain.loadRemoteBuilderToken(for: project.id)
+            ?? settings.remoteBuilderToken
+
+        var sanitizedSettings = settings
+        sanitizedSettings.remoteBuilderToken = ""
 
         let payloadData: Data = try await lcRunOffMain {
             let files = try Self.collectUploadFiles(in: projectDir)
-            let requestBody = RemoteBuildRequest(project: project, settings: settings, files: files)
+            let requestBody = RemoteBuildRequest(project: project, settings: sanitizedSettings, files: files)
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             return try encoder.encode(requestBody)
@@ -705,14 +896,10 @@ struct LCRemoteBuilderAdapter: LCStudioCompilerAdapter {
         urlRequest.timeoutInterval = 300
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        let trimmedToken = settings.remoteBuilderToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedToken.isEmpty {
-            urlRequest.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
-        }
+        Self.applyAuthHeaders(to: &urlRequest, settings: sanitizedSettings, token: resolvedToken)
         urlRequest.httpBody = payloadData
 
-        let (responseData, response) = try await URLSession.shared.data(for: urlRequest)
+        let (responseData, response) = try await Self.builderSession.data(for: urlRequest)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw LCStudioBuildError.remoteBuilderFailed("Server returned a non-HTTP response.")
         }
@@ -721,6 +908,14 @@ struct LCRemoteBuilderAdapter: LCStudioCompilerAdapter {
         decoder.dateDecodingStrategy = .iso8601
 
         if !(200...299).contains(httpResponse.statusCode) {
+            if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
+                let decodedErr = try? decoder.decode(RemoteBuildResponse.self, from: responseData)
+                let serverMsg = decodedErr?.error ?? decodedErr?.rawLog ?? String(decoding: responseData.prefix(512), as: UTF8.self)
+                let scrubbed = LCAgentKeychain.scrubSecrets(from: serverMsg.trimmingCharacters(in: .whitespacesAndNewlines))
+                let authHint = "Remote Builder authentication failed (HTTP \(httpResponse.statusCode)). Verify your token and Authentication Mode (\(sanitizedSettings.remoteBuilderAuthMode.displayName))."
+                let combined = scrubbed.isEmpty ? authHint : "\(authHint) \(scrubbed)"
+                throw LCStudioBuildError.remoteBuilderFailed(combined)
+            }
             if let decodedErr = try? decoder.decode(RemoteBuildResponse.self, from: responseData) {
                 let rawLog = decodedErr.rawLog ?? decodedErr.error ?? "HTTP \(httpResponse.statusCode)"
                 let diagnostics = (decodedErr.diagnostics?.isEmpty == false)
@@ -739,7 +934,7 @@ struct LCRemoteBuilderAdapter: LCStudioCompilerAdapter {
                     rawLog: rawLog
                 )
             }
-            let snippet = String(decoding: responseData.prefix(2048), as: UTF8.self)
+            let snippet = LCAgentKeychain.scrubSecrets(from: String(decoding: responseData.prefix(2048), as: UTF8.self))
             throw LCStudioBuildError.remoteBuilderFailed("HTTP \(httpResponse.statusCode): \(snippet)")
         }
 
@@ -747,7 +942,7 @@ struct LCRemoteBuilderAdapter: LCStudioCompilerAdapter {
         do {
             remoteResult = try decoder.decode(RemoteBuildResponse.self, from: responseData)
         } catch {
-            let snippet = String(decoding: responseData.prefix(1024), as: UTF8.self)
+            let snippet = LCAgentKeychain.scrubSecrets(from: String(decoding: responseData.prefix(1024), as: UTF8.self))
             throw LCStudioBuildError.remoteBuilderFailed("Invalid JSON response from builder (\(error.localizedDescription)): \(snippet)")
         }
 
@@ -786,14 +981,6 @@ struct LCRemoteBuilderAdapter: LCStudioCompilerAdapter {
         )
     }
 
-    private static func resolveBuildEndpointURL(from baseURL: URL) -> URL {
-        let normalizedPath = baseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if normalizedPath.hasSuffix("api/build") {
-            return baseURL
-        }
-        return baseURL.appendingPathComponent("api").appendingPathComponent("build")
-    }
-
     private static func collectUploadFiles(in projectDir: URL) throws -> [RemoteFileEntry] {
         let fm = FileManager.default
         let canonicalRoot = projectDir.resolvingSymlinksInPath().standardizedFileURL.path
@@ -821,7 +1008,7 @@ struct LCRemoteBuilderAdapter: LCStudioCompilerAdapter {
                 }
                 continue
             }
-            guard vals?.isRegularFile == true, name != ".DS_Store" else { continue }
+            guard vals?.isRegularFile == true, name != ".DS_Store", name != "build-settings.json" else { continue }
             let size = Int64(vals?.fileSize ?? 0)
             guard size <= maxUploadedFileBytes else { continue }
 
@@ -1287,6 +1474,7 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         """
         import argparse
         import base64
+        import hmac
         import json
         import os
         import plistlib
@@ -1502,7 +1690,40 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
                 }
 
 
-        def make_handler(expected_token: str):
+        def detect_xcode_info() -> tuple[str, list[str]]:
+            xcode_ver = ""
+            try:
+                out = subprocess.check_output(["xcodebuild", "-version"], text=True, stderr=subprocess.DEVNULL)
+                lines = [line.strip() for line in out.splitlines() if line.strip()]
+                if lines:
+                    xcode_ver = lines[0]
+            except Exception:
+                xcode_ver = ""
+
+            sdks: list[str] = []
+            try:
+                out = subprocess.check_output(["xcodebuild", "-showsdks"], text=True, stderr=subprocess.DEVNULL)
+                for match in re.finditer(r"-sdk\s+(iphoneos[^\s]+)", out):
+                    sdk_name = match.group(1).strip()
+                    if sdk_name and sdk_name not in sdks:
+                        sdks.append(sdk_name)
+            except Exception:
+                pass
+            if not sdks:
+                try:
+                    ver = subprocess.check_output(
+                        ["xcrun", "--sdk", "iphoneos", "--show-sdk-version"],
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                    ).strip()
+                    if ver:
+                        sdks.append(f"iphoneos{ver}")
+                except Exception:
+                    pass
+            return xcode_ver, sdks
+
+
+        def make_handler(expected_token: str, custom_auth_header: str = ""):
             class Handler(BaseHTTPRequestHandler):
                 def _send_json(self, status: int, body: dict):
                     raw = json.dumps(body).encode("utf-8")
@@ -1515,17 +1736,41 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
                 def _authorized(self) -> bool:
                     if not expected_token:
                         return True
-                    auth = self.headers.get("Authorization", "")
-                    return auth == f"Bearer {expected_token}"
+                    auth = self.headers.get("Authorization", "").strip()
+                    if auth.lower().startswith("bearer "):
+                        candidate = auth[7:].strip()
+                        if hmac.compare_digest(candidate, expected_token):
+                            return True
+                    x_api_key = self.headers.get("X-API-Key", "").strip()
+                    if x_api_key and hmac.compare_digest(x_api_key, expected_token):
+                        return True
+                    header_name = (custom_auth_header or os.environ.get("LC_BUILDER_AUTH_HEADER", "")).strip()
+                    if header_name:
+                        custom_val = self.headers.get(header_name, "").strip()
+                        if custom_val and hmac.compare_digest(custom_val, expected_token):
+                            return True
+                    return False
 
                 def do_GET(self):
-                    if self.path.rstrip("/") == "/health":
-                        self._send_json(200, {"ok": True, "service": "livecontainer-studio-builder"})
+                    if self.path.split("?", 1)[0].rstrip("/") == "/health":
+                        if not self._authorized():
+                            self._send_json(401, {"ok": False, "error": "Unauthorized token"})
+                            return
+                        xcode_ver, sdks = detect_xcode_info()
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "service": "livecontainer-studio-builder",
+                                "xcode": xcode_ver,
+                                "sdks": sdks,
+                            },
+                        )
                         return
                     self._send_json(404, {"error": "Not found"})
 
                 def do_POST(self):
-                    if self.path.rstrip("/") != "/api/build":
+                    if self.path.split("?", 1)[0].rstrip("/") != "/api/build":
                         self._send_json(404, {"error": "Not found"})
                         return
                     if not self._authorized():
@@ -1557,12 +1802,13 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
             parser = argparse.ArgumentParser(description="LiveContainer Studio Mac Companion Builder")
             parser.add_argument("--host", default="0.0.0.0")
             parser.add_argument("--port", type=int, default=8787)
-            parser.add_argument("--token", default="", help="Optional Bearer token")
+            parser.add_argument("--token", default=os.environ.get("LC_BUILDER_TOKEN", ""), help="Optional auth token (Bearer, X-API-Key, or LC_BUILDER_AUTH_HEADER)")
+            parser.add_argument("--auth-header", default=os.environ.get("LC_BUILDER_AUTH_HEADER", ""), help="Optional custom auth header name (or set LC_BUILDER_AUTH_HEADER)")
             args = parser.parse_args()
             lan_ip = detect_lan_ip()
             print(f"LiveContainer Studio Mac Companion Builder listening on http://{lan_ip}:{args.port}")
             print("Enter that URL in LiveContainer Studio -> Build Settings -> Remote Mac Xcode Builder.")
-            ThreadingHTTPServer((args.host, args.port), make_handler(args.token)).serve_forever()
+            ThreadingHTTPServer((args.host, args.port), make_handler(args.token, args.auth_header)).serve_forever()
         """#
     }
 
@@ -1574,7 +1820,13 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         let settingsURL = LCStudioProjectStore.projectDirectory(id: projectId)
             .appendingPathComponent(Self.settingsFilename)
         if let data = try? Data(contentsOf: settingsURL),
-           let decoded = try? JSONDecoder().decode(LCStudioBuildSettings.self, from: data) {
+           var decoded = try? JSONDecoder().decode(LCStudioBuildSettings.self, from: data) {
+            let legacyToken = LCAgentKeychain.sanitizeSecret(decoded.remoteBuilderToken)
+            if !legacyToken.isEmpty {
+                try? LCAgentKeychain.saveRemoteBuilderToken(legacyToken, for: projectId)
+                decoded.remoteBuilderToken = ""
+                saveSettings(decoded, for: projectId)
+            }
             return decoded
         }
 
@@ -1594,17 +1846,45 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         return settings
     }
 
-    func saveSettings(_ settings: LCStudioBuildSettings, for projectId: String) {
+    func saveSettings(
+        _ settings: LCStudioBuildSettings,
+        for projectId: String,
+        remoteToken: String? = nil
+    ) {
+        if let remoteToken {
+            try? LCAgentKeychain.saveRemoteBuilderToken(remoteToken, for: projectId)
+        } else {
+            let inlineToken = LCAgentKeychain.sanitizeSecret(settings.remoteBuilderToken)
+            if !inlineToken.isEmpty {
+                try? LCAgentKeychain.saveRemoteBuilderToken(inlineToken, for: projectId)
+            }
+        }
+
         let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
         guard FileManager.default.fileExists(atPath: projectDir.path) else { return }
+
+        var scrubbed = settings
+        scrubbed.remoteBuilderToken = ""
 
         let settingsURL = projectDir.appendingPathComponent(Self.settingsFilename)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(settings) {
+        if let data = try? encoder.encode(scrubbed) {
             try? data.write(to: settingsURL, options: .atomic)
             LCStudioProjectStore.touchProjectUpdatedAt(id: projectId)
         }
+    }
+
+    func testRemoteBuilderConnection(
+        settings: LCStudioBuildSettings,
+        projectId: String,
+        tokenOverride: String? = nil
+    ) async throws -> LCRemoteBuilderTestResult {
+        try await LCRemoteBuilderAdapter.testConnection(
+            settings: settings,
+            projectId: projectId,
+            tokenOverride: tokenOverride
+        )
     }
 
     // MARK: - Diagnostics Queries
@@ -2048,7 +2328,7 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
                 "sourcePath": projectDir.path,
                 "archivePrefix": safeName,
                 "skipSymlinks": true,
-                "excludedNames": [".build", ".git", ".DS_Store", "__MACOSX"],
+                "excludedNames": [".build", ".git", ".DS_Store", "__MACOSX", "build-settings.json"],
             ]]
             if let archiveError = LCCreateZipArchive(destURL.path, mappings) {
                 try? fm.removeItem(at: destURL)

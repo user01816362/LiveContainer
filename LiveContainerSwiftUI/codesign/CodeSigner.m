@@ -16,6 +16,7 @@
 #import <errno.h>
 #import <stdio.h>
 #import "AppleCerts.h"
+#import "LCMachOUtils.h"
 
 CFArrayRef SecCertificateCopyOrganizationalUnit(SecCertificateRef certificate);
 CFAbsoluteTime SecCertificateNotValidAfter(SecCertificateRef certificate);
@@ -150,6 +151,7 @@ static NSError *signFile(NSURL *url, NSDictionary *parameters) {
     // Replace the original with a newly signed inode so the kernel discards its cached signature.
     NSURL *copy = [directory URLByAppendingPathComponent:url.lastPathComponent isDirectory:NO];
     if ([fm copyItemAtURL:url toURL:copy error:&error]) {
+        LCFixMachOCodeSignatureForSigning(copy.fileSystemRepresentation);
         error = applySignature(copy, parameters);
         if (!error && rename(copy.fileSystemRepresentation, url.fileSystemRepresentation) != 0) {
             error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
@@ -221,6 +223,7 @@ static void signFiles(NSArray<NSURL *> *files, NSData *data, NSString *password,
     NSMutableData *blob = [NSMutableData dataWithBytes:header length:sizeof(header)];
     [blob appendData:entitlementData];
 
+    LCFixMachOCodeSignatureForSigning(fileURL.fileSystemRepresentation);
     NSError *error = applySignature(fileURL, @{
         (__bridge id)kSecCodeSignerIdentifier: bundleId ?: @"",
         (__bridge id)kSecCodeSignerIdentity: NSNull.null,

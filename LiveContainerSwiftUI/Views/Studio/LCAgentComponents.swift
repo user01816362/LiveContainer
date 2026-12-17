@@ -3,10 +3,13 @@
 //  LiveContainerSwiftUI
 //
 //  Liquid Glass reusable components & modal sheets for the LiveContainer Studio
-//  AI Agent: top-bar Studio trigger, TabView MiniPlayer status accessory, live
-//  streaming write preview, unified diff cards, expandable tool call cards,
-//  collapsible thinking blocks, interactive ask_user cards, queued steer chips,
-//  and Session History / APFS Checkpoint / Fresh-Eyes Review sheets.
+//  AI Agent: top-bar Studio trigger, TabView MiniPlayer status accessory,
+//  block-level streaming-safe Markdown & syntax-highlighted code cards, off-main
+//  image cache & preview, live streaming write preview, WCAG-accessible unified
+//  diff cards, expandable tool call cards, collapsible thinking blocks,
+//  interactive ask_user cards, queued steer chips, contextual recovery banners,
+//  shared model picker rows, and Session History / APFS Checkpoint / Fresh-Eyes
+//  Review sheets.
 //
 
 import SwiftUI
@@ -60,6 +63,42 @@ enum LCAgentDisplayHelpers {
             return "\(Int((seconds * 1000).rounded()))ms"
         }
         return String(format: "%.1fs", seconds)
+    }
+
+    nonisolated static func formatElapsed(from start: Date, to end: Date = Date()) -> String {
+        let totalSeconds = max(0, Int(end.timeIntervalSince(start)))
+        let minutes = totalSeconds / 60
+        let seconds = totalSeconds % 60
+        return String(format: "%d:%02d", minutes, seconds)
+    }
+
+    nonisolated static func formatTokenCount(_ tokens: Int, includeUnit: Bool = true) -> String {
+        let suffix = includeUnit ? " tok" : ""
+        if tokens >= 1_000_000 {
+            return String(format: "%.1fM%@", Double(tokens) / 1_000_000.0, suffix)
+        }
+        if tokens >= 1_000 {
+            let value = Double(tokens) / 1_000.0
+            if value >= 100 {
+                return "\(tokens / 1_000)k\(suffix)"
+            }
+            return String(format: "%.1fk%@", value, suffix)
+        }
+        return "\(tokens)\(suffix)"
+    }
+
+    nonisolated static func formatContextWindow(_ tokens: Int) -> String {
+        if tokens >= 1_000_000 {
+            let millions = Double(tokens) / 1_000_000.0
+            if abs(millions - millions.rounded()) < 0.05 {
+                return "\(Int(millions.rounded()))M"
+            }
+            return String(format: "%.1fM", millions)
+        }
+        if tokens >= 1_000 {
+            return "\(tokens / 1_000)k"
+        }
+        return "\(tokens)"
     }
 
     nonisolated static func tailLines(of content: String, maxLines: Int = 10) -> String {
@@ -127,6 +166,726 @@ enum LCAgentDisplayHelpers {
     }
 }
 
+// MARK: - Off-Main Decoded Image Cache & Views
+
+final class LCAgentImageCache: @unchecked Sendable {
+    static let shared = LCAgentImageCache()
+
+    private let cache: NSCache<NSString, UIImage>
+
+    private init() {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 64
+        cache.totalCostLimit = 48 * 1024 * 1024
+        self.cache = cache
+    }
+
+    nonisolated static func cacheKey(for base64: String) -> String {
+        let prefix = base64.prefix(32)
+        let suffix = base64.suffix(24)
+        return "\(base64.count):\(prefix):\(suffix)"
+    }
+
+    func cachedImage(forKey key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(_ image: UIImage, forKey key: String) {
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let cost = max(1, Int(pixelWidth * pixelHeight * 4))
+        cache.setObject(image, forKey: key as NSString, cost: cost)
+    }
+
+    func decodeImage(base64: String, cacheKey: String) async -> UIImage? {
+        if let existing = cachedImage(forKey: cacheKey) {
+            return existing
+        }
+        let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+            guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters),
+                  let image = UIImage(data: data) else {
+                return nil
+            }
+            return image.preparingForDisplay() ?? image
+        }.value
+
+        if let decoded {
+            store(decoded, forKey: cacheKey)
+        }
+        return decoded
+    }
+}
+
+struct LCAgentImagePreviewItem: Identifiable {
+    let id = UUID()
+    let image: UIImage
+    let caption: String?
+}
+
+struct LCAgentCachedBase64ImageView: View {
+    let base64: String
+    var caption: String? = nil
+    var contentMode: ContentMode = .fit
+    var maxHeight: CGFloat = 220
+    var cornerRadius: CGFloat = 14
+    var onTap: ((UIImage) -> Void)? = nil
+
+    @State private var loadedImage: UIImage?
+    @State private var didFailDecode = false
+
+    private var key: String {
+        LCAgentImageCache.cacheKey(for: base64)
+    }
+
+    var body: some View {
+        let displayImage = loadedImage ?? LCAgentImageCache.shared.cachedImage(forKey: key)
+
+        Group {
+            if let displayImage {
+                let imageView = Image(uiImage: displayImage)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+                    .frame(maxHeight: maxHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                    }
+
+                if let onTap {
+                    Button {
+                        onTap(displayImage)
+                    } label: {
+                        imageView
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(caption ?? "Attached image")
+                    .accessibilityHint("Opens full-screen image preview.")
+                } else {
+                    imageView
+                }
+            } else if didFailDecode {
+                HStack(spacing: 6) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .foregroundStyle(.secondary)
+                    Text("Unable to preview image")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(Color(.secondarySystemGroupedBackground))
+                }
+            } else {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color(.secondarySystemGroupedBackground))
+                    .frame(width: min(maxHeight, 120), height: min(maxHeight, 90))
+                    .overlay {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+            }
+        }
+        .task(id: key) {
+            if let cached = LCAgentImageCache.shared.cachedImage(forKey: key) {
+                loadedImage = cached
+                didFailDecode = false
+                return
+            }
+            let decoded = await LCAgentImageCache.shared.decodeImage(base64: base64, cacheKey: key)
+            if let decoded {
+                loadedImage = decoded
+                didFailDecode = false
+            } else {
+                didFailDecode = true
+            }
+        }
+    }
+}
+
+struct LCAgentImagePreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let item: LCAgentImagePreviewItem
+    @State private var copiedTick = 0
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                ScrollView([.horizontal, .vertical]) {
+                    Image(uiImage: item.image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(16)
+                }
+
+                if let caption = LCAgentDisplayHelpers.nonEmpty(item.caption) {
+                    Text(caption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                }
+            }
+            .background {
+                Color(.systemBackground)
+                    .ignoresSafeArea()
+            }
+            .navigationTitle("Image Preview")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        UIPasteboard.general.image = item.image
+                        copiedTick += 1
+                    } label: {
+                        Label(copiedTick > 0 ? "Copied" : "Copy Image", systemImage: copiedTick > 0 ? "checkmark" : "doc.on.doc")
+                    }
+                    .sensoryFeedback(.success, trigger: copiedTick)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Streaming-Safe Block-Level Markdown Renderer & Syntax Code Block Card
+
+enum LCAgentMarkdownBlock: Identifiable, Equatable, Sendable {
+    case heading(id: Int, level: Int, text: String)
+    case paragraph(id: Int, text: String)
+    case codeBlock(id: Int, language: String?, code: String, isClosed: Bool)
+    case bulletItem(id: Int, indent: Int, text: String)
+    case numberedItem(id: Int, number: String, indent: Int, text: String)
+    case blockquote(id: Int, text: String)
+    case thematicBreak(id: Int)
+
+    var id: Int {
+        switch self {
+        case .heading(let id, _, _),
+             .paragraph(let id, _),
+             .codeBlock(let id, _, _, _),
+             .bulletItem(let id, _, _),
+             .numberedItem(let id, _, _, _),
+             .blockquote(let id, _),
+             .thematicBreak(let id):
+            return id
+        }
+    }
+}
+
+enum LCAgentMarkdownParser {
+    nonisolated static func parse(_ source: String) -> [LCAgentMarkdownBlock] {
+        let normalized = source
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+
+        var blocks: [LCAgentMarkdownBlock] = []
+        var nextID = 0
+        var index = 0
+
+        func makeID() -> Int {
+            defer { nextID += 1 }
+            return nextID
+        }
+
+        while index < lines.count {
+            let line = lines[index]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.isEmpty {
+                index += 1
+                continue
+            }
+
+            // 1. Fenced code block (handles unclosed trailing fence safely during streaming)
+            if trimmed.hasPrefix("```") {
+                let rawLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                let language = rawLang.isEmpty ? nil : rawLang
+                index += 1
+                var codeLines: [String] = []
+                var isClosed = false
+                while index < lines.count {
+                    let candidate = lines[index]
+                    if candidate.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                        isClosed = true
+                        index += 1
+                        break
+                    }
+                    codeLines.append(candidate)
+                    index += 1
+                }
+                blocks.append(
+                    .codeBlock(
+                        id: makeID(),
+                        language: language,
+                        code: codeLines.joined(separator: "\n"),
+                        isClosed: isClosed
+                    )
+                )
+                continue
+            }
+
+            // 2. Thematic break (---, ***, ___)
+            if isThematicBreak(trimmed) {
+                blocks.append(.thematicBreak(id: makeID()))
+                index += 1
+                continue
+            }
+
+            // 3. Heading (# .. ######)
+            if let heading = parseHeading(trimmed) {
+                blocks.append(.heading(id: makeID(), level: heading.level, text: heading.text))
+                index += 1
+                continue
+            }
+
+            // 4. Blockquote (> ...)
+            if trimmed.hasPrefix(">") {
+                var quoteLines: [String] = []
+                while index < lines.count {
+                    let candidate = lines[index].trimmingCharacters(in: .whitespaces)
+                    guard candidate.hasPrefix(">") else { break }
+                    var stripped = String(candidate.dropFirst())
+                    if stripped.hasPrefix(" ") {
+                        stripped = String(stripped.dropFirst())
+                    }
+                    quoteLines.append(stripped)
+                    index += 1
+                }
+                blocks.append(.blockquote(id: makeID(), text: quoteLines.joined(separator: "\n")))
+                continue
+            }
+
+            // 5. Bullet list item (-, *, +)
+            if let bullet = parseBullet(line) {
+                blocks.append(.bulletItem(id: makeID(), indent: bullet.indent, text: bullet.text))
+                index += 1
+                continue
+            }
+
+            // 6. Numbered list item (1. ...)
+            if let numbered = parseNumbered(line) {
+                blocks.append(.numberedItem(id: makeID(), number: numbered.number, indent: numbered.indent, text: numbered.text))
+                index += 1
+                continue
+            }
+
+            // 7. Paragraph (coalesce contiguous plain lines)
+            var paragraphLines: [String] = [line]
+            index += 1
+            while index < lines.count {
+                let nextLine = lines[index]
+                let nextTrimmed = nextLine.trimmingCharacters(in: .whitespaces)
+                if nextTrimmed.isEmpty
+                    || nextTrimmed.hasPrefix("```")
+                    || nextTrimmed.hasPrefix(">")
+                    || isThematicBreak(nextTrimmed)
+                    || parseHeading(nextTrimmed) != nil
+                    || parseBullet(nextLine) != nil
+                    || parseNumbered(nextLine) != nil {
+                    break
+                }
+                paragraphLines.append(nextLine)
+                index += 1
+            }
+            blocks.append(.paragraph(id: makeID(), text: paragraphLines.joined(separator: "\n")))
+        }
+
+        return blocks
+    }
+
+    private nonisolated static func isThematicBreak(_ trimmed: String) -> Bool {
+        let stripped = trimmed.replacingOccurrences(of: " ", with: "")
+        guard stripped.count >= 3 else { return false }
+        return stripped.allSatisfy { $0 == "-" }
+            || stripped.allSatisfy { $0 == "*" }
+            || stripped.allSatisfy { $0 == "_" }
+    }
+
+    private nonisolated static func parseHeading(_ trimmed: String) -> (level: Int, text: String)? {
+        var hashes = 0
+        for ch in trimmed {
+            if ch == "#" {
+                hashes += 1
+            } else {
+                break
+            }
+        }
+        guard (1...6).contains(hashes) else { return nil }
+        let rest = trimmed.dropFirst(hashes)
+        guard rest.first == " " else { return nil }
+        let title = rest.dropFirst().trimmingCharacters(in: .whitespaces)
+        guard !title.isEmpty else { return nil }
+        return (hashes, title)
+    }
+
+    private nonisolated static func parseBullet(_ line: String) -> (indent: Int, text: String)? {
+        let leadingSpaces = line.prefix(while: { $0 == " " || $0 == "\t" })
+        let indent = leadingSpaces.reduce(into: 0) { count, ch in
+            count += (ch == "\t" ? 2 : 1)
+        } / 2
+        let remainder = line.dropFirst(leadingSpaces.count)
+        guard let marker = remainder.first, marker == "-" || marker == "*" || marker == "+" else {
+            return nil
+        }
+        let afterMarker = remainder.dropFirst()
+        guard afterMarker.first == " " else { return nil }
+        let body = String(afterMarker.dropFirst()).trimmingCharacters(in: .whitespaces)
+        guard !body.isEmpty else { return nil }
+        return (min(indent, 3), body)
+    }
+
+    private nonisolated static func parseNumbered(_ line: String) -> (number: String, indent: Int, text: String)? {
+        let leadingSpaces = line.prefix(while: { $0 == " " || $0 == "\t" })
+        let indent = leadingSpaces.reduce(into: 0) { count, ch in
+            count += (ch == "\t" ? 2 : 1)
+        } / 2
+        let remainder = line.dropFirst(leadingSpaces.count)
+        let digits = remainder.prefix(while: { $0.isASCII && $0.isNumber })
+        guard !digits.isEmpty, digits.count <= 4 else { return nil }
+        let afterDigits = remainder.dropFirst(digits.count)
+        guard afterDigits.first == "." || afterDigits.first == ")" else { return nil }
+        let afterPunct = afterDigits.dropFirst()
+        guard afterPunct.first == " " else { return nil }
+        let body = String(afterPunct.dropFirst()).trimmingCharacters(in: .whitespaces)
+        guard !body.isEmpty else { return nil }
+        return (String(digits), min(indent, 3), body)
+    }
+}
+
+enum LCAgentCodeSyntaxHighlighter {
+    private static let keywords: Set<String> = [
+        // Swift / ObjC / C
+        "actor", "any", "as", "async", "await", "break", "case", "catch", "class",
+        "continue", "default", "defer", "do", "else", "enum", "extension", "fallthrough",
+        "false", "fileprivate", "final", "for", "func", "guard", "if", "import", "in",
+        "init", "inout", "internal", "is", "let", "mutating", "nil", "nonisolated",
+        "open", "operator", "override", "private", "protocol", "public", "repeat",
+        "rethrows", "return", "self", "Self", "some", "static", "struct", "subscript",
+        "super", "switch", "throw", "throws", "true", "try", "typealias", "var", "weak",
+        "where", "while", "void", "const", "int", "bool", "char", "uint8_t", "size_t",
+        "typedef", "sizeof", "NULL", "YES", "NO", "id", "instancetype",
+        // Python / JS / TS / Shell
+        "def", "lambda", "from", "with", "yield", "pass", "raise", "None", "True", "False",
+        "function", "export", "interface", "type", "new", "typeof", "null", "undefined",
+        "fi", "then", "elif", "esac", "done", "local", "echo"
+    ]
+
+    nonisolated static func highlight(_ code: String, language: String?) -> AttributedString {
+        // Keep scrolling smooth on huge dumps by falling back to plain monospaced text.
+        guard code.count <= 24_000 else {
+            return AttributedString(code)
+        }
+
+        let lowerLang = (language ?? "").lowercased()
+        let hashComments = ["py", "python", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "ruby", "rb", "makefile"].contains(lowerLang)
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false)
+        var result = AttributedString()
+
+        for (lineIndex, rawLine) in lines.enumerated() {
+            if lineIndex > 0 {
+                result.append(AttributedString("\n"))
+            }
+            let line = String(rawLine)
+            result.append(highlightLine(line, hashComments: hashComments))
+        }
+        return result
+    }
+
+    private nonisolated static func highlightLine(_ line: String, hashComments: Bool) -> AttributedString {
+        var output = AttributedString()
+        var idx = line.startIndex
+
+        while idx < line.endIndex {
+            let ch = line[idx]
+
+            // Line comments: // ... or # ...
+            if ch == "/" {
+                let next = line.index(after: idx)
+                if next < line.endIndex && line[next] == "/" {
+                    var comment = AttributedString(String(line[idx...]))
+                    comment[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.secondary
+                    output.append(comment)
+                    break
+                }
+            }
+            if hashComments && ch == "#" {
+                var comment = AttributedString(String(line[idx...]))
+                comment[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.secondary
+                output.append(comment)
+                break
+            }
+
+            // Double-quoted strings
+            if ch == "\"" {
+                var cursor = line.index(after: idx)
+                var escaped = false
+                while cursor < line.endIndex {
+                    let cur = line[cursor]
+                    cursor = line.index(after: cursor)
+                    if escaped {
+                        escaped = false
+                    } else if cur == "\\" {
+                        escaped = true
+                    } else if cur == "\"" {
+                        break
+                    }
+                }
+                var literal = AttributedString(String(line[idx..<cursor]))
+                literal[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.red
+                output.append(literal)
+                idx = cursor
+                continue
+            }
+
+            // Attributes / preprocessor directives (@MainActor, @State, #if)
+            if ch == "@" || (!hashComments && ch == "#") {
+                var cursor = line.index(after: idx)
+                while cursor < line.endIndex && (line[cursor].isLetter || line[cursor].isNumber || line[cursor] == "_") {
+                    cursor = line.index(after: cursor)
+                }
+                if cursor > line.index(after: idx) {
+                    var token = AttributedString(String(line[idx..<cursor]))
+                    token[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.indigo
+                    output.append(token)
+                    idx = cursor
+                    continue
+                }
+            }
+
+            // Identifiers & keywords
+            if ch.isLetter || ch == "_" {
+                var cursor = line.index(after: idx)
+                while cursor < line.endIndex && (line[cursor].isLetter || line[cursor].isNumber || line[cursor] == "_") {
+                    cursor = line.index(after: cursor)
+                }
+                let word = String(line[idx..<cursor])
+                var token = AttributedString(word)
+                if keywords.contains(word) {
+                    token[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.purple
+                } else if let first = word.first, first.isUppercase, word.count > 1 {
+                    token[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.teal
+                }
+                output.append(token)
+                idx = cursor
+                continue
+            }
+
+            // Numeric literals
+            if ch.isASCII && ch.isNumber {
+                var cursor = line.index(after: idx)
+                while cursor < line.endIndex {
+                    let c = line[cursor]
+                    if c.isNumber || c == "." || c == "_" || c == "x" || c == "X" || ("a"..."f").contains(c) || ("A"..."F").contains(c) {
+                        cursor = line.index(after: cursor)
+                    } else {
+                        break
+                    }
+                }
+                var number = AttributedString(String(line[idx..<cursor]))
+                number[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.blue
+                output.append(number)
+                idx = cursor
+                continue
+            }
+
+            // Plain punctuation / whitespace run
+            var cursor = line.index(after: idx)
+            while cursor < line.endIndex {
+                let c = line[cursor]
+                if c == "/" || c == "\"" || c == "@" || c == "#" || c.isLetter || c == "_" || (c.isASCII && c.isNumber) {
+                    break
+                }
+                cursor = line.index(after: cursor)
+            }
+            output.append(AttributedString(String(line[idx..<cursor])))
+            idx = cursor
+        }
+
+        return output
+    }
+}
+
+struct LCAgentCodeBlockView: View {
+    let language: String?
+    let code: String
+    let isClosed: Bool
+
+    @State private var copyTick = 0
+    @State private var showCopied = false
+
+    private var languageTitle: String {
+        if let language = LCAgentDisplayHelpers.nonEmpty(language) {
+            return language.uppercased()
+        }
+        return "CODE"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    Text(languageTitle)
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    if !isClosed {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                }
+                .padding(.leading, 12)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    UIPasteboard.general.string = code
+                    copyTick += 1
+                    showCopied = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: showCopied ? "checkmark" : "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                        Text(showCopied ? "Copied" : "Copy")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(showCopied ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
+                    .padding(.horizontal, 12)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .sensoryFeedback(.success, trigger: copyTick)
+                .accessibilityLabel(showCopied ? "Code copied" : "Copy \(languageTitle) code")
+            }
+            .background {
+                Color.primary.opacity(0.04)
+            }
+
+            Divider()
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(LCAgentCodeSyntaxHighlighter.highlight(code, language: language))
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(.tertiarySystemGroupedBackground))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+        }
+        .task(id: copyTick) {
+            guard copyTick > 0 else { return }
+            try? await Task.sleep(for: .seconds(1.8))
+            showCopied = false
+        }
+    }
+}
+
+struct LCAgentMarkdownView: View {
+    let text: String
+
+    var body: some View {
+        let blocks = LCAgentMarkdownParser.parse(text)
+
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(blocks) { block in
+                switch block {
+                case .heading(_, let level, let headingText):
+                    inlineMarkdownText(headingText)
+                        .font(headingFont(for: level))
+                        .foregroundStyle(.primary)
+                        .padding(.top, level <= 2 ? 4 : 2)
+                case .paragraph(_, let bodyText):
+                    inlineMarkdownText(bodyText)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                case .codeBlock(_, let language, let code, let isClosed):
+                    LCAgentCodeBlockView(language: language, code: code, isClosed: isClosed)
+                case .bulletItem(_, let indent, let itemText):
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("•")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        inlineMarkdownText(itemText)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.leading, CGFloat(indent) * 14)
+                case .numberedItem(_, let number, let indent, let itemText):
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("\(number).")
+                            .font(.callout.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        inlineMarkdownText(itemText)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.leading, CGFloat(indent) * 14)
+                case .blockquote(_, let quoteText):
+                    HStack(alignment: .top, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.65))
+                            .frame(width: 3)
+                        inlineMarkdownText(quoteText)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.vertical, 2)
+                case .thematicBreak:
+                    Divider()
+                        .padding(.vertical, 4)
+                }
+            }
+        }
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func headingFont(for level: Int) -> Font {
+        switch level {
+        case 1:
+            return .title3.weight(.bold)
+        case 2:
+            return .headline.weight(.semibold)
+        default:
+            return .subheadline.weight(.semibold)
+        }
+    }
+
+    private func inlineMarkdownText(_ raw: String) -> Text {
+        if let parsed = try? AttributedString(
+            markdown: raw,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(parsed)
+        }
+        return Text(raw)
+    }
+}
+
 // MARK: - Badge Pill
 
 struct LCAgentBadgePill: View {
@@ -161,6 +920,63 @@ struct LCAgentBadgePill: View {
     }
 }
 
+// MARK: - Shared Model Picker Row
+
+struct LCAgentModelPickerRow: View {
+    let displayName: String
+    let modelID: String
+    let contextWindow: Int
+    let supportsThinking: Bool
+    let supportsVision: Bool
+    let isSelected: Bool
+    let onSelect: () -> Void
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(displayName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                    Text(modelID)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    HStack(spacing: 6) {
+                        if contextWindow > 0 {
+                            LCAgentBadgePill(
+                                "\(LCAgentDisplayHelpers.formatContextWindow(contextWindow)) ctx",
+                                tint: .secondary
+                            )
+                        }
+                        if supportsThinking {
+                            LCAgentBadgePill("Thinking", systemImage: "brain", tint: .purple)
+                        }
+                        if supportsVision {
+                            LCAgentBadgePill("Vision", systemImage: "eye", tint: .blue)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.tint)
+                        .accessibilityLabel("Selected model")
+                }
+            }
+            .padding(.vertical, 2)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 // MARK: - Top-Bar Studio Trigger Button
 
 /// Compact top-bar Studio / AI Agent trigger button placed in `.topBarLeading`.
@@ -169,6 +985,7 @@ struct LCAgentBadgePill: View {
 struct LCAgentTopBarButton: View {
     let action: () -> Void
     private let manager = LCAgentSessionManager.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let status = manager.statusSummary
@@ -177,7 +994,7 @@ struct LCAgentTopBarButton: View {
                 if status.hasPendingQuestions {
                     Image(systemName: "questionmark.bubble.fill")
                         .foregroundStyle(.orange)
-                        .symbolEffect(.pulse, isActive: true)
+                        .symbolEffect(.pulse, isActive: !reduceMotion)
                 } else if status.isRunning {
                     ProgressView()
                         .controlSize(.small)
@@ -245,6 +1062,7 @@ struct LCAgentStatusAccessoryBar: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -282,6 +1100,8 @@ struct LCAgentLiveWriteCard: View {
     let byteCount: Int
     let tailLines: String
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         let preview = LCAgentDisplayHelpers.tailLines(of: tailLines, maxLines: 10)
 
@@ -301,8 +1121,8 @@ struct LCAgentLiveWriteCard: View {
                 Text("+\(lineCount) lines")
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.green)
-                    .contentTransition(.numericText())
-                    .animation(.snappy(duration: 0.2), value: lineCount)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: lineCount)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background {
@@ -342,12 +1162,19 @@ struct LCAgentLiveWriteCard: View {
                 }
                 .background {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.secondary.opacity(0.10))
+                        .fill(Color(.tertiarySystemGroupedBackground))
                 }
             }
         }
         .padding(12)
-        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        .background {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Writing \(filePath), \(lineCount) lines")
     }
@@ -364,12 +1191,17 @@ struct LCAgentDiffCard: View {
     var onOpenInIDE: (() -> Void)? = nil
 
     @State private var isExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                withAnimation(.snappy(duration: 0.22)) {
+                if reduceMotion {
                     isExpanded.toggle()
+                } else {
+                    withAnimation(.snappy(duration: 0.22)) {
+                        isExpanded.toggle()
+                    }
                 }
             } label: {
                 HStack(spacing: 8) {
@@ -409,6 +1241,7 @@ struct LCAgentDiffCard: View {
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                 }
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -426,15 +1259,25 @@ struct LCAgentDiffCard: View {
                         } label: {
                             Label("Open in IDE", systemImage: "chevron.left.forwardslash.chevron.right")
                                 .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 36)
                         }
-                        .buttonStyle(.glass)
-                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
             }
         }
-        .padding(12)
-        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        }
     }
 }
 
@@ -443,30 +1286,47 @@ private struct LCAgentDiffChangeBar: View {
     let deletions: Int
 
     var body: some View {
-        let total = max(additions + deletions, 1)
         let segments = 5
-        let greenCount = additions == 0 ? 0 : max(1, Int((Double(additions) / Double(total) * Double(segments)).rounded()))
-        let redCount = deletions == 0 ? 0 : min(segments - greenCount, max(1, segments - greenCount))
-        let neutralCount = max(0, segments - greenCount - redCount)
+        let counts = segmentCounts(segments: segments)
 
         HStack(spacing: 2) {
-            ForEach(0..<greenCount, id: \.self) { _ in
+            ForEach(0..<counts.green, id: \.self) { _ in
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(Color.green)
                     .frame(width: 5, height: 6)
             }
-            ForEach(0..<redCount, id: \.self) { _ in
+            ForEach(0..<counts.red, id: \.self) { _ in
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(Color.red)
                     .frame(width: 5, height: 6)
             }
-            ForEach(0..<neutralCount, id: \.self) { _ in
+            ForEach(0..<counts.neutral, id: \.self) { _ in
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(Color.secondary.opacity(0.28))
                     .frame(width: 5, height: 6)
             }
         }
         .accessibilityHidden(true)
+    }
+
+    private func segmentCounts(segments: Int) -> (green: Int, red: Int, neutral: Int) {
+        let posAdd = max(0, additions)
+        let posDel = max(0, deletions)
+        if posAdd == 0 && posDel == 0 {
+            return (0, 0, segments)
+        }
+        if posAdd == 0 {
+            return (0, segments, 0)
+        }
+        if posDel == 0 {
+            return (segments, 0, 0)
+        }
+        let ratio = Double(posAdd) / Double(posAdd + posDel)
+        let rawGreen = Int((ratio * Double(segments)).rounded())
+        let green = min(segments - 1, max(1, rawGreen))
+        let red = max(1, segments - green)
+        let neutral = max(0, segments - green - red)
+        return (green, red, neutral)
     }
 }
 
@@ -475,47 +1335,89 @@ private struct LCAgentDiffHunkBody: View {
 
     var body: some View {
         let lines = LCAgentDisplayHelpers.parseDiffLines(unifiedDiff)
-        ScrollView(.horizontal, showsIndicators: true) {
+
+        ScrollView([.horizontal, .vertical], showsIndicators: true) {
             LazyVStack(alignment: .leading, spacing: 1) {
                 ForEach(lines) { line in
-                    Text(line.text.isEmpty ? " " : line.text)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(foregroundColor(for: line.kind))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 1.5)
-                        .background {
-                            backgroundColor(for: line.kind)
-                        }
+                    diffLineRow(line)
                 }
             }
             .padding(.vertical, 4)
         }
-        .frame(maxHeight: 240)
+        .frame(maxHeight: 260)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .background {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.secondary.opacity(0.08))
+                .fill(Color(.tertiarySystemGroupedBackground))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
         }
         .textSelection(.enabled)
     }
 
-    private func foregroundColor(for kind: LCAgentDiffLine.Kind) -> Color {
-        switch kind {
-        case .addition: return .green
-        case .deletion: return .red
-        case .hunk: return .accentColor
-        case .header: return .secondary
-        case .context: return .primary
-        }
-    }
-
-    private func backgroundColor(for kind: LCAgentDiffLine.Kind) -> Color {
-        switch kind {
-        case .addition: return Color.green.opacity(0.14)
-        case .deletion: return Color.red.opacity(0.14)
-        case .hunk: return Color.accentColor.opacity(0.10)
-        case .header, .context: return .clear
+    @ViewBuilder
+    private func diffLineRow(_ line: LCAgentDiffLine) -> some View {
+        switch line.kind {
+        case .addition:
+            let content = line.text.hasPrefix("+") ? String(line.text.dropFirst()) : line.text
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("+")
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(.green)
+                    .frame(width: 10, alignment: .center)
+                Text(content.isEmpty ? " " : content)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.primary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background {
+                Color.green.opacity(0.14)
+            }
+        case .deletion:
+            let content = line.text.hasPrefix("-") ? String(line.text.dropFirst()) : line.text
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("-")
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(.red)
+                    .frame(width: 10, alignment: .center)
+                Text(content.isEmpty ? " " : content)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.primary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background {
+                Color.red.opacity(0.14)
+            }
+        case .hunk:
+            Text(line.text)
+                .font(.caption2.monospaced().weight(.semibold))
+                .foregroundStyle(.tint)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2.5)
+                .background {
+                    Color.accentColor.opacity(0.10)
+                }
+        case .header:
+            Text(line.text)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 1.5)
+        case .context:
+            Text(line.text.isEmpty ? " " : line.text)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 1.5)
         }
     }
 }
@@ -532,12 +1434,17 @@ struct LCAgentToolCallCard: View {
     let durationSeconds: Double?
 
     @State private var isExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                withAnimation(.snappy(duration: 0.2)) {
+                if reduceMotion {
                     isExpanded.toggle()
+                } else {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        isExpanded.toggle()
+                    }
                 }
             } label: {
                 HStack(spacing: 8) {
@@ -573,6 +1480,7 @@ struct LCAgentToolCallCard: View {
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                 }
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -592,18 +1500,18 @@ struct LCAgentToolCallCard: View {
                         )
                     }
                 }
-                .padding(.top, 2)
+                .padding(.bottom, 6)
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.vertical, 2)
         .background {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(isError ? Color.red.opacity(0.08) : Color.secondary.opacity(0.09))
+                .fill(isError ? Color.red.opacity(0.08) : Color(.secondarySystemGroupedBackground))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isError ? Color.red.opacity(0.28) : Color.secondary.opacity(0.18), lineWidth: 0.75)
+                .strokeBorder(isError ? Color.red.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 0.75)
         }
     }
 
@@ -631,6 +1539,9 @@ private struct LCAgentToolPayloadBlock: View {
     let payload: String
     let tint: Color
 
+    @State private var copyTick = 0
+    @State private var copied = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
@@ -640,12 +1551,17 @@ private struct LCAgentToolPayloadBlock: View {
                 Spacer()
                 Button {
                     UIPasteboard.general.string = payload
+                    copyTick += 1
+                    copied = true
                 } label: {
-                    Image(systemName: "doc.on.doc")
-                        .font(.caption2)
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.caption)
+                        .foregroundStyle(copied ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
+                        .frame(minWidth: 44, minHeight: 32)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+                .sensoryFeedback(.success, trigger: copyTick)
                 .accessibilityLabel("Copy \(title)")
             }
 
@@ -660,8 +1576,13 @@ private struct LCAgentToolPayloadBlock: View {
             .padding(8)
             .background {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.secondary.opacity(0.08))
+                    .fill(Color(.tertiarySystemGroupedBackground))
             }
+        }
+        .task(id: copyTick) {
+            guard copyTick > 0 else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            copied = false
         }
     }
 }
@@ -673,12 +1594,17 @@ struct LCAgentThinkingCard: View {
     let isStreaming: Bool
 
     @State private var isExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                withAnimation(.snappy(duration: 0.2)) {
+                if reduceMotion {
                     isExpanded.toggle()
+                } else {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        isExpanded.toggle()
+                    }
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -700,6 +1626,7 @@ struct LCAgentThinkingCard: View {
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                 }
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -715,15 +1642,44 @@ struct LCAgentThinkingCard: View {
                         .textSelection(.enabled)
                 }
                 .frame(maxHeight: 180)
-                .padding(.top, 2)
+                .padding(.bottom, 6)
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 2)
         .background {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.secondary.opacity(0.08))
+                .fill(Color(.secondarySystemGroupedBackground))
         }
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        }
+    }
+}
+
+struct LCAgentEncryptedReasoningCapsule: View {
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "lock.shield")
+                .font(.caption2.weight(.semibold))
+                .accessibilityHidden(true)
+            Text("Encrypted reasoning preserved for next turn")
+                .font(.caption2)
+                .lineLimit(1)
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background {
+            Capsule()
+                .fill(Color(.secondarySystemGroupedBackground))
+        }
+        .overlay {
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -770,13 +1726,17 @@ struct LCAgentQuestionCard: View {
                 } label: {
                     Label("Submit Answer", systemImage: "paperplane.fill")
                         .font(.subheadline.weight(.semibold))
+                        .frame(minHeight: 36)
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
                 .disabled(!allQuestionsAnswered)
             }
         }
         .padding(14)
-        .glassEffect(.regular, in: .rect(cornerRadius: 20))
+        .background {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+        }
         .overlay {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
@@ -848,11 +1808,13 @@ private struct LCAgentSingleQuestionBlock: View {
                                 Spacer(minLength: 4)
                             }
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, 10)
+                            .frame(minHeight: 44)
                             .background {
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08))
+                                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color(.tertiarySystemGroupedBackground))
                             }
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -864,10 +1826,11 @@ private struct LCAgentSingleQuestionBlock: View {
                     .textFieldStyle(.plain)
                     .font(.subheadline)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
                     .background {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.secondary.opacity(0.10))
+                            .fill(Color(.tertiarySystemGroupedBackground))
                     }
                     .onChange(of: customText) { _, newValue in
                         onCustomTextChanged(newValue)
@@ -884,10 +1847,11 @@ struct LCAgentQueuedSteerChip: View {
     let onRemove: () -> Void
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Image(systemName: "arrow.turn.down.right")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.tint)
+                .padding(.leading, 10)
                 .accessibilityHidden(true)
             Text(text)
                 .font(.caption)
@@ -895,73 +1859,215 @@ struct LCAgentQueuedSteerChip: View {
                 .truncationMode(.tail)
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Remove queued steer: \(text)")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .frame(minHeight: 36)
         .glassEffect(.regular, in: .capsule)
     }
 }
 
-// MARK: - Interrupted / Failed Turn Recovery Banner
+// MARK: - Contextual Actionable Error & Recovery Banner
 
 struct LCAgentInterruptedBanner: View {
     let title: String
     let detail: String
+    let errorKind: LCAgentErrorKind?
     let showResume: Bool
     let onResume: () -> Void
     let onRetry: () -> Void
+    let onOpenSettings: () -> Void
+    let onSwitchModel: () -> Void
+    let onNewSession: () -> Void
+    let onDismiss: () -> Void
+
+    @State private var copyTick = 0
+    @State private var copied = false
+
+    private var accentColor: Color {
+        switch errorKind {
+        case .auth, .invalidURL, .serverError:
+            return .red
+        case .modelNotFound, .rateLimited, .contextFull, .network, .other, .cancelled, .none:
+            return .orange
+        }
+    }
+
+    private var iconName: String {
+        switch errorKind {
+        case .auth:
+            return "key.slash.fill"
+        case .invalidURL:
+            return "link.badge.plus"
+        case .modelNotFound:
+            return "cpu"
+        case .rateLimited:
+            return "hourglass.badge.exclamationmark"
+        case .contextFull:
+            return "rectangle.stack.badge.minus"
+        case .network:
+            return "wifi.exclamationmark"
+        case .serverError:
+            return "server.rack"
+        case .cancelled, .other, .none:
+            return "exclamationmark.triangle.fill"
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: iconName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(accentColor)
+                    .padding(.top, 2)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
+
+                VStack(alignment: .leading, spacing: 3) {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
                     if !detail.isEmpty {
                         Text(detail)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(3)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+
                 Spacer(minLength: 4)
+
+                HStack(spacing: 0) {
+                    if !detail.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = detail
+                            copyTick += 1
+                            copied = true
+                        } label: {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(copied ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .sensoryFeedback(.success, trigger: copyTick)
+                        .accessibilityLabel(copied ? "Error copied" : "Copy error details")
+                    }
+
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss error banner")
+                }
+                .padding(.top, -8)
+                .padding(.trailing, -8)
             }
 
-            HStack(spacing: 10) {
-                if showResume {
-                    Button {
-                        onResume()
-                    } label: {
-                        Label("Resume", systemImage: "play.fill")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.small)
-                }
-
-                Button {
-                    onRetry()
-                } label: {
-                    Label("Retry Last Turn", systemImage: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.glass)
-                .controlSize(.small)
+            HStack(spacing: 8) {
+                actionButtons
+                Spacer(minLength: 0)
             }
         }
         .padding(12)
-        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        .background {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+        }
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.30), lineWidth: 0.75)
+                .strokeBorder(accentColor.opacity(0.35), lineWidth: 0.9)
+        }
+        .task(id: copyTick) {
+            guard copyTick > 0 else { return }
+            try? await Task.sleep(for: .seconds(1.8))
+            copied = false
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        if showResume {
+            Button(action: onResume) {
+                Label("Resume", systemImage: "play.fill")
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: 32)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+
+            Button(action: onRetry) {
+                Label("Retry", systemImage: "arrow.clockwise")
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: 32)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        } else {
+            switch errorKind {
+            case .auth, .invalidURL:
+                Button(action: onOpenSettings) {
+                    Label("Open Settings", systemImage: "key.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 32)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button(action: onRetry) {
+                    Label("Retry", systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 32)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+            case .modelNotFound:
+                Button(action: onSwitchModel) {
+                    Label("Switch Model", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 32)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button(action: onOpenSettings) {
+                    Label("Open Settings", systemImage: "slider.horizontal.3")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 32)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+            case .contextFull:
+                Button(action: onNewSession) {
+                    Label("New Session", systemImage: "square.and.pencil")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 32)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+            case .rateLimited, .network, .serverError, .other, .cancelled, .none:
+                Button(action: onRetry) {
+                    Label("Retry", systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 32)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
         }
     }
 }
@@ -971,6 +2077,10 @@ struct LCAgentInterruptedBanner: View {
 struct LCAgentSessionHistorySheet: View {
     @Environment(\.dismiss) private var dismiss
     private let manager = LCAgentSessionManager.shared
+
+    @State private var pendingRenameSession: LCAgentSessionSummary?
+    @State private var renameTitleDraft = ""
+    @State private var pendingDeleteSession: LCAgentSessionSummary?
 
     var body: some View {
         NavigationStack {
@@ -996,11 +2106,33 @@ struct LCAgentSessionHistorySheet: View {
                                 dismiss()
                             }
                         )
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                manager.deleteSession(id: session.id)
+                                pendingDeleteSession = session
                             } label: {
                                 Label("Delete", systemImage: "trash")
+                            }
+
+                            Button {
+                                renameTitleDraft = session.title
+                                pendingRenameSession = session
+                            } label: {
+                                Label("Rename", systemImage: "pencil")
+                            }
+                            .tint(.blue)
+                        }
+                        .contextMenu {
+                            Button {
+                                renameTitleDraft = session.title
+                                pendingRenameSession = session
+                            } label: {
+                                Label("Rename Session", systemImage: "pencil")
+                            }
+
+                            Button(role: .destructive) {
+                                pendingDeleteSession = session
+                            } label: {
+                                Label("Delete Session", systemImage: "trash")
                             }
                         }
                     }
@@ -1021,6 +2153,33 @@ struct LCAgentSessionHistorySheet: View {
                         Label("New Session", systemImage: "square.and.pencil")
                     }
                 }
+            }
+            .alert("Rename Session", item: $pendingRenameSession) { session in
+                TextField("Session title", text: $renameTitleDraft)
+                Button("Save") {
+                    let trimmed = renameTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        manager.renameSession(id: session.id, title: trimmed)
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("Enter a new title for this conversation.")
+            }
+            .confirmationDialog(
+                "Delete Session?",
+                item: $pendingDeleteSession,
+                titleVisibility: .visible
+            ) { session in
+                Button(
+                    "Delete \"\(session.title.isEmpty ? "Untitled Session" : session.title)\"",
+                    role: .destructive
+                ) {
+                    manager.deleteSession(id: session.id)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { session in
+                Text("This permanently removes the conversation (\(session.messageCount) messages) from LiveContainer Studio.")
             }
         }
     }
@@ -1059,6 +2218,7 @@ private struct LCAgentSessionRow: View {
                         .accessibilityLabel("Current session")
                 }
             }
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1090,7 +2250,7 @@ struct LCAgentCheckpointSheet: View {
                             Text("Snapshot")
                                 .font(.subheadline.weight(.semibold))
                         }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
                 } header: {
@@ -1224,9 +2384,10 @@ private struct LCAgentCheckpointRow: View {
             Spacer(minLength: 8)
 
             Button("Restore", action: onRestore)
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
         }
+        .frame(minHeight: 44)
     }
 }
 
@@ -1384,6 +2545,7 @@ private struct LCAgentReviewFindingRow: View {
                 }
                 Spacer(minLength: 4)
             }
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

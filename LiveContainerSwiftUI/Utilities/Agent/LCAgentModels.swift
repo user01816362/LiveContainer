@@ -40,12 +40,266 @@ enum LCStudioSection: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
-// MARK: - Providers & Wire Formats
+// MARK: - Providers, Auth Modes & Wire Formats
+
+enum LCAgentAuthMode: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case none
+    case bearer
+    case xAPIKey
+    case customHeader
+    case oauthPKCE
+    case awsSigV4
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .none:
+            return "None (No Token)"
+        case .bearer:
+            return "Bearer Token"
+        case .xAPIKey:
+            return "x-api-key Header"
+        case .customHeader:
+            return "Custom Header"
+        case .oauthPKCE:
+            return "OAuth 2.0 (PKCE)"
+        case .awsSigV4:
+            return "AWS SigV4 (Access Keys)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .none:
+            return "None"
+        case .bearer:
+            return "Bearer"
+        case .xAPIKey:
+            return "x-api-key"
+        case .customHeader:
+            return "Custom"
+        case .oauthPKCE:
+            return "OAuth"
+        case .awsSigV4:
+            return "SigV4"
+        }
+    }
+
+    var requiresSecret: Bool {
+        switch self {
+        case .none, .oauthPKCE:
+            return false
+        case .bearer, .xAPIKey, .customHeader, .awsSigV4:
+            return true
+        }
+    }
+
+    static var customEndpointCases: [LCAgentAuthMode] {
+        [.none, .bearer, .xAPIKey, .customHeader, .oauthPKCE]
+    }
+
+    static var remoteBuilderCases: [LCAgentAuthMode] {
+        [.none, .bearer, .xAPIKey, .customHeader]
+    }
+
+    static var awsBedrockCases: [LCAgentAuthMode] {
+        [.bearer, .awsSigV4]
+    }
+
+    static var azureOpenAICases: [LCAgentAuthMode] {
+        [.customHeader, .bearer]
+    }
+}
+
+enum LCAgentReasoningEffort: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case low
+    case medium
+    case high
+    case max
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .low:
+            return "Low"
+        case .medium:
+            return "Medium"
+        case .high:
+            return "High"
+        case .max:
+            return "Max"
+        }
+    }
+
+    var openAIValue: String {
+        switch self {
+        case .low:
+            return "low"
+        case .medium:
+            return "medium"
+        case .high, .max:
+            return "high"
+        }
+    }
+
+    var geminiLevel: String {
+        switch self {
+        case .low:
+            return "LOW"
+        case .medium:
+            return "MEDIUM"
+        case .high, .max:
+            return "HIGH"
+        }
+    }
+
+    var anthropicBudgetTokens: Int {
+        switch self {
+        case .low:
+            return 2048
+        case .medium:
+            return 8192
+        case .high:
+            return 16384
+        case .max:
+            return 32768
+        }
+    }
+}
+
+struct LCAgentExtraHeader: Identifiable, Codable, Equatable, Hashable, Sendable {
+    let id: UUID
+    var name: String
+    var value: String
+
+    init(id: UUID = UUID(), name: String = "", value: String = "") {
+        self.id = id
+        self.name = name
+        self.value = value
+    }
+}
+
+enum LCAgentErrorKind: String, Codable, Equatable, Sendable {
+    case auth
+    case invalidURL
+    case modelNotFound
+    case rateLimited
+    case contextFull
+    case network
+    case serverError
+    case cancelled
+    case other
+}
+
+struct LCAgentCredentialOverride: Sendable {
+    let secret: String?
+    let authMode: LCAgentAuthMode?
+    let customHeaderName: String?
+    let awsAccessKeyID: String?
+    let awsSecretAccessKey: String?
+    let awsSessionToken: String?
+    let awsRegion: String?
+
+    init(
+        secret: String? = nil,
+        authMode: LCAgentAuthMode? = nil,
+        customHeaderName: String? = nil,
+        awsAccessKeyID: String? = nil,
+        awsSecretAccessKey: String? = nil,
+        awsSessionToken: String? = nil,
+        awsRegion: String? = nil
+    ) {
+        self.secret = secret
+        self.authMode = authMode
+        self.customHeaderName = customHeaderName
+        self.awsAccessKeyID = awsAccessKeyID
+        self.awsSecretAccessKey = awsSecretAccessKey
+        self.awsSessionToken = awsSessionToken
+        self.awsRegion = awsRegion
+    }
+}
+
+struct LCAgentModelCatalogResult: Equatable, Sendable {
+    let models: [LCAgentModelOption]
+    let isFallback: Bool
+    let fetchError: String?
+    let fetchedAt: Date
+
+    init(
+        models: [LCAgentModelOption],
+        isFallback: Bool,
+        fetchError: String? = nil,
+        fetchedAt: Date = Date()
+    ) {
+        self.models = models
+        self.isFallback = isFallback
+        self.fetchError = fetchError
+        self.fetchedAt = fetchedAt
+    }
+}
+
+struct LCAgentConnectionTestResult: Equatable, Sendable {
+    let message: String
+    let fetchedModels: [LCAgentModelOption]
+    let probeUsedFallback: Bool
+    let latencyMs: Int
+
+    init(
+        message: String,
+        fetchedModels: [LCAgentModelOption] = [],
+        probeUsedFallback: Bool = false,
+        latencyMs: Int = 0
+    ) {
+        self.message = message
+        self.fetchedModels = fetchedModels
+        self.probeUsedFallback = probeUsedFallback
+        self.latencyMs = latencyMs
+    }
+}
+
+struct LCAgentImageAttachment: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    let dataBase64: String
+    let mimeType: String
+    let caption: String?
+
+    init(
+        id: UUID = UUID(),
+        dataBase64: String,
+        mimeType: String = "image/jpeg",
+        caption: String? = nil
+    ) {
+        self.id = id
+        self.dataBase64 = dataBase64
+        self.mimeType = mimeType
+        self.caption = caption
+    }
+}
+
+struct LCAgentQueuedSteer: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    let text: String
+    let createdAt: Date
+
+    init(
+        id: UUID = UUID(),
+        text: String,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.text = text
+        self.createdAt = createdAt
+    }
+}
 
 enum LCAgentWireFormat: String, CaseIterable, Identifiable, Codable, Sendable {
     case openAIChat
+    case openAIResponses
     case claudeMessages
     case geminiNative
+    case awsBedrockConverse
     case appleOnDevice
 
     var id: String { rawValue }
@@ -54,10 +308,14 @@ enum LCAgentWireFormat: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .openAIChat:
             return "OpenAI Chat Completions"
+        case .openAIResponses:
+            return "OpenAI Responses API"
         case .claudeMessages:
             return "Anthropic Messages"
         case .geminiNative:
             return "Google Gemini"
+        case .awsBedrockConverse:
+            return "AWS Bedrock Converse"
         case .appleOnDevice:
             return "Apple Foundation Models"
         }
@@ -68,6 +326,11 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
     case anthropic
     case openAI
     case gemini
+    case awsBedrock
+    case azureOpenAI
+    case xAI
+    case groq
+    case mistral
     case deepSeek
     case openRouter
     case custom
@@ -83,6 +346,16 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
             return "OpenAI"
         case .gemini:
             return "Google Gemini"
+        case .awsBedrock:
+            return "AWS Bedrock"
+        case .azureOpenAI:
+            return "Azure OpenAI"
+        case .xAI:
+            return "xAI (Grok)"
+        case .groq:
+            return "Groq"
+        case .mistral:
+            return "Mistral"
         case .deepSeek:
             return "DeepSeek"
         case .openRouter:
@@ -102,6 +375,16 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
             return "sparkles"
         case .gemini:
             return "wand.and.stars"
+        case .awsBedrock:
+            return "cloud"
+        case .azureOpenAI:
+            return "cloud.fill"
+        case .xAI:
+            return "bolt.circle"
+        case .groq:
+            return "gauge.with.dots.needle.67percent"
+        case .mistral:
+            return "wind"
         case .deepSeek:
             return "magnifyingglass.circle"
         case .openRouter:
@@ -121,6 +404,16 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
             return "https://api.openai.com/v1"
         case .gemini:
             return "https://generativelanguage.googleapis.com"
+        case .awsBedrock:
+            return "https://bedrock-runtime.us-east-1.amazonaws.com"
+        case .azureOpenAI:
+            return ""
+        case .xAI:
+            return "https://api.x.ai/v1"
+        case .groq:
+            return "https://api.groq.com/openai/v1"
+        case .mistral:
+            return "https://api.mistral.ai/v1"
         case .deepSeek:
             return "https://api.deepseek.com/v1"
         case .openRouter:
@@ -136,10 +429,12 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
         switch self {
         case .anthropic:
             return .claudeMessages
-        case .openAI, .deepSeek, .openRouter, .custom:
+        case .openAI, .azureOpenAI, .xAI, .groq, .mistral, .deepSeek, .openRouter, .custom:
             return .openAIChat
         case .gemini:
             return .geminiNative
+        case .awsBedrock:
+            return .awsBedrockConverse
         case .appleFoundationModels:
             return .appleOnDevice
         }
@@ -147,7 +442,7 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
 
     var requiresAPIKey: Bool {
         switch self {
-        case .anthropic, .openAI, .gemini, .deepSeek, .openRouter:
+        case .anthropic, .openAI, .gemini, .awsBedrock, .azureOpenAI, .xAI, .groq, .mistral, .deepSeek, .openRouter:
             return true
         case .custom, .appleFoundationModels:
             return false
@@ -162,6 +457,16 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
             return "gpt-4.1"
         case .gemini:
             return "gemini-2.5-pro"
+        case .awsBedrock:
+            return "us.anthropic.claude-sonnet-4-6-v1:0"
+        case .azureOpenAI:
+            return "gpt-4.1"
+        case .xAI:
+            return "grok-4"
+        case .groq:
+            return "llama-3.3-70b-versatile"
+        case .mistral:
+            return "mistral-large-latest"
         case .deepSeek:
             return "deepseek-chat"
         case .openRouter:
@@ -221,6 +526,22 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     supportsVision: true
                 ),
                 LCAgentModelOption(
+                    id: "gpt-5",
+                    displayName: "GPT-5",
+                    provider: .openAI,
+                    contextWindow: 400_000,
+                    supportsThinking: true,
+                    supportsVision: true
+                ),
+                LCAgentModelOption(
+                    id: "gpt-5-mini",
+                    displayName: "GPT-5 Mini",
+                    provider: .openAI,
+                    contextWindow: 400_000,
+                    supportsThinking: true,
+                    supportsVision: true
+                ),
+                LCAgentModelOption(
                     id: "o4-mini",
                     displayName: "o4-mini",
                     provider: .openAI,
@@ -254,6 +575,125 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     contextWindow: 1_048_576,
                     supportsThinking: true,
                     supportsVision: true
+                )
+            ]
+        case .awsBedrock:
+            return [
+                LCAgentModelOption(
+                    id: "us.anthropic.claude-sonnet-4-6-v1:0",
+                    displayName: "Claude Sonnet 4.6 (Bedrock)",
+                    provider: .awsBedrock,
+                    contextWindow: 200_000,
+                    supportsThinking: true,
+                    supportsVision: true
+                ),
+                LCAgentModelOption(
+                    id: "us.anthropic.claude-opus-4-6-v1:0",
+                    displayName: "Claude Opus 4.6 (Bedrock)",
+                    provider: .awsBedrock,
+                    contextWindow: 200_000,
+                    supportsThinking: true,
+                    supportsVision: true
+                ),
+                LCAgentModelOption(
+                    id: "us.amazon.nova-pro-v1:0",
+                    displayName: "Amazon Nova Pro",
+                    provider: .awsBedrock,
+                    contextWindow: 300_000,
+                    supportsThinking: false,
+                    supportsVision: true
+                ),
+                LCAgentModelOption(
+                    id: "us.meta.llama3-3-70b-instruct-v1:0",
+                    displayName: "Llama 3.3 70B Instruct",
+                    provider: .awsBedrock,
+                    contextWindow: 128_000,
+                    supportsThinking: false,
+                    supportsVision: false
+                )
+            ]
+        case .azureOpenAI:
+            return [
+                LCAgentModelOption(
+                    id: "gpt-4.1",
+                    displayName: "GPT-4.1",
+                    provider: .azureOpenAI,
+                    contextWindow: 1_000_000,
+                    supportsThinking: false,
+                    supportsVision: true
+                ),
+                LCAgentModelOption(
+                    id: "gpt-5",
+                    displayName: "GPT-5",
+                    provider: .azureOpenAI,
+                    contextWindow: 400_000,
+                    supportsThinking: true,
+                    supportsVision: true
+                ),
+                LCAgentModelOption(
+                    id: "o4-mini",
+                    displayName: "o4-mini",
+                    provider: .azureOpenAI,
+                    contextWindow: 200_000,
+                    supportsThinking: true,
+                    supportsVision: true
+                )
+            ]
+        case .xAI:
+            return [
+                LCAgentModelOption(
+                    id: "grok-4",
+                    displayName: "Grok 4",
+                    provider: .xAI,
+                    contextWindow: 256_000,
+                    supportsThinking: true,
+                    supportsVision: true
+                ),
+                LCAgentModelOption(
+                    id: "grok-3",
+                    displayName: "Grok 3",
+                    provider: .xAI,
+                    contextWindow: 131_072,
+                    supportsThinking: false,
+                    supportsVision: false
+                )
+            ]
+        case .groq:
+            return [
+                LCAgentModelOption(
+                    id: "llama-3.3-70b-versatile",
+                    displayName: "Llama 3.3 70B Versatile",
+                    provider: .groq,
+                    contextWindow: 128_000,
+                    supportsThinking: false,
+                    supportsVision: false
+                ),
+                LCAgentModelOption(
+                    id: "openai/gpt-oss-120b",
+                    displayName: "GPT-OSS 120B",
+                    provider: .groq,
+                    contextWindow: 128_000,
+                    supportsThinking: true,
+                    supportsVision: false
+                )
+            ]
+        case .mistral:
+            return [
+                LCAgentModelOption(
+                    id: "mistral-large-latest",
+                    displayName: "Mistral Large",
+                    provider: .mistral,
+                    contextWindow: 128_000,
+                    supportsThinking: false,
+                    supportsVision: false
+                ),
+                LCAgentModelOption(
+                    id: "codestral-latest",
+                    displayName: "Codestral",
+                    provider: .mistral,
+                    contextWindow: 256_000,
+                    supportsThinking: false,
+                    supportsVision: false
                 )
             ]
         case .deepSeek:
@@ -390,10 +830,23 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
     var selectedModelByProvider: [String: String] = [:]
     var customBaseURL: String = "http://127.0.0.1:11434/v1"
     var customWireFormat: LCAgentWireFormat = .openAIChat
+    var customAuthMode: LCAgentAuthMode = .bearer
+    var customAuthHeaderName: String = "X-API-Key"
     var oauthConfig: LCAgentOAuthConfig = LCAgentOAuthConfig()
     var enableThinking: Bool = true
     var maxTurns: Int = 30
     var autoCheckpoint: Bool = true
+    var reasoningEffort: LCAgentReasoningEffort = .medium
+    var openAIUseResponsesAPI: Bool = false
+    var openAIOrganization: String = ""
+    var openAIProject: String = ""
+    var enableAnthropicPromptCaching: Bool = true
+    var awsRegion: String = "us-east-1"
+    var awsAuthMode: LCAgentAuthMode = .bearer
+    var azureEndpointURL: String = ""
+    var azureAuthMode: LCAgentAuthMode = .customHeader
+    var azureUseResponsesAPI: Bool = false
+    var extraHeadersByProvider: [String: [LCAgentExtraHeader]] = [:]
 
     init(
         activeProvider: LCAgentProviderKind = .anthropic,
@@ -403,16 +856,42 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         oauthConfig: LCAgentOAuthConfig = LCAgentOAuthConfig(),
         enableThinking: Bool = true,
         maxTurns: Int = 30,
-        autoCheckpoint: Bool = true
+        autoCheckpoint: Bool = true,
+        customAuthMode: LCAgentAuthMode = .bearer,
+        customAuthHeaderName: String = "X-API-Key",
+        reasoningEffort: LCAgentReasoningEffort = .medium,
+        openAIUseResponsesAPI: Bool = false,
+        openAIOrganization: String = "",
+        openAIProject: String = "",
+        enableAnthropicPromptCaching: Bool = true,
+        awsRegion: String = "us-east-1",
+        awsAuthMode: LCAgentAuthMode = .bearer,
+        azureEndpointURL: String = "",
+        azureAuthMode: LCAgentAuthMode = .customHeader,
+        azureUseResponsesAPI: Bool = false,
+        extraHeadersByProvider: [String: [LCAgentExtraHeader]] = [:]
     ) {
         self.activeProvider = activeProvider
         self.selectedModelByProvider = selectedModelByProvider
         self.customBaseURL = customBaseURL
         self.customWireFormat = customWireFormat
+        self.customAuthMode = customAuthMode
+        self.customAuthHeaderName = customAuthHeaderName
         self.oauthConfig = oauthConfig
         self.enableThinking = enableThinking
         self.maxTurns = maxTurns
         self.autoCheckpoint = autoCheckpoint
+        self.reasoningEffort = reasoningEffort
+        self.openAIUseResponsesAPI = openAIUseResponsesAPI
+        self.openAIOrganization = openAIOrganization
+        self.openAIProject = openAIProject
+        self.enableAnthropicPromptCaching = enableAnthropicPromptCaching
+        self.awsRegion = awsRegion
+        self.awsAuthMode = awsAuthMode
+        self.azureEndpointURL = azureEndpointURL
+        self.azureAuthMode = azureAuthMode
+        self.azureUseResponsesAPI = azureUseResponsesAPI
+        self.extraHeadersByProvider = extraHeadersByProvider
     }
 
     enum CodingKeys: String, CodingKey {
@@ -420,10 +899,23 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         case selectedModelByProvider
         case customBaseURL
         case customWireFormat
+        case customAuthMode
+        case customAuthHeaderName
         case oauthConfig
         case enableThinking
         case maxTurns
         case autoCheckpoint
+        case reasoningEffort
+        case openAIUseResponsesAPI
+        case openAIOrganization
+        case openAIProject
+        case enableAnthropicPromptCaching
+        case awsRegion
+        case awsAuthMode
+        case azureEndpointURL
+        case azureAuthMode
+        case azureUseResponsesAPI
+        case extraHeadersByProvider
     }
 
     init(from decoder: Decoder) throws {
@@ -432,10 +924,47 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         self.selectedModelByProvider = try container.decodeIfPresent([String: String].self, forKey: .selectedModelByProvider) ?? [:]
         self.customBaseURL = try container.decodeIfPresent(String.self, forKey: .customBaseURL) ?? "http://127.0.0.1:11434/v1"
         self.customWireFormat = try container.decodeIfPresent(LCAgentWireFormat.self, forKey: .customWireFormat) ?? .openAIChat
+        self.customAuthMode = try container.decodeIfPresent(LCAgentAuthMode.self, forKey: .customAuthMode) ?? .bearer
+        self.customAuthHeaderName = try container.decodeIfPresent(String.self, forKey: .customAuthHeaderName) ?? "X-API-Key"
         self.oauthConfig = try container.decodeIfPresent(LCAgentOAuthConfig.self, forKey: .oauthConfig) ?? LCAgentOAuthConfig()
         self.enableThinking = try container.decodeIfPresent(Bool.self, forKey: .enableThinking) ?? true
         self.maxTurns = try container.decodeIfPresent(Int.self, forKey: .maxTurns) ?? 30
         self.autoCheckpoint = try container.decodeIfPresent(Bool.self, forKey: .autoCheckpoint) ?? true
+        self.reasoningEffort = try container.decodeIfPresent(LCAgentReasoningEffort.self, forKey: .reasoningEffort) ?? .medium
+        self.openAIUseResponsesAPI = try container.decodeIfPresent(Bool.self, forKey: .openAIUseResponsesAPI) ?? false
+        self.openAIOrganization = try container.decodeIfPresent(String.self, forKey: .openAIOrganization) ?? ""
+        self.openAIProject = try container.decodeIfPresent(String.self, forKey: .openAIProject) ?? ""
+        self.enableAnthropicPromptCaching = try container.decodeIfPresent(Bool.self, forKey: .enableAnthropicPromptCaching) ?? true
+        self.awsRegion = try container.decodeIfPresent(String.self, forKey: .awsRegion) ?? "us-east-1"
+        self.awsAuthMode = try container.decodeIfPresent(LCAgentAuthMode.self, forKey: .awsAuthMode) ?? .bearer
+        self.azureEndpointURL = try container.decodeIfPresent(String.self, forKey: .azureEndpointURL) ?? ""
+        self.azureAuthMode = try container.decodeIfPresent(LCAgentAuthMode.self, forKey: .azureAuthMode) ?? .customHeader
+        self.azureUseResponsesAPI = try container.decodeIfPresent(Bool.self, forKey: .azureUseResponsesAPI) ?? false
+        self.extraHeadersByProvider = try container.decodeIfPresent([String: [LCAgentExtraHeader]].self, forKey: .extraHeadersByProvider) ?? [:]
+    }
+
+    static func isOpenAIResponsesOnlyModel(_ modelID: String) -> Bool {
+        let normalized = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        let exactOrPrefixMatches = [
+            "o3-pro",
+            "gpt-5-pro",
+            "gpt-5.2-pro",
+            "gpt-5-codex",
+            "gpt-5.1-codex",
+            "gpt-5.2-codex",
+            "computer-use-preview"
+        ]
+        if exactOrPrefixMatches.contains(where: { normalized == $0 || normalized.hasPrefix($0 + "-") }) {
+            return true
+        }
+        if normalized.contains("-codex") {
+            return true
+        }
+        if (normalized.hasPrefix("gpt-5") || normalized.hasPrefix("o3") || normalized.hasPrefix("o4")) && normalized.contains("-pro") {
+            return true
+        }
+        return false
     }
 
     var selectedModelID: String {
@@ -456,18 +985,131 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         }
     }
 
-    var activeWireFormat: LCAgentWireFormat {
-        if activeProvider == .custom {
-            return customWireFormat
+    var activeExtraHeaders: [LCAgentExtraHeader] {
+        get {
+            extraHeadersByProvider[activeProvider.rawValue] ?? []
         }
-        return activeProvider.defaultWireFormat
+        set {
+            if newValue.isEmpty {
+                extraHeadersByProvider.removeValue(forKey: activeProvider.rawValue)
+            } else {
+                extraHeadersByProvider[activeProvider.rawValue] = newValue
+            }
+        }
+    }
+
+    func sanitizedExtraHeaders() -> [String: String] {
+        var result: [String: String] = [:]
+        var canonicalKeyByLower: [String: String] = [:]
+
+        for header in activeExtraHeaders {
+            let name = LCAgentKeychain.sanitizeHeaderName(header.name, fallback: "")
+            guard !name.isEmpty else { continue }
+
+            let cleanedValue = String(
+                header.value.unicodeScalars.filter { scalar in
+                    scalar != "\r" && scalar != "\n" && !CharacterSet.controlCharacters.contains(scalar)
+                }
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanedValue.isEmpty else { continue }
+
+            let lower = name.lowercased()
+            if lower == "anthropic-beta" {
+                let key = canonicalKeyByLower[lower] ?? "anthropic-beta"
+                canonicalKeyByLower[lower] = key
+                if let existing = result[key], !existing.isEmpty {
+                    result[key] = "\(existing),\(cleanedValue)"
+                } else {
+                    result[key] = cleanedValue
+                }
+            } else {
+                let key = canonicalKeyByLower[lower] ?? name
+                canonicalKeyByLower[lower] = key
+                result[key] = cleanedValue
+            }
+        }
+
+        return result
+    }
+
+    var normalizedAWSRegion: String {
+        let trimmed = awsRegion.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "us-east-1" : trimmed
+    }
+
+    var activeWireFormat: LCAgentWireFormat {
+        switch activeProvider {
+        case .custom:
+            return customWireFormat
+        case .awsBedrock:
+            return .awsBedrockConverse
+        case .openAI:
+            return (openAIUseResponsesAPI || Self.isOpenAIResponsesOnlyModel(selectedModelID))
+                ? .openAIResponses
+                : .openAIChat
+        case .azureOpenAI:
+            return (azureUseResponsesAPI || Self.isOpenAIResponsesOnlyModel(selectedModelID))
+                ? .openAIResponses
+                : .openAIChat
+        default:
+            return activeProvider.defaultWireFormat
+        }
     }
 
     var resolvedBaseURL: String {
-        if activeProvider == .custom {
+        switch activeProvider {
+        case .custom:
             return customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .awsBedrock:
+            return "https://bedrock-runtime.\(normalizedAWSRegion).amazonaws.com"
+        case .azureOpenAI:
+            return azureEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        default:
+            return activeProvider.defaultBaseURL
         }
-        return activeProvider.defaultBaseURL
+    }
+
+    var modelCatalogCacheKey: String {
+        "\(activeProvider.rawValue)|\(resolvedBaseURL.lowercased())|\(activeWireFormat.rawValue)"
+    }
+
+    var effectiveAuthMode: LCAgentAuthMode {
+        switch activeProvider {
+        case .anthropic:
+            return .xAPIKey
+        case .openAI, .deepSeek, .openRouter, .xAI, .groq, .mistral:
+            return .bearer
+        case .gemini:
+            return .customHeader
+        case .awsBedrock:
+            return awsAuthMode
+        case .azureOpenAI:
+            return azureAuthMode
+        case .appleFoundationModels:
+            return .none
+        case .custom:
+            return customAuthMode
+        }
+    }
+
+    func resolvedAuthHeaderName() -> String {
+        switch activeProvider {
+        case .gemini:
+            return "x-goog-api-key"
+        case .anthropic:
+            return "x-api-key"
+        case .azureOpenAI:
+            return azureAuthMode == .bearer ? "Authorization" : "api-key"
+        case .awsBedrock:
+            return "Authorization"
+        case .custom:
+            if customAuthMode == .customHeader {
+                return LCAgentKeychain.sanitizeHeaderName(customAuthHeaderName, fallback: "X-API-Key")
+            }
+            return customAuthMode == .xAPIKey ? "x-api-key" : "Authorization"
+        case .openAI, .deepSeek, .openRouter, .xAI, .groq, .mistral, .appleFoundationModels:
+            return "Authorization"
+        }
     }
 }
 
@@ -477,11 +1119,33 @@ struct LCAgentToolCall: Identifiable, Codable, Equatable, Sendable {
     let id: String
     let name: String
     let inputJSON: String
+    let thoughtSignature: String?
 
-    init(id: String, name: String, inputJSON: String) {
+    init(
+        id: String,
+        name: String,
+        inputJSON: String,
+        thoughtSignature: String? = nil
+    ) {
         self.id = id
         self.name = name
         self.inputJSON = inputJSON
+        self.thoughtSignature = thoughtSignature
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case inputJSON
+        case thoughtSignature
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.inputJSON = try container.decode(String.self, forKey: .inputJSON)
+        self.thoughtSignature = try container.decodeIfPresent(String.self, forKey: .thoughtSignature)
     }
 
     func decodedArguments() -> [String: LCJSONValue]? {
@@ -522,6 +1186,19 @@ enum LCAgentContentBlock: Codable, Equatable, Sendable {
     case thinking(String)
     case toolUse(LCAgentToolCall)
     case toolResult(LCAgentToolResultPayload)
+    case image(dataBase64: String, mimeType: String, caption: String?)
+    case providerReasoning(provider: String, text: String?, signature: String?, opaqueData: String?)
+
+    var displayThinkingText: String? {
+        switch self {
+        case .thinking(let text):
+            return text
+        case .providerReasoning(_, let text, _, _):
+            return text
+        case .text, .toolUse, .toolResult, .image:
+            return nil
+        }
+    }
 }
 
 enum LCAgentMessageRole: String, Codable, Sendable {
@@ -534,11 +1211,48 @@ struct LCAgentTokenUsage: Codable, Equatable, Sendable {
     var inputTokens: Int = 0
     var outputTokens: Int = 0
     var cachedTokens: Int = 0
+    var cacheReadTokens: Int = 0
+    var cacheWriteTokens: Int = 0
+    var reasoningTokens: Int = 0
+    var costUSD: Double? = nil
 
-    init(inputTokens: Int = 0, outputTokens: Int = 0, cachedTokens: Int = 0) {
+    init(
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cachedTokens: Int = 0,
+        cacheReadTokens: Int = 0,
+        cacheWriteTokens: Int = 0,
+        reasoningTokens: Int = 0,
+        costUSD: Double? = nil
+    ) {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.cachedTokens = cachedTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.reasoningTokens = reasoningTokens
+        self.costUSD = costUSD
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case inputTokens
+        case outputTokens
+        case cachedTokens
+        case cacheReadTokens
+        case cacheWriteTokens
+        case reasoningTokens
+        case costUSD
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.inputTokens = try container.decodeIfPresent(Int.self, forKey: .inputTokens) ?? 0
+        self.outputTokens = try container.decodeIfPresent(Int.self, forKey: .outputTokens) ?? 0
+        self.cachedTokens = try container.decodeIfPresent(Int.self, forKey: .cachedTokens) ?? 0
+        self.cacheReadTokens = try container.decodeIfPresent(Int.self, forKey: .cacheReadTokens) ?? 0
+        self.cacheWriteTokens = try container.decodeIfPresent(Int.self, forKey: .cacheWriteTokens) ?? 0
+        self.reasoningTokens = try container.decodeIfPresent(Int.self, forKey: .reasoningTokens) ?? 0
+        self.costUSD = try container.decodeIfPresent(Double.self, forKey: .costUSD)
     }
 
     var totalTokens: Int {
@@ -552,19 +1266,41 @@ struct LCAgentMessage: Identifiable, Codable, Equatable, Sendable {
     let blocks: [LCAgentContentBlock]
     let createdAt: Date
     let usage: LCAgentTokenUsage?
+    let attachedContextLabels: [String]?
 
     init(
         id: UUID = UUID(),
         role: LCAgentMessageRole,
         blocks: [LCAgentContentBlock],
         createdAt: Date = Date(),
-        usage: LCAgentTokenUsage? = nil
+        usage: LCAgentTokenUsage? = nil,
+        attachedContextLabels: [String]? = nil
     ) {
         self.id = id
         self.role = role
         self.blocks = blocks
         self.createdAt = createdAt
         self.usage = usage
+        self.attachedContextLabels = attachedContextLabels
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case role
+        case blocks
+        case createdAt
+        case usage
+        case attachedContextLabels
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.role = try container.decode(LCAgentMessageRole.self, forKey: .role)
+        self.blocks = try container.decode([LCAgentContentBlock].self, forKey: .blocks)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.usage = try container.decodeIfPresent(LCAgentTokenUsage.self, forKey: .usage)
+        self.attachedContextLabels = try container.decodeIfPresent([String].self, forKey: .attachedContextLabels)
     }
 
     var plainText: String {
@@ -574,6 +1310,33 @@ struct LCAgentMessage: Identifiable, Codable, Equatable, Sendable {
             }
             return nil
         }.joined(separator: "\n")
+    }
+
+    /// Clean user-facing message text with any legacy or injected `<attached_context>...</attached_context>` blocks stripped.
+    var displayText: String {
+        let raw = plainText
+        guard raw.contains("<attached_context>") else {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var cleaned = raw
+        while let startRange = cleaned.range(of: "<attached_context>") {
+            if let endRange = cleaned.range(of: "</attached_context>", range: startRange.upperBound..<cleaned.endIndex) {
+                cleaned.removeSubrange(startRange.lowerBound..<endRange.upperBound)
+            } else {
+                cleaned.removeSubrange(startRange.lowerBound..<cleaned.endIndex)
+                break
+            }
+        }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var imageBlocks: [(dataBase64: String, mimeType: String, caption: String?)] {
+        blocks.compactMap { block in
+            if case .image(let dataBase64, let mimeType, let caption) = block {
+                return (dataBase64: dataBase64, mimeType: mimeType, caption: caption)
+            }
+            return nil
+        }
     }
 }
 
@@ -990,6 +1753,7 @@ enum LCAgentStreamEvent: Sendable {
     case textDelta(String)
     case thinkingDelta(String)
     case toolInputDelta(id: String, name: String, partialJSON: String)
+    case retryStatus(attempt: Int, delaySeconds: Double, reason: String)
     case completedTurn(blocks: [LCAgentContentBlock], usage: LCAgentTokenUsage, stopReason: String)
 }
 
@@ -1026,5 +1790,136 @@ enum LCAgentError: LocalizedError, Sendable {
         case .oauthError(let message):
             return "OAuth authentication failed: \(message)"
         }
+    }
+
+    var errorKind: LCAgentErrorKind {
+        switch self {
+        case .missingAPIKey, .oauthError:
+            return .auth
+        case .invalidEndpointURL:
+            return .invalidURL
+        case .httpError(let statusCode, let message):
+            switch statusCode {
+            case 401, 403:
+                return .auth
+            case 404:
+                return .modelNotFound
+            case 429:
+                return .rateLimited
+            case 413:
+                return .contextFull
+            case 500...599:
+                return .serverError
+            default:
+                return Self.classifyErrorKind(fromMessage: message)
+            }
+        case .networkError(let message):
+            let inferred = Self.classifyErrorKind(fromMessage: message)
+            return inferred == .other ? .network : inferred
+        case .cancelled:
+            return .cancelled
+        case .contextWindowExceeded:
+            return .contextFull
+        case .appleOnDeviceUnavailable:
+            return .other
+        }
+    }
+
+    static func classifyErrorKind(from error: Error) -> LCAgentErrorKind {
+        if let agentError = error as? LCAgentError {
+            return agentError.errorKind
+        }
+        if error is CancellationError {
+            return .cancelled
+        }
+        if let urlError = error as? URLError {
+            if urlError.code == .cancelled {
+                return .cancelled
+            }
+            if urlError.code == .badURL || urlError.code == .unsupportedURL {
+                return .invalidURL
+            }
+            return .network
+        }
+        return classifyErrorKind(fromMessage: error.localizedDescription)
+    }
+
+    static func classifyErrorKind(fromMessage message: String) -> LCAgentErrorKind {
+        let lower = message.lowercased()
+        if lower.contains("cancel") {
+            return .cancelled
+        }
+        if lower.contains("invalid endpoint")
+            || lower.contains("invalid url")
+            || lower.contains("malformed url")
+            || lower.contains("unsupported scheme")
+            || lower.contains("url must start with")
+            || lower.contains("insecure http://") {
+            return .invalidURL
+        }
+        if lower.contains("401")
+            || lower.contains("403")
+            || lower.contains("missing api key")
+            || lower.contains("invalid api key")
+            || lower.contains("incorrect api key")
+            || lower.contains("unauthorized")
+            || lower.contains("forbidden")
+            || lower.contains("authentication")
+            || lower.contains("oauth")
+            || lower.contains("waf")
+            || lower.contains("cloudflare")
+            || lower.contains("access denied") {
+            return .auth
+        }
+        if lower.contains("context window")
+            || lower.contains("context_length_exceeded")
+            || lower.contains("maximum context length")
+            || lower.contains("too many tokens")
+            || lower.contains("prompt is too long")
+            || lower.contains("token count exceeds")
+            || lower.contains("request too large") {
+            return .contextFull
+        }
+        if lower.contains("429")
+            || lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("too many requests")
+            || lower.contains("quota exceeded") {
+            return .rateLimited
+        }
+        if lower.contains("model not found")
+            || lower.contains("model_not_found")
+            || lower.contains("does not exist")
+            || lower.contains("404") {
+            return .modelNotFound
+        }
+        if lower.contains("500")
+            || lower.contains("502")
+            || lower.contains("503")
+            || lower.contains("504")
+            || lower.contains("529")
+            || lower.contains("internal server error")
+            || lower.contains("bad gateway")
+            || lower.contains("service unavailable")
+            || lower.contains("gateway timeout")
+            || lower.contains("overloaded") {
+            return .serverError
+        }
+        if lower.contains("network")
+            || lower.contains("offline")
+            || lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("could not connect")
+            || lower.contains("cannot connect")
+            || lower.contains("connection refused")
+            || lower.contains("connection lost")
+            || lower.contains("dns")
+            || lower.contains("host")
+            || lower.contains("tls")
+            || lower.contains("ssl")
+            || lower.contains("not connected to the internet") {
+            return .network
+        }
+        return .other
     }
 }

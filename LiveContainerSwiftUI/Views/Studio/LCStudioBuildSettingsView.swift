@@ -4,7 +4,8 @@
 //
 //  Liquid Glass project build settings form for LiveContainer Studio IDE:
 //  target identity, Multi-SDK & deployment target pickers, Swift 6 compiler
-//  options, and On-Device / Remote Mac Xcode 27 toolchain configuration.
+//  options, and On-Device / Remote Mac Xcode 27 toolchain configuration with
+//  optional Keychain-backed authentication and inline connection testing.
 //
 
 import SwiftUI
@@ -23,8 +24,24 @@ struct LCStudioBuildSettingsView: View {
     @State private var settings = LCStudioBuildSettings()
     @State private var conditionsText = ""
     @State private var linkerFlagsText = ""
+    @State private var remoteTokenInput = ""
+    @State private var revealRemoteToken = false
+    @State private var hasStoredRemoteToken = false
+    @State private var maskedRemoteTokenPreview: String?
+    @State private var showClearRemoteTokenConfirmation = false
+    @State private var isTestingRemoteBuilder = false
+    @State private var remoteTestBanner: RemoteBuilderTestBanner?
     @State private var copiedCompanionScript = false
     @State private var hasLoaded = false
+    @State private var saveDebounceTask: Task<Void, Never>?
+
+    private struct RemoteBuilderTestBanner: Equatable {
+        let isSuccess: Bool
+        let message: String
+        let xcodeVersion: String?
+        let availableSDKs: [String]
+        let latencyMs: Int?
+    }
 
     private var availableSDKChoices: [LCStudioSDKPickerOption] {
         var seen = Set<String>()
@@ -117,8 +134,24 @@ struct LCStudioBuildSettingsView: View {
                 availabilityDescription: buildManager.toolchainAvailability.description,
                 onDevicePath: buildManager.toolchainAvailability.onDevicePath,
                 remoteBuilderURL: $settings.remoteBuilderURL,
-                remoteBuilderToken: $settings.remoteBuilderToken,
+                remoteBuilderAuthMode: $settings.remoteBuilderAuthMode,
+                remoteBuilderAuthHeaderName: $settings.remoteBuilderAuthHeaderName,
+                remoteTokenInput: $remoteTokenInput,
+                revealRemoteToken: $revealRemoteToken,
+                hasStoredRemoteToken: hasStoredRemoteToken,
+                maskedRemoteTokenPreview: maskedRemoteTokenPreview,
+                isTestingRemoteBuilder: isTestingRemoteBuilder,
+                testBannerSuccess: remoteTestBanner?.isSuccess,
+                testBannerMessage: remoteTestBanner?.message,
+                testBannerXcodeVersion: remoteTestBanner?.xcodeVersion,
+                testBannerSDKs: remoteTestBanner?.availableSDKs ?? [],
+                testBannerLatencyMs: remoteTestBanner?.latencyMs,
                 copiedCompanionScript: copiedCompanionScript,
+                onSaveRemoteToken: saveRemoteToken,
+                onRequestClearRemoteToken: { showClearRemoteTokenConfirmation = true },
+                onTestRemoteBuilder: {
+                    Task { await testRemoteBuilder() }
+                },
                 onCopyCompanionScript: copyCompanionScript
             )
         }
@@ -128,27 +161,84 @@ struct LCStudioBuildSettingsView: View {
             if showsDoneButton {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") {
-                        persistSettings()
+                        flushPendingSave(commitTypedToken: true)
                         dismiss()
                     }
                     .fontWeight(.semibold)
                 }
             }
         }
+        .confirmationDialog(
+            "Clear Remote Builder Token?",
+            isPresented: $showClearRemoteTokenConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Token", role: .destructive) {
+                clearRemoteToken()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes the saved remote Mac builder token for \(project.name) from the iOS Keychain.")
+        }
         .onAppear {
             loadInitialSettings()
         }
+        .onDisappear {
+            flushPendingSave(commitTypedToken: true)
+        }
+        // Immediate persistence for discrete picker & stepper controls
         .onChange(of: settings.sdkVersion) { _, newVersion in
             guard hasLoaded else { return }
             let valid = sdkManager.validDeploymentTargets(for: newVersion)
             if !valid.isEmpty && !valid.contains(settings.minimumIOSVersion) {
                 settings.minimumIOSVersion = valid.first ?? settings.minimumIOSVersion
             }
-            persistSettings()
+            persistSettings(commitTypedToken: false)
         }
-        .onChange(of: settings) { _, _ in
+        .onChange(of: settings.minimumIOSVersion) { _, _ in
             guard hasLoaded else { return }
-            persistSettings()
+            persistSettings(commitTypedToken: false)
+        }
+        .onChange(of: settings.targetType) { _, _ in
+            guard hasLoaded else { return }
+            persistSettings(commitTypedToken: false)
+        }
+        .onChange(of: settings.buildNumber) { _, _ in
+            guard hasLoaded else { return }
+            persistSettings(commitTypedToken: false)
+        }
+        .onChange(of: settings.swiftLanguageVersion) { _, _ in
+            guard hasLoaded else { return }
+            persistSettings(commitTypedToken: false)
+        }
+        .onChange(of: settings.strictConcurrency) { _, _ in
+            guard hasLoaded else { return }
+            persistSettings(commitTypedToken: false)
+        }
+        .onChange(of: settings.optimizationLevel) { _, _ in
+            guard hasLoaded else { return }
+            persistSettings(commitTypedToken: false)
+        }
+        .onChange(of: settings.preferredBackend) { _, _ in
+            guard hasLoaded else { return }
+            persistSettings(commitTypedToken: false)
+        }
+        .onChange(of: settings.remoteBuilderAuthMode) { _, _ in
+            guard hasLoaded else { return }
+            remoteTestBanner = nil
+            persistSettings(commitTypedToken: false)
+        }
+        // Debounced persistence for free-form text inputs
+        .onChange(of: settings.marketingVersion) { _, _ in
+            scheduleDebouncedPersist()
+        }
+        .onChange(of: settings.remoteBuilderURL) { _, _ in
+            remoteTestBanner = nil
+            scheduleDebouncedPersist()
+        }
+        .onChange(of: settings.remoteBuilderAuthHeaderName) { _, _ in
+            remoteTestBanner = nil
+            scheduleDebouncedPersist()
         }
         .onChange(of: conditionsText) { _, newValue in
             guard hasLoaded else { return }
@@ -156,6 +246,7 @@ struct LCStudioBuildSettingsView: View {
             if settings.customCompilationConditions != parsed {
                 settings.customCompilationConditions = parsed
             }
+            scheduleDebouncedPersist()
         }
         .onChange(of: linkerFlagsText) { _, newValue in
             guard hasLoaded else { return }
@@ -163,6 +254,7 @@ struct LCStudioBuildSettingsView: View {
             if settings.extraLinkerFlags != parsed {
                 settings.extraLinkerFlags = parsed
             }
+            scheduleDebouncedPersist()
         }
         .task(id: copiedCompanionScript) {
             guard copiedCompanionScript else { return }
@@ -179,17 +271,44 @@ struct LCStudioBuildSettingsView: View {
         }
     }
 
+    // MARK: - Persistence & Remote Token Helpers
+
     private func loadInitialSettings() {
         sdkManager.reloadSDKs()
         buildManager.refreshToolchainAvailability()
-        let loaded = buildManager.loadSettings(for: project.id)
+        var loaded = buildManager.loadSettings(for: project.id)
+        // Never hold plaintext remote builder token inside settings JSON state
+        loaded.remoteBuilderToken = ""
         settings = loaded
         conditionsText = loaded.customCompilationConditions.joined(separator: ", ")
         linkerFlagsText = loaded.extraLinkerFlags.joined(separator: " ")
+        refreshRemoteTokenIndicators()
         hasLoaded = true
     }
 
-    private func persistSettings() {
+    private func refreshRemoteTokenIndicators() {
+        hasStoredRemoteToken = LCAgentKeychain.hasRemoteBuilderToken(for: project.id)
+        maskedRemoteTokenPreview = LCAgentKeychain.maskedRemoteBuilderTokenPreview(for: project.id)
+    }
+
+    private func scheduleDebouncedPersist() {
+        guard hasLoaded else { return }
+        saveDebounceTask?.cancel()
+        saveDebounceTask = Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            persistSettings(commitTypedToken: false)
+        }
+    }
+
+    private func flushPendingSave(commitTypedToken: Bool) {
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        guard hasLoaded else { return }
+        persistSettings(commitTypedToken: commitTypedToken)
+    }
+
+    private func normalizedSettings() -> LCStudioBuildSettings {
         var finalSettings = settings
         finalSettings.customCompilationConditions = Self.parseCSVTokens(conditionsText)
         finalSettings.extraLinkerFlags = Self.parseLinkerFlags(linkerFlagsText)
@@ -198,9 +317,106 @@ struct LCStudioBuildSettingsView: View {
             finalSettings.marketingVersion = "1.0"
         }
         finalSettings.remoteBuilderURL = finalSettings.remoteBuilderURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        finalSettings.remoteBuilderToken = finalSettings.remoteBuilderToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        buildManager.saveSettings(finalSettings, for: project.id)
+        finalSettings.remoteBuilderAuthHeaderName = LCAgentKeychain.sanitizeHeaderName(finalSettings.remoteBuilderAuthHeaderName)
+        finalSettings.remoteBuilderToken = ""
+        return finalSettings
+    }
+
+    private func persistSettings(commitTypedToken: Bool) {
+        let finalSettings = normalizedSettings()
+        var tokenToPersist: String? = nil
+        if commitTypedToken && finalSettings.remoteBuilderAuthMode != .none {
+            let sanitized = LCAgentKeychain.sanitizeSecret(remoteTokenInput)
+            if !sanitized.isEmpty {
+                tokenToPersist = sanitized
+                remoteTokenInput = ""
+                revealRemoteToken = false
+            }
+        }
+        buildManager.saveSettings(finalSettings, for: project.id, remoteToken: tokenToPersist)
+        if tokenToPersist != nil {
+            refreshRemoteTokenIndicators()
+        }
         onSettingsSaved?(finalSettings)
+    }
+
+    private func saveRemoteToken() {
+        let sanitized = LCAgentKeychain.sanitizeSecret(remoteTokenInput)
+        guard !sanitized.isEmpty else { return }
+        let finalSettings = normalizedSettings()
+        buildManager.saveSettings(finalSettings, for: project.id, remoteToken: sanitized)
+        remoteTokenInput = ""
+        revealRemoteToken = false
+        refreshRemoteTokenIndicators()
+        onSettingsSaved?(finalSettings)
+        remoteTestBanner = RemoteBuilderTestBanner(
+            isSuccess: true,
+            message: "Saved remote builder token securely in Keychain.",
+            xcodeVersion: nil,
+            availableSDKs: [],
+            latencyMs: nil
+        )
+    }
+
+    private func clearRemoteToken() {
+        LCAgentKeychain.deleteRemoteBuilderToken(for: project.id)
+        remoteTokenInput = ""
+        revealRemoteToken = false
+        refreshRemoteTokenIndicators()
+        let finalSettings = normalizedSettings()
+        buildManager.saveSettings(finalSettings, for: project.id, remoteToken: nil)
+        onSettingsSaved?(finalSettings)
+        remoteTestBanner = nil
+    }
+
+    private func testRemoteBuilder() async {
+        let finalSettings = normalizedSettings()
+        let sanitizedInput = LCAgentKeychain.sanitizeSecret(remoteTokenInput)
+        let tokenOverride: String? = (finalSettings.remoteBuilderAuthMode != .none && !sanitizedInput.isEmpty)
+            ? sanitizedInput
+            : nil
+
+        isTestingRemoteBuilder = true
+        remoteTestBanner = nil
+        defer { isTestingRemoteBuilder = false }
+
+        do {
+            let result = try await buildManager.testRemoteBuilderConnection(
+                settings: finalSettings,
+                projectId: project.id,
+                tokenOverride: tokenOverride
+            )
+
+            if result.ok {
+                // Auto-save newly entered token to Keychain & persist settings on success
+                buildManager.saveSettings(finalSettings, for: project.id, remoteToken: tokenOverride)
+                if tokenOverride != nil {
+                    remoteTokenInput = ""
+                    revealRemoteToken = false
+                    refreshRemoteTokenIndicators()
+                }
+                onSettingsSaved?(finalSettings)
+            }
+
+            let cleanedMessage = result.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            remoteTestBanner = RemoteBuilderTestBanner(
+                isSuccess: result.ok,
+                message: cleanedMessage.isEmpty
+                    ? (result.ok ? "Connected to Remote Mac Builder." : "Remote Mac Builder reported an error.")
+                    : cleanedMessage,
+                xcodeVersion: result.xcodeVersion,
+                availableSDKs: result.availableSDKs,
+                latencyMs: result.latencyMs
+            )
+        } catch {
+            remoteTestBanner = RemoteBuilderTestBanner(
+                isSuccess: false,
+                message: error.localizedDescription,
+                xcodeVersion: nil,
+                availableSDKs: [],
+                latencyMs: nil
+            )
+        }
     }
 
     private func copyCompanionScript() {
@@ -423,7 +639,7 @@ private struct LCStudioBuildCompilerSection: View {
     }
 }
 
-// MARK: - Section 4: Toolchain Backend
+// MARK: - Section 4: Toolchain Backend & Remote Mac Builder
 
 private struct LCStudioBuildToolchainSection: View {
     @Binding var preferredBackend: LCStudioToolchainBackendKind
@@ -431,9 +647,36 @@ private struct LCStudioBuildToolchainSection: View {
     let availabilityDescription: String
     let onDevicePath: String?
     @Binding var remoteBuilderURL: String
-    @Binding var remoteBuilderToken: String
+    @Binding var remoteBuilderAuthMode: LCAgentAuthMode
+    @Binding var remoteBuilderAuthHeaderName: String
+    @Binding var remoteTokenInput: String
+    @Binding var revealRemoteToken: Bool
+    let hasStoredRemoteToken: Bool
+    let maskedRemoteTokenPreview: String?
+    let isTestingRemoteBuilder: Bool
+    let testBannerSuccess: Bool?
+    let testBannerMessage: String?
+    let testBannerXcodeVersion: String?
+    let testBannerSDKs: [String]
+    let testBannerLatencyMs: Int?
     let copiedCompanionScript: Bool
+    let onSaveRemoteToken: () -> Void
+    let onRequestClearRemoteToken: () -> Void
+    let onTestRemoteBuilder: () -> Void
     let onCopyCompanionScript: () -> Void
+
+    private var trimmedRemoteURL: String {
+        remoteBuilderURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var remoteURLValidationMessage: String? {
+        guard !trimmedRemoteURL.isEmpty else { return nil }
+        return LCAgentEndpointValidator.validationMessage(for: trimmedRemoteURL)
+    }
+
+    private var sanitizedRemoteToken: String {
+        LCAgentKeychain.sanitizeSecret(remoteTokenInput)
+    }
 
     var body: some View {
         Section {
@@ -469,10 +712,12 @@ private struct LCStudioBuildToolchainSection: View {
             .padding(.vertical, 2)
 
             if preferredBackend == .auto || preferredBackend == .remoteBuilder {
+                // 1. Remote Mac Builder URL + live inline validation
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Remote Mac Builder URL")
                         .font(.subheadline)
-                    TextField("http://my-mac.local:8787", text: $remoteBuilderURL)
+                    TextField("http://my-mac.local:8787", text: $remoteBuilderURL, axis: .vertical)
+                        .lineLimit(1...3)
                         .font(.caption.monospaced())
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
@@ -480,14 +725,99 @@ private struct LCStudioBuildToolchainSection: View {
                         .accessibilityLabel("Remote Mac Xcode Builder URL")
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Remote Bearer Token")
-                        .font(.subheadline)
-                    SecureField("Optional bearer token", text: $remoteBuilderToken)
-                        .font(.caption.monospaced())
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityLabel("Remote Builder Bearer Token")
+                if let remoteURLValidationMessage {
+                    Label(remoteURLValidationMessage, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                // 2. Authentication mode directly below Remote Builder URL
+                Picker("Authentication", selection: $remoteBuilderAuthMode) {
+                    ForEach(LCAgentAuthMode.remoteBuilderCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .accessibilityLabel("Remote Builder Authentication Mode")
+
+                switch remoteBuilderAuthMode {
+                case .none:
+                    Label(
+                        "No authentication header will be sent. Start your Mac companion server without LC_BUILDER_TOKEN.",
+                        systemImage: "lock.open"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                case .customHeader:
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Header Name")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("X-API-Key", text: $remoteBuilderAuthHeaderName)
+                            .font(.subheadline.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityLabel("Remote Builder Custom Auth Header Name")
+                    }
+
+                    remoteTokenRows
+
+                case .bearer, .xAPIKey, .oauthPKCE:
+                    remoteTokenRows
+                }
+
+                // 3. Inline Test Remote Builder button directly below token input
+                Button(action: onTestRemoteBuilder) {
+                    HStack(spacing: 8) {
+                        if isTestingRemoteBuilder {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Testing Remote Builder…")
+                        } else {
+                            Label("Test Remote Builder", systemImage: "bolt.horizontal.circle.fill")
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .frame(minHeight: 36)
+                }
+                .disabled(isTestingRemoteBuilder || trimmedRemoteURL.isEmpty || remoteURLValidationMessage != nil)
+
+                if let testBannerMessage, let testBannerSuccess {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: testBannerSuccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(testBannerSuccess ? Color.green : Color.red)
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(testBannerMessage)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(testBannerSuccess ? Color.primary : Color.red)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                HStack(spacing: 6) {
+                                    if let xcodeVersion = LCAgentDisplayHelpers.nonEmpty(testBannerXcodeVersion) {
+                                        LCAgentBadgePill("Xcode \(xcodeVersion)", systemImage: "hammer.fill", tint: .blue)
+                                    }
+                                    if let latencyMs = testBannerLatencyMs {
+                                        LCAgentBadgePill("\(latencyMs) ms", systemImage: "speedometer", tint: testBannerSuccess ? .green : .secondary)
+                                    }
+                                }
+
+                                if !testBannerSDKs.isEmpty {
+                                    Text("SDKs: \(testBannerSDKs.joined(separator: ", "))")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .textSelection(.enabled)
                 }
 
                 Button(action: onCopyCompanionScript) {
@@ -504,7 +834,69 @@ private struct LCStudioBuildToolchainSection: View {
         } header: {
             Text("Toolchain Backend")
         } footer: {
-            Text("Automatic mode uses the on-device Swift/Clang/LLD toolchain when installed and falls back to your Remote Mac Xcode 27 Companion Builder over LAN.")
+            Text("Automatic mode uses the on-device Swift/Clang/LLD toolchain when installed and falls back to your Remote Mac Xcode 27 Companion Builder over LAN. Remote builder tokens are stored securely in the iOS Keychain.")
+        }
+    }
+
+    @ViewBuilder
+    private var remoteTokenRows: some View {
+        if hasStoredRemoteToken {
+            HStack {
+                Text("Saved Token")
+                Spacer()
+                LCAgentBadgePill(
+                    maskedRemoteTokenPreview ?? "Stored in Keychain",
+                    systemImage: "lock.fill",
+                    tint: .green
+                )
+            }
+        }
+
+        HStack(spacing: 6) {
+            Group {
+                if revealRemoteToken {
+                    TextField(
+                        hasStoredRemoteToken ? "Enter new token to replace…" : "Token (Optional)",
+                        text: $remoteTokenInput
+                    )
+                } else {
+                    SecureField(
+                        hasStoredRemoteToken ? "Enter new token to replace…" : "Token (Optional)",
+                        text: $remoteTokenInput
+                    )
+                }
+            }
+            .font(.subheadline.monospaced())
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .submitLabel(.done)
+            .onSubmit(onSaveRemoteToken)
+            .accessibilityLabel("Remote Builder Token")
+
+            Button {
+                revealRemoteToken.toggle()
+            } label: {
+                Image(systemName: revealRemoteToken ? "eye.slash" : "eye")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(revealRemoteToken ? "Hide remote builder token" : "Show remote builder token")
+        }
+
+        if !sanitizedRemoteToken.isEmpty || hasStoredRemoteToken {
+            HStack(spacing: 12) {
+                if !sanitizedRemoteToken.isEmpty {
+                    Button("Save Token", action: onSaveRemoteToken)
+                        .fontWeight(.medium)
+                }
+                Spacer()
+                if hasStoredRemoteToken {
+                    Button("Clear Token", role: .destructive, action: onRequestClearRemoteToken)
+                }
+            }
         }
     }
 }

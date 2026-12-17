@@ -85,7 +85,10 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
     var marketingVersion: String = "1.0"
     var usageDescriptions: [String: String] = [:]
     var remoteBuilderURL: String = ""
+    /// Legacy in-memory / migration-only field; `encode(to:)` always writes `""` so plaintext tokens never persist on disk.
     var remoteBuilderToken: String = ""
+    var remoteBuilderAuthMode: LCAgentAuthMode = .bearer
+    var remoteBuilderAuthHeaderName: String = "X-API-Key"
     var preferredBackend: LCStudioToolchainBackendKind = .auto
 
     init(
@@ -102,7 +105,9 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         usageDescriptions: [String: String] = [:],
         remoteBuilderURL: String = "",
         remoteBuilderToken: String = "",
-        preferredBackend: LCStudioToolchainBackendKind = .auto
+        preferredBackend: LCStudioToolchainBackendKind = .auto,
+        remoteBuilderAuthMode: LCAgentAuthMode = .bearer,
+        remoteBuilderAuthHeaderName: String = "X-API-Key"
     ) {
         self.sdkVersion = sdkVersion
         self.minimumIOSVersion = minimumIOSVersion
@@ -117,6 +122,8 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         self.usageDescriptions = usageDescriptions
         self.remoteBuilderURL = remoteBuilderURL
         self.remoteBuilderToken = remoteBuilderToken
+        self.remoteBuilderAuthMode = remoteBuilderAuthMode
+        self.remoteBuilderAuthHeaderName = remoteBuilderAuthHeaderName
         self.preferredBackend = preferredBackend
     }
 
@@ -134,6 +141,8 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         case usageDescriptions
         case remoteBuilderURL
         case remoteBuilderToken
+        case remoteBuilderAuthMode
+        case remoteBuilderAuthHeaderName
         case preferredBackend
     }
 
@@ -152,7 +161,52 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         self.usageDescriptions = try container.decodeIfPresent([String: String].self, forKey: .usageDescriptions) ?? [:]
         self.remoteBuilderURL = try container.decodeIfPresent(String.self, forKey: .remoteBuilderURL) ?? ""
         self.remoteBuilderToken = try container.decodeIfPresent(String.self, forKey: .remoteBuilderToken) ?? ""
+        self.remoteBuilderAuthMode = try container.decodeIfPresent(LCAgentAuthMode.self, forKey: .remoteBuilderAuthMode) ?? .bearer
+        self.remoteBuilderAuthHeaderName = try container.decodeIfPresent(String.self, forKey: .remoteBuilderAuthHeaderName) ?? "X-API-Key"
         self.preferredBackend = try container.decodeIfPresent(LCStudioToolchainBackendKind.self, forKey: .preferredBackend) ?? .auto
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(sdkVersion, forKey: .sdkVersion)
+        try container.encode(minimumIOSVersion, forKey: .minimumIOSVersion)
+        try container.encode(swiftLanguageVersion, forKey: .swiftLanguageVersion)
+        try container.encode(strictConcurrency, forKey: .strictConcurrency)
+        try container.encode(optimizationLevel, forKey: .optimizationLevel)
+        try container.encode(customCompilationConditions, forKey: .customCompilationConditions)
+        try container.encode(extraLinkerFlags, forKey: .extraLinkerFlags)
+        try container.encode(targetType, forKey: .targetType)
+        try container.encode(buildNumber, forKey: .buildNumber)
+        try container.encode(marketingVersion, forKey: .marketingVersion)
+        try container.encode(usageDescriptions, forKey: .usageDescriptions)
+        try container.encode(remoteBuilderURL, forKey: .remoteBuilderURL)
+        // Never write plaintext tokens back to build-settings.json; secrets belong in Keychain.
+        try container.encode("", forKey: .remoteBuilderToken)
+        try container.encode(remoteBuilderAuthMode, forKey: .remoteBuilderAuthMode)
+        try container.encode(remoteBuilderAuthHeaderName, forKey: .remoteBuilderAuthHeaderName)
+        try container.encode(preferredBackend, forKey: .preferredBackend)
+    }
+}
+
+struct LCRemoteBuilderTestResult: Equatable, Sendable {
+    let ok: Bool
+    let message: String
+    let xcodeVersion: String?
+    let availableSDKs: [String]
+    let latencyMs: Int
+
+    init(
+        ok: Bool,
+        message: String,
+        xcodeVersion: String? = nil,
+        availableSDKs: [String] = [],
+        latencyMs: Int = 0
+    ) {
+        self.ok = ok
+        self.message = message
+        self.xcodeVersion = xcodeVersion
+        self.availableSDKs = availableSDKs
+        self.latencyMs = latencyMs
     }
 }
 

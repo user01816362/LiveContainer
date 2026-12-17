@@ -6,6 +6,7 @@
 //  endpoint TLS/LAN validation, and RFC 7636 PKCE OAuth authenticator.
 //
 
+import Darwin
 import Foundation
 import Security
 import CryptoKit
@@ -22,19 +23,156 @@ import AppKit
 enum LCAgentKeychain {
     private static let apiKeyService = "com.livecontainer.studio.agent.apikeys"
     private static let oauthService = "com.livecontainer.studio.agent.oauth"
+    private static let remoteBuilderService = "com.livecontainer.studio.remoteBuilder.tokens"
+    private static let awsService = "com.livecontainer.studio.agent.aws"
+
+    private static let awsAccessKeyAccount = "aws.accessKeyID"
+    private static let awsSecretKeyAccount = "aws.secretAccessKey"
+    private static let awsSessionTokenAccount = "aws.sessionToken"
+
+    private static let zeroWidthScalars: Set<Unicode.Scalar> = [
+        "\u{200B}", // ZERO WIDTH SPACE
+        "\u{200C}", // ZERO WIDTH NON-JOINER
+        "\u{200D}", // ZERO WIDTH JOINER
+        "\u{2060}", // WORD JOINER
+        "\u{FEFF}"  // BYTE ORDER MARK / ZERO WIDTH NO-BREAK SPACE
+    ]
+
+    private static let forbiddenHeaderNames: Set<String> = [
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "trailer",
+        "proxy-connection"
+    ]
+
+    private static let validHTTPTokenScalars: CharacterSet = {
+        var set = CharacterSet()
+        set.insert(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~")
+        return set
+    }()
+
+    // MARK: - Secret & Header Sanitization
+
+    /// Sanitizes an API key or auth token pasted by a user:
+    /// removes zero-width Unicode chars, CR/LF/TAB and control chars, trims outer whitespace
+    /// and matched surrounding quotes, and iteratively strips accidental pasted header prefixes.
+    static func sanitizeSecret(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+
+        var cleanedScalars = String.UnicodeScalarView()
+        cleanedScalars.reserveCapacity(raw.unicodeScalars.count)
+        for scalar in raw.unicodeScalars {
+            if zeroWidthScalars.contains(scalar) { continue }
+            if scalar == "\r" || scalar == "\n" || scalar == "\t" { continue }
+            if CharacterSet.controlCharacters.contains(scalar) { continue }
+            cleanedScalars.append(scalar)
+        }
+
+        var value = String(cleanedScalars).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func stripMatchedQuotes(_ text: String) -> String {
+            var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            while s.count >= 2 {
+                if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
+                    s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    break
+                }
+            }
+            return s
+        }
+
+        value = stripMatchedQuotes(value)
+
+        let prefixes = [
+            "authorization:",
+            "bearer ",
+            "x-api-key:",
+            "x-goog-api-key:",
+            "api-key:"
+        ]
+
+        var changed = true
+        while changed && !value.isEmpty {
+            changed = false
+            let lower = value.lowercased()
+            if lower == "bearer" {
+                value = ""
+                break
+            }
+            for prefix in prefixes {
+                if lower.hasPrefix(prefix) {
+                    value = String(value.dropFirst(prefix.count))
+                    value = stripMatchedQuotes(value)
+                    changed = true
+                    break
+                }
+            }
+        }
+
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Sanitizes a custom HTTP authentication header name per RFC 9110 token rules,
+    /// rejecting empty values, invalid characters, and hop-by-hop/forbidden headers.
+    static func sanitizeHeaderName(_ raw: String, fallback: String = "X-API-Key") -> String {
+        let strippedZeroWidth = String(raw.unicodeScalars.filter { !zeroWidthScalars.contains($0) })
+        var candidate = strippedZeroWidth.trimmingCharacters(in: .whitespacesAndNewlines)
+        while candidate.hasSuffix(":") {
+            candidate.removeLast()
+            candidate = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        guard !candidate.isEmpty else { return fallback }
+        guard candidate.unicodeScalars.allSatisfy({ validHTTPTokenScalars.contains($0) }) else {
+            return fallback
+        }
+        if forbiddenHeaderNames.contains(candidate.lowercased()) {
+            return fallback
+        }
+        return candidate
+    }
+
+    static func maskedPreview(for secret: String) -> String {
+        let cleaned = sanitizeSecret(secret)
+        guard !cleaned.isEmpty else { return "" }
+        if cleaned.count > 10 {
+            return "\(cleaned.prefix(6))••••\(cleaned.suffix(4))"
+        }
+        if cleaned.count > 4 {
+            return "••••\(cleaned.suffix(4))"
+        }
+        return "••••"
+    }
+
+    static func maskedAPIKeyPreview(for provider: LCAgentProviderKind) -> String? {
+        guard let key = loadAPIKey(for: provider), !key.isEmpty else { return nil }
+        return maskedPreview(for: key)
+    }
+
+    // MARK: - Provider API Keys
 
     static func saveAPIKey(_ key: String, for provider: LCAgentProviderKind) throws {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = sanitizeSecret(key)
         let account = apiKeyAccount(for: provider)
-        if trimmed.isEmpty {
+        if cleaned.isEmpty {
             deleteItem(service: apiKeyService, account: account)
             return
         }
-        try saveItem(trimmed, service: apiKeyService, account: account)
+        try saveItem(cleaned, service: apiKeyService, account: account)
     }
 
     static func loadAPIKey(for provider: LCAgentProviderKind) -> String? {
-        loadItem(service: apiKeyService, account: apiKeyAccount(for: provider))
+        guard let raw = loadItem(service: apiKeyService, account: apiKeyAccount(for: provider)) else {
+            return nil
+        }
+        let cleaned = sanitizeSecret(raw)
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     static func deleteAPIKey(for provider: LCAgentProviderKind) {
@@ -48,23 +186,171 @@ enum LCAgentKeychain {
         return false
     }
 
+    // MARK: - OAuth Tokens (Isolated from Provider API Keys)
+
     static func saveOAuthToken(_ token: String, account: String) throws {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = sanitizeSecret(token)
         let normalizedAccount = oauthAccount(for: account)
-        if trimmed.isEmpty {
+        if cleaned.isEmpty {
             deleteItem(service: oauthService, account: normalizedAccount)
             return
         }
-        try saveItem(trimmed, service: oauthService, account: normalizedAccount)
+        try saveItem(cleaned, service: oauthService, account: normalizedAccount)
     }
 
     static func loadOAuthToken(account: String) -> String? {
-        loadItem(service: oauthService, account: oauthAccount(for: account))
+        guard let raw = loadItem(service: oauthService, account: oauthAccount(for: account)) else {
+            return nil
+        }
+        let cleaned = sanitizeSecret(raw)
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     static func deleteOAuthToken(account: String) {
         deleteItem(service: oauthService, account: oauthAccount(for: account))
     }
+
+    static func hasOAuthToken(account: String = "custom") -> Bool {
+        if let token = loadOAuthToken(account: account), !token.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    static func saveOAuthTokenExpiry(_ date: Date?, account: String = "custom") {
+        let expiryAccount = oauthAccount(for: "\(account).expiresAt")
+        guard let date else {
+            deleteItem(service: oauthService, account: expiryAccount)
+            return
+        }
+        try? saveItem(String(date.timeIntervalSince1970), service: oauthService, account: expiryAccount)
+    }
+
+    static func loadOAuthTokenExpiry(account: String = "custom") -> Date? {
+        guard let raw = loadItem(service: oauthService, account: oauthAccount(for: "\(account).expiresAt")),
+              let timestamp = Double(raw),
+              timestamp.isFinite else {
+            return nil
+        }
+        return Date(timeIntervalSince1970: timestamp)
+    }
+
+    /// Deletes OAuth access token, refresh token, and expiry ONLY — never touches `apiKeyService`.
+    static func deleteOAuthTokens(account: String = "custom") {
+        deleteItem(service: oauthService, account: oauthAccount(for: account))
+        deleteItem(service: oauthService, account: oauthAccount(for: "\(account).refresh"))
+        deleteItem(service: oauthService, account: oauthAccount(for: "\(account).expiresAt"))
+    }
+
+    // MARK: - Remote Builder Tokens
+
+    static func saveRemoteBuilderToken(_ token: String, for projectId: String) throws {
+        let cleaned = sanitizeSecret(token)
+        let account = remoteBuilderAccount(for: projectId)
+        if cleaned.isEmpty {
+            deleteItem(service: remoteBuilderService, account: account)
+            return
+        }
+        try saveItem(cleaned, service: remoteBuilderService, account: account)
+    }
+
+    static func loadRemoteBuilderToken(for projectId: String) -> String? {
+        guard let raw = loadItem(service: remoteBuilderService, account: remoteBuilderAccount(for: projectId)) else {
+            return nil
+        }
+        let cleaned = sanitizeSecret(raw)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    static func deleteRemoteBuilderToken(for projectId: String) {
+        deleteItem(service: remoteBuilderService, account: remoteBuilderAccount(for: projectId))
+    }
+
+    static func hasRemoteBuilderToken(for projectId: String) -> Bool {
+        if let token = loadRemoteBuilderToken(for: projectId), !token.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    static func maskedRemoteBuilderTokenPreview(for projectId: String) -> String? {
+        guard let token = loadRemoteBuilderToken(for: projectId), !token.isEmpty else { return nil }
+        return maskedPreview(for: token)
+    }
+
+    // MARK: - AWS SigV4 Credentials
+
+    static func saveAWSCredentials(
+        accessKeyID: String,
+        secretAccessKey: String,
+        sessionToken: String?
+    ) throws {
+        let cleanedAccessKey = sanitizeSecret(accessKeyID)
+        let cleanedSecretKey = sanitizeSecret(secretAccessKey)
+        let cleanedSessionToken = sanitizeSecret(sessionToken ?? "")
+
+        if cleanedAccessKey.isEmpty {
+            deleteItem(service: awsService, account: awsAccessKeyAccount)
+        } else {
+            try saveItem(cleanedAccessKey, service: awsService, account: awsAccessKeyAccount)
+        }
+
+        if cleanedSecretKey.isEmpty {
+            deleteItem(service: awsService, account: awsSecretKeyAccount)
+        } else {
+            try saveItem(cleanedSecretKey, service: awsService, account: awsSecretKeyAccount)
+        }
+
+        if cleanedSessionToken.isEmpty {
+            deleteItem(service: awsService, account: awsSessionTokenAccount)
+        } else {
+            try saveItem(cleanedSessionToken, service: awsService, account: awsSessionTokenAccount)
+        }
+    }
+
+    static func loadAWSCredentials() -> (accessKeyID: String, secretAccessKey: String, sessionToken: String?)? {
+        guard let rawAccessKey = loadItem(service: awsService, account: awsAccessKeyAccount),
+              let rawSecretKey = loadItem(service: awsService, account: awsSecretKeyAccount) else {
+            return nil
+        }
+
+        let accessKeyID = sanitizeSecret(rawAccessKey)
+        let secretAccessKey = sanitizeSecret(rawSecretKey)
+        guard !accessKeyID.isEmpty, !secretAccessKey.isEmpty else {
+            return nil
+        }
+
+        let sessionToken: String?
+        if let rawSessionToken = loadItem(service: awsService, account: awsSessionTokenAccount) {
+            let cleaned = sanitizeSecret(rawSessionToken)
+            sessionToken = cleaned.isEmpty ? nil : cleaned
+        } else {
+            sessionToken = nil
+        }
+
+        return (
+            accessKeyID: accessKeyID,
+            secretAccessKey: secretAccessKey,
+            sessionToken: sessionToken
+        )
+    }
+
+    static func deleteAWSCredentials() {
+        deleteItem(service: awsService, account: awsAccessKeyAccount)
+        deleteItem(service: awsService, account: awsSecretKeyAccount)
+        deleteItem(service: awsService, account: awsSessionTokenAccount)
+    }
+
+    static func hasAWSCredentials() -> Bool {
+        loadAWSCredentials() != nil
+    }
+
+    static func maskedAWSAccessKeyPreview() -> String? {
+        guard let creds = loadAWSCredentials() else { return nil }
+        return maskedPreview(for: creds.accessKeyID)
+    }
+
+    // MARK: - Secret Scrubbing
 
     static func scrubSecrets(from text: String) -> String {
         guard !text.isEmpty else { return text }
@@ -83,8 +369,24 @@ enum LCAgentKeychain {
         if let customRefresh = loadOAuthToken(account: "custom.refresh"), customRefresh.count >= 6 {
             knownSecrets.append(customRefresh)
         }
+        if let rawAWSSecret = loadItem(service: awsService, account: awsSecretKeyAccount) {
+            let cleaned = sanitizeSecret(rawAWSSecret)
+            if cleaned.count >= 6 {
+                knownSecrets.append(cleaned)
+            }
+        }
+        if let rawAWSSessionToken = loadItem(service: awsService, account: awsSessionTokenAccount) {
+            let cleaned = sanitizeSecret(rawAWSSessionToken)
+            if cleaned.count >= 6 {
+                knownSecrets.append(cleaned)
+            }
+        }
+        for remoteSecret in loadAllItems(service: remoteBuilderService) where remoteSecret.count >= 6 {
+            knownSecrets.append(remoteSecret)
+        }
+
         // Replace longest secrets first to avoid partial substring remnants
-        for secret in knownSecrets.sorted(by: { $0.count > $1.count }) {
+        for secret in Set(knownSecrets).sorted(by: { $0.count > $1.count }) {
             output = output.replacingOccurrences(of: secret, with: "[REDACTED]")
         }
 
@@ -117,10 +419,15 @@ enum LCAgentKeychain {
             (#"sk-(?:proj-|or-v1-|svcacct-|live-|test-)?[A-Za-z0-9_\-]{16,}"#, "[REDACTED]"),
             // Google AI / Gemini keys
             (#"AIza[0-9A-Za-z_\-]{20,}"#, "[REDACTED]"),
+            // AWS Access Key IDs & Bedrock API keys
+            (#"AKIA[0-9A-Z]{16}"#, "[REDACTED]"),
+            (#"ASIA[0-9A-Z]{16}"#, "[REDACTED]"),
+            (#"ABSK[A-Za-z0-9+/=_\-]{12,}"#, "[REDACTED]"),
+            (#"bedrock-api-key-[A-Za-z0-9+/=_\-]{12,}"#, "[REDACTED]"),
             // Bearer authorization headers
             (#"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*"#, "$1[REDACTED]"),
-            // Explicit API key headers
-            (#"(?i)((?:x-api-key|x-goog-api-key|api-key)\s*[:=]\s*)([^\s,\"';]+)"#, "$1[REDACTED]"),
+            // Explicit API key / auth headers
+            (#"(?i)((?:x-api-key|x-goog-api-key|api-key|x-auth-token|x-amz-security-token)\s*[:=]\s*)([^\s,\"';]+)"#, "$1[REDACTED]"),
             // Sensitive URL query parameters
             (#"([?&](?:key|api_key|apikey|access_token|refresh_token|client_secret|token)=)([^&\s\"']+)"#, "$1[REDACTED]")
         ]
@@ -138,6 +445,36 @@ enum LCAgentKeychain {
 
     private static func oauthAccount(for account: String) -> String {
         "oauth.\(account)"
+    }
+
+    private static func remoteBuilderAccount(for projectId: String) -> String {
+        "remoteBuilder.\(projectId)"
+    }
+
+    private static func loadAllItems(service: String) -> [String] {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitAll
+        ]
+
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess else { return [] }
+
+        if let dataItems = result as? [Data] {
+            return dataItems.compactMap { data in
+                guard let raw = String(data: data, encoding: .utf8) else { return nil }
+                let cleaned = sanitizeSecret(raw)
+                return cleaned.isEmpty ? nil : cleaned
+            }
+        }
+        if let singleData = result as? Data, let raw = String(data: singleData, encoding: .utf8) {
+            let cleaned = sanitizeSecret(raw)
+            return cleaned.isEmpty ? [] : [cleaned]
+        }
+        return []
     }
 
     private static func saveItem(_ value: String, service: String, account: String) throws {
@@ -211,20 +548,41 @@ enum LCAgentKeychain {
 // MARK: - Endpoint Validator
 
 enum LCAgentEndpointValidator {
-    /// Validates a provider or OAuth endpoint URL.
-    /// Enforces `https://` for remote hosts; permits `http://` only for
-    /// `localhost`, `127.0.0.0/8`, `::1`, RFC1918 private LAN IPs, and `*.local`.
+    private static let zeroWidthScalars: Set<Unicode.Scalar> = [
+        "\u{200B}", "\u{200C}", "\u{200D}", "\u{2060}", "\u{FEFF}"
+    ]
+
+    private static let permittedLocalSuffixes: [String] = [
+        ".local",
+        ".lan",
+        ".home",
+        ".home.arpa",
+        ".internal",
+        ".ts.net"
+    ]
+
+    /// Validates a provider, OAuth, or Remote Builder endpoint URL.
+    /// Enforces `https://` for public hosts; permits `http://` only for
+    /// `localhost`, `127.0.0.0/8`, RFC1918 private LAN IPs, Tailscale CGNAT `100.64.0.0/10`,
+    /// link-local `169.254.0.0/16`, IPv6 `::1` / ULA `fc00::/7` / link-local `fe80::/10`,
+    /// and local domain suffixes (`.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.ts.net`).
     static func validate(_ urlString: String) throws -> URL {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = stripInvisibleAndTrim(urlString)
         guard !trimmed.isEmpty else {
             throw LCAgentError.invalidEndpointURL("Endpoint URL cannot be empty.")
         }
         guard trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
             throw LCAgentError.invalidEndpointURL("Endpoint URL must not contain whitespace.")
         }
+        guard trimmed.contains("://") else {
+            throw LCAgentError.invalidEndpointURL(
+                "URL must start with http:// or https:// (for example, http://127.0.0.1:11434/v1)."
+            )
+        }
         guard let components = URLComponents(string: trimmed),
               let url = components.url,
               let scheme = components.scheme?.lowercased(),
+              !scheme.isEmpty,
               let rawHost = components.host,
               !rawHost.isEmpty else {
             throw LCAgentError.invalidEndpointURL("Malformed URL: \(trimmed)")
@@ -243,11 +601,33 @@ enum LCAgentEndpointValidator {
                 return url
             }
             throw LCAgentError.invalidEndpointURL(
-                "Insecure http:// is only allowed for localhost, 127.0.0.1, ::1, RFC1918 private IPs, or *.local hosts. Use https:// for '\(normalizedHost)'."
+                "Insecure http:// is only allowed for localhost, LAN (10.x, 172.16-31.x, 192.168.x), Tailscale (100.64.x, *.ts.net), link-local, or *.local/*.lan/*.home/*.internal hosts. Use https:// for '\(normalizedHost)'."
             )
         }
 
         throw LCAgentError.invalidEndpointURL("Unsupported scheme '\(scheme)'. Use https:// (or http:// for local endpoints).")
+    }
+
+    /// Returns `nil` when `rawURL` is empty or valid, or a concise user-facing validation error message.
+    static func validationMessage(for rawURL: String) -> String? {
+        let cleaned = stripInvisibleAndTrim(rawURL)
+        guard !cleaned.isEmpty else { return nil }
+        do {
+            _ = try validate(cleaned)
+            return nil
+        } catch let error as LCAgentError {
+            if case .invalidEndpointURL(let detail) = error {
+                return detail
+            }
+            return error.localizedDescription
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private static func stripInvisibleAndTrim(_ raw: String) -> String {
+        String(raw.unicodeScalars.filter { !zeroWidthScalars.contains($0) })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func normalizeHost(_ host: String) -> String {
@@ -266,33 +646,82 @@ enum LCAgentEndpointValidator {
             return true
         }
 
-        if host.hasSuffix(".local") {
-            let prefix = host.dropLast(".local".count)
-            if !prefix.isEmpty && !prefix.hasPrefix(".") && !prefix.hasSuffix(".") {
-                return true
+        for suffix in permittedLocalSuffixes {
+            if host.hasSuffix(suffix) {
+                let prefix = host.dropLast(suffix.count)
+                if !prefix.isEmpty && !prefix.hasPrefix(".") && !prefix.hasSuffix(".") {
+                    return true
+                }
+                return false
             }
-            return false
         }
 
         if let ipv4 = parseIPv4(host) {
-            // Loopback: 127.0.0.0/8 (includes 127.0.0.1)
-            if ipv4.0 == 127 {
-                return true
-            }
-            // RFC 1918: 10.0.0.0/8
-            if ipv4.0 == 10 {
-                return true
-            }
-            // RFC 1918: 172.16.0.0/12
-            if ipv4.0 == 172 && (16...31).contains(ipv4.1) {
-                return true
-            }
-            // RFC 1918: 192.168.0.0/16
-            if ipv4.0 == 192 && ipv4.1 == 168 {
-                return true
-            }
+            return isPermittedLocalIPv4(ipv4)
         }
 
+        if host.contains(":"), isPermittedLocalIPv6(host) {
+            return true
+        }
+
+        return false
+    }
+
+    private static func isPermittedLocalIPv4(_ ipv4: (UInt8, UInt8, UInt8, UInt8)) -> Bool {
+        // Loopback: 127.0.0.0/8 (includes 127.0.0.1)
+        if ipv4.0 == 127 {
+            return true
+        }
+        // RFC 1918: 10.0.0.0/8
+        if ipv4.0 == 10 {
+            return true
+        }
+        // RFC 1918: 172.16.0.0/12
+        if ipv4.0 == 172 && (16...31).contains(ipv4.1) {
+            return true
+        }
+        // RFC 1918: 192.168.0.0/16
+        if ipv4.0 == 192 && ipv4.1 == 168 {
+            return true
+        }
+        // Tailscale / CGNAT RFC 6598: 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
+        if ipv4.0 == 100 && (64...127).contains(ipv4.1) {
+            return true
+        }
+        // Link-local RFC 3927: 169.254.0.0/16
+        if ipv4.0 == 169 && ipv4.1 == 254 {
+            return true
+        }
+        return false
+    }
+
+    private static func isPermittedLocalIPv6(_ host: String) -> Bool {
+        let withoutZone = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        var addr = in6_addr()
+        let result = withoutZone.withCString { cStr in
+            inet_pton(AF_INET6, cStr, &addr)
+        }
+        guard result == 1 else { return false }
+
+        let bytes: [UInt8] = withUnsafeBytes(of: &addr) { Array($0) }
+        guard bytes.count == 16 else { return false }
+
+        // Loopback ::1
+        if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
+            return true
+        }
+        // ULA fc00::/7 (fc00:: - fdff::)
+        if (bytes[0] & 0xFE) == 0xFC {
+            return true
+        }
+        // Link-local fe80::/10 (fe80:: - febf::)
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 {
+            return true
+        }
+        // IPv4-mapped IPv6 ::ffff:a.b.c.d
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+            return isPermittedLocalIPv4((bytes[12], bytes[13], bytes[14], bytes[15]))
+        }
         return false
     }
 
@@ -318,6 +747,18 @@ enum LCAgentEndpointValidator {
 final class LCAgentOAuthAuthenticator: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var activeSession: ASWebAuthenticationSession?
 
+    private nonisolated static let oauthSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        configuration.waitsForConnectivity = false
+        configuration.httpAdditionalHeaders = [
+            "User-Agent": "LiveContainerStudio/1.0 (iOS; LiveContainer)"
+        ]
+        return URLSession(configuration: configuration)
+    }()
+
     override init() {
         super.init()
     }
@@ -327,9 +768,96 @@ final class LCAgentOAuthAuthenticator: NSObject, ASWebAuthenticationPresentation
         activeSession = nil
     }
 
+    /// Clears OAuth tokens only (never deletes `.custom` API key).
+    func signOut(account: String = "custom") {
+        cancel()
+        Self.signOut(account: account)
+    }
+
+    /// Clears OAuth tokens only (never deletes `.custom` API key).
+    nonisolated static func signOut(account: String = "custom") {
+        LCAgentKeychain.deleteOAuthTokens(account: account)
+    }
+
+    /// Refreshes the stored OAuth access token if it is missing or expires within 60 seconds,
+    /// falling back to the stored access token if refresh is unnecessary or unavailable.
+    nonisolated static func refreshAccessTokenIfNeeded(
+        config: LCAgentOAuthConfig,
+        account: String = "custom"
+    ) async -> String? {
+        let storedAccess = LCAgentKeychain.loadOAuthToken(account: account)
+        let expiry = LCAgentKeychain.loadOAuthTokenExpiry(account: account)
+
+        let needsRefresh: Bool
+        if storedAccess == nil {
+            needsRefresh = true
+        } else if let expiry, expiry.timeIntervalSinceNow <= 60 {
+            needsRefresh = true
+        } else {
+            needsRefresh = false
+        }
+
+        guard needsRefresh else {
+            return storedAccess
+        }
+
+        guard let refreshToken = LCAgentKeychain.loadOAuthToken(account: "\(account).refresh"),
+              !refreshToken.isEmpty else {
+            return storedAccess
+        }
+
+        let clientID = config.clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clientID.isEmpty,
+              let tokenEndpoint = try? LCAgentEndpointValidator.validate(config.tokenEndpoint) else {
+            return storedAccess
+        }
+
+        var request = URLRequest(url: tokenEndpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let formPairs: [(String, String)] = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refreshToken),
+            ("client_id", clientID)
+        ]
+        let formBody = formPairs
+            .map { "\(Self.formURLEncode($0.0))=\(Self.formURLEncode($0.1))" }
+            .joined(separator: "&")
+        request.httpBody = Data(formBody.utf8)
+
+        do {
+            let (data, response) = try await oauthSession.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode),
+                  let jsonObject = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let rawAccessToken = jsonObject["access_token"] as? String else {
+                return storedAccess
+            }
+
+            let sanitizedAccess = LCAgentKeychain.sanitizeSecret(rawAccessToken)
+            guard !sanitizedAccess.isEmpty else {
+                return storedAccess
+            }
+
+            try? LCAgentKeychain.saveOAuthToken(sanitizedAccess, account: account)
+            if let rotatedRefresh = jsonObject["refresh_token"] as? String, !rotatedRefresh.isEmpty {
+                try? LCAgentKeychain.saveOAuthToken(rotatedRefresh, account: "\(account).refresh")
+            }
+            if let expiresAt = parseTokenExpiry(from: jsonObject) {
+                LCAgentKeychain.saveOAuthTokenExpiry(expiresAt, account: account)
+            }
+            return sanitizedAccess
+        } catch {
+            return storedAccess
+        }
+    }
+
     /// Runs an RFC 7636 PKCE OAuth 2.0 authorization code flow via `ASWebAuthenticationSession`,
     /// exchanges the authorization code at `config.tokenEndpoint`, and stores the resulting
-    /// bearer token in `LCAgentKeychain` under `.custom`.
+    /// tokens exclusively in `oauthService` under `account` (isolated from `.custom` API keys).
     @discardableResult
     func authenticate(config: LCAgentOAuthConfig) async throws -> String {
         let authEndpoint = try LCAgentEndpointValidator.validate(config.authorizationEndpoint)
@@ -382,11 +910,11 @@ final class LCAgentOAuthAuthenticator: NSObject, ASWebAuthenticationPresentation
             codeVerifier: pkce.verifier
         )
 
-        try LCAgentKeychain.saveAPIKey(tokenResponse.accessToken, for: .custom)
         try LCAgentKeychain.saveOAuthToken(tokenResponse.accessToken, account: "custom")
         if let refreshToken = tokenResponse.refreshToken, !refreshToken.isEmpty {
             try? LCAgentKeychain.saveOAuthToken(refreshToken, account: "custom.refresh")
         }
+        LCAgentKeychain.saveOAuthTokenExpiry(tokenResponse.expiresAt, account: "custom")
 
         return tokenResponse.accessToken
     }
@@ -450,6 +978,7 @@ final class LCAgentOAuthAuthenticator: NSObject, ASWebAuthenticationPresentation
     private struct TokenExchangeResponse: Sendable {
         let accessToken: String
         let refreshToken: String?
+        let expiresAt: Date?
     }
 
     private func makeCallback(from redirectURL: URL) -> ASWebAuthenticationSession.Callback? {
@@ -561,7 +1090,7 @@ final class LCAgentOAuthAuthenticator: NSObject, ASWebAuthenticationPresentation
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await Self.oauthSession.data(for: request)
         } catch let error as URLError where error.code == .cancelled {
             throw LCAgentError.cancelled
         } catch {
@@ -583,20 +1112,40 @@ final class LCAgentOAuthAuthenticator: NSObject, ASWebAuthenticationPresentation
             throw LCAgentError.oauthError("Token exchange failed (HTTP \(httpResponse.statusCode)): \(scrubbed)")
         }
 
-        guard let accessToken = jsonObject?["access_token"] as? String, !accessToken.isEmpty else {
+        guard let rawAccessToken = jsonObject?["access_token"] as? String else {
             throw LCAgentError.oauthError("Token endpoint response did not include an access_token.")
         }
-        let refreshToken = jsonObject?["refresh_token"] as? String
-        return TokenExchangeResponse(accessToken: accessToken, refreshToken: refreshToken)
+        let accessToken = LCAgentKeychain.sanitizeSecret(rawAccessToken)
+        guard !accessToken.isEmpty else {
+            throw LCAgentError.oauthError("Token endpoint response did not include a valid access_token.")
+        }
+        let refreshToken = (jsonObject?["refresh_token"] as? String).map { LCAgentKeychain.sanitizeSecret($0) }
+        let expiresAt = jsonObject.flatMap { Self.parseTokenExpiry(from: $0) }
+        return TokenExchangeResponse(accessToken: accessToken, refreshToken: refreshToken, expiresAt: expiresAt)
     }
 
-    private static let formAllowedCharacters: CharacterSet = {
+    private nonisolated static func parseTokenExpiry(from jsonObject: [String: Any]) -> Date? {
+        if let expiresIn = jsonObject["expires_in"] as? Double, expiresIn > 0 {
+            return Date().addingTimeInterval(expiresIn)
+        }
+        if let expiresIn = jsonObject["expires_in"] as? Int, expiresIn > 0 {
+            return Date().addingTimeInterval(TimeInterval(expiresIn))
+        }
+        if let expiresStr = jsonObject["expires_in"] as? String,
+           let expiresIn = Double(expiresStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+           expiresIn > 0 {
+            return Date().addingTimeInterval(expiresIn)
+        }
+        return nil
+    }
+
+    private nonisolated static let formAllowedCharacters: CharacterSet = {
         var set = CharacterSet.alphanumerics
         set.insert(charactersIn: "-._~")
         return set
     }()
 
-    private static func formURLEncode(_ value: String) -> String {
+    private nonisolated static func formURLEncode(_ value: String) -> String {
         value.addingPercentEncoding(withAllowedCharacters: formAllowedCharacters) ?? value
     }
 }

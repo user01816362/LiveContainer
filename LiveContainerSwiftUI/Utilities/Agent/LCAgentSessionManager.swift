@@ -24,6 +24,11 @@ import UserNotifications
 import UIKit
 #endif
 
+private struct LCAgentCachedModelCatalogEntry: Codable, Equatable, Sendable {
+    let models: [LCAgentModelOption]
+    let fetchedAt: Date
+}
+
 @MainActor
 @Observable
 final class LCAgentSessionManager {
@@ -38,19 +43,28 @@ final class LCAgentSessionManager {
     var activeProjectId: String?
 
     private(set) var isRunning = false
+    private(set) var runStartedAt: Date? = nil
+    private(set) var currentTurnIndex: Int = 0
+    private(set) var lastErrorKind: LCAgentErrorKind? = nil
     private(set) var phaseText = "Ready"
     private(set) var detailText = ""
     private(set) var liveText = ""
     private(set) var liveThinking = ""
     private(set) var liveWritePreview: LCAgentLiveWritePreview? = nil
 
-    private(set) var queuedSteers: [String] = []
+    private(set) var queuedSteers: [LCAgentQueuedSteer] = []
     private(set) var pendingQuestions: [LCAgentQuestion] = []
     var reviewFindings: [LCAgentReviewFinding] = []
     private(set) var isReviewing = false
 
     private(set) var availableModels: [LCAgentModelOption] = []
+    private(set) var isUsingFallbackModels = true
+    private(set) var modelFetchError: String? = nil
+    private(set) var lastModelsFetchedAt: Date? = nil
     private(set) var isLoadingModels = false
+    private(set) var hasConfiguredCredentials: Bool = false
+    private(set) var credentialsRevision: Int = 0
+    private(set) var providerCredentialsMap: [LCAgentProviderKind: Bool] = [:]
     private(set) var backgroundExecutionNote: String? = nil
 
     var buildBridge: (any LCAgentBuildBridge)? = nil
@@ -66,6 +80,9 @@ final class LCAgentSessionManager {
     @ObservationIgnored private var pendingPartialToolResults: [LCAgentContentBlock] = []
     @ObservationIgnored private var pendingRemainingToolCalls: [LCAgentToolCall] = []
     @ObservationIgnored private var didAutoCheckpointThisRun = false
+    @ObservationIgnored private var modelsFetchTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var modelsFetchGeneration: Int = 0
+    @ObservationIgnored private var modelCatalogCache: [String: LCAgentCachedModelCatalogEntry] = [:]
 
     #if os(iOS) && canImport(BackgroundTasks)
     @ObservationIgnored private var registeredBGTaskIdentifier: String? = nil
@@ -76,12 +93,18 @@ final class LCAgentSessionManager {
 
     // MARK: - Storage Paths
 
+    private static let modelCatalogFreshnessInterval: TimeInterval = 5 * 60
+
     private static var agentDataRootURL: URL {
         LCPath.agentDataPath
     }
 
     private static var configFileURL: URL {
         agentDataRootURL.appendingPathComponent("config.json")
+    }
+
+    private static var modelCatalogCacheFileURL: URL {
+        agentDataRootURL.appendingPathComponent("model-catalog-cache.json")
     }
 
     private static var sessionsDirectoryURL: URL {
@@ -97,7 +120,20 @@ final class LCAgentSessionManager {
     private init() {
         let loadedConfig = Self.loadConfigFromDisk()
         self.config = loadedConfig
-        self.availableModels = loadedConfig.activeProvider.fallbackModels
+
+        let loadedCatalogCache = Self.loadModelCatalogCacheFromDisk()
+        self.modelCatalogCache = loadedCatalogCache
+        if let cached = loadedCatalogCache[loadedConfig.modelCatalogCacheKey], !cached.models.isEmpty {
+            self.availableModels = cached.models
+            self.isUsingFallbackModels = false
+            self.modelFetchError = nil
+            self.lastModelsFetchedAt = cached.fetchedAt
+        } else {
+            self.availableModels = loadedConfig.activeProvider.fallbackModels
+            self.isUsingFallbackModels = true
+            self.modelFetchError = nil
+            self.lastModelsFetchedAt = nil
+        }
 
         let loadedProjects = LCStudioProjectStore.listProjects()
         self.projects = loadedProjects
@@ -111,6 +147,9 @@ final class LCAgentSessionManager {
                 loadedThread.wasInterrupted = true
             }
             self.currentThread = loadedThread
+            self.lastErrorKind = loadedThread.lastError.map {
+                LCAgentError.classifyErrorKind(fromMessage: $0)
+            }
             if let threadProjectId = loadedThread.projectId,
                loadedProjects.contains(where: { $0.id == threadProjectId }) {
                 self.activeProjectId = threadProjectId
@@ -121,20 +160,84 @@ final class LCAgentSessionManager {
             let initialProjectId = loadedProjects.first?.id
             let fresh = LCAgentSessionThread(projectId: initialProjectId)
             self.currentThread = fresh
+            self.lastErrorKind = nil
             self.activeProjectId = initialProjectId
         }
 
+        notifyCredentialsChanged()
         refreshStatusSummary()
     }
 
-    // MARK: - Public Configuration & Models
+    // MARK: - Public Configuration, Credentials & Models
+
+    var activeModelOption: LCAgentModelOption? {
+        let modelID = config.selectedModelID
+        return availableModels.first(where: { $0.id == modelID })
+            ?? config.activeProvider.fallbackModels.first(where: { $0.id == modelID })
+    }
+
+    var activeContextWindow: Int {
+        activeModelOption?.contextWindow
+            ?? config.activeProvider.fallbackModels.first?.contextWindow
+            ?? 128_000
+    }
+
+    var currentThreadCacheReadTokens: Int {
+        currentThread.messages.reduce(0) { total, message in
+            guard let usage = message.usage else { return total }
+            let cacheReads = max(usage.cacheReadTokens, usage.cachedTokens)
+            return total + max(0, cacheReads)
+        }
+    }
+
+    var currentThreadCostUSD: Double {
+        currentThread.messages.reduce(0.0) { total, message in
+            total + max(0.0, message.usage?.costUSD ?? 0.0)
+        }
+    }
+
+    func hasCredentials(for provider: LCAgentProviderKind) -> Bool {
+        providerCredentialsMap[provider] ?? false
+    }
+
+    func notifyCredentialsChanged() {
+        var map: [LCAgentProviderKind: Bool] = [:]
+        map.reserveCapacity(LCAgentProviderKind.allCases.count)
+        for provider in LCAgentProviderKind.allCases {
+            map[provider] = Self.computeCredentialsConfigured(for: provider, config: config)
+        }
+        if providerCredentialsMap != map {
+            providerCredentialsMap = map
+        }
+
+        let activeConfigured = Self.computeActiveCredentialsConfigured(config: config, map: map)
+        if hasConfiguredCredentials != activeConfigured {
+            hasConfiguredCredentials = activeConfigured
+        }
+        credentialsRevision &+= 1
+    }
 
     func reloadAll() {
+        let oldCacheKey = config.modelCatalogCacheKey
         let loadedConfig = Self.loadConfigFromDisk()
         self.config = loadedConfig
-        if availableModels.isEmpty || availableModels.first?.provider != loadedConfig.activeProvider {
-            availableModels = loadedConfig.activeProvider.fallbackModels
+
+        let diskCache = Self.loadModelCatalogCacheFromDisk()
+        for (key, entry) in diskCache {
+            if let existing = modelCatalogCache[key] {
+                if entry.fetchedAt > existing.fetchedAt {
+                    modelCatalogCache[key] = entry
+                }
+            } else {
+                modelCatalogCache[key] = entry
+            }
         }
+
+        if loadedConfig.modelCatalogCacheKey != oldCacheKey || availableModels.isEmpty {
+            applyCachedOrFallbackModels(for: loadedConfig)
+        }
+
+        notifyCredentialsChanged()
 
         let loadedProjects = LCStudioProjectStore.listProjects()
         self.projects = loadedProjects
@@ -148,40 +251,232 @@ final class LCAgentSessionManager {
         let loadedSummaries = Self.loadSessionSummariesFromDisk()
         self.sessions = loadedSummaries
 
-        if !isRunning, let reloaded = Self.loadThreadFromDisk(id: currentThread.id) {
+        if !isRunning, var reloaded = Self.loadThreadFromDisk(id: currentThread.id) {
+            if Self.hasUnansweredToolCalls(in: reloaded.messages) {
+                reloaded.wasInterrupted = true
+            }
             self.currentThread = reloaded
+            self.lastErrorKind = reloaded.lastError.map {
+                LCAgentError.classifyErrorKind(fromMessage: $0)
+            }
         }
         refreshStatusSummary()
     }
 
-    func saveConfig(_ newConfig: LCAgentProviderConfig) {
-        let providerChanged = (newConfig.activeProvider != config.activeProvider)
-            || (newConfig.customBaseURL != config.customBaseURL)
+    func saveConfig(_ newConfig: LCAgentProviderConfig, refreshCatalogIfChanged: Bool = false) {
+        let oldCacheKey = config.modelCatalogCacheKey
         self.config = newConfig
         Self.saveConfigToDisk(newConfig)
-        if providerChanged {
-            self.availableModels = newConfig.activeProvider.fallbackModels
+        notifyCredentialsChanged()
+
+        let newCacheKey = newConfig.modelCatalogCacheKey
+        if newCacheKey != oldCacheKey {
+            modelsFetchTask?.cancel()
+            modelsFetchTask = nil
+            modelsFetchGeneration &+= 1
+            isLoadingModels = false
+
+            applyCachedOrFallbackModels(for: newConfig)
+
+            if refreshCatalogIfChanged {
+                let expectedCacheKey = newCacheKey
+                let expectedGeneration = modelsFetchGeneration
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.config.modelCatalogCacheKey == expectedCacheKey,
+                          self.modelsFetchGeneration == expectedGeneration else {
+                        return
+                    }
+                    await self.refreshModels(force: false)
+                }
+            }
         }
+
         refreshStatusSummary()
     }
 
-    func refreshModels() async {
-        guard !isLoadingModels else { return }
-        isLoadingModels = true
-        defer { isLoadingModels = false }
+    func refreshModels(
+        configOverride: LCAgentProviderConfig? = nil,
+        credentialOverride: LCAgentCredentialOverride? = nil,
+        force: Bool = false
+    ) async {
+        modelsFetchTask?.cancel()
+        modelsFetchTask = nil
+        modelsFetchGeneration &+= 1
+        let generation = modelsFetchGeneration
+        let targetConfig = configOverride ?? self.config
+        let targetCacheKey = targetConfig.modelCatalogCacheKey
 
-        let currentConfig = self.config
-        do {
-            let fetched = try await LCAgentLLMClient.fetchAvailableModels(config: currentConfig)
-            if currentConfig.activeProvider == self.config.activeProvider {
-                self.availableModels = fetched.isEmpty
-                    ? currentConfig.activeProvider.fallbackModels
-                    : fetched
+        if !force,
+           credentialOverride == nil,
+           let cached = modelCatalogCache[targetCacheKey],
+           !cached.models.isEmpty,
+           Date().timeIntervalSince(cached.fetchedAt) < Self.modelCatalogFreshnessInterval {
+            isLoadingModels = false
+            availableModels = cached.models
+            isUsingFallbackModels = false
+            modelFetchError = nil
+            lastModelsFetchedAt = cached.fetchedAt
+            return
+        }
+
+        isLoadingModels = true
+        modelFetchError = nil
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await LCAgentLLMClient.fetchModelCatalog(
+                    config: targetConfig,
+                    credentialOverride: credentialOverride
+                )
+                guard !Task.isCancelled, self.modelsFetchGeneration == generation else { return }
+
+                if !result.isFallback && !result.models.isEmpty {
+                    let entry = LCAgentCachedModelCatalogEntry(
+                        models: result.models,
+                        fetchedAt: result.fetchedAt
+                    )
+                    self.modelCatalogCache[targetCacheKey] = entry
+                    Self.saveModelCatalogCacheToDisk(self.modelCatalogCache)
+
+                    self.availableModels = result.models
+                    self.isUsingFallbackModels = false
+                    self.modelFetchError = nil
+                    self.lastModelsFetchedAt = result.fetchedAt
+                } else {
+                    let scrubbedError = result.fetchError.map { LCAgentKeychain.scrubSecrets(from: $0) }
+                    if !force,
+                       let cached = self.modelCatalogCache[targetCacheKey],
+                       !cached.models.isEmpty {
+                        self.availableModels = cached.models
+                        self.isUsingFallbackModels = false
+                        self.modelFetchError = scrubbedError
+                        self.lastModelsFetchedAt = cached.fetchedAt
+                    } else {
+                        self.availableModels = result.models.isEmpty
+                            ? targetConfig.activeProvider.fallbackModels
+                            : result.models
+                        self.isUsingFallbackModels = true
+                        self.modelFetchError = scrubbedError
+                        if force {
+                            self.lastModelsFetchedAt = nil
+                        }
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch LCAgentError.cancelled {
+                return
+            } catch {
+                guard !Task.isCancelled, self.modelsFetchGeneration == generation else { return }
+                let scrubbed = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
+                self.modelFetchError = scrubbed
+                self.isUsingFallbackModels = true
+                self.availableModels = targetConfig.activeProvider.fallbackModels
             }
-        } catch {
-            if currentConfig.activeProvider == self.config.activeProvider {
-                self.availableModels = currentConfig.activeProvider.fallbackModels
+        }
+
+        modelsFetchTask = task
+        await task.value
+        if modelsFetchGeneration == generation {
+            isLoadingModels = false
+            modelsFetchTask = nil
+        }
+    }
+
+    func applyFetchedModels(_ models: [LCAgentModelOption], for targetConfig: LCAgentProviderConfig) {
+        guard !models.isEmpty else { return }
+        let now = Date()
+        let cacheKey = targetConfig.modelCatalogCacheKey
+        modelCatalogCache[cacheKey] = LCAgentCachedModelCatalogEntry(models: models, fetchedAt: now)
+        Self.saveModelCatalogCacheToDisk(modelCatalogCache)
+
+        if cacheKey == config.modelCatalogCacheKey || targetConfig.activeProvider == config.activeProvider {
+            availableModels = models
+            isUsingFallbackModels = false
+            modelFetchError = nil
+            lastModelsFetchedAt = now
+        }
+    }
+
+    func selectProviderAndModel(provider: LCAgentProviderKind, modelID: String) {
+        var updated = config
+        updated.activeProvider = provider
+        updated.selectedModelID = modelID
+        saveConfig(updated, refreshCatalogIfChanged: true)
+    }
+
+    private func applyCachedOrFallbackModels(for targetConfig: LCAgentProviderConfig) {
+        if let cached = modelCatalogCache[targetConfig.modelCatalogCacheKey], !cached.models.isEmpty {
+            availableModels = cached.models
+            isUsingFallbackModels = false
+            modelFetchError = nil
+            lastModelsFetchedAt = cached.fetchedAt
+        } else {
+            availableModels = targetConfig.activeProvider.fallbackModels
+            isUsingFallbackModels = true
+            modelFetchError = nil
+            lastModelsFetchedAt = nil
+        }
+    }
+
+    private static func computeCredentialsConfigured(
+        for provider: LCAgentProviderKind,
+        config: LCAgentProviderConfig
+    ) -> Bool {
+        switch provider {
+        case .appleFoundationModels:
+            return true
+        case .awsBedrock:
+            if config.awsAuthMode == .awsSigV4 {
+                return LCAgentKeychain.hasAWSCredentials()
             }
+            return LCAgentKeychain.hasAPIKey(for: .awsBedrock)
+        case .azureOpenAI:
+            return LCAgentKeychain.hasAPIKey(for: .azureOpenAI)
+                && !config.azureEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .custom:
+            switch config.customAuthMode {
+            case .none:
+                return true
+            case .oauthPKCE:
+                return LCAgentKeychain.hasOAuthToken(account: "custom")
+            case .bearer, .xAPIKey, .customHeader:
+                let trimmedBase = config.customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !trimmedBase.isEmpty || LCAgentKeychain.hasAPIKey(for: .custom)
+            case .awsSigV4:
+                return LCAgentKeychain.hasAWSCredentials()
+            }
+        case .anthropic, .openAI, .gemini, .deepSeek, .openRouter, .xAI, .groq, .mistral:
+            return LCAgentKeychain.hasAPIKey(for: provider)
+        }
+    }
+
+    private static func computeActiveCredentialsConfigured(
+        config: LCAgentProviderConfig,
+        map: [LCAgentProviderKind: Bool]
+    ) -> Bool {
+        switch config.activeProvider {
+        case .appleFoundationModels:
+            return true
+        case .awsBedrock:
+            return map[.awsBedrock] ?? false
+        case .azureOpenAI:
+            return map[.azureOpenAI] ?? false
+        case .custom:
+            switch config.customAuthMode {
+            case .none:
+                return true
+            case .oauthPKCE:
+                return LCAgentKeychain.hasOAuthToken(account: "custom")
+            case .bearer, .xAPIKey, .customHeader:
+                return !config.resolvedBaseURL.isEmpty
+            case .awsSigV4:
+                return LCAgentKeychain.hasAWSCredentials()
+            }
+        case .anthropic, .openAI, .gemini, .deepSeek, .openRouter, .xAI, .groq, .mistral:
+            return map[config.activeProvider] ?? false
         }
     }
 
@@ -195,6 +490,9 @@ final class LCAgentSessionManager {
         reviewFindings = []
         queuedSteers = []
         backgroundExecutionNote = nil
+        runStartedAt = nil
+        currentTurnIndex = 0
+        lastErrorKind = nil
 
         let targetProjectId = projectId ?? activeProjectId
         let fresh = LCAgentSessionThread(projectId: targetProjectId)
@@ -220,6 +518,8 @@ final class LCAgentSessionManager {
         reviewFindings = []
         queuedSteers = []
         backgroundExecutionNote = nil
+        runStartedAt = nil
+        currentTurnIndex = 0
 
         if let loaded = Self.loadThreadFromDisk(id: id) {
             var thread = loaded
@@ -227,6 +527,7 @@ final class LCAgentSessionManager {
                 thread.wasInterrupted = true
             }
             currentThread = thread
+            lastErrorKind = thread.lastError.map { LCAgentError.classifyErrorKind(fromMessage: $0) }
             if let pid = thread.projectId, projects.contains(where: { $0.id == pid }) {
                 activeProjectId = pid
             }
@@ -257,17 +558,66 @@ final class LCAgentSessionManager {
             clearPendingQuestionsState()
             reviewFindings = []
             queuedSteers = []
+            runStartedAt = nil
+            currentTurnIndex = 0
             if let nextSummary = sessions.first,
-               let nextThread = Self.loadThreadFromDisk(id: nextSummary.id) {
+               var nextThread = Self.loadThreadFromDisk(id: nextSummary.id) {
+                if Self.hasUnansweredToolCalls(in: nextThread.messages) {
+                    nextThread.wasInterrupted = true
+                }
                 currentThread = nextThread
+                lastErrorKind = nextThread.lastError.map { LCAgentError.classifyErrorKind(fromMessage: $0) }
+                if let pid = nextThread.projectId, projects.contains(where: { $0.id == pid }) {
+                    activeProjectId = pid
+                }
+                phaseText = nextThread.wasInterrupted ? "Interrupted" : "Ready"
+                detailText = nextThread.lastError ?? ""
             } else {
                 currentThread = LCAgentSessionThread(projectId: activeProjectId)
+                lastErrorKind = nil
+                phaseText = "Ready"
+                detailText = ""
             }
-            phaseText = "Ready"
-            detailText = ""
             liveText = ""
             liveThinking = ""
             liveWritePreview = nil
+        }
+
+        refreshStatusSummary()
+    }
+
+    func renameSession(id: UUID, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if id == currentThread.id {
+            currentThread.title = trimmed
+            currentThread.updatedAt = Date()
+            let shouldSave = !currentThread.messages.isEmpty || sessions.contains(where: { $0.id == id })
+            persistCurrentThread(saveEvenIfEmpty: shouldSave)
+            refreshStatusSummary()
+            return
+        }
+
+        if var loaded = Self.loadThreadFromDisk(id: id) {
+            loaded.title = trimmed
+            loaded.updatedAt = Date()
+            Self.saveThreadToDisk(loaded)
+
+            var updated = sessions
+            let summary = loaded.summary
+            updated.removeAll { $0.id == id }
+            updated.insert(summary, at: 0)
+            updated.sort { $0.updatedAt > $1.updatedAt }
+            sessions = updated
+            Self.saveSessionSummariesToDisk(updated)
+        } else if let idx = sessions.firstIndex(where: { $0.id == id }) {
+            var updated = sessions
+            updated[idx].title = trimmed
+            updated[idx].updatedAt = Date()
+            updated.sort { $0.updatedAt > $1.updatedAt }
+            sessions = updated
+            Self.saveSessionSummariesToDisk(updated)
         }
 
         refreshStatusSummary()
@@ -311,26 +661,46 @@ final class LCAgentSessionManager {
 
     // MARK: - Prompting, Mid-Run Steering & Structured Questions
 
-    func sendPrompt(_ text: String, contextAttachments: [String] = []) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    func sendPrompt(
+        _ rawPrompt: String,
+        contextAttachments: [String] = [],
+        imageAttachments: [LCAgentImageAttachment] = []
+    ) {
+        let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedAttachments = contextAttachments
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard !trimmed.isEmpty || !cleanedAttachments.isEmpty else { return }
+        let validImages = imageAttachments.filter {
+            !$0.dataBase64.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !trimmed.isEmpty || !cleanedAttachments.isEmpty || !validImages.isEmpty else { return }
+
+        let effectiveUserText: String
+        if !trimmed.isEmpty {
+            effectiveUserText = trimmed
+        } else if !validImages.isEmpty {
+            effectiveUserText = "Inspect the attached screenshot."
+        } else {
+            effectiveUserText = ""
+        }
 
         let composedText: String
         if cleanedAttachments.isEmpty {
-            composedText = trimmed
+            composedText = effectiveUserText
         } else {
             let attachmentSection = cleanedAttachments.joined(separator: "\n\n---\n\n")
-            composedText = trimmed.isEmpty
-                ? attachmentSection
-                : "\(trimmed)\n\n<attached_context>\n\(attachmentSection)\n</attached_context>"
+            composedText = effectiveUserText.isEmpty
+                ? "<attached_context>\n\(attachmentSection)\n</attached_context>"
+                : "\(effectiveUserText)\n\n<attached_context>\n\(attachmentSection)\n</attached_context>"
         }
+
+        let contextLabels: [String]? = cleanedAttachments.isEmpty
+            ? nil
+            : cleanedAttachments.map { Self.extractContextLabel(from: $0) }
 
         // Mid-run steering: queue user messages to be injected before the next turn.
         if isRunning {
-            queuedSteers.append(composedText)
+            queuedSteers.append(LCAgentQueuedSteer(text: composedText))
             detailText = "\(queuedSteers.count) queued update\(queuedSteers.count == 1 ? "" : "s")"
             refreshStatusSummary()
             return
@@ -352,23 +722,62 @@ final class LCAgentSessionManager {
         )
 
         if currentThread.messages.isEmpty || currentThread.title == "New Session" {
-            currentThread.title = Self.deriveSessionTitle(from: trimmed.isEmpty ? composedText : trimmed)
+            let titleSource = !effectiveUserText.isEmpty
+                ? effectiveUserText
+                : (contextLabels?.first ?? composedText)
+            currentThread.title = Self.deriveSessionTitle(from: titleSource)
         }
         currentThread.projectId = activeProjectId
         currentThread.lastError = nil
+        currentThread.wasInterrupted = false
+        lastErrorKind = nil
         currentThread.updatedAt = Date()
+
+        var messageBlocks: [LCAgentContentBlock] = [.text(composedText)]
+        for image in validImages {
+            messageBlocks.append(
+                .image(
+                    dataBase64: image.dataBase64,
+                    mimeType: image.mimeType,
+                    caption: image.caption
+                )
+            )
+        }
+
         currentThread.messages.append(
-            LCAgentMessage(role: .user, blocks: [.text(composedText)])
+            LCAgentMessage(
+                role: .user,
+                blocks: messageBlocks,
+                attachedContextLabels: contextLabels
+            )
         )
         persistCurrentThread(saveEvenIfEmpty: true)
 
         startAgentLoop()
     }
 
+    func removeQueuedSteer(id: UUID) {
+        queuedSteers.removeAll { $0.id == id }
+        updateQueuedSteerDetailTextIfNeeded()
+        refreshStatusSummary()
+    }
+
     func removeQueuedSteer(at index: Int) {
         guard queuedSteers.indices.contains(index) else { return }
         queuedSteers.remove(at: index)
+        updateQueuedSteerDetailTextIfNeeded()
         refreshStatusSummary()
+    }
+
+    private func updateQueuedSteerDetailTextIfNeeded() {
+        guard isRunning else { return }
+        let showingQueueDetail = detailText.hasSuffix("queued update") || detailText.hasSuffix("queued updates")
+        guard showingQueueDetail else { return }
+        if queuedSteers.isEmpty {
+            detailText = config.selectedModelID
+        } else {
+            detailText = "\(queuedSteers.count) queued update\(queuedSteers.count == 1 ? "" : "s")"
+        }
     }
 
     func submitQuestionAnswers(_ answers: [String: String]) {
@@ -426,6 +835,8 @@ final class LCAgentSessionManager {
         repairUnansweredToolCallsIfNeeded(reason: "Stopped by user.")
 
         isRunning = false
+        runStartedAt = nil
+        currentTurnIndex = 0
         currentThread.wasInterrupted = false
         liveText = ""
         liveThinking = ""
@@ -442,10 +853,23 @@ final class LCAgentSessionManager {
         refreshStatusSummary()
     }
 
+    func dismissLastError() {
+        currentThread.lastError = nil
+        currentThread.wasInterrupted = false
+        lastErrorKind = nil
+        if !isRunning && (phaseText == "Error" || phaseText == "Interrupted") {
+            phaseText = pendingQuestions.isEmpty ? "Ready" : "Waiting for your answer"
+        }
+        detailText = ""
+        persistCurrentThread(saveEvenIfEmpty: false)
+        refreshStatusSummary()
+    }
+
     func retryLastFailedTurn() {
         guard !isRunning else { return }
         guard !currentThread.messages.isEmpty else { return }
         currentThread.lastError = nil
+        lastErrorKind = nil
         repairUnansweredToolCallsIfNeeded(reason: "Previous attempt failed before tool execution completed.")
         persistCurrentThread(saveEvenIfEmpty: false)
         startAgentLoop()
@@ -457,6 +881,7 @@ final class LCAgentSessionManager {
 
         currentThread.lastError = nil
         currentThread.wasInterrupted = false
+        lastErrorKind = nil
 
         let repaired = repairUnansweredToolCallsIfNeeded(
             reason: "Previous run was interrupted before tool execution completed. Please continue where you left off."
@@ -474,6 +899,123 @@ final class LCAgentSessionManager {
         currentThread.updatedAt = Date()
         persistCurrentThread(saveEvenIfEmpty: false)
         startAgentLoop()
+    }
+
+    // MARK: - Turn Management Actions
+
+    func regenerateLastAssistantTurn() {
+        guard !isRunning else { return }
+        guard let lastUserIndex = currentThread.messages.lastIndex(where: { $0.role == .user }) else {
+            return
+        }
+
+        clearPendingQuestionsState()
+
+        let trailingStart = currentThread.messages.index(after: lastUserIndex)
+        if trailingStart < currentThread.messages.endIndex {
+            currentThread.messages.removeSubrange(trailingStart...)
+        }
+
+        currentThread.lastError = nil
+        currentThread.wasInterrupted = false
+        lastErrorKind = nil
+        currentThread.updatedAt = Date()
+        persistCurrentThread(saveEvenIfEmpty: false)
+        startAgentLoop()
+    }
+
+    func editAndResend(messageID: UUID, newText: String) {
+        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isRunning, !trimmed.isEmpty else { return }
+        guard let idx = currentThread.messages.firstIndex(where: { $0.id == messageID && $0.role == .user }) else {
+            return
+        }
+
+        let original = currentThread.messages[idx]
+        clearPendingQuestionsState()
+
+        let preservedLabels: [String]? = {
+            guard let labels = original.attachedContextLabels, !labels.isEmpty else { return nil }
+            return labels
+        }()
+
+        let composedText: String
+        if let preservedContext = Self.extractAttachedContextSection(from: original.plainText),
+           !trimmed.contains("<attached_context>") {
+            composedText = "\(trimmed)\n\n\(preservedContext)"
+        } else {
+            composedText = trimmed
+        }
+
+        var editedBlocks: [LCAgentContentBlock] = [.text(composedText)]
+        for block in original.blocks {
+            if case .image = block {
+                editedBlocks.append(block)
+            }
+        }
+
+        currentThread.messages.removeSubrange(idx...)
+
+        if idx == 0 && (currentThread.title == "New Session" || currentThread.title == Self.deriveSessionTitle(from: original.displayText)) {
+            currentThread.title = Self.deriveSessionTitle(from: trimmed)
+        }
+
+        currentThread.lastError = nil
+        currentThread.wasInterrupted = false
+        lastErrorKind = nil
+        currentThread.updatedAt = Date()
+        currentThread.messages.append(
+            LCAgentMessage(
+                role: .user,
+                blocks: editedBlocks,
+                attachedContextLabels: preservedLabels
+            )
+        )
+        persistCurrentThread(saveEvenIfEmpty: true)
+        startAgentLoop()
+    }
+
+    func deleteTurn(startingAt messageID: UUID) {
+        guard !isRunning else { return }
+        guard let idx = currentThread.messages.firstIndex(where: { $0.id == messageID }) else { return }
+
+        let originalCount = currentThread.messages.count
+        let targetRole = currentThread.messages[idx].role
+        var endIdx = idx + 1
+
+        switch targetRole {
+        case .user:
+            while endIdx < currentThread.messages.count && currentThread.messages[endIdx].role != .user {
+                endIdx += 1
+            }
+        case .assistant:
+            while endIdx < currentThread.messages.count && currentThread.messages[endIdx].role == .tool {
+                endIdx += 1
+            }
+        case .tool:
+            break
+        }
+
+        currentThread.messages.removeSubrange(idx..<endIdx)
+
+        if endIdx == originalCount {
+            clearPendingQuestionsState()
+        }
+
+        if !Self.hasUnansweredToolCalls(in: currentThread.messages) {
+            currentThread.lastError = nil
+            currentThread.wasInterrupted = false
+            lastErrorKind = nil
+            phaseText = pendingQuestions.isEmpty ? "Ready" : "Waiting for your answer"
+            detailText = ""
+        } else {
+            currentThread.wasInterrupted = true
+        }
+
+        currentThread.updatedAt = Date()
+        let alreadyPersisted = sessions.contains(where: { $0.id == currentThread.id })
+        persistCurrentThread(saveEvenIfEmpty: alreadyPersisted)
+        refreshStatusSummary()
     }
 
     // MARK: - Fresh Eyes Code Review
@@ -573,7 +1115,7 @@ final class LCAgentSessionManager {
                     if !finalPlain.isEmpty {
                         responseText = finalPlain
                     }
-                case .thinkingDelta, .toolInputDelta:
+                case .thinkingDelta, .toolInputDelta, .retryStatus:
                     break
                 }
             }
@@ -723,6 +1265,23 @@ final class LCAgentSessionManager {
                     // Always strip thinking blocks from outbound history for cache stability.
                     continue
 
+                case .providerReasoning(let provider, let text, let signature, let opaqueData):
+                    // Keep provider reasoning (with cryptographic signatures/opaque data) intact
+                    // in recent tail turns for multi-turn tool loops; omit from older compacted turns
+                    // to strip opaque signatures/data without breaking provider verification.
+                    if isOlder {
+                        continue
+                    } else {
+                        newBlocks.append(
+                            .providerReasoning(
+                                provider: provider,
+                                text: text,
+                                signature: signature,
+                                opaqueData: opaqueData
+                            )
+                        )
+                    }
+
                 case .text(let text):
                     if isOlder && aggressive && text.count > 2_000 {
                         let head = String(text.prefix(600))
@@ -783,6 +1342,13 @@ final class LCAgentSessionManager {
                     } else {
                         newBlocks.append(.toolResult(payload))
                     }
+
+                case .image(let dataBase64, let mimeType, let caption):
+                    if isOlder {
+                        newBlocks.append(.text("[Earlier image omitted during compaction]"))
+                    } else {
+                        newBlocks.append(.image(dataBase64: dataBase64, mimeType: mimeType, caption: caption))
+                    }
                 }
             }
 
@@ -795,7 +1361,8 @@ final class LCAgentSessionManager {
                 role: message.role,
                 blocks: newBlocks,
                 createdAt: message.createdAt,
-                usage: message.usage
+                usage: message.usage,
+                attachedContextLabels: message.attachedContextLabels
             )
         }
     }
@@ -827,12 +1394,18 @@ final class LCAgentSessionManager {
                 switch block {
                 case .text(let t): chars += t.count
                 case .thinking(let t): chars += t.count
+                case .providerReasoning(_, let text, _, _):
+                    // Count only human-readable reasoning text (~4 chars/token); never count opaque encrypted signature bytes.
+                    chars += text?.count ?? 0
                 case .toolUse(let c): chars += c.name.count + c.inputJSON.count + 24
                 case .toolResult(let r):
                     chars += r.name.count + r.content.count + 24
                     if r.imageBase64 != nil {
                         chars += 6_000
                     }
+                case .image(_, _, let caption):
+                    // Estimate ~1,200 tokens per image (4 chars/token heuristic) rather than base64 length.
+                    chars += 4_800 + (caption?.count ?? 0)
                 }
             }
         }
@@ -848,9 +1421,12 @@ final class LCAgentSessionManager {
         guard !isRunning else { return }
 
         isRunning = true
+        runStartedAt = Date()
+        currentTurnIndex = 0
         didAutoCheckpointThisRun = false
         currentThread.wasInterrupted = true
         currentThread.lastError = nil
+        lastErrorKind = nil
         liveText = ""
         liveThinking = ""
         liveWritePreview = nil
@@ -900,14 +1476,15 @@ final class LCAgentSessionManager {
 
             for turnIndex in 1...maxTurns {
                 try Task.checkCancellation()
+                currentTurnIndex = turnIndex
 
                 // Inject any user mid-run steering messages before the next turn.
                 if !queuedSteers.isEmpty {
                     let steers = queuedSteers
                     queuedSteers.removeAll()
                     let steerText = steers.count == 1
-                        ? "[User steering update]\n\(steers[0])"
-                        : "[User steering updates]\n" + steers.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+                        ? "[User steering update]\n\(steers[0].text)"
+                        : "[User steering updates]\n" + steers.enumerated().map { "\($0.offset + 1). \($0.element.text)" }.joined(separator: "\n")
                     currentThread.messages.append(
                         LCAgentMessage(role: .user, blocks: [.text(steerText)])
                     )
@@ -972,6 +1549,11 @@ final class LCAgentSessionManager {
                             }
                         }
                         scannersByToolId[id] = scanner
+
+                    case .retryStatus(let attempt, let delaySeconds, let reason):
+                        phaseText = "Retrying (\(attempt)/3)…"
+                        detailText = "\(reason) · waiting \(max(1, Int(ceil(delaySeconds))))s"
+                        refreshStatusSummary()
 
                     case .completedTurn(let blocks, let usage, _):
                         completedBlocks = blocks
@@ -1045,6 +1627,8 @@ final class LCAgentSessionManager {
 
             // Completed cleanly.
             isRunning = false
+            runStartedAt = nil
+            currentTurnIndex = 0
             activeRunTask = nil
             currentThread.wasInterrupted = false
             currentThread.updatedAt = Date()
@@ -1065,6 +1649,8 @@ final class LCAgentSessionManager {
             // Cancellation is finalized by cancelRun(); just ensure cleanup if cancelled externally.
             if isRunning {
                 isRunning = false
+                runStartedAt = nil
+                currentTurnIndex = 0
                 activeRunTask = nil
                 liveText = ""
                 liveThinking = ""
@@ -1077,6 +1663,8 @@ final class LCAgentSessionManager {
         } catch LCAgentError.cancelled {
             if isRunning {
                 isRunning = false
+                runStartedAt = nil
+                currentTurnIndex = 0
                 activeRunTask = nil
                 liveText = ""
                 liveThinking = ""
@@ -1089,9 +1677,12 @@ final class LCAgentSessionManager {
         } catch {
             let scrubbed = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
             isRunning = false
+            runStartedAt = nil
+            currentTurnIndex = 0
             activeRunTask = nil
             currentThread.wasInterrupted = false
             currentThread.lastError = scrubbed
+            lastErrorKind = LCAgentError.classifyErrorKind(from: error)
             currentThread.updatedAt = Date()
             liveText = ""
             liveThinking = ""
@@ -1173,6 +1764,8 @@ final class LCAgentSessionManager {
                 pendingRemainingToolCalls = Array(toolCalls.dropFirst(idx + 1))
 
                 isRunning = false
+                runStartedAt = nil
+                currentTurnIndex = 0
                 activeRunTask = nil
                 currentThread.wasInterrupted = false
                 currentThread.updatedAt = Date()
@@ -1265,14 +1858,7 @@ final class LCAgentSessionManager {
     }
 
     private func resolvedContextWindow() -> Int {
-        let modelID = config.selectedModelID
-        if let option = availableModels.first(where: { $0.id == modelID }) {
-            return option.contextWindow
-        }
-        if let fallback = config.activeProvider.fallbackModels.first(where: { $0.id == modelID }) {
-            return fallback.contextWindow
-        }
-        return 128_000
+        activeContextWindow
     }
 
     private func refreshStatusSummary() {
@@ -1368,6 +1954,48 @@ final class LCAgentSessionManager {
             return singleLine
         }
         return String(singleLine.prefix(45)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    private static func extractContextLabel(from attachment: String) -> String {
+        let firstLine = attachment
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? attachment.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var label = firstLine
+        if let parenRange = label.range(of: " (") {
+            let prefix = String(label[..<parenRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty {
+                label = prefix
+            }
+        }
+
+        let prefixReplacements: [(String, String)] = [
+            ("Active Studio Project:", "Active Project:"),
+            ("Active Debug Studio App:", "Debug App:"),
+            ("Attached Binary Dump:", "Binary Dump:")
+        ]
+        for (source, replacement) in prefixReplacements {
+            if label.hasPrefix(source) {
+                label = replacement + label.dropFirst(source.count)
+                break
+            }
+        }
+
+        label = label.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        guard !label.isEmpty else { return "Context" }
+        if label.count <= 48 {
+            return label
+        }
+        return String(label.prefix(45)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    private static func extractAttachedContextSection(from text: String) -> String? {
+        guard let start = text.range(of: "<attached_context>"),
+              let end = text.range(of: "</attached_context>", range: start.upperBound..<text.endIndex) else {
+            return nil
+        }
+        return String(text[start.lowerBound..<end.upperBound])
     }
 
     private static func parseReviewFindings(from rawText: String) -> [LCAgentReviewFinding] {
@@ -1662,6 +2290,24 @@ final class LCAgentSessionManager {
         try? fm.createDirectory(at: agentDataRootURL, withIntermediateDirectories: true)
         if let data = try? makeEncoder().encode(config) {
             try? data.write(to: configFileURL, options: .atomic)
+        }
+    }
+
+    private static func loadModelCatalogCacheFromDisk() -> [String: LCAgentCachedModelCatalogEntry] {
+        guard let data = try? Data(contentsOf: modelCatalogCacheFileURL) else {
+            return [:]
+        }
+        if let decoded = try? makeDecoder().decode([String: LCAgentCachedModelCatalogEntry].self, from: data) {
+            return decoded
+        }
+        return (try? JSONDecoder().decode([String: LCAgentCachedModelCatalogEntry].self, from: data)) ?? [:]
+    }
+
+    private static func saveModelCatalogCacheToDisk(_ cache: [String: LCAgentCachedModelCatalogEntry]) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: agentDataRootURL, withIntermediateDirectories: true)
+        if let data = try? makeEncoder().encode(cache) {
+            try? data.write(to: modelCatalogCacheFileURL, options: .atomic)
         }
     }
 

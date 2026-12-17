@@ -2,6 +2,7 @@
 @import MachO;
 
 typedef void (^ _Null_unspecified LCParseMachOCallback)(const char * _Null_unspecified path, struct mach_header_64 * _Null_unspecified header, int fd, void * _Null_unspecified filePtr);
+typedef void (^ _Null_unspecified LCParseMachOSliceCallback)(const char * _Null_unspecified path, struct mach_header_64 * _Null_unspecified header, int fd, void * _Null_unspecified filePtr, uint64_t sliceSize);
 
 #define PATCH_EXEC_RESULT_NO_SPACE_FOR_TWEAKLOADER 1
 #define PATCH_EXEC_RESULT_SEG_COUNT_MISMATCH 2
@@ -10,6 +11,8 @@ typedef void (^ _Null_unspecified LCParseMachOCallback)(const char * _Null_unspe
 void LCPatchAppBundleFixupARM64eSlice(NSURL * _Null_unspecified bundleURL);
 NSString * _Null_unspecified LCPatchMachOFixupARM64eSlice(const char * _Null_unspecified path);
 NSString * _Null_unspecified LCParseMachO(const char * _Null_unspecified path, bool readOnly, NS_NOESCAPE LCParseMachOCallback callback);
+NSString * _Null_unspecified LCParseMachOWithSliceSize(const char * _Null_unspecified path, bool readOnly, NS_NOESCAPE LCParseMachOSliceCallback callback);
+void LCFixMachOCodeSignatureForSigning(const char * _Null_unspecified path);
 void LCPatchAddRPath(const char * _Null_unspecified path, struct mach_header_64 * _Null_unspecified header);
 int LCPatchExecSlice(const char * _Null_unspecified path, struct mach_header_64 * _Null_unspecified header, bool doInject);
 void LCUnpatchExecSlice(const char * _Null_unspecified path, struct mach_header_64 * _Null_unspecified header);
