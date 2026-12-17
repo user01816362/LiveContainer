@@ -1256,7 +1256,7 @@ enum LCAgentExtendedDevTools {
             return exact
         }
         switch raw.lowercased() {
-        case "none": return .none
+        case "none": return LCAgentAuthMode.none
         case "bearer": return .bearer
         case "xapikey", "x-api-key", "x_api_key": return .xAPIKey
         case "customheader", "custom_header", "custom": return .customHeader

@@ -4934,16 +4934,17 @@ enum LCAgentLiveContainerTools {
         }
     }
 
+    @MainActor
     private static func runCallbackWithTimeout<Result: Sendable>(
         seconds: Int,
         fallback: @escaping @Sendable (String) -> Result,
-        start: (@escaping @Sendable (Result) -> Void) -> Void
+        start: @escaping @MainActor (@escaping @Sendable (Result) -> Void) -> Void
     ) async -> Result {
         let box = OnceContinuationBox<Result>()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard box.attach(continuation) else { return }
-                let timer = Task {
+                let timer = Task.detached {
                     try? await Task.sleep(for: .seconds(seconds))
                     box.finish(fallback("Timed out after \(seconds)s."))
                 }
