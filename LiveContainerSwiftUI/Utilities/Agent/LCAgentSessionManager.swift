@@ -767,6 +767,12 @@ final class LCAgentSessionManager {
 
         // Mid-run steering: queue user messages (including attached images) to be injected before the next turn.
         if isRunning {
+            if validImages.isEmpty, cleanedAttachments.isEmpty, LCAgentLocalCommand(utterance: trimmed) == .stop {
+                cancelRun()
+                detailText = "Stopped."
+                refreshStatusSummary()
+                return
+            }
             queuedSteers.append(
                 LCAgentQueuedSteer(
                     text: composedText,
@@ -1745,6 +1751,7 @@ final class LCAgentSessionManager {
             }
 
             let maxTurns = max(1, min(config.maxTurns, 100))
+            var consecutiveEmptyReplies = 0
 
             for turnIndex in 1...maxTurns {
                 try Task.checkCancellation()
@@ -1777,7 +1784,7 @@ final class LCAgentSessionManager {
                 }
 
                 phaseText = turnIndex == 1 ? "Thinking…" : "Step \(turnIndex)…"
-                detailText = config.selectedModelID
+                detailText = consecutiveEmptyReplies > 0 ? "Empty reply — retrying once…" : config.selectedModelID
                 liveText = ""
                 liveThinking = ""
                 liveWritePreview = nil
@@ -1799,11 +1806,13 @@ final class LCAgentSessionManager {
                 var completedBlocks: [LCAgentContentBlock]? = nil
                 var completedUsage = LCAgentTokenUsage()
 
+                let fallbackConfig = resolvedFallbackConfigIfReady()
                 let stream = LCAgentLLMClient.streamTurn(
                     config: config,
                     systemPrompt: systemPrompt,
                     messages: apiMessages,
-                    tools: toolsToSend
+                    tools: toolsToSend,
+                    fallbackConfig: fallbackConfig
                 )
 
                 for try await event in stream {
@@ -1840,8 +1849,13 @@ final class LCAgentSessionManager {
                         scannersByToolId[id] = scanner
 
                     case .retryStatus(let attempt, let delaySeconds, let reason):
-                        phaseText = "Retrying (\(attempt)/3)…"
-                        detailText = "\(reason) · waiting \(max(1, Int(ceil(delaySeconds))))s"
+                        if attempt <= 0 {
+                            phaseText = "Using fallback…"
+                            detailText = reason
+                        } else {
+                            phaseText = "Retrying (\(attempt)/3)…"
+                            detailText = "\(reason) · waiting \(max(1, Int(ceil(delaySeconds))))s"
+                        }
                         refreshStatusSummary()
 
                     case .completedTurn(let blocks, let usage, _):
@@ -1867,6 +1881,7 @@ final class LCAgentSessionManager {
                 liveWritePreview = nil
 
                 if !finalBlocks.isEmpty {
+                    consecutiveEmptyReplies = 0
                     currentThread.totalInputTokens += max(0, completedUsage.inputTokens)
                     currentThread.totalOutputTokens += max(0, completedUsage.outputTokens)
                     currentThread.messages.append(
@@ -1879,6 +1894,12 @@ final class LCAgentSessionManager {
                     currentThread.updatedAt = Date()
                     persistCurrentThread(saveEvenIfEmpty: true)
                 } else if queuedSteers.isEmpty {
+                    if !Task.isCancelled && consecutiveEmptyReplies < 1 && turnIndex < maxTurns {
+                        consecutiveEmptyReplies += 1
+                        detailText = "Empty reply — retrying once…"
+                        refreshStatusSummary()
+                        continue
+                    }
                     throw LCAgentError.networkError("The model returned an empty response without text or tool calls.")
                 }
 
@@ -2126,6 +2147,21 @@ final class LCAgentSessionManager {
         config.activeWireFormat == .appleOnDevice || config.activeProvider == .appleFoundationModels
     }
 
+    private func resolvedFallbackConfigIfReady() -> LCAgentProviderConfig? {
+        guard let candidate = config.resolvedForFallback() else { return nil }
+        guard candidate.activeProvider != .appleFoundationModels,
+              candidate.activeWireFormat != .appleOnDevice else {
+            return nil
+        }
+        guard Self.computeCredentialsConfigured(for: candidate.activeProvider, config: candidate) else {
+            return nil
+        }
+        if candidate.resolvedBaseURL.isEmpty {
+            return nil
+        }
+        return candidate
+    }
+
     private func buildLiveContainerStateLine() -> String {
         let sharedModel = DataManager.shared.model
         let runningVirtualCount = MultitaskDockManager.shared.apps.filter { $0.view != nil }.count
@@ -2194,6 +2230,7 @@ final class LCAgentSessionManager {
             6. Studio IDE, Multi-SDK Build/Export & Live Debug Studio (`list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `build_project`, `studio_manage`, `open_app_debug_studio`, `debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`, `debug_inspect`, `apple_docs_lookup`, `ask_user`):
                - `studio_manage`: Studio projects delete, settings, toolchain, remote builder test, build/cancel, diagnostics, zip/GitHub import/export, SDKs.
                - `debug_inspect`: network body/replay/HAR, export logs, events, dylibs, ObjC, sandbox, Frida, X-Ray, tap-inspect, notifications, memory warning, clear, network settings, Mac LAN, JIT attach, close.
+               - `debug_capture_screenshot` / `debug_drive_ui`: supports `tap_xy`, `enter`, and `clear`, automatic screen-settling, `ScreenTrust` batch guard (stops on layout change), and requires `confirm_risky: true` for flagged risky UI actions (send/pay/buy/delete/confirm).
 
             Guidelines:
             - Static analysis first: when asked to inspect, reverse-engineer, security-audit, or dump any installed app, ALWAYS call `dump_create_from_app` (and/or `app_get_details`, `app_list_files`, `app_read_file`) FIRST — zero Debug Mode needed, runs in background with realtime progress into Organized Dumps. Only call `open_app_debug_studio` when live runtime console logs, network capture, screenshots, or automated UI driving are specifically needed.

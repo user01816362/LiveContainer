@@ -865,6 +865,8 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
     var azureAuthMode: LCAgentAuthMode = .customHeader
     var azureUseResponsesAPI: Bool = false
     var extraHeadersByProvider: [String: [LCAgentExtraHeader]] = [:]
+    var fallbackProvider: LCAgentProviderKind? = nil
+    var fallbackModelId: String = ""
 
     init(
         activeProvider: LCAgentProviderKind = .anthropic,
@@ -887,7 +889,9 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         azureEndpointURL: String = "",
         azureAuthMode: LCAgentAuthMode = .customHeader,
         azureUseResponsesAPI: Bool = false,
-        extraHeadersByProvider: [String: [LCAgentExtraHeader]] = [:]
+        extraHeadersByProvider: [String: [LCAgentExtraHeader]] = [:],
+        fallbackProvider: LCAgentProviderKind? = nil,
+        fallbackModelId: String = ""
     ) {
         self.activeProvider = activeProvider
         self.selectedModelByProvider = selectedModelByProvider
@@ -910,6 +914,8 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         self.azureAuthMode = azureAuthMode
         self.azureUseResponsesAPI = azureUseResponsesAPI
         self.extraHeadersByProvider = extraHeadersByProvider
+        self.fallbackProvider = fallbackProvider
+        self.fallbackModelId = fallbackModelId
     }
 
     enum CodingKeys: String, CodingKey {
@@ -934,6 +940,8 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         case azureAuthMode
         case azureUseResponsesAPI
         case extraHeadersByProvider
+        case fallbackProvider
+        case fallbackModelId
     }
 
     init(from decoder: Decoder) throws {
@@ -959,6 +967,24 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         self.azureAuthMode = try container.decodeIfPresent(LCAgentAuthMode.self, forKey: .azureAuthMode) ?? .customHeader
         self.azureUseResponsesAPI = try container.decodeIfPresent(Bool.self, forKey: .azureUseResponsesAPI) ?? false
         self.extraHeadersByProvider = try container.decodeIfPresent([String: [LCAgentExtraHeader]].self, forKey: .extraHeadersByProvider) ?? [:]
+        self.fallbackProvider = try container.decodeIfPresent(LCAgentProviderKind.self, forKey: .fallbackProvider)
+        self.fallbackModelId = try container.decodeIfPresent(String.self, forKey: .fallbackModelId) ?? ""
+    }
+
+    func resolvedForFallback() -> LCAgentProviderConfig? {
+        let trimmed = fallbackModelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let targetProvider = fallbackProvider ?? activeProvider
+        let currentModel = selectedModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if targetProvider == activeProvider && trimmed == currentModel {
+            return nil
+        }
+        var copy = self
+        copy.activeProvider = targetProvider
+        copy.selectedModelByProvider[targetProvider.rawValue] = trimmed
+        copy.fallbackProvider = nil
+        copy.fallbackModelId = ""
+        return copy
     }
 
     static func isOpenAIResponsesOnlyModel(_ modelID: String) -> Bool {
@@ -1128,6 +1154,39 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         case .openAI, .deepSeek, .openRouter, .xAI, .groq, .mistral, .appleFoundationModels:
             return "Authorization"
         }
+    }
+}
+
+// MARK: - Local Voice / Text Commands
+
+enum LCAgentLocalCommand: Equatable, Sendable {
+    case stop
+
+    private static let fillerWords: Set<String> = ["please", "ok", "okay", "now", "just", "um", "uh"]
+
+    init?(utterance: String) {
+        let normalized = Self.normalize(utterance)
+        switch normalized {
+        case "stop", "stop it", "cancel", "cancel it", "cancel that", "never mind", "nevermind":
+            self = .stop
+        default:
+            return nil
+        }
+    }
+
+    static func normalize(_ utterance: String) -> String {
+        var words: [String] = []
+        let cleaned = utterance.lowercased()
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "\u{2019}", with: "")
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        for raw in cleaned {
+            let word = String(raw)
+            if !fillerWords.contains(word) && word != words.last {
+                words.append(word)
+            }
+        }
+        return words.joined(separator: " ")
     }
 }
 

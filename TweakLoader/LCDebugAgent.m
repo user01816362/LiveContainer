@@ -305,7 +305,11 @@ static UIWindow *LCActiveGuestWindow(void) {
 - (NSDictionary *)captureViewHierarchy;
 - (NSArray *)captureLoadedDylibs;
 - (uint64_t)dataRevision;
-- (NSDictionary *)captureScreenshotWithTree:(BOOL)includeTree maxWidth:(NSInteger)maxWidth;
+- (NSDictionary *)captureScreenshotWithTree:(BOOL)includeTree
+                                   maxWidth:(NSInteger)maxWidth
+                               includeImage:(BOOL)includeImage
+                                     format:(NSString *)format
+                                    quality:(CGFloat)quality;
 - (NSDictionary *)executeDriveSteps:(NSArray<NSDictionary *> *)steps;
 - (NSDictionary *)captureTestEvents;
 @end
@@ -2798,17 +2802,44 @@ static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len
 
     if ([path isEqualToString:@"/api/screenshot"] && [method isEqualToString:@"GET"]) {
         BOOL includeTree = YES;
+        BOOL includeImage = YES;
         NSInteger maxWidth = 720;
+        NSString *format = @"png";
+        double quality = 0.78;
         for (NSURLQueryItem *qi in comp.queryItems) {
             if ([qi.name isEqualToString:@"tree"] && qi.value.length > 0) {
                 NSString *v = qi.value.lowercaseString;
                 includeTree = !([v isEqualToString:@"0"] || [v isEqualToString:@"false"] || [v isEqualToString:@"no"]);
+            } else if ([qi.name isEqualToString:@"image"] && qi.value.length > 0) {
+                NSString *v = qi.value.lowercaseString;
+                includeImage = !([v isEqualToString:@"0"] || [v isEqualToString:@"false"] || [v isEqualToString:@"no"]);
             } else if ([qi.name isEqualToString:@"maxWidth"] && qi.value.length > 0) {
                 maxWidth = qi.value.integerValue;
+            } else if ([qi.name isEqualToString:@"format"] && qi.value.length > 0) {
+                NSString *v = qi.value.lowercaseString;
+                if ([v isEqualToString:@"jpeg"] || [v isEqualToString:@"jpg"]) {
+                    format = @"jpeg";
+                } else if ([v isEqualToString:@"png"]) {
+                    format = @"png";
+                }
+            } else if ([qi.name isEqualToString:@"quality"] && qi.value.length > 0) {
+                double parsedQ = qi.value.doubleValue;
+                if (!isnan(parsedQ) && !isinf(parsedQ)) {
+                    quality = parsedQ;
+                }
             }
         }
-        maxWidth = MAX(240, MIN(1440, maxWidth));
-        NSDictionary *shot = [self captureScreenshotWithTree:includeTree maxWidth:maxWidth];
+        if (maxWidth <= 0) {
+            maxWidth = 0;
+        } else {
+            maxWidth = MAX(240, MIN(1440, maxWidth));
+        }
+        quality = MAX(0.2, MIN(1.0, quality));
+        NSDictionary *shot = [self captureScreenshotWithTree:includeTree
+                                                    maxWidth:maxWidth
+                                                includeImage:includeImage
+                                                      format:format
+                                                     quality:(CGFloat)quality];
         int code = 200;
         if (shot[@"ok"] != nil && ![shot[@"ok"] boolValue]) {
             NSString *err = [shot[@"error"] isKindOfClass:NSString.class] ? shot[@"error"] : @"";
@@ -2825,8 +2856,8 @@ static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len
             [self writeResponseFD:clientFD status:400 contentType:"application/json" data:LCJSONDataFromObject(@{ @"ok": @NO, @"error": @"Expected JSON object with non-empty 'steps' array" })];
             return;
         }
-        if (steps.count > 10) {
-            [self writeResponseFD:clientFD status:400 contentType:"application/json" data:LCJSONDataFromObject(@{ @"ok": @NO, @"error": @"Too many steps (maximum 10)" })];
+        if (steps.count > 25) {
+            [self writeResponseFD:clientFD status:400 contentType:"application/json" data:LCJSONDataFromObject(@{ @"ok": @NO, @"error": @"Too many steps (maximum 25)" })];
             return;
         }
         NSDictionary *res = [self executeDriveSteps:steps];
@@ -3108,24 +3139,232 @@ static NSArray<NSNumber *> *LCDebugFrameArray(CGRect r) {
     ];
 }
 
+static const NSUInteger kLCDebugMaxAccessibleElements = 160;
+
+static UIView *LCDebugFindFirstResponderInView(UIView *view);
+
+static BOOL LCDebugIsKeyboardWindowClass(Class cls) {
+    if (!cls) return NO;
+    const char *name = class_getName(cls);
+    if (!name) return NO;
+    return (strstr(name, "Keyboard") != NULL || strstr(name, "TextEffects") != NULL);
+}
+
+static BOOL LCDebugIsKeyboardViewClass(Class cls) {
+    if (!cls) return NO;
+    const char *name = class_getName(cls);
+    if (!name) return NO;
+    return (strncmp(name, "UIKeyboard", 10) == 0 ||
+            strstr(name, "InputSetHost") != NULL ||
+            strstr(name, "RemoteKeyboard") != NULL);
+}
+
+static BOOL LCDebugHasVisibleInputSetHostInView(UIView *view, UIWindow *kbdWin, CGRect screenBounds, NSInteger depth) {
+    if (!view || depth > 12 || view.isHidden || view.alpha <= 0.01) return NO;
+    const char *name = class_getName(view.class);
+    if (name && strstr(name, "UIInputSetHostView") != NULL) {
+        CGRect frameInWin = [view convertRect:view.bounds toView:kbdWin];
+        CGRect frameInScreen = kbdWin.windowScene.screen
+            ? [kbdWin convertRect:frameInWin toCoordinateSpace:kbdWin.windowScene.screen.coordinateSpace]
+            : frameInWin;
+        CGRect inter = CGRectIntersection(frameInScreen, screenBounds);
+        if (!CGRectIsNull(inter) && !CGRectIsEmpty(inter) && inter.size.height >= 80.0 && inter.size.width >= 80.0) {
+            return YES;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (LCDebugHasVisibleInputSetHostInView(sub, kbdWin, screenBounds, depth + 1)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL LCDebugIsKeyboardVisible(UIWindow *win) {
+    @try {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            for (UIWindow *w in ws.windows) {
+                if (w.isHidden || w.alpha <= 0.01 || LCDebugIsInternalDebugClass(w.class)) continue;
+                if (!LCDebugIsKeyboardWindowClass(w.class)) continue;
+                CGRect screenBounds = ws.screen ? ws.screen.bounds : w.bounds;
+                if (LCDebugHasVisibleInputSetHostInView(w, w, screenBounds, 0)) {
+                    return YES;
+                }
+            }
+        }
+        if (win) {
+            UIView *fr = LCDebugFindFirstResponderInView(win);
+            if (fr && fr.isFirstResponder && !fr.isHidden) {
+                if ([fr isKindOfClass:UITextField.class] || [fr isKindOfClass:UISearchBar.class]) {
+                    return YES;
+                }
+                if ([fr isKindOfClass:UITextView.class] && ((UITextView *)fr).isEditable) {
+                    return YES;
+                }
+            }
+        }
+    } @catch (__unused NSException *ex) {
+        return NO;
+    }
+    return NO;
+}
+
+static NSString *LCDebugNormalizeText(NSString *raw) {
+    if (![raw isKindOfClass:NSString.class] || raw.length == 0) return @"";
+    NSString *s = raw;
+    if ([s rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) {
+        s = [s stringByReplacingOccurrencesOfString:@"\r\n" withString:@" "];
+        s = [s stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+        s = [s stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        s = [s stringByReplacingOccurrencesOfString:@"\u2028" withString:@" "];
+        s = [s stringByReplacingOccurrencesOfString:@"\u2029" withString:@" "];
+    }
+    return [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+static BOOL LCDebugClipRectToWindow(CGRect rectInWin, CGRect winBounds, CGRect *outClipped) {
+    if (CGRectIsNull(rectInWin) || CGRectIsEmpty(rectInWin) || CGRectIsInfinite(rectInWin)) {
+        return NO;
+    }
+    CGRect clipped = CGRectIntersection(rectInWin, winBounds);
+    if (CGRectIsNull(clipped) || CGRectIsEmpty(clipped) || CGRectIsInfinite(clipped)) {
+        return NO;
+    }
+    if (isnan(clipped.origin.x) || isnan(clipped.origin.y) ||
+        isnan(clipped.size.width) || isnan(clipped.size.height)) {
+        return NO;
+    }
+    if (clipped.size.width < 4.0 || clipped.size.height < 4.0) {
+        return NO;
+    }
+    if (outClipped) *outClipped = clipped;
+    return YES;
+}
+
+static BOOL LCDebugLabelRedundantInEnclosing(NSString *childLabel, NSString *enclosingLabel) {
+    if (childLabel.length == 0 || enclosingLabel.length == 0) return NO;
+    if ([childLabel isEqualToString:enclosingLabel]) return YES;
+    NSString *prefix = [childLabel stringByAppendingString:@", "];
+    NSString *suffix = [@", " stringByAppendingString:childLabel];
+    NSString *middle = [NSString stringWithFormat:@", %@, ", childLabel];
+    if ([enclosingLabel hasPrefix:prefix] ||
+        [enclosingLabel hasSuffix:suffix] ||
+        [enclosingLabel containsString:middle]) {
+        return YES;
+    }
+    NSArray<NSString *> *parts = [enclosingLabel componentsSeparatedByString:@","];
+    for (NSString *part in parts) {
+        NSString *trimmed = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if ([trimmed isEqualToString:childLabel]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void LCDebugTryEmitAccessibleElement(id target,
+                                            NSString *role,
+                                            NSString *label,
+                                            NSString *identifier,
+                                            NSString *value,
+                                            CGRect clipped,
+                                            BOOL enabled,
+                                            BOOL interactive,
+                                            BOOL isScrollable,
+                                            NSMutableSet<NSString *> *seenKeys,
+                                            NSMutableArray<NSDictionary *> *enclosing,
+                                            NSMutableArray<NSDictionary *> *outElements,
+                                            NSMutableArray *outTargets) {
+    if (!target || outElements.count >= kLCDebugMaxAccessibleElements) return;
+    NSString *safeRole = role.length > 0 ? role : @"element";
+    NSString *safeLabel = label ?: @"";
+    NSString *safeId = identifier ?: @"";
+    NSString *safeValue = value ?: @"";
+
+    if (!interactive && !isScrollable && safeLabel.length == 0 && safeId.length == 0 && safeValue.length == 0 &&
+        ([safeRole isEqualToString:@"view"] || [safeRole isEqualToString:@"element"])) {
+        return;
+    }
+
+    NSString *dedupKey = [NSString stringWithFormat:@"%@|%@|%ld,%ld,%ld,%ld",
+                          safeRole,
+                          safeLabel,
+                          (long)llround(clipped.origin.x),
+                          (long)llround(clipped.origin.y),
+                          (long)llround(clipped.size.width),
+                          (long)llround(clipped.size.height)];
+    if ([seenKeys containsObject:dedupKey]) {
+        return;
+    }
+
+    if (!interactive && ([safeRole isEqualToString:@"image"] || [safeRole isEqualToString:@"text"])) {
+        BOOL isImage = [safeRole isEqualToString:@"image"];
+        for (NSDictionary *enc in enclosing) {
+            CGRect encFrame = [enc[@"frame"] CGRectValue];
+            if (!CGRectContainsRect(CGRectInset(encFrame, -1.0, -1.0), clipped)) continue;
+            NSString *encLabel = enc[@"label"];
+            BOOL encInteractive = [enc[@"interactive"] boolValue];
+            if (isImage) {
+                if (encInteractive || encLabel.length > 0) {
+                    return;
+                }
+            } else if (LCDebugLabelRedundantInEnclosing(safeLabel, encLabel)) {
+                return;
+            }
+        }
+    }
+
+    [seenKeys addObject:dedupKey];
+    NSUInteger idx = outElements.count;
+    [outElements addObject:@{
+        @"index": @(idx),
+        @"role": safeRole,
+        @"label": safeLabel,
+        @"identifier": safeId,
+        @"value": safeValue,
+        @"frame": LCDebugFrameArray(clipped),
+        @"enabled": @(enabled),
+        @"interactive": @(interactive)
+    }];
+    [outTargets addObject:target];
+
+    if (interactive || [safeRole isEqualToString:@"cell"] || [safeRole isEqualToString:@"button"]) {
+        [enclosing addObject:@{
+            @"frame": [NSValue valueWithCGRect:clipped],
+            @"label": safeLabel,
+            @"interactive": @(interactive)
+        }];
+    }
+}
+
 static void LCDebugWalkAccessibleNode(id node,
                                       UIWindow *win,
                                       NSInteger depth,
                                       NSMutableSet<NSValue *> *visited,
+                                      NSMutableSet<NSString *> *seenKeys,
+                                      NSMutableArray<NSDictionary *> *enclosing,
                                       NSMutableArray<NSDictionary *> *outElements,
                                       NSMutableArray *outTargets) {
-    if (!node || !win || depth > 32 || outElements.count >= 120) return;
+    if (!node || !win || depth > 32 || outElements.count >= kLCDebugMaxAccessibleElements) return;
     NSValue *key = [NSValue valueWithNonretainedObject:node];
     if ([visited containsObject:key]) return;
     [visited addObject:key];
 
     if ([node isKindOfClass:UIView.class]) {
         UIView *v = (UIView *)node;
-        if (v.isHidden || v.alpha < 0.01 || LCDebugIsInternalDebugClass(v.class)) {
+        if (v.isHidden || v.alpha < 0.01 || LCDebugIsInternalDebugClass(v.class) || LCDebugIsKeyboardViewClass(v.class)) {
+            return;
+        }
+        UIAccessibilityTraits traits = v.accessibilityTraits;
+        BOOL inKeyboardWindow = LCDebugIsKeyboardWindowClass(win.class) || (v.window && LCDebugIsKeyboardWindowClass(v.window.class));
+        if (inKeyboardWindow && (traits & UIAccessibilityTraitKeyboardKey) != 0) {
             return;
         }
         CGRect rectInWin = [v convertRect:v.bounds toView:win];
-        BOOL visible = (rectInWin.size.width >= 1.0 && rectInWin.size.height >= 1.0 && CGRectIntersectsRect(rectInWin, win.bounds));
+        CGRect clipped = CGRectNull;
+        BOOL visible = LCDebugClipRectToWindow(rectInWin, win.bounds, &clipped);
         if (!visible && v.clipsToBounds) {
             return;
         }
@@ -3146,42 +3385,45 @@ static void LCDebugWalkAccessibleNode(id node,
             }
         }
 
-        UIAccessibilityTraits traits = v.accessibilityTraits;
         BOOL interactiveTraits = ((traits & (UIAccessibilityTraitButton | UIAccessibilityTraitLink | UIAccessibilityTraitAdjustable | UIAccessibilityTraitSearchField)) != 0);
         BOOL interactive = v.isUserInteractionEnabled && (isControl || isTextInput || isCell || hasTapGR || interactiveTraits);
 
-        NSString *label = v.accessibilityLabel;
+        NSString *label = LCDebugNormalizeText(v.accessibilityLabel);
         if (label.length == 0) {
+            NSString *fallbackLabel = nil;
             if ([v isKindOfClass:UIButton.class]) {
                 UIButton *btn = (UIButton *)v;
-                label = btn.currentTitle ?: btn.titleLabel.text;
+                fallbackLabel = btn.currentTitle ?: btn.titleLabel.text;
             } else if ([v isKindOfClass:UILabel.class]) {
-                label = ((UILabel *)v).text;
+                fallbackLabel = ((UILabel *)v).text;
             } else if ([v isKindOfClass:UITextField.class]) {
-                label = ((UITextField *)v).placeholder;
+                fallbackLabel = ((UITextField *)v).placeholder;
             } else if ([v isKindOfClass:UISearchBar.class]) {
-                label = ((UISearchBar *)v).placeholder;
+                fallbackLabel = ((UISearchBar *)v).placeholder;
             }
+            label = LCDebugNormalizeText(fallbackLabel);
         }
-        NSString *identifier = v.accessibilityIdentifier ?: @"";
-        NSString *value = v.accessibilityValue;
+        NSString *identifier = [v.accessibilityIdentifier isKindOfClass:NSString.class] ? v.accessibilityIdentifier : @"";
+        NSString *value = LCDebugNormalizeText(v.accessibilityValue);
         if (value.length == 0) {
+            NSString *fallbackValue = nil;
             if ([v isKindOfClass:UITextField.class]) {
-                value = ((UITextField *)v).text;
+                fallbackValue = ((UITextField *)v).text;
             } else if ([v isKindOfClass:UITextView.class]) {
-                value = ((UITextView *)v).text;
+                fallbackValue = ((UITextView *)v).text;
             } else if ([v isKindOfClass:UISearchBar.class]) {
-                value = ((UISearchBar *)v).text;
+                fallbackValue = ((UISearchBar *)v).text;
             } else if ([v isKindOfClass:UISwitch.class]) {
-                value = ((UISwitch *)v).isOn ? @"1" : @"0";
+                fallbackValue = ((UISwitch *)v).isOn ? @"1" : @"0";
             } else if ([v isKindOfClass:UISlider.class]) {
-                value = [NSString stringWithFormat:@"%.2f", ((UISlider *)v).value];
+                fallbackValue = [NSString stringWithFormat:@"%.2f", ((UISlider *)v).value];
             } else if ([v isKindOfClass:UISegmentedControl.class]) {
                 UISegmentedControl *sc = (UISegmentedControl *)v;
                 if (sc.selectedSegmentIndex >= 0 && sc.selectedSegmentIndex < (NSInteger)sc.numberOfSegments) {
-                    value = [sc titleForSegmentAtIndex:(NSUInteger)sc.selectedSegmentIndex];
+                    fallbackValue = [sc titleForSegmentAtIndex:(NSUInteger)sc.selectedSegmentIndex];
                 }
             }
+            value = LCDebugNormalizeText(fallbackValue);
         }
         BOOL enabled = isControl ? ((UIControl *)v).isEnabled : ((traits & UIAccessibilityTraitNotEnabled) == 0);
 
@@ -3200,19 +3442,8 @@ static void LCDebugWalkAccessibleNode(id node,
         else role = LCDebugRoleFromTraits(traits, @"view");
 
         BOOL shouldEmit = visible && (interactive || isScrollable || v.isAccessibilityElement || label.length > 0 || identifier.length > 0);
-        if (shouldEmit && outElements.count < 120) {
-            NSUInteger idx = outElements.count;
-            [outElements addObject:@{
-                @"index": @(idx),
-                @"role": role ?: @"view",
-                @"label": label ?: @"",
-                @"identifier": identifier,
-                @"value": value ?: @"",
-                @"frame": LCDebugFrameArray(rectInWin),
-                @"enabled": @(enabled),
-                @"interactive": @(interactive)
-            }];
-            [outTargets addObject:v];
+        if (shouldEmit) {
+            LCDebugTryEmitAccessibleElement(v, role ?: @"view", label, identifier, value, clipped, enabled, interactive, isScrollable, seenKeys, enclosing, outElements, outTargets);
         }
 
         if (LCDebugIsLeafUIControl(v)) {
@@ -3227,18 +3458,18 @@ static void LCDebugWalkAccessibleNode(id node,
         }
         if ([axElems isKindOfClass:NSArray.class] && axElems.count > 0) {
             for (id child in axElems) {
-                if (outElements.count >= 120) break;
-                LCDebugWalkAccessibleNode(child, win, depth + 1, visited, outElements, outTargets);
+                if (outElements.count >= kLCDebugMaxAccessibleElements) break;
+                LCDebugWalkAccessibleNode(child, win, depth + 1, visited, seenKeys, enclosing, outElements, outTargets);
             }
         } else if (!v.isAccessibilityElement) {
             @try {
                 NSInteger count = [v accessibilityElementCount];
                 if (count > 0 && count != NSNotFound) {
                     NSInteger cap = MIN(count, (NSInteger)200);
-                    for (NSInteger i = 0; i < cap && outElements.count < 120; i++) {
+                    for (NSInteger i = 0; i < cap && outElements.count < kLCDebugMaxAccessibleElements; i++) {
                         id child = [v accessibilityElementAtIndex:i];
                         if (child) {
-                            LCDebugWalkAccessibleNode(child, win, depth + 1, visited, outElements, outTargets);
+                            LCDebugWalkAccessibleNode(child, win, depth + 1, visited, seenKeys, enclosing, outElements, outTargets);
                         }
                     }
                 }
@@ -3248,8 +3479,8 @@ static void LCDebugWalkAccessibleNode(id node,
         }
 
         for (UIView *sub in v.subviews) {
-            if (outElements.count >= 120) break;
-            LCDebugWalkAccessibleNode(sub, win, depth + 1, visited, outElements, outTargets);
+            if (outElements.count >= kLCDebugMaxAccessibleElements) break;
+            LCDebugWalkAccessibleNode(sub, win, depth + 1, visited, seenKeys, enclosing, outElements, outTargets);
         }
         return;
     }
@@ -3257,21 +3488,25 @@ static void LCDebugWalkAccessibleNode(id node,
     // Non-UIView accessibility element (e.g., UIAccessibilityElement or SwiftUI.AccessibilityNode)
     @try {
         NSObject *obj = (NSObject *)node;
+        UIAccessibilityTraits traits = obj.accessibilityTraits;
+        if (LCDebugIsKeyboardWindowClass(win.class) && (traits & UIAccessibilityTraitKeyboardKey) != 0) {
+            return;
+        }
         CGRect axRect = obj.accessibilityFrame;
         CGRect rectInWin = axRect;
         if (win.windowScene.screen) {
             rectInWin = [win convertRect:axRect fromCoordinateSpace:win.windowScene.screen.coordinateSpace];
         }
-        BOOL visible = (rectInWin.size.width >= 1.0 && rectInWin.size.height >= 1.0 && CGRectIntersectsRect(rectInWin, win.bounds));
+        CGRect clipped = CGRectNull;
+        BOOL visible = LCDebugClipRectToWindow(rectInWin, win.bounds, &clipped);
 
-        NSString *label = [obj.accessibilityLabel isKindOfClass:NSString.class] ? obj.accessibilityLabel : @"";
+        NSString *label = LCDebugNormalizeText([obj.accessibilityLabel isKindOfClass:NSString.class] ? obj.accessibilityLabel : @"");
         NSString *identifier = @"";
         if ([obj respondsToSelector:@selector(accessibilityIdentifier)]) {
             NSString *rawId = [(id<UIAccessibilityIdentification>)obj accessibilityIdentifier];
             if ([rawId isKindOfClass:NSString.class]) identifier = rawId;
         }
-        NSString *value = [obj.accessibilityValue isKindOfClass:NSString.class] ? obj.accessibilityValue : @"";
-        UIAccessibilityTraits traits = obj.accessibilityTraits;
+        NSString *value = LCDebugNormalizeText([obj.accessibilityValue isKindOfClass:NSString.class] ? obj.accessibilityValue : @"");
         BOOL enabled = ((traits & UIAccessibilityTraitNotEnabled) == 0);
         BOOL interactive = ((traits & (UIAccessibilityTraitButton | UIAccessibilityTraitLink | UIAccessibilityTraitAdjustable | UIAccessibilityTraitSearchField)) != 0);
         NSString *role = LCDebugRoleFromTraits(traits, @"element");
@@ -3280,24 +3515,13 @@ static void LCDebugWalkAccessibleNode(id node,
         if ([obj respondsToSelector:@selector(accessibilityElements)]) {
             nested = obj.accessibilityElements;
         }
-        if (visible && (obj.isAccessibilityElement || label.length > 0 || identifier.length > 0 || interactive) && outElements.count < 120) {
-            NSUInteger idx = outElements.count;
-            [outElements addObject:@{
-                @"index": @(idx),
-                @"role": role,
-                @"label": label,
-                @"identifier": identifier,
-                @"value": value,
-                @"frame": LCDebugFrameArray(rectInWin),
-                @"enabled": @(enabled),
-                @"interactive": @(interactive)
-            }];
-            [outTargets addObject:obj];
+        if (visible && (obj.isAccessibilityElement || label.length > 0 || identifier.length > 0 || interactive)) {
+            LCDebugTryEmitAccessibleElement(obj, role, label, identifier, value, clipped, enabled, interactive, NO, seenKeys, enclosing, outElements, outTargets);
         }
         if ([nested isKindOfClass:NSArray.class]) {
             for (id child in nested) {
-                if (outElements.count >= 120) break;
-                LCDebugWalkAccessibleNode(child, win, depth + 1, visited, outElements, outTargets);
+                if (outElements.count >= kLCDebugMaxAccessibleElements) break;
+                LCDebugWalkAccessibleNode(child, win, depth + 1, visited, seenKeys, enclosing, outElements, outTargets);
             }
         }
     } @catch (__unused NSException *ex) {
@@ -3306,16 +3530,34 @@ static void LCDebugWalkAccessibleNode(id node,
 }
 
 static NSArray<NSDictionary *> *LCDebugCollectAccessibleElements(UIWindow *win, NSMutableArray * _Nullable outTargets) {
+    if (outTargets) {
+        [outTargets removeAllObjects];
+    }
     if (!win) return @[];
     NSMutableArray<NSDictionary *> *elements = [NSMutableArray array];
     NSMutableArray *targets = outTargets ?: [NSMutableArray array];
     NSMutableSet<NSValue *> *visited = [NSMutableSet set];
-    LCDebugWalkAccessibleNode(win, win, 0, visited, elements, targets);
+    NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
+    NSMutableArray<NSDictionary *> *enclosing = [NSMutableArray array];
+    LCDebugWalkAccessibleNode(win, win, 0, visited, seenKeys, enclosing, elements, targets);
     return elements;
 }
 
-- (NSDictionary *)captureScreenshotWithTree:(BOOL)includeTree maxWidth:(NSInteger)maxWidth {
-    NSInteger clampedMaxWidth = MAX(240, MIN(1440, maxWidth));
+- (NSDictionary *)captureScreenshotWithTree:(BOOL)includeTree
+                                   maxWidth:(NSInteger)maxWidth
+                               includeImage:(BOOL)includeImage
+                                     format:(NSString *)format
+                                    quality:(CGFloat)quality {
+    NSInteger clampedMaxWidth = (maxWidth <= 0) ? 0 : MAX(240, MIN(1440, maxWidth));
+    NSString *normalizedFmt = ([format isKindOfClass:NSString.class] &&
+                               ([format.lowercaseString isEqualToString:@"jpeg"] ||
+                                [format.lowercaseString isEqualToString:@"jpg"]))
+        ? @"jpeg"
+        : @"png";
+    BOOL useJPEG = [normalizedFmt isEqualToString:@"jpeg"];
+    CGFloat clampedQuality = (isnan(quality) || isinf(quality))
+        ? (CGFloat)0.78
+        : (CGFloat)MAX(0.2, MIN(1.0, (double)quality));
     if (includeTree) {
         LCDebugEnableAccessibilityBestEffortOnce();
     }
@@ -3333,15 +3575,38 @@ static NSArray<NSDictionary *> *LCDebugCollectAccessibleElements(UIWindow *win, 
         CGFloat nativeScale = win.traitCollection.displayScale > 0.0
             ? win.traitCollection.displayScale
             : (win.windowScene.screen.scale > 0.0 ? win.windowScene.screen.scale : 2.0);
-        CGFloat nativePixelW = bounds.size.width * nativeScale;
-        CGFloat renderScale = (nativePixelW > (CGFloat)clampedMaxWidth)
-            ? ((CGFloat)clampedMaxWidth / bounds.size.width)
-            : nativeScale;
-        renderScale = MAX(0.5, renderScale);
+        BOOL kbVisible = LCDebugIsKeyboardVisible(win);
+
+        if (!includeImage) {
+            NSArray<NSDictionary *> *elements = includeTree ? LCDebugCollectAccessibleElements(win, nil) : @[];
+            return @{
+                @"ok": @YES,
+                @"width": @(0),
+                @"height": @(0),
+                @"scale": @(round((double)nativeScale * 1000.0) / 1000.0),
+                @"pointWidth": @(bounds.size.width),
+                @"pointHeight": @(bounds.size.height),
+                @"keyboardVisible": @(kbVisible),
+                @"mimeType": @"",
+                @"pngBase64": @"",
+                @"elements": elements
+            };
+        }
+
+        CGFloat renderScale = 1.0;
+        if (clampedMaxWidth == 0) {
+            renderScale = 1.0;
+        } else {
+            CGFloat nativePixelW = bounds.size.width * nativeScale;
+            renderScale = (nativePixelW > (CGFloat)clampedMaxWidth)
+                ? ((CGFloat)clampedMaxWidth / bounds.size.width)
+                : nativeScale;
+            renderScale = MAX(0.5, renderScale);
+        }
 
         UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat preferredFormat];
         fmt.scale = renderScale;
-        fmt.opaque = NO;
+        fmt.opaque = useJPEG;
         UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:bounds.size format:fmt];
         UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
             BOOL drew = [win drawViewHierarchyInRect:bounds afterScreenUpdates:NO];
@@ -3349,15 +3614,17 @@ static NSArray<NSDictionary *> *LCDebugCollectAccessibleElements(UIWindow *win, 
                 [win.layer renderInContext:ctx.CGContext];
             }
         }];
-        NSData *pngData = image ? UIImagePNGRepresentation(image) : nil;
-        if (pngData.length == 0) {
-            return @{ @"ok": @NO, @"error": @"Failed to render screenshot PNG" };
+        NSData *imgData = image
+            ? (useJPEG ? UIImageJPEGRepresentation(image, clampedQuality) : UIImagePNGRepresentation(image))
+            : nil;
+        if (imgData.length == 0) {
+            return @{ @"ok": @NO, @"error": useJPEG ? @"Failed to render screenshot JPEG" : @"Failed to render screenshot PNG" };
         }
 
         NSInteger outW = image.CGImage ? (NSInteger)CGImageGetWidth(image.CGImage) : (NSInteger)llround(bounds.size.width * renderScale);
         NSInteger outH = image.CGImage ? (NSInteger)CGImageGetHeight(image.CGImage) : (NSInteger)llround(bounds.size.height * renderScale);
         double effectiveScale = (bounds.size.width > 0.0) ? ((double)outW / (double)bounds.size.width) : (double)renderScale;
-        NSString *b64 = [pngData base64EncodedStringWithOptions:0] ?: @"";
+        NSString *b64 = [imgData base64EncodedStringWithOptions:0] ?: @"";
         NSArray<NSDictionary *> *elements = includeTree ? LCDebugCollectAccessibleElements(win, nil) : @[];
 
         return @{
@@ -3365,6 +3632,10 @@ static NSArray<NSDictionary *> *LCDebugCollectAccessibleElements(UIWindow *win, 
             @"width": @(outW),
             @"height": @(outH),
             @"scale": @(round(effectiveScale * 1000.0) / 1000.0),
+            @"pointWidth": @(bounds.size.width),
+            @"pointHeight": @(bounds.size.height),
+            @"keyboardVisible": @(kbVisible),
+            @"mimeType": useJPEG ? @"image/jpeg" : @"image/png",
             @"pngBase64": b64,
             @"elements": elements
         };
@@ -3578,6 +3849,47 @@ static BOOL LCDebugTriggerTapOnTarget(id target, NSString **outMethod) {
     return NO;
 }
 
+static UIView *LCDebugExtractTextInputFromTarget(id target, NSDictionary *elDict, UIWindow *win) {
+    if (!target) return nil;
+    if ([target isKindOfClass:UITextField.class] || [target isKindOfClass:UITextView.class]) {
+        return (UIView *)target;
+    }
+    if ([target isKindOfClass:UISearchBar.class]) {
+        return ((UISearchBar *)target).searchTextField;
+    }
+    if ([target isKindOfClass:UIView.class]) {
+        return LCDebugFindTextInputInView((UIView *)target);
+    }
+    // Non-UIView SwiftUI accessibility node: activate to focus backing text input, or hit-test frame center.
+    if ([target respondsToSelector:@selector(accessibilityActivate)]) {
+        [(NSObject *)target accessibilityActivate];
+    }
+    UIView *fr = LCDebugFindFirstResponderInView(win);
+    if ([fr isKindOfClass:UITextField.class] || [fr isKindOfClass:UITextView.class]) {
+        return fr;
+    }
+    if ([elDict[@"frame"] isKindOfClass:NSArray.class] && [(NSArray *)elDict[@"frame"] count] == 4) {
+        NSArray *f = elDict[@"frame"];
+        CGPoint mid = CGPointMake((CGFloat)([f[0] doubleValue] + [f[2] doubleValue] * 0.5),
+                                  (CGFloat)([f[1] doubleValue] + [f[3] doubleValue] * 0.5));
+        UIView *hit = [win hitTest:mid withEvent:nil];
+        UIView *cur = hit;
+        while (cur && cur != win) {
+            if ([cur isKindOfClass:UITextField.class] || [cur isKindOfClass:UITextView.class]) {
+                return cur;
+            }
+            if ([cur isKindOfClass:UISearchBar.class]) {
+                return ((UISearchBar *)cur).searchTextField;
+            }
+            cur = cur.superview;
+        }
+        if (hit) {
+            return LCDebugFindTextInputInView(hit);
+        }
+    }
+    return nil;
+}
+
 static NSDictionary *LCDebugDriveStepResultDict(NSUInteger idx, NSString *action, BOOL ok, NSString *detail) {
     return @{
         @"index": @(idx),
@@ -3617,13 +3929,183 @@ static NSDictionary *LCDebugDriveStepResultDict(NSUInteger idx, NSString *action
         return LCDebugDriveStepResultDict(stepIdx, @"tap", YES, detail);
     }
 
+    if ([action isEqualToString:@"tap_xy"]) {
+        id rawX = step[@"x"];
+        id rawY = step[@"y"];
+        if (![rawX isKindOfClass:NSNumber.class] || ![rawY isKindOfClass:NSNumber.class]) {
+            return LCDebugDriveStepResultDict(stepIdx, @"tap_xy", NO, @"Missing numeric 'x' and 'y' coordinates");
+        }
+        double x = ((NSNumber *)rawX).doubleValue;
+        double y = ((NSNumber *)rawY).doubleValue;
+        if (isnan(x) || isinf(x) || isnan(y) || isinf(y)) {
+            return LCDebugDriveStepResultDict(stepIdx, @"tap_xy", NO, @"Coordinates 'x' and 'y' must be finite numbers");
+        }
+        CGRect bounds = win.bounds;
+        if (x < 0.0 || x > (double)bounds.size.width || y < 0.0 || y > (double)bounds.size.height) {
+            return LCDebugDriveStepResultDict(stepIdx, @"tap_xy", NO,
+                [NSString stringWithFormat:@"Point (%.1f, %.1f) is outside window bounds (%.0fx%.0f)",
+                 x, y, (double)bounds.size.width, (double)bounds.size.height]);
+        }
+        CGPoint pt = CGPointMake((CGFloat)x, (CGFloat)y);
+        UIView *hit = [win hitTest:pt withEvent:nil];
+        UIView *cur = hit;
+        while (cur && cur != win) {
+            if (!LCDebugIsInternalDebugClass(cur.class)) {
+                BOOL isCandidate = [cur isKindOfClass:UIControl.class] ||
+                                   [cur isKindOfClass:UITextField.class] ||
+                                   [cur isKindOfClass:UITextView.class] ||
+                                   [cur isKindOfClass:UISearchBar.class] ||
+                                   [cur isKindOfClass:UITableViewCell.class] ||
+                                   [cur isKindOfClass:UICollectionViewCell.class] ||
+                                   cur.isAccessibilityElement;
+                if (!isCandidate) {
+                    for (UIGestureRecognizer *gr in cur.gestureRecognizers) {
+                        if ([gr isKindOfClass:UITapGestureRecognizer.class] && gr.isEnabled) {
+                            isCandidate = YES;
+                            break;
+                        }
+                    }
+                }
+                if (isCandidate) {
+                    NSString *methodUsed = nil;
+                    if (LCDebugTriggerTapOnTarget(cur, &methodUsed)) {
+                        NSString *clsName = NSStringFromClass(cur.class) ?: @"UIView";
+                        NSString *lbl = LCDebugNormalizeText(cur.accessibilityLabel);
+                        if (lbl.length == 0 && [cur isKindOfClass:UIButton.class]) {
+                            UIButton *btn = (UIButton *)cur;
+                            lbl = LCDebugNormalizeText(btn.currentTitle ?: btn.titleLabel.text);
+                        }
+                        NSString *detail = lbl.length > 0
+                            ? [NSString stringWithFormat:@"%@ on %@ ('%@') at (%.0f, %.0f)", methodUsed ?: @"tap", clsName, lbl, x, y]
+                            : [NSString stringWithFormat:@"%@ on %@ at (%.0f, %.0f)", methodUsed ?: @"tap", clsName, x, y];
+                        return LCDebugDriveStepResultDict(stepIdx, @"tap_xy", YES, detail);
+                    }
+                }
+            }
+            cur = cur.superview;
+        }
+
+        NSMutableArray *targets = [NSMutableArray array];
+        NSArray<NSDictionary *> *elements = LCDebugCollectAccessibleElements(win, targets);
+        NSMutableArray<NSDictionary *> *hits = [NSMutableArray array];
+        for (NSUInteger i = 0; i < elements.count && i < targets.count; i++) {
+            NSDictionary *el = elements[i];
+            NSArray *f = el[@"frame"];
+            if (![f isKindOfClass:NSArray.class] || f.count < 4) continue;
+            double fx = [f[0] doubleValue];
+            double fy = [f[1] doubleValue];
+            double fw = [f[2] doubleValue];
+            double fh = [f[3] doubleValue];
+            if (fw <= 0.0 || fh <= 0.0) continue;
+            if (x >= fx && x <= fx + fw && y >= fy && y <= fy + fh) {
+                [hits addObject:@{
+                    @"idx": @(i),
+                    @"area": @(fw * fh),
+                    @"interactive": el[@"interactive"] ?: @NO
+                }];
+            }
+        }
+        [hits sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            double areaA = [a[@"area"] doubleValue];
+            double areaB = [b[@"area"] doubleValue];
+            if (fabs(areaA - areaB) > 0.5) {
+                return areaA < areaB ? NSOrderedAscending : NSOrderedDescending;
+            }
+            BOOL intA = [a[@"interactive"] boolValue];
+            BOOL intB = [b[@"interactive"] boolValue];
+            if (intA != intB) {
+                return intA ? NSOrderedAscending : NSOrderedDescending;
+            }
+            return NSOrderedSame;
+        }];
+        for (NSDictionary *entry in hits) {
+            NSUInteger i = [entry[@"idx"] unsignedIntegerValue];
+            if (i >= targets.count || i >= elements.count) continue;
+            id target = targets[i];
+            NSString *methodUsed = nil;
+            if (LCDebugTriggerTapOnTarget(target, &methodUsed)) {
+                NSString *clsName = NSStringFromClass([target class]) ?: @"element";
+                NSString *lbl = [elements[i][@"label"] isKindOfClass:NSString.class] ? elements[i][@"label"] : @"";
+                NSString *detail = lbl.length > 0
+                    ? [NSString stringWithFormat:@"%@ on %@ ('%@') at (%.0f, %.0f)", methodUsed ?: @"tap", clsName, lbl, x, y]
+                    : [NSString stringWithFormat:@"%@ on %@ at (%.0f, %.0f)", methodUsed ?: @"tap", clsName, x, y];
+                return LCDebugDriveStepResultDict(stepIdx, @"tap_xy", YES, detail);
+            }
+        }
+        return LCDebugDriveStepResultDict(stepIdx, @"tap_xy", NO,
+            [NSString stringWithFormat:@"No tappable element at (%.1f, %.1f)", x, y]);
+    }
+
+    if ([action isEqualToString:@"enter"]) {
+        UIView *fr = nil;
+        BOOL hasSelector = (step[@"index"] != nil && step[@"index"] != NSNull.null) ||
+                           ([step[@"label"] isKindOfClass:NSString.class] && ((NSString *)step[@"label"]).length > 0);
+        if (hasSelector) {
+            NSMutableArray *targets = [NSMutableArray array];
+            NSArray<NSDictionary *> *elements = LCDebugCollectAccessibleElements(win, targets);
+            NSDictionary *elDict = nil;
+            id target = LCDebugResolveDriveTarget(step, elements, targets, &elDict);
+            if (!target) {
+                return LCDebugDriveStepResultDict(stepIdx, @"enter", NO, @"Target text input not found");
+            }
+            fr = LCDebugExtractTextInputFromTarget(target, elDict, win);
+        } else {
+            fr = LCDebugFindFirstResponderInView(win);
+            if ([fr isKindOfClass:UISearchBar.class]) {
+                fr = ((UISearchBar *)fr).searchTextField;
+            }
+        }
+        if ([fr isKindOfClass:UITextField.class]) {
+            UITextField *tf = (UITextField *)fr;
+            UISearchBar *searchBar = nil;
+            UIView *cur = tf.superview;
+            while (cur && cur != win) {
+                if ([cur isKindOfClass:UISearchBar.class]) {
+                    searchBar = (UISearchBar *)cur;
+                    break;
+                }
+                cur = cur.superview;
+            }
+            if (searchBar && [searchBar.delegate respondsToSelector:@selector(searchBarSearchButtonClicked:)]) {
+                [searchBar.delegate searchBarSearchButtonClicked:searchBar];
+                return LCDebugDriveStepResultDict(stepIdx, @"enter", YES, @"UISearchBarDelegate.searchBarSearchButtonClicked");
+            }
+            if ([tf.delegate respondsToSelector:@selector(textFieldShouldReturn:)]) {
+                BOOL shouldReturn = [tf.delegate textFieldShouldReturn:tf];
+                if (shouldReturn) {
+                    [tf sendActionsForControlEvents:UIControlEventEditingDidEndOnExit];
+                    [tf resignFirstResponder];
+                    return LCDebugDriveStepResultDict(stepIdx, @"enter", YES, @"textFieldShouldReturn (YES)");
+                }
+                return LCDebugDriveStepResultDict(stepIdx, @"enter", YES, @"textFieldShouldReturn (NO)");
+            }
+            [tf sendActionsForControlEvents:UIControlEventEditingDidEndOnExit];
+            [tf resignFirstResponder];
+            return LCDebugDriveStepResultDict(stepIdx, @"enter", YES, @"UITextField.editingDidEndOnExit");
+        }
+        if ([fr isKindOfClass:UITextView.class]) {
+            UITextView *tv = (UITextView *)fr;
+            if (!tv.isEditable) {
+                return LCDebugDriveStepResultDict(stepIdx, @"enter", NO, @"Resolved UITextView is not editable");
+            }
+            [tv insertText:@"\n"];
+            if ([tv.delegate respondsToSelector:@selector(textViewDidChange:)]) {
+                [tv.delegate textViewDidChange:tv];
+            }
+            [NSNotificationCenter.defaultCenter postNotificationName:UITextViewTextDidChangeNotification object:tv];
+            return LCDebugDriveStepResultDict(stepIdx, @"enter", YES, @"Inserted newline into UITextView");
+        }
+        NSString *msg = hasSelector ? @"Resolved view is not an editable text input" : @"No focused UITextField or UITextView found";
+        return LCDebugDriveStepResultDict(stepIdx, @"enter", NO, msg);
+    }
+
     if ([action isEqualToString:@"type"]) {
         NSString *text = [step[@"text"] isKindOfClass:NSString.class] ? step[@"text"] : nil;
         if (!text) {
             return LCDebugDriveStepResultDict(stepIdx, @"type", NO, @"Missing 'text' string");
         }
         UIView *inputView = nil;
-        if (step[@"index"] != nil || [step[@"label"] isKindOfClass:NSString.class]) {
+        if ((step[@"index"] != nil && step[@"index"] != NSNull.null) || [step[@"label"] isKindOfClass:NSString.class]) {
             NSMutableArray *targets = [NSMutableArray array];
             NSArray<NSDictionary *> *elements = LCDebugCollectAccessibleElements(win, targets);
             NSDictionary *elDict = nil;
@@ -3631,42 +4113,7 @@ static NSDictionary *LCDebugDriveStepResultDict(NSUInteger idx, NSString *action
             if (!target) {
                 return LCDebugDriveStepResultDict(stepIdx, @"type", NO, @"Target text input not found");
             }
-            if ([target isKindOfClass:UITextField.class] || [target isKindOfClass:UITextView.class]) {
-                inputView = (UIView *)target;
-            } else if ([target isKindOfClass:UISearchBar.class]) {
-                inputView = ((UISearchBar *)target).searchTextField;
-            } else if ([target isKindOfClass:UIView.class]) {
-                inputView = LCDebugFindTextInputInView((UIView *)target);
-            } else {
-                // Non-UIView SwiftUI accessibility node: activate to focus backing text input, or hit-test frame center.
-                if ([target respondsToSelector:@selector(accessibilityActivate)]) {
-                    [(NSObject *)target accessibilityActivate];
-                }
-                UIView *fr = LCDebugFindFirstResponderInView(win);
-                if ([fr isKindOfClass:UITextField.class] || [fr isKindOfClass:UITextView.class]) {
-                    inputView = fr;
-                } else if ([elDict[@"frame"] isKindOfClass:NSArray.class] && [elDict[@"frame"] count] == 4) {
-                    NSArray *f = elDict[@"frame"];
-                    CGPoint mid = CGPointMake([f[0] doubleValue] + [f[2] doubleValue] * 0.5,
-                                              [f[1] doubleValue] + [f[3] doubleValue] * 0.5);
-                    UIView *hit = [win hitTest:mid withEvent:nil];
-                    UIView *cur = hit;
-                    while (cur && cur != win) {
-                        if ([cur isKindOfClass:UITextField.class] || [cur isKindOfClass:UITextView.class]) {
-                            inputView = cur;
-                            break;
-                        }
-                        if ([cur isKindOfClass:UISearchBar.class]) {
-                            inputView = ((UISearchBar *)cur).searchTextField;
-                            break;
-                        }
-                        cur = cur.superview;
-                    }
-                    if (!inputView && hit) {
-                        inputView = LCDebugFindTextInputInView(hit);
-                    }
-                }
-            }
+            inputView = LCDebugExtractTextInputFromTarget(target, elDict, win);
         } else {
             UIView *fr = LCDebugFindFirstResponderInView(win);
             if ([fr isKindOfClass:UITextField.class] || [fr isKindOfClass:UITextView.class]) {
@@ -3679,7 +4126,7 @@ static NSDictionary *LCDebugDriveStepResultDict(NSUInteger idx, NSString *action
         if (!inputView) {
             return LCDebugDriveStepResultDict(stepIdx, @"type", NO, @"No editable UITextField or UITextView found");
         }
-        BOOL clearFirst = [step[@"clear"] boolValue];
+        BOOL clearFirst = [step[@"clear"] isKindOfClass:NSNumber.class] && ((NSNumber *)step[@"clear"]).boolValue;
         [inputView becomeFirstResponder];
         if ([inputView isKindOfClass:UITextField.class]) {
             UITextField *tf = (UITextField *)inputView;
@@ -3800,7 +4247,7 @@ static NSDictionary *LCDebugDriveStepResultDict(NSUInteger idx, NSString *action
         return LCDebugDriveStepResultDict(stepIdx, @"back", NO, @"No navigation stack or modal to go back from");
     }
 
-    return LCDebugDriveStepResultDict(stepIdx, action, NO, @"Unsupported action (expected tap|scroll|type|back|wait)");
+    return LCDebugDriveStepResultDict(stepIdx, action, NO, @"Unsupported action (expected tap|tap_xy|scroll|type|enter|back|wait)");
 }
 
 - (NSDictionary *)executeDriveSteps:(NSArray<NSDictionary *> *)steps {
@@ -3808,7 +4255,7 @@ static NSDictionary *LCDebugDriveStepResultDict(NSUInteger idx, NSString *action
     NSMutableArray<NSDictionary *> *results = [NSMutableArray arrayWithCapacity:steps.count];
     BOOL allOK = YES;
 
-    for (NSUInteger i = 0; i < steps.count && i < 10; i++) {
+    for (NSUInteger i = 0; i < steps.count && i < 25; i++) {
         id rawStep = steps[i];
         if (![rawStep isKindOfClass:NSDictionary.class]) {
             [results addObject:LCDebugDriveStepResultDict(i, @"", NO, @"Step must be a JSON object")];
@@ -3851,24 +4298,34 @@ static NSDictionary *LCDebugDriveStepResultDict(NSUInteger idx, NSString *action
     }
 
     NSArray<NSDictionary *> *finalElements = @[];
+    BOOL keyboardVisible = NO;
     if (NSThread.isMainThread) {
-        finalElements = LCDebugCollectAccessibleElements(LCActiveGuestWindow(), nil);
+        UIWindow *win = LCActiveGuestWindow();
+        finalElements = LCDebugCollectAccessibleElements(win, nil);
+        keyboardVisible = LCDebugIsKeyboardVisible(win);
     } else {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block NSArray<NSDictionary *> *capturedElems = nil;
+        __block BOOL capturedKB = NO;
         dispatch_async(dispatch_get_main_queue(), ^{
-            capturedElems = LCDebugCollectAccessibleElements(LCActiveGuestWindow(), nil);
+            UIWindow *win = LCActiveGuestWindow();
+            capturedElems = LCDebugCollectAccessibleElements(win, nil);
+            capturedKB = LCDebugIsKeyboardVisible(win);
             dispatch_semaphore_signal(sem);
         });
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC))) == 0 && capturedElems) {
-            finalElements = capturedElems;
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC))) == 0) {
+            if (capturedElems) {
+                finalElements = capturedElems;
+            }
+            keyboardVisible = capturedKB;
         }
     }
 
     return @{
         @"ok": @(allOK),
         @"results": results,
-        @"elements": finalElements
+        @"elements": finalElements,
+        @"keyboardVisible": @(keyboardVisible)
     };
 }
 

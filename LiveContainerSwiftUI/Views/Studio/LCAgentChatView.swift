@@ -66,6 +66,8 @@ struct LCAgentChatView: View {
     private static let maxImageAttachments = 6
 
     @State private var composerText = ""
+    @State private var voiceController = LCAgentVoiceInputController()
+    @State private var voiceBaseDraft = ""
     @State private var attachments: [LCAgentComposerAttachment] = []
     @State private var imageAttachments: [LCAgentImageAttachment] = []
     @State private var showPhotosPicker = false
@@ -177,8 +179,9 @@ struct LCAgentChatView: View {
                 queuedSteers: manager.queuedSteers,
                 isRunning: manager.isRunning,
                 isCapturingScreenshot: isCapturingScreenshot,
+                isRecordingVoice: voiceController.isRecording,
                 supportsVision: supportsVision,
-                composerNotice: composerNotice,
+                composerNotice: voiceController.errorMessage ?? composerNotice,
                 hasActiveDebugApp: (DataManager.shared.model.activeDebugManager ?? sharedModel.activeDebugManager) != nil,
                 activeDebugAppName: sharedModel.activeDebugApp?.displayName,
                 activeProject: activeProject,
@@ -210,7 +213,11 @@ struct LCAgentChatView: View {
                 onRemoveQueuedSteer: { steerID in
                     manager.removeQueuedSteer(id: steerID)
                 },
-                onDismissNotice: { composerNotice = nil },
+                onDismissNotice: {
+                    voiceController.clearError()
+                    composerNotice = nil
+                },
+                onToggleVoiceInput: toggleVoiceInput,
                 onSend: sendOrSteerPrompt,
                 onCancel: {
                     manager.cancelRun()
@@ -277,6 +284,9 @@ struct LCAgentChatView: View {
         .onAppear {
             consumeInitialPromptIfNeeded()
         }
+        .onDisappear {
+            voiceController.stop()
+        }
         .onChange(of: sharedModel.studioInitialPrompt) { _, _ in
             consumeInitialPromptIfNeeded()
         }
@@ -284,13 +294,27 @@ struct LCAgentChatView: View {
 
     // MARK: - Composer & Multimodal Actions
 
+    private func toggleVoiceInput() {
+        if !voiceController.isRecording {
+            voiceBaseDraft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        voiceController.clearError()
+        voiceController.toggle { spoken in
+            let cleaned = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return }
+            composerText = voiceBaseDraft.isEmpty ? cleaned : "\(voiceBaseDraft) \(cleaned)"
+        }
+    }
+
     private func sendOrSteerPrompt() {
+        voiceController.stop()
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !imageAttachments.isEmpty else { return }
 
         let payloads = attachments.map(\.contextPayload)
         let pendingImages = imageAttachments
         composerText = ""
+        voiceBaseDraft = ""
         attachments.removeAll()
         imageAttachments.removeAll()
         isComposerFocused = false
@@ -2409,6 +2433,7 @@ private struct LCAgentComposerBar: View {
     let queuedSteers: [LCAgentQueuedSteer]
     let isRunning: Bool
     let isCapturingScreenshot: Bool
+    let isRecordingVoice: Bool
     let supportsVision: Bool
     let composerNotice: String?
     let hasActiveDebugApp: Bool
@@ -2428,6 +2453,7 @@ private struct LCAgentComposerBar: View {
     let onPreviewImage: (UIImage, String?) -> Void
     let onRemoveQueuedSteer: (UUID) -> Void
     let onDismissNotice: () -> Void
+    let onToggleVoiceInput: () -> Void
     let onSend: () -> Void
     let onCancel: () -> Void
 
@@ -2847,7 +2873,9 @@ private struct LCAgentComposerBar: View {
                     .accessibilityLabel("Attach image or workspace context")
 
                     TextField(
-                        isRunning ? "Queue steering note for active run…" : "Ask Studio Agent…",
+                        isRecordingVoice
+                            ? "Listening…"
+                            : (isRunning ? "Queue steering note for active run…" : "Ask Studio Agent…"),
                         text: $text,
                         axis: .vertical
                     )
@@ -2858,54 +2886,71 @@ private struct LCAgentComposerBar: View {
                     .submitLabel(.return)
                     .padding(.vertical, 10)
 
-                    if isRunning {
-                        if canSend {
-                            Button(action: onSend) {
-                                Image(systemName: "arrow.turn.down.right")
-                                    .font(.subheadline.weight(.bold))
+                    HStack(spacing: 0) {
+                        Button(action: onToggleVoiceInput) {
+                            Image(systemName: isRecordingVoice ? "stop.circle.fill" : "mic")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(isRecordingVoice ? Color.red : Color.secondary)
+                                .frame(width: 36, height: 36)
+                                .background {
+                                    Circle()
+                                        .fill(isRecordingVoice ? Color.red.opacity(0.14) : Color.clear)
+                                }
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isRecordingVoice ? "Stop Dictation" : "Voice Input")
+
+                        if isRunning {
+                            if canSend {
+                                Button(action: onSend) {
+                                    Image(systemName: "arrow.turn.down.right")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 36, height: 36)
+                                        .background {
+                                            Circle()
+                                                .fill(Color.accentColor)
+                                        }
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Queue Steering Message")
+                            }
+
+                            Button(action: onCancel) {
+                                Image(systemName: "stop.fill")
+                                    .font(.caption.weight(.bold))
                                     .foregroundStyle(.white)
                                     .frame(width: 36, height: 36)
                                     .background {
                                         Circle()
-                                            .fill(Color.accentColor)
+                                            .fill(Color.red)
                                     }
                                     .frame(minWidth: 44, minHeight: 44)
                                     .contentShape(Circle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Queue Steering Message")
+                            .accessibilityLabel("Stop Agent Run")
+                        } else {
+                            Button(action: onSend) {
+                                Image(systemName: "arrow.up")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(canSend ? Color.white : Color.secondary)
+                                    .frame(width: 36, height: 36)
+                                    .background {
+                                        Circle()
+                                            .fill(canSend ? Color.accentColor : Color.primary.opacity(0.12))
+                                    }
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!canSend)
+                            .accessibilityLabel("Send Message")
                         }
-
-                        Button(action: onCancel) {
-                            Image(systemName: "stop.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
-                                .background {
-                                    Circle()
-                                        .fill(Color.red)
-                                }
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Stop Agent Run")
-                    } else {
-                        Button(action: onSend) {
-                            Image(systemName: "arrow.up")
-                                .font(.subheadline.weight(.bold))
-                                .foregroundStyle(canSend ? Color.white : Color.secondary)
-                                .frame(width: 36, height: 36)
-                                .background {
-                                    Circle()
-                                        .fill(canSend ? Color.accentColor : Color.primary.opacity(0.12))
-                                }
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canSend)
-                        .accessibilityLabel("Send Message")
                     }
                 }
                 .padding(.horizontal, 6)

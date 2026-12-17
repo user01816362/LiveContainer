@@ -1329,14 +1329,23 @@ final class LCDebugStudioManager {
 
     // MARK: - Agent-Ready Screenshot, UI Driver & Test Events API
 
-    func captureScreenshot(includeTree: Bool = true, maxWidth: Int = 720) async throws -> LCDebugScreenshotResult {
+    func captureScreenshot(
+        includeTree: Bool = true,
+        maxWidth: Int = 720,
+        includeImage: Bool = true,
+        format: String = "jpeg",
+        quality: Double = 0.78
+    ) async throws -> LCDebugScreenshotResult {
         guard let base = baseURL else {
             throw LCDebugClientError.notConnected
         }
         var comp = URLComponents(url: base.appendingPathComponent("api/screenshot"), resolvingAgainstBaseURL: false)
         comp?.queryItems = [
             URLQueryItem(name: "tree", value: includeTree ? "1" : "0"),
-            URLQueryItem(name: "maxWidth", value: String(max(64, maxWidth)))
+            URLQueryItem(name: "maxWidth", value: String(max(0, maxWidth))),
+            URLQueryItem(name: "image", value: includeImage ? "1" : "0"),
+            URLQueryItem(name: "format", value: format),
+            URLQueryItem(name: "quality", value: String(format: "%.2f", min(max(0.2, quality), 1.0)))
         ]
         guard let url = comp?.url else {
             throw LCDebugClientError.invalidURL

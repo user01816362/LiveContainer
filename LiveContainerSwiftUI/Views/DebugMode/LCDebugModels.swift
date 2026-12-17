@@ -538,6 +538,53 @@ struct LCDebugScreenshotResult: Codable, Sendable, Equatable {
     let scale: Double
     let pngBase64: String
     let elements: [LCDebugAccessibilityElement]?
+    let mimeType: String?
+    let pointWidth: Double?
+    let pointHeight: Double?
+    let keyboardVisible: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, width, height, scale, pngBase64, elements
+        case mimeType, pointWidth, pointHeight, keyboardVisible
+    }
+
+    init(
+        ok: Bool,
+        width: Int,
+        height: Int,
+        scale: Double,
+        pngBase64: String,
+        elements: [LCDebugAccessibilityElement]? = nil,
+        mimeType: String? = nil,
+        pointWidth: Double? = nil,
+        pointHeight: Double? = nil,
+        keyboardVisible: Bool? = nil
+    ) {
+        self.ok = ok
+        self.width = width
+        self.height = height
+        self.scale = scale
+        self.pngBase64 = pngBase64
+        self.elements = elements
+        self.mimeType = mimeType
+        self.pointWidth = pointWidth
+        self.pointHeight = pointHeight
+        self.keyboardVisible = keyboardVisible
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false
+        width = (try? c.decodeIfPresent(Int.self, forKey: .width)) ?? 0
+        height = (try? c.decodeIfPresent(Int.self, forKey: .height)) ?? 0
+        scale = (try? c.decodeIfPresent(Double.self, forKey: .scale)) ?? 1.0
+        pngBase64 = (try? c.decodeIfPresent(String.self, forKey: .pngBase64)) ?? ""
+        elements = try? c.decodeIfPresent([LCDebugAccessibilityElement].self, forKey: .elements)
+        mimeType = try? c.decodeIfPresent(String.self, forKey: .mimeType)
+        pointWidth = try? c.decodeIfPresent(Double.self, forKey: .pointWidth)
+        pointHeight = try? c.decodeIfPresent(Double.self, forKey: .pointHeight)
+        keyboardVisible = try? c.decodeIfPresent(Bool.self, forKey: .keyboardVisible)
+    }
 }
 
 struct LCDebugDriveStep: Codable, Sendable, Equatable {
@@ -547,6 +594,9 @@ struct LCDebugDriveStep: Codable, Sendable, Equatable {
     let text: String?
     let direction: String?
     let ms: Int?
+    let clear: Bool?
+    let x: Double?
+    let y: Double?
 
     init(
         action: String,
@@ -554,7 +604,10 @@ struct LCDebugDriveStep: Codable, Sendable, Equatable {
         label: String? = nil,
         text: String? = nil,
         direction: String? = nil,
-        ms: Int? = nil
+        ms: Int? = nil,
+        clear: Bool? = nil,
+        x: Double? = nil,
+        y: Double? = nil
     ) {
         self.action = action
         self.index = index
@@ -562,6 +615,9 @@ struct LCDebugDriveStep: Codable, Sendable, Equatable {
         self.text = text
         self.direction = direction
         self.ms = ms
+        self.clear = clear
+        self.x = x
+        self.y = y
     }
 }
 
@@ -576,15 +632,22 @@ struct LCDebugDriveResult: Codable, Sendable, Equatable {
     let ok: Bool
     let results: [LCDebugDriveStepResult]
     let elements: [LCDebugAccessibilityElement]?
+    let keyboardVisible: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case ok, results, elements
+        case ok, results, elements, keyboardVisible
     }
 
-    init(ok: Bool, results: [LCDebugDriveStepResult], elements: [LCDebugAccessibilityElement]? = nil) {
+    init(
+        ok: Bool,
+        results: [LCDebugDriveStepResult],
+        elements: [LCDebugAccessibilityElement]? = nil,
+        keyboardVisible: Bool? = nil
+    ) {
         self.ok = ok
         self.results = results
         self.elements = elements
+        self.keyboardVisible = keyboardVisible
     }
 
     init(from decoder: Decoder) throws {
@@ -592,6 +655,7 @@ struct LCDebugDriveResult: Codable, Sendable, Equatable {
         ok = (try? c.decode(Bool.self, forKey: .ok)) ?? false
         results = (try? c.decode([LCDebugDriveStepResult].self, forKey: .results)) ?? []
         elements = try? c.decodeIfPresent([LCDebugAccessibilityElement].self, forKey: .elements)
+        keyboardVisible = try? c.decodeIfPresent(Bool.self, forKey: .keyboardVisible)
     }
 }
 

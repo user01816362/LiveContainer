@@ -873,10 +873,46 @@ private enum LCMessageNormalizer {
     }
 }
 
+// MARK: - Rate-Limit Cooldown Circuit Breaker
+
+private actor LCAgentModelCooldown {
+    private var cooldowns: [String: Date] = [:]
+
+    private static func key(provider: LCAgentProviderKind, modelId: String) -> String {
+        "\(provider.rawValue)|\(modelId)"
+    }
+
+    func remainingCooldown(provider: LCAgentProviderKind, modelId: String, now: Date = Date()) -> TimeInterval? {
+        cooldowns = cooldowns.filter { $0.value > now }
+        guard let expiry = cooldowns[Self.key(provider: provider, modelId: modelId)] else {
+            return nil
+        }
+        let remaining = expiry.timeIntervalSince(now)
+        return remaining > 0 ? remaining : nil
+    }
+
+    func markRateLimited(
+        provider: LCAgentProviderKind,
+        modelId: String,
+        duration: TimeInterval = 60,
+        now: Date = Date()
+    ) {
+        let clamped = min(max(duration.isFinite ? duration : 60, 5), 600)
+        let end = now.addingTimeInterval(clamped)
+        let cacheKey = Self.key(provider: provider, modelId: modelId)
+        if let existing = cooldowns[cacheKey], existing > end {
+            cooldowns[cacheKey] = existing
+        } else {
+            cooldowns[cacheKey] = end
+        }
+    }
+}
+
 // MARK: - Multi-Provider LLM Client
 
 enum LCAgentLLMClient {
     private static let redirectDelegate = LCAgentRedirectDelegate()
+    private static let modelCooldown = LCAgentModelCooldown()
 
     private static let apiSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -890,27 +926,65 @@ enum LCAgentLLMClient {
         return URLSession(configuration: configuration, delegate: redirectDelegate, delegateQueue: nil)
     }()
 
+    static func sniffBase64ImageMIMEType(_ base64: String) -> String {
+        let trimmed = base64.drop(while: { $0.isWhitespace || $0.isNewline })
+        var payload = trimmed
+        let head = trimmed.prefix(64)
+        if head.count >= 20, let commaIndex = head.firstIndex(of: ",") {
+            let meta = head[..<commaIndex].lowercased()
+            if meta.hasPrefix("data:image/") && meta.hasSuffix(";base64") {
+                let mime = String(meta.dropFirst(5).dropLast(7))
+                switch mime {
+                case "image/jpeg", "image/jpg":
+                    return "image/jpeg"
+                case "image/png":
+                    return "image/png"
+                case "image/gif":
+                    return "image/gif"
+                case "image/webp":
+                    return "image/webp"
+                case "image/bmp", "image/x-ms-bmp":
+                    return "image/bmp"
+                default:
+                    payload = trimmed[trimmed.index(after: commaIndex)...]
+                }
+            }
+        }
+        if payload.hasPrefix("/9j/") { return "image/jpeg" }
+        if payload.hasPrefix("iVBOR") { return "image/png" }
+        if payload.hasPrefix("R0lGOD") { return "image/gif" }
+        if payload.hasPrefix("UklGR") { return "image/webp" }
+        if payload.hasPrefix("Qk") { return "image/bmp" }
+        return "image/png"
+    }
+
     static func streamTurn(
         config: LCAgentProviderConfig,
         systemPrompt: String,
         messages: [LCAgentMessage],
         tools: [LCAgentToolDefinition],
-        credentialOverride: LCAgentCredentialOverride? = nil
+        credentialOverride: LCAgentCredentialOverride? = nil,
+        fallbackConfig: LCAgentProviderConfig? = nil,
+        fallbackCredentialOverride: LCAgentCredentialOverride? = nil
     ) -> AsyncThrowingStream<LCAgentStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    try await executeStreamTurn(
+                    try await executeStreamTurnWithFallback(
                         config: config,
                         systemPrompt: systemPrompt,
                         messages: messages,
                         tools: tools,
                         credentialOverride: credentialOverride,
+                        fallbackConfig: fallbackConfig,
+                        fallbackCredentialOverride: fallbackCredentialOverride,
                         continuation: continuation
                     )
                     continuation.finish()
                 } catch is CancellationError {
                     continuation.finish(throwing: LCAgentError.cancelled)
+                } catch let error as RateLimitedStreamError {
+                    continuation.finish(throwing: error.underlying)
                 } catch let error as LCAgentError {
                     continuation.finish(throwing: error)
                 } catch let error as URLError where error.code == .cancelled {
@@ -1145,17 +1219,177 @@ enum LCAgentLLMClient {
 
     private enum RetryableStreamFailure: Error, Sendable {
         case transient(underlying: LCAgentError, suggestedDelay: TimeInterval?, reason: String)
-        case stopImmediately(LCAgentError)
+        case stopImmediately(LCAgentError, suggestedDelay: TimeInterval? = nil)
+    }
+
+    private struct RateLimitedStreamError: Error, Sendable {
+        let underlying: LCAgentError
+        let suggestedDelay: TimeInterval?
+    }
+
+    private static func isRateLimitedError(_ error: LCAgentError) -> Bool {
+        if case .httpError(429, _) = error {
+            return true
+        }
+        return false
+    }
+
+    private static func shouldFallback(on error: Error) -> Bool {
+        if Task.isCancelled || error is CancellationError {
+            return false
+        }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return false
+        }
+        if let rateLimited = error as? RateLimitedStreamError {
+            return rateLimited.underlying.errorKind != .cancelled
+        }
+        if let agentError = error as? LCAgentError {
+            switch agentError {
+            case .cancelled, .missingAPIKey, .oauthError, .invalidEndpointURL:
+                return false
+            case .httpError(let statusCode, _):
+                if statusCode == 401 || statusCode == 403 {
+                    return false
+                }
+                return agentError.errorKind != .auth && agentError.errorKind != .cancelled
+            case .networkError, .contextWindowExceeded, .appleOnDeviceUnavailable:
+                return agentError.errorKind != .auth && agentError.errorKind != .cancelled
+            }
+        }
+        let kind = LCAgentError.classifyErrorKind(from: error)
+        return kind != .auth && kind != .cancelled && kind != .invalidURL
+    }
+
+    private static func executeStreamTurnWithFallback(
+        config: LCAgentProviderConfig,
+        systemPrompt: String,
+        messages: [LCAgentMessage],
+        tools: [LCAgentToolDefinition],
+        credentialOverride: LCAgentCredentialOverride?,
+        fallbackConfig: LCAgentProviderConfig?,
+        fallbackCredentialOverride: LCAgentCredentialOverride?,
+        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation
+    ) async throws {
+        try Task.checkCancellation()
+
+        let primaryModelID = config.selectedModelID
+        let effectiveFallback: LCAgentProviderConfig? = {
+            guard let fallbackConfig else { return nil }
+            let trimmedPrimary = primaryModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedFallback = fallbackConfig.selectedModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if fallbackConfig.activeProvider == config.activeProvider && trimmedFallback == trimmedPrimary {
+                return nil
+            }
+            return fallbackConfig
+        }()
+        let resolvedFallbackOverride: LCAgentCredentialOverride? = fallbackCredentialOverride
+            ?? (effectiveFallback?.activeProvider == config.activeProvider ? credentialOverride : nil)
+
+        if let fallback = effectiveFallback,
+           let remaining = await modelCooldown.remainingCooldown(
+               provider: config.activeProvider,
+               modelId: primaryModelID
+           ) {
+            let remainingSeconds = max(1, Int(ceil(remaining)))
+            continuation.yield(
+                .retryStatus(
+                    attempt: 0,
+                    delaySeconds: 0,
+                    reason: "Primary rate-limited (\(remainingSeconds)s left) — using \(fallback.selectedModelID)"
+                )
+            )
+            try await executeStreamTurn(
+                config: fallback,
+                systemPrompt: systemPrompt,
+                messages: messages,
+                tools: tools,
+                credentialOverride: resolvedFallbackOverride,
+                continuation: continuation
+            )
+            return
+        }
+
+        let primaryTracker = StreamDeltaTracker()
+
+        do {
+            try await executeStreamTurn(
+                config: config,
+                systemPrompt: systemPrompt,
+                messages: messages,
+                tools: tools,
+                credentialOverride: credentialOverride,
+                continuation: continuation,
+                outerTracker: primaryTracker,
+                fastFailOnRateLimit: effectiveFallback != nil
+            )
+        } catch let rateLimited as RateLimitedStreamError {
+            await modelCooldown.markRateLimited(
+                provider: config.activeProvider,
+                modelId: primaryModelID,
+                duration: rateLimited.suggestedDelay ?? 60
+            )
+            guard let fallback = effectiveFallback,
+                  !primaryTracker.hasEmittedVisibleDelta,
+                  !Task.isCancelled else {
+                throw rateLimited.underlying
+            }
+            continuation.yield(
+                .retryStatus(
+                    attempt: 0,
+                    delaySeconds: 0,
+                    reason: "Primary rate-limited — using \(fallback.selectedModelID)"
+                )
+            )
+            try await executeStreamTurn(
+                config: fallback,
+                systemPrompt: systemPrompt,
+                messages: messages,
+                tools: tools,
+                credentialOverride: resolvedFallbackOverride,
+                continuation: continuation
+            )
+        } catch {
+            if let agentError = error as? LCAgentError, isRateLimitedError(agentError) {
+                await modelCooldown.markRateLimited(
+                    provider: config.activeProvider,
+                    modelId: primaryModelID,
+                    duration: 60
+                )
+            }
+            guard let fallback = effectiveFallback,
+                  !primaryTracker.hasEmittedVisibleDelta,
+                  shouldFallback(on: error) else {
+                throw error
+            }
+            continuation.yield(
+                .retryStatus(
+                    attempt: 0,
+                    delaySeconds: 0,
+                    reason: "Primary failed — using \(fallback.selectedModelID)"
+                )
+            )
+            try await executeStreamTurn(
+                config: fallback,
+                systemPrompt: systemPrompt,
+                messages: messages,
+                tools: tools,
+                credentialOverride: resolvedFallbackOverride,
+                continuation: continuation
+            )
+        }
     }
 
     private static func executeWithStreamRetry(
         continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation,
+        outerTracker: StreamDeltaTracker? = nil,
+        fastFailOnRateLimit: Bool = false,
         operation: (StreamDeltaTracker) async throws -> Void
     ) async throws {
         var retryAttempt = 0
         while true {
             try Task.checkCancellation()
-            let tracker = StreamDeltaTracker()
+            let tracker = outerTracker ?? StreamDeltaTracker()
             do {
                 try await operation(tracker)
                 return
@@ -1164,11 +1398,21 @@ enum LCAgentLLMClient {
             } catch LCAgentError.cancelled {
                 throw LCAgentError.cancelled
             } catch let failure as RetryableStreamFailure {
+                let trackRateLimit = (outerTracker != nil) && !tracker.hasEmittedVisibleDelta
                 switch failure {
-                case .stopImmediately(let finalError):
+                case .stopImmediately(let finalError, let suggestedDelay):
+                    if trackRateLimit && isRateLimitedError(finalError) {
+                        throw RateLimitedStreamError(underlying: finalError, suggestedDelay: suggestedDelay)
+                    }
                     throw finalError
                 case .transient(let underlying, let suggestedDelay, let reason):
+                    if trackRateLimit && isRateLimitedError(underlying) && fastFailOnRateLimit {
+                        throw RateLimitedStreamError(underlying: underlying, suggestedDelay: suggestedDelay)
+                    }
                     guard !tracker.hasEmittedVisibleDelta, retryAttempt < LCRetryPolicy.maxRetries else {
+                        if trackRateLimit && isRateLimitedError(underlying) {
+                            throw RateLimitedStreamError(underlying: underlying, suggestedDelay: suggestedDelay)
+                        }
                         throw underlying
                     }
                     retryAttempt += 1
@@ -1178,14 +1422,18 @@ enum LCAgentLLMClient {
                     continue
                 }
             } catch let error as LCAgentError {
-                if !tracker.hasEmittedVisibleDelta,
-                   retryAttempt < LCRetryPolicy.maxRetries,
-                   let reason = LCRetryPolicy.retryableReason(for: error) {
-                    retryAttempt += 1
-                    let delay = LCRetryPolicy.exponentialBackoff(attempt: retryAttempt - 1)
-                    continuation.yield(.retryStatus(attempt: retryAttempt, delaySeconds: delay, reason: reason))
-                    try await Task.sleep(for: .seconds(delay))
-                    continue
+                if !tracker.hasEmittedVisibleDelta {
+                    if isRateLimitedError(error) && fastFailOnRateLimit {
+                        throw RateLimitedStreamError(underlying: error, suggestedDelay: nil)
+                    }
+                    if retryAttempt < LCRetryPolicy.maxRetries,
+                       let reason = LCRetryPolicy.retryableReason(for: error) {
+                        retryAttempt += 1
+                        let delay = LCRetryPolicy.exponentialBackoff(attempt: retryAttempt - 1)
+                        continuation.yield(.retryStatus(attempt: retryAttempt, delaySeconds: delay, reason: reason))
+                        try await Task.sleep(for: .seconds(delay))
+                        continue
+                    }
                 }
                 throw error
             } catch let error as URLError {
@@ -1213,7 +1461,9 @@ enum LCAgentLLMClient {
         messages: [LCAgentMessage],
         tools: [LCAgentToolDefinition],
         credentialOverride: LCAgentCredentialOverride?,
-        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation
+        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation,
+        outerTracker: StreamDeltaTracker? = nil,
+        fastFailOnRateLimit: Bool = false
     ) async throws {
         try Task.checkCancellation()
 
@@ -1228,7 +1478,9 @@ enum LCAgentLLMClient {
                 messages: normalizedMessages,
                 tools: tools,
                 credentialOverride: credentialOverride,
-                continuation: continuation
+                continuation: continuation,
+                outerTracker: outerTracker,
+                fastFailOnRateLimit: fastFailOnRateLimit
             )
         case .openAIChat:
             try await streamOpenAIChat(
@@ -1237,7 +1489,9 @@ enum LCAgentLLMClient {
                 messages: normalizedMessages,
                 tools: tools,
                 credentialOverride: credentialOverride,
-                continuation: continuation
+                continuation: continuation,
+                outerTracker: outerTracker,
+                fastFailOnRateLimit: fastFailOnRateLimit
             )
         case .openAIResponses:
             try await streamOpenAIResponses(
@@ -1246,7 +1500,9 @@ enum LCAgentLLMClient {
                 messages: normalizedMessages,
                 tools: tools,
                 credentialOverride: credentialOverride,
-                continuation: continuation
+                continuation: continuation,
+                outerTracker: outerTracker,
+                fastFailOnRateLimit: fastFailOnRateLimit
             )
         case .geminiNative:
             try await streamGeminiNative(
@@ -1255,10 +1511,73 @@ enum LCAgentLLMClient {
                 messages: normalizedMessages,
                 tools: tools,
                 credentialOverride: credentialOverride,
-                continuation: continuation
+                continuation: continuation,
+                outerTracker: outerTracker,
+                fastFailOnRateLimit: fastFailOnRateLimit
             )
         case .awsBedrockConverse:
-            if let credentialOverride {
+            let extraHeaders = config.sanitizedExtraHeaders()
+            if let outerTracker {
+                let (proxyStream, proxyContinuation) = AsyncThrowingStream<LCAgentStreamEvent, Error>.makeStream()
+                let bedrockTask = Task {
+                    do {
+                        if let credentialOverride {
+                            try await LCAgentBedrockClient.streamConverse(
+                                config: config,
+                                session: apiSession,
+                                systemPrompt: systemPrompt,
+                                messages: normalizedMessages,
+                                tools: tools,
+                                credentialOverride: credentialOverride,
+                                extraHeaders: extraHeaders,
+                                continuation: proxyContinuation
+                            )
+                        } else {
+                            try await LCAgentBedrockClient.streamConverse(
+                                config: config,
+                                session: apiSession,
+                                systemPrompt: systemPrompt,
+                                messages: normalizedMessages,
+                                tools: tools,
+                                extraHeaders: extraHeaders,
+                                continuation: proxyContinuation
+                            )
+                        }
+                        proxyContinuation.finish()
+                    } catch {
+                        proxyContinuation.finish(throwing: error)
+                    }
+                }
+                try await withTaskCancellationHandler {
+                    defer { bedrockTask.cancel() }
+                    for try await event in proxyStream {
+                        switch event {
+                        case .textDelta, .thinkingDelta, .toolInputDelta:
+                            outerTracker.markVisibleDelta()
+                            continuation.yield(event)
+                        case .completedTurn(let blocks, _, _):
+                            if !blocks.isEmpty {
+                                outerTracker.markVisibleDelta()
+                            }
+                            continuation.yield(event)
+                        case .retryStatus(_, let delay, let reason)
+                            where fastFailOnRateLimit
+                                && !outerTracker.hasEmittedVisibleDelta
+                                && reason.contains("429"):
+                            try Task.checkCancellation()
+                            bedrockTask.cancel()
+                            throw RateLimitedStreamError(
+                                underlying: .httpError(429, reason),
+                                suggestedDelay: delay
+                            )
+                        case .retryStatus:
+                            continuation.yield(event)
+                        }
+                    }
+                } onCancel: {
+                    bedrockTask.cancel()
+                }
+            } else if let credentialOverride {
                 try await LCAgentBedrockClient.streamConverse(
                     config: config,
                     session: apiSession,
@@ -1266,7 +1585,7 @@ enum LCAgentLLMClient {
                     messages: normalizedMessages,
                     tools: tools,
                     credentialOverride: credentialOverride,
-                    extraHeaders: config.sanitizedExtraHeaders(),
+                    extraHeaders: extraHeaders,
                     continuation: continuation
                 )
             } else {
@@ -1276,7 +1595,7 @@ enum LCAgentLLMClient {
                     systemPrompt: systemPrompt,
                     messages: normalizedMessages,
                     tools: tools,
-                    extraHeaders: config.sanitizedExtraHeaders(),
+                    extraHeaders: extraHeaders,
                     continuation: continuation
                 )
             }
@@ -1286,7 +1605,8 @@ enum LCAgentLLMClient {
                 systemPrompt: systemPrompt,
                 messages: normalizedMessages,
                 tools: tools,
-                continuation: continuation
+                continuation: continuation,
+                outerTracker: outerTracker
             )
         }
     }
@@ -1306,7 +1626,9 @@ enum LCAgentLLMClient {
         messages: [LCAgentMessage],
         tools: [LCAgentToolDefinition],
         credentialOverride: LCAgentCredentialOverride?,
-        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation
+        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation,
+        outerTracker: StreamDeltaTracker? = nil,
+        fastFailOnRateLimit: Bool = false
     ) async throws {
         let baseURL = try LCAgentEndpointValidator.validate(config.resolvedBaseURL)
         let credential = try await resolveCredential(config: config, credentialOverride: credentialOverride)
@@ -1383,7 +1705,11 @@ enum LCAgentLLMClient {
 
         let preparedRequest = request
 
-        try await executeWithStreamRetry(continuation: continuation) { deltaTracker in
+        try await executeWithStreamRetry(
+            continuation: continuation,
+            outerTracker: outerTracker,
+            fastFailOnRateLimit: fastFailOnRateLimit
+        ) { deltaTracker in
             let (bytes, _) = try await RetryingBackend.openStreamOnce(
                 for: preparedRequest,
                 provider: config.activeProvider
@@ -1743,7 +2069,7 @@ enum LCAgentLLMClient {
                             "type": "image",
                             "source": [
                                 "type": "base64",
-                                "media_type": "image/png",
+                                "media_type": sniffBase64ImageMIMEType(imageBase64),
                                 "data": imageBase64
                             ]
                         ])
@@ -1919,7 +2245,9 @@ enum LCAgentLLMClient {
         messages: [LCAgentMessage],
         tools: [LCAgentToolDefinition],
         credentialOverride: LCAgentCredentialOverride?,
-        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation
+        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation,
+        outerTracker: StreamDeltaTracker? = nil,
+        fastFailOnRateLimit: Bool = false
     ) async throws {
         let baseURL = try LCAgentEndpointValidator.validate(config.resolvedBaseURL)
         let credential = try await resolveCredential(config: config, credentialOverride: credentialOverride)
@@ -1978,7 +2306,11 @@ enum LCAgentLLMClient {
         fallbackRequest.httpBody = try? serializeJSON(bodyWithoutStreamOptions)
         let preparedFallbackRequest = fallbackRequest
 
-        try await executeWithStreamRetry(continuation: continuation) { deltaTracker in
+        try await executeWithStreamRetry(
+            continuation: continuation,
+            outerTracker: outerTracker,
+            fastFailOnRateLimit: fastFailOnRateLimit
+        ) { deltaTracker in
             let bytes: URLSession.AsyncBytes
             do {
                 let opened = try await RetryingBackend.openStreamOnce(
@@ -2386,7 +2718,7 @@ enum LCAgentLLMClient {
                         "content": body
                     ])
                     if let imageBase64 = toolResult.imageBase64, !imageBase64.isEmpty {
-                        trailingImages.append((name: toolResult.name, mimeType: "image/png", base64: imageBase64, caption: nil))
+                        trailingImages.append((name: toolResult.name, mimeType: sniffBase64ImageMIMEType(imageBase64), base64: imageBase64, caption: nil))
                     }
                 }
                 for image in directImages {
@@ -2534,7 +2866,9 @@ enum LCAgentLLMClient {
         messages: [LCAgentMessage],
         tools: [LCAgentToolDefinition],
         credentialOverride: LCAgentCredentialOverride?,
-        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation
+        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation,
+        outerTracker: StreamDeltaTracker? = nil,
+        fastFailOnRateLimit: Bool = false
     ) async throws {
         let baseURL = try LCAgentEndpointValidator.validate(config.resolvedBaseURL)
         let credential = try await resolveCredential(config: config, credentialOverride: credentialOverride)
@@ -2580,7 +2914,11 @@ enum LCAgentLLMClient {
         request.httpBody = try serializeJSON(body)
         let preparedRequest = request
 
-        try await executeWithStreamRetry(continuation: continuation) { deltaTracker in
+        try await executeWithStreamRetry(
+            continuation: continuation,
+            outerTracker: outerTracker,
+            fastFailOnRateLimit: fastFailOnRateLimit
+        ) { deltaTracker in
             let (bytes, _) = try await RetryingBackend.openStreamOnce(
                 for: preparedRequest,
                 provider: config.activeProvider
@@ -3081,7 +3419,7 @@ enum LCAgentLLMClient {
 
             case .tool, .user:
                 var trailingUserParts: [[String: Any]] = []
-                var trailingToolImages: [(name: String, base64: String)] = []
+                var trailingToolImages: [(name: String, mimeType: String, base64: String)] = []
 
                 for block in message.blocks {
                     switch block {
@@ -3093,7 +3431,7 @@ enum LCAgentLLMClient {
                             "output": outputText
                         ])
                         if let imageBase64 = payload.imageBase64, !imageBase64.isEmpty {
-                            trailingToolImages.append((name: payload.name, base64: imageBase64))
+                            trailingToolImages.append((name: payload.name, mimeType: sniffBase64ImageMIMEType(imageBase64), base64: imageBase64))
                         }
                     case .text(let text):
                         if !text.isEmpty {
@@ -3133,7 +3471,7 @@ enum LCAgentLLMClient {
                     for img in trailingToolImages {
                         trailingUserParts.append([
                             "type": "input_image",
-                            "image_url": "data:image/png;base64,\(img.base64)"
+                            "image_url": "data:\(img.mimeType);base64,\(img.base64)"
                         ])
                     }
                 }
@@ -3202,7 +3540,9 @@ enum LCAgentLLMClient {
         messages: [LCAgentMessage],
         tools: [LCAgentToolDefinition],
         credentialOverride: LCAgentCredentialOverride?,
-        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation
+        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation,
+        outerTracker: StreamDeltaTracker? = nil,
+        fastFailOnRateLimit: Bool = false
     ) async throws {
         let baseURL = try LCAgentEndpointValidator.validate(config.resolvedBaseURL)
         let credential = try await resolveCredential(config: config, credentialOverride: credentialOverride)
@@ -3258,7 +3598,11 @@ enum LCAgentLLMClient {
         request.httpBody = try serializeJSON(body)
         let preparedRequest = request
 
-        try await executeWithStreamRetry(continuation: continuation) { deltaTracker in
+        try await executeWithStreamRetry(
+            continuation: continuation,
+            outerTracker: outerTracker,
+            fastFailOnRateLimit: fastFailOnRateLimit
+        ) { deltaTracker in
             let (bytes, _) = try await RetryingBackend.openStreamOnce(
                 for: preparedRequest,
                 provider: config.activeProvider
@@ -3467,7 +3811,7 @@ enum LCAgentLLMClient {
                     if let imageBase64 = payload.imageBase64, !imageBase64.isEmpty {
                         parts.append([
                             "inlineData": [
-                                "mimeType": "image/png",
+                                "mimeType": sniffBase64ImageMIMEType(imageBase64),
                                 "data": imageBase64
                             ]
                         ])
@@ -3551,7 +3895,8 @@ enum LCAgentLLMClient {
         systemPrompt: String,
         messages: [LCAgentMessage],
         tools: [LCAgentToolDefinition],
-        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation
+        continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation,
+        outerTracker: StreamDeltaTracker? = nil
     ) async throws {
         #if canImport(FoundationModels)
         if #available(iOS 26.0, macOS 26.0, *) {
@@ -3582,12 +3927,14 @@ enum LCAgentLLMClient {
                     if current.count > accumulated.count && current.hasPrefix(accumulated) {
                         let delta = String(current.dropFirst(accumulated.count))
                         if !delta.isEmpty {
+                            outerTracker?.markVisibleDelta()
                             continuation.yield(.textDelta(delta))
                         }
                     } else if current != accumulated {
                         let shared = current.commonPrefix(with: accumulated)
                         let delta = String(current.dropFirst(shared.count))
                         if !delta.isEmpty {
+                            outerTracker?.markVisibleDelta()
                             continuation.yield(.textDelta(delta))
                         }
                     }
@@ -5352,7 +5699,7 @@ enum LCAgentLLMClient {
 
         enum WaitDecision: Sendable {
             case wait(TimeInterval?)
-            case stopImmediately(message: String)
+            case stopImmediately(message: String, retryAfter: TimeInterval)
         }
 
         /// Evaluates `retry-after-ms` and `retry-after` headers under the 60s WAIT-vs-STOP cap.
@@ -5360,7 +5707,10 @@ enum LCAgentLLMClient {
         static func evaluateWaitDecision(for response: HTTPURLResponse) -> WaitDecision {
             if let requestedSeconds = parseRetryAfterSeconds(from: response) {
                 if requestedSeconds > maxRetryAfterSeconds {
-                    return .stopImmediately(message: formatLongRetryMessage(seconds: requestedSeconds))
+                    return .stopImmediately(
+                        message: formatLongRetryMessage(seconds: requestedSeconds),
+                        retryAfter: requestedSeconds
+                    )
                 }
                 return .wait(max(requestedSeconds, 0.25))
             }
@@ -5488,8 +5838,11 @@ enum LCAgentLLMClient {
 
             if LCRetryPolicy.retryableStatusCodes.contains(httpResponse.statusCode) {
                 switch LCRetryPolicy.evaluateWaitDecision(for: httpResponse) {
-                case .stopImmediately(let message):
-                    throw RetryableStreamFailure.stopImmediately(.httpError(httpResponse.statusCode, message))
+                case .stopImmediately(let message, let retryAfter):
+                    throw RetryableStreamFailure.stopImmediately(
+                        .httpError(httpResponse.statusCode, message),
+                        suggestedDelay: retryAfter
+                    )
                 case .wait(let suggestedDelay):
                     throw RetryableStreamFailure.transient(
                         underlying: classified,
@@ -5522,7 +5875,7 @@ enum LCAgentLLMClient {
                     let errorBody = String(data: data, encoding: .utf8) ?? ""
                     if LCRetryPolicy.retryableStatusCodes.contains(httpResponse.statusCode) {
                         switch LCRetryPolicy.evaluateWaitDecision(for: httpResponse) {
-                        case .stopImmediately(let message):
+                        case .stopImmediately(let message, _):
                             throw LCAgentError.httpError(httpResponse.statusCode, message)
                         case .wait(let suggestedDelay):
                             if attempt < LCRetryPolicy.maxRetries {

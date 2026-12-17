@@ -736,18 +736,24 @@ enum LCAgentToolRegistry {
         ),
         LCAgentToolDefinition(
             name: "debug_capture_screenshot",
-            description: "Capture a live PNG screenshot and numbered accessibility element list from the guest app in Debug Studio.",
+            description: "Capture a live screenshot and 0-based accessibility element list from the guest app in Debug Studio.",
             inputSchema: schema(
                 properties: [
-                    "include_tree": prop("boolean", "Include numbered accessibility elements (default true)."),
-                    "max_width": prop("integer", "Maximum image width in pixels (default 720, range 240-1080).")
+                    "include_tree": prop("boolean", "Include 0-based accessibility elements (default true)."),
+                    "include_image": prop("boolean", "Include the rendered screenshot image (default true; false returns tree only)."),
+                    "format": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("jpeg"), .string("png")]),
+                        "description": .string("Image format: 'jpeg' (default) or 'png'.")
+                    ]),
+                    "max_width": prop("integer", "Maximum image width in pixels: 0 for native 1px/pt (default), or 240-1080.")
                 ],
                 required: []
             )
         ),
         LCAgentToolDefinition(
             name: "debug_drive_ui",
-            description: "Execute automated UI actions inside the guest app connected to Debug Studio ('tap', 'scroll', 'type', 'back', 'wait').",
+            description: "Execute automated UI actions inside the guest app connected to Debug Studio ('tap', 'tap_xy', 'scroll', 'type', 'enter', 'back', 'wait').",
             inputSchema: schema(
                 properties: [
                     "steps": .object([
@@ -756,16 +762,34 @@ enum LCAgentToolRegistry {
                         "items": .object([
                             "type": .string("object"),
                             "properties": .object([
-                                "action": prop("string", "One of: 'tap', 'scroll', 'type', 'back', 'wait'."),
-                                "index": prop("integer", "Element index from debug_capture_screenshot."),
+                                "action": .object([
+                                    "type": .string("string"),
+                                    "enum": .array([
+                                        .string("tap"),
+                                        .string("tap_xy"),
+                                        .string("scroll"),
+                                        .string("type"),
+                                        .string("enter"),
+                                        .string("back"),
+                                        .string("wait")
+                                    ]),
+                                    "description": .string("Action to execute.")
+                                ]),
+                                "index": prop("integer", "0-based element index from debug_capture_screenshot."),
                                 "label": prop("string", "Accessibility label or identifier target."),
                                 "text": prop("string", "Text to type for 'type' action."),
+                                "clear": prop("boolean", "Clear existing text before typing for 'type' action."),
+                                "x": prop("number", "Horizontal coordinate for 'tap_xy' (window points, or 0-1000 for Gemini)."),
+                                "y": prop("number", "Vertical coordinate for 'tap_xy' (window points, or 0-1000 for Gemini)."),
                                 "direction": prop("string", "Scroll direction: 'up', 'down', 'left', or 'right'."),
                                 "ms": prop("integer", "Wait duration in milliseconds for 'wait' action (0-10000).")
                             ]),
                             "required": .array([.string("action")])
                         ])
-                    ])
+                    ]),
+                    "confirm_risky": prop("boolean", "Set true after user confirmation to execute taps or enter flagged by the risk gate (default false)."),
+                    "settle": prop("boolean", "Wait for the accessibility tree to stabilize before returning (default true)."),
+                    "strict_trust": prop("boolean", "Stop a multi-step batch once an action may change screen layout (default true).")
                 ],
                 required: ["steps"]
             )
@@ -2639,39 +2663,118 @@ enum LCAgentToolRegistry {
     }
 
     @MainActor
+    private static func activeModelCoordinates() -> LCAgentModelCoordinates {
+        let config = LCAgentSessionManager.shared.config
+        return LCAgentModelCoordinates.preferred(
+            provider: config.activeProvider,
+            modelId: config.selectedModelID
+        )
+    }
+
+    private static func resolvedPointSize(for result: LCDebugScreenshotResult) -> (width: Double, height: Double) {
+        let scale = (result.scale.isFinite && result.scale > 1.0) ? result.scale : 1.0
+        let width: Double
+        if let pointWidth = result.pointWidth, pointWidth.isFinite, pointWidth > 0 {
+            width = pointWidth
+        } else {
+            width = max(0, Double(result.width) / scale)
+        }
+        let height: Double
+        if let pointHeight = result.pointHeight, pointHeight.isFinite, pointHeight > 0 {
+            height = pointHeight
+        } else {
+            height = max(0, Double(result.height) / scale)
+        }
+        return (width, height)
+    }
+
+    @MainActor
     private static func executeDebugCaptureScreenshot(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
         let includeTree = args["include_tree"]?.boolValue ?? true
-        let maxWidth = min(max(240, args["max_width"]?.intValue ?? 720), 1080)
+        let includeImage = args["include_image"]?.boolValue ?? true
+        let rawFormat = (args["format"]?.stringValue ?? "jpeg")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let format = (rawFormat == "png") ? "png" : "jpeg"
+        let rawMaxWidth = args["max_width"]?.intValue ?? 0
+        let maxWidth = rawMaxWidth <= 0 ? 0 : min(max(240, rawMaxWidth), 1080)
 
         guard let manager = DataManager.shared.model.activeDebugManager else {
             return noDebugSessionError
         }
+        let coords = activeModelCoordinates()
+        let priorObservation = LCAgentLastObservationCache.get(for: manager)
+
         do {
-            let result = try await manager.captureScreenshot(includeTree: includeTree, maxWidth: maxWidth)
-            var lines: [String] = [
-                "Captured screenshot: \(result.width)x\(result.height) @\(String(format: "%.1f", result.scale))x (ok=\(result.ok))."
-            ]
+            let result = try await manager.captureScreenshot(
+                includeTree: includeTree,
+                maxWidth: maxWidth,
+                includeImage: includeImage,
+                format: format,
+                quality: 0.78
+            )
+            let rawSize = resolvedPointSize(for: result)
+            let pointWidth = rawSize.width > 0 ? rawSize.width : (priorObservation?.pointWidth ?? 0)
+            let pointHeight = rawSize.height > 0 ? rawSize.height : (priorObservation?.pointHeight ?? 0)
+            let keyboardVisible = result.keyboardVisible == true
+
+            if includeTree, let elements = result.elements {
+                let observation = LCAgentScreenObservation(
+                    elements: elements,
+                    pointWidth: pointWidth,
+                    pointHeight: pointHeight,
+                    keyboardVisible: keyboardVisible
+                )
+                LCAgentLastObservationCache.record(observation, for: manager)
+            }
+
+            let resolvedMime: String
+            if let mime = result.mimeType, !mime.isEmpty {
+                resolvedMime = mime
+            } else {
+                resolvedMime = (format == "png") ? "image/png" : "image/jpeg"
+            }
+
+            var meta: [String] = ["ok=\(result.ok)"]
+            if includeImage {
+                meta.append("mime=\(resolvedMime)")
+            }
+            if pointWidth > 0, pointHeight > 0 {
+                meta.append(String(format: "points=%.0fx%.0f", pointWidth, pointHeight))
+            }
+            if coords == .normalized1000, pointWidth > 0, pointHeight > 0 {
+                meta.append("coords=0-1000")
+            }
+            if keyboardVisible {
+                meta.append("keyboard=up")
+            }
+
+            let header: String
+            if includeImage {
+                header = "Captured screenshot: \(result.width)x\(result.height) @\(String(format: "%.1f", result.scale))x (\(meta.joined(separator: ", ")))."
+            } else {
+                header = "Captured UI tree (image omitted, \(meta.joined(separator: ", ")))."
+            }
+            var lines: [String] = [header]
+
             if let elements = result.elements, !elements.isEmpty {
+                let elementLimit = 150
                 lines.append("Accessibility elements (\(elements.count)):")
-                for el in elements.prefix(150) {
-                    let frameStr: String
-                    if el.frame.count >= 4 {
-                        frameStr = String(format: "(%.0f,%.0f %.0fx%.0f)", el.frame[0], el.frame[1], el.frame[2], el.frame[3])
-                    } else {
-                        frameStr = ""
-                    }
-                    let idPart = (el.identifier?.isEmpty == false) ? " id=\"\(el.identifier!)\"" : ""
-                    let valPart = (el.value?.isEmpty == false) ? " value=\"\(el.value!)\"" : ""
-                    let flags = "\(el.interactive ? "interactive" : "static")\(el.enabled ? "" : ",disabled")"
-                    lines.append("[\(el.index)] \(el.role) \"\(el.label)\"\(idPart)\(valPart) \(frameStr) [\(flags)]")
-                }
-                if elements.count > 150 {
-                    lines.append("… (\(elements.count - 150) more elements omitted)")
+                lines.append(contentsOf: LCAgentElementFormatter.formatElements(
+                    elements,
+                    pointWidth: pointWidth,
+                    pointHeight: pointHeight,
+                    coordinates: coords,
+                    limit: elementLimit
+                ))
+                if elements.count > elementLimit {
+                    lines.append("… (\(elements.count - elementLimit) more elements omitted)")
                 }
             }
-            let base64 = result.pngBase64.isEmpty ? nil : result.pngBase64
+            let base64 = (includeImage && !result.pngBase64.isEmpty) ? result.pngBase64 : nil
+            let content = truncateOutput(LCAgentKeychain.scrubSecrets(from: lines.joined(separator: "\n")))
             return LCAgentToolExecutionOutcome(
-                content: truncateOutput(lines.joined(separator: "\n")),
+                content: content,
                 imageBase64: base64
             )
         } catch {
@@ -2697,7 +2800,19 @@ enum LCAgentToolRegistry {
             )
         }
 
-        let allowedActions: Set<String> = ["tap", "scroll", "type", "back", "wait"]
+        let confirmRisky = args["confirm_risky"]?.boolValue ?? false
+        let settle = args["settle"]?.boolValue ?? true
+        let strictTrust = args["strict_trust"]?.boolValue ?? true
+
+        guard let manager = DataManager.shared.model.activeDebugManager else {
+            return noDebugSessionError
+        }
+        let coords = activeModelCoordinates()
+        let cachedObservation = LCAgentLastObservationCache.get(for: manager)
+        let knownPointWidth = cachedObservation?.pointWidth ?? 0
+        let knownPointHeight = cachedObservation?.pointHeight ?? 0
+
+        let allowedActions: Set<String> = ["tap", "tap_xy", "scroll", "type", "enter", "back", "wait"]
         var parsedSteps: [LCDebugDriveStep] = []
         parsedSteps.reserveCapacity(rawSteps.count)
 
@@ -2706,41 +2821,203 @@ enum LCAgentToolRegistry {
                   let action = obj["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                   allowedActions.contains(action) else {
                 return LCAgentToolExecutionOutcome(
-                    content: "Step \(idx) has an invalid or missing 'action' (allowed: tap, scroll, type, back, wait).",
+                    content: "Step \(idx) has an invalid or missing 'action' (allowed: tap, tap_xy, scroll, type, enter, back, wait).",
                     isError: true
                 )
             }
             let ms = obj["ms"]?.intValue.map { min(max(0, $0), 10_000) }
+            let clear = obj["clear"]?.boolValue
+            var screenX: Double? = nil
+            var screenY: Double? = nil
+
+            if action == "tap_xy" {
+                guard let rawX = obj["x"]?.doubleValue,
+                      let rawY = obj["y"]?.doubleValue,
+                      rawX.isFinite,
+                      rawY.isFinite else {
+                    return LCAgentToolExecutionOutcome(
+                        content: "Step \(idx) ('tap_xy') requires finite numeric 'x' and 'y' coordinates.",
+                        isError: true
+                    )
+                }
+                if knownPointWidth > 0, knownPointHeight > 0 {
+                    let converted = coords.toScreen(x: rawX, y: rawY, width: knownPointWidth, height: knownPointHeight)
+                    screenX = converted.0
+                    screenY = converted.1
+                } else {
+                    screenX = rawX
+                    screenY = rawY
+                }
+            } else if let rawX = obj["x"]?.doubleValue,
+                      let rawY = obj["y"]?.doubleValue,
+                      rawX.isFinite,
+                      rawY.isFinite {
+                if knownPointWidth > 0, knownPointHeight > 0 {
+                    let converted = coords.toScreen(x: rawX, y: rawY, width: knownPointWidth, height: knownPointHeight)
+                    screenX = converted.0
+                    screenY = converted.1
+                } else {
+                    screenX = rawX
+                    screenY = rawY
+                }
+            }
+
             parsedSteps.append(LCDebugDriveStep(
                 action: action,
                 index: obj["index"]?.intValue,
                 label: obj["label"]?.stringValue,
                 text: obj["text"]?.stringValue,
                 direction: obj["direction"]?.stringValue,
-                ms: ms
+                ms: ms,
+                clear: clear,
+                x: screenX,
+                y: screenY
             ))
         }
 
-        guard let manager = DataManager.shared.model.activeDebugManager else {
-            return noDebugSessionError
+        var trustedSteps: [LCDebugDriveStep] = []
+        var trustDroppedCount = 0
+        if strictTrust, let cachedObservation {
+            var trust: LCAgentScreenTrust = .asObserved
+            for (idx, step) in parsedSteps.enumerated() {
+                if idx == 0 || trust.permits(step) {
+                    trustedSteps.append(step)
+                    trust = trust.after(step, in: cachedObservation)
+                } else {
+                    trustDroppedCount = parsedSteps.count - idx
+                    break
+                }
+            }
+        } else {
+            trustedSteps = parsedSteps
         }
+
+        var blockedRiskIndex: Int? = nil
+        var blockedRiskReason: String? = nil
+        if !confirmRisky {
+            for (idx, step) in trustedSteps.enumerated() {
+                if let reason = LCAgentUIRiskGate.riskReason(for: step, in: cachedObservation) {
+                    blockedRiskIndex = idx
+                    blockedRiskReason = reason
+                    break
+                }
+            }
+        }
+
+        if let riskIdx = blockedRiskIndex, let riskReason = blockedRiskReason, riskIdx == 0 {
+            let step = trustedSteps[0]
+            let message = "Blocked by RiskGate at step #0 (\(step.action)): \(riskReason). "
+                + "No steps were executed (\(parsedSteps.count) step(s) skipped). "
+                + "Confirm this action with the user via ask_user, then re-call debug_drive_ui with confirm_risky: true."
+            return LCAgentToolExecutionOutcome(
+                content: LCAgentKeychain.scrubSecrets(from: message),
+                isError: true
+            )
+        }
+
+        let stepsToRun: [LCDebugDriveStep]
+        if let riskIdx = blockedRiskIndex {
+            stepsToRun = Array(trustedSteps.prefix(riskIdx))
+        } else {
+            stepsToRun = trustedSteps
+        }
+
         do {
-            let result = try await manager.driveUI(steps: parsedSteps)
-            var lines: [String] = ["UI driver completed (ok=\(result.ok), steps=\(result.results.count)):"]
+            let result = try await manager.driveUI(steps: stepsToRun)
+            let didRunNonWait = result.results.contains { $0.ok && $0.action.lowercased() != "wait" }
+
+            var settledResult: LCDebugScreenshotResult? = nil
+            if settle && didRunNonWait {
+                settledResult = await LCAgentScreenSettling.waitUntilSettled(manager: manager)
+            }
+
+            let finalElements = settledResult?.elements ?? result.elements
+            let finalKeyboardVisible = settledResult?.keyboardVisible ?? result.keyboardVisible ?? false
+            let settledSize = settledResult.map { resolvedPointSize(for: $0) }
+            let finalPointWidth: Double
+            if let settledSize, settledSize.width > 0 {
+                finalPointWidth = settledSize.width
+            } else {
+                finalPointWidth = knownPointWidth
+            }
+            let finalPointHeight: Double
+            if let settledSize, settledSize.height > 0 {
+                finalPointHeight = settledSize.height
+            } else {
+                finalPointHeight = knownPointHeight
+            }
+
+            if let finalElements {
+                let updatedObservation = LCAgentScreenObservation(
+                    elements: finalElements,
+                    pointWidth: finalPointWidth,
+                    pointHeight: finalPointHeight,
+                    keyboardVisible: finalKeyboardVisible
+                )
+                LCAgentLastObservationCache.record(updatedObservation, for: manager)
+            }
+
+            var headerMeta: [String] = [
+                "ok=\(result.ok)",
+                "executed=\(result.results.count)/\(parsedSteps.count)"
+            ]
+            if settledResult?.elements != nil {
+                headerMeta.append("settled=true")
+            }
+            if finalKeyboardVisible {
+                headerMeta.append("keyboard=up")
+            }
+            if coords == .normalized1000, finalPointWidth > 0, finalPointHeight > 0 {
+                headerMeta.append("coords=0-1000")
+            }
+
+            var lines: [String] = ["UI driver completed (\(headerMeta.joined(separator: ", "))):"]
             for stepResult in result.results {
                 let status = stepResult.ok ? "OK" : "FAIL"
                 let detail = (stepResult.detail?.isEmpty == false) ? " — \(stepResult.detail!)" : ""
                 lines.append("  #\(stepResult.index) [\(status)] \(stepResult.action)\(detail)")
             }
-            if let elements = result.elements, !elements.isEmpty {
+
+            if let riskIdx = blockedRiskIndex, let riskReason = blockedRiskReason {
+                let step = trustedSteps[riskIdx]
+                let skippedCount = parsedSteps.count - riskIdx
+                lines.append(
+                    "Blocked by RiskGate at step #\(riskIdx) (\(step.action)): \(riskReason). "
+                    + "Stopped before executing \(skippedCount) remaining step(s). "
+                    + "Do not repeat already-succeeded steps above; confirm with the user via ask_user, then re-call debug_drive_ui with the remaining step(s) and confirm_risky: true."
+                )
+                if trustDroppedCount > 0 {
+                    lines.append("Note: ScreenTrust also deferred \(trustDroppedCount) step(s) starting at #\(trustedSteps.count).")
+                }
+            } else if trustDroppedCount > 0 {
+                lines.append(
+                    "Stopped by ScreenTrust after \(trustedSteps.count) step(s); skipped \(trustDroppedCount) remaining step(s) starting at #\(trustedSteps.count) "
+                    + "because the preceding action may have changed screen layout. Inspect the updated elements below and continue (or pass strict_trust: false)."
+                )
+            }
+
+            if let elements = finalElements, !elements.isEmpty {
+                let elementLimit = 120
                 lines.append("Updated accessibility elements (\(elements.count)):")
-                for el in elements.prefix(80) {
-                    lines.append("  [\(el.index)] \(el.role) \"\(el.label)\"\(el.interactive ? " [interactive]" : "")")
+                let formatted = LCAgentElementFormatter.formatElements(
+                    elements,
+                    pointWidth: finalPointWidth,
+                    pointHeight: finalPointHeight,
+                    coordinates: coords,
+                    limit: elementLimit
+                )
+                for line in formatted {
+                    lines.append("  \(line)")
+                }
+                if elements.count > elementLimit {
+                    lines.append("  … (\(elements.count - elementLimit) more elements omitted)")
                 }
             }
+
+            let content = truncateOutput(LCAgentKeychain.scrubSecrets(from: lines.joined(separator: "\n")))
             return LCAgentToolExecutionOutcome(
-                content: truncateOutput(lines.joined(separator: "\n")),
-                isError: !result.ok
+                content: content,
+                isError: !result.ok || blockedRiskReason != nil
             )
         } catch {
             return LCAgentToolExecutionOutcome(

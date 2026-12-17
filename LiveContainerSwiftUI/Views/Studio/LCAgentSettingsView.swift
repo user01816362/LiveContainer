@@ -207,6 +207,15 @@ struct LCAgentSettingsView: View {
                     }
                 )
 
+                LCAgentFallbackModelSection(
+                    fallbackProvider: $draftConfig.fallbackProvider,
+                    fallbackModelId: $draftConfig.fallbackModelId,
+                    availableModels: resolvedFallbackModels,
+                    onPersist: {
+                        manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
+                    }
+                )
+
                 LCAgentBehaviorSettingsSection(
                     enableThinking: $draftConfig.enableThinking,
                     reasoningEffort: $draftConfig.reasoningEffort,
@@ -376,6 +385,10 @@ struct LCAgentSettingsView: View {
                 guard hasAppeared else { return }
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }
+            .onChange(of: draftConfig.fallbackProvider) { _, _ in
+                guard hasAppeared else { return }
+                manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
+            }
             .onChange(of: draftConfig.maxTurns) { _, _ in
                 guard hasAppeared else { return }
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
@@ -397,6 +410,12 @@ struct LCAgentSettingsView: View {
     private var resolvedModels: [LCAgentModelOption] {
         let fetched = manager.availableModels.filter { $0.provider == draftConfig.activeProvider }
         return fetched.isEmpty ? draftConfig.activeProvider.fallbackModels : fetched
+    }
+
+    private var resolvedFallbackModels: [LCAgentModelOption] {
+        let provider = draftConfig.fallbackProvider ?? draftConfig.activeProvider
+        let fetched = manager.availableModels.filter { $0.provider == provider }
+        return fetched.isEmpty ? provider.fallbackModels : fetched
     }
 
     private var clearKeyDialogTitle: String {
@@ -475,6 +494,7 @@ struct LCAgentSettingsView: View {
         config.awsRegion = config.awsRegion.trimmingCharacters(in: .whitespacesAndNewlines)
         config.openAIOrganization = config.openAIOrganization.trimmingCharacters(in: .whitespacesAndNewlines)
         config.openAIProject = config.openAIProject.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.fallbackModelId = config.fallbackModelId.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var cleanedHeadersByProvider: [String: [LCAgentExtraHeader]] = [:]
         for (providerKey, headers) in config.extraHeadersByProvider {
@@ -2092,6 +2112,80 @@ private struct LCAgentModelSelectionSection: View {
             Text("Model")
         } footer: {
             Text("Leave Custom ID blank to fall back to the provider's default model, or browse live models above.")
+        }
+    }
+}
+
+// MARK: - Fallback Model Section
+
+private struct LCAgentFallbackModelSection: View {
+    @Binding var fallbackProvider: LCAgentProviderKind?
+    @Binding var fallbackModelId: String
+    let availableModels: [LCAgentModelOption]
+    let onPersist: () -> Void
+
+    private var trimmedModelID: String {
+        fallbackModelId.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        Section {
+            Picker("Provider", selection: $fallbackProvider) {
+                Text("Same as primary")
+                    .tag(Optional<LCAgentProviderKind>.none)
+                ForEach(LCAgentProviderKind.allCases.filter { $0 != .appleFoundationModels }) { provider in
+                    Label(provider.displayName, systemImage: provider.systemImage)
+                        .tag(Optional(provider))
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Model ID")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    TextField("Model ID (optional)", text: $fallbackModelId)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.subheadline.monospaced())
+                        .accessibilityLabel("Fallback Model ID")
+
+                    if !availableModels.isEmpty {
+                        Menu("Pick") {
+                            ForEach(availableModels) { model in
+                                Button {
+                                    fallbackModelId = model.id
+                                    onPersist()
+                                } label: {
+                                    if model.id == trimmedModelID {
+                                        Label(model.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(model.displayName)
+                                    }
+                                }
+                            }
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .buttonStyle(.borderless)
+                        .frame(minHeight: 36)
+                    }
+
+                    if !trimmedModelID.isEmpty {
+                        Button("Clear") {
+                            fallbackModelId = ""
+                            onPersist()
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .buttonStyle(.borderless)
+                        .frame(minHeight: 36)
+                    }
+                }
+            }
+        } header: {
+            Text("Fallback Model")
+        } footer: {
+            Text("Optional backup model used automatically if the primary model hits a rate limit or fails before replying.")
         }
     }
 }
