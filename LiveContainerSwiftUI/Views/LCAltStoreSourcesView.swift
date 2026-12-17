@@ -224,19 +224,56 @@ final class AltStoreSourcesViewModel: ObservableObject {
     @Published private(set) var availableUpdates: [LCAppUpdateCandidate] = []
     @Published var isRefreshingAll = false
     private let defaultsKey = "LCAltStoreSourceURLs"
-    private var hasLoadedSources = false
+    private(set) var hasLoadedSources = false
+    private var initialCacheLoadTask: Task<Void, Never>?
+    private var activeRefreshTask: Task<Void, Never>?
+    private var indexRebuildTask: Task<Void, Never>?
+    private var indexRebuildTaskGeneration = 0
+    private var isCatalogIndexBuilt = false
     private var updateCandidatesByAppId: [String: LCAppUpdateCandidate] = [:]
     private var catalogIndex = AltStoreCatalogIndex.empty
     private var indexGeneration = 0
 
+    private var isCatalogIndexEmpty: Bool {
+        catalogIndex.offersByBundleId.isEmpty && catalogIndex.sourceAppsByBundleId.isEmpty
+    }
+
     func loadSourcesIfNeeded() {
+        loadSourcesFromCache(triggerBackgroundRefresh: true)
+    }
+
+    func ensureSourcesLoaded(refreshIfNeeded: Bool = false) async {
+        if !hasLoadedSources {
+            loadSourcesFromCache(triggerBackgroundRefresh: false)
+        }
+        if let cacheTask = initialCacheLoadTask {
+            await cacheTask.value
+        }
+        if let rebuildTask = indexRebuildTask {
+            await rebuildTask.value
+        }
+        guard refreshIfNeeded else { return }
+        if let existingRefresh = activeRefreshTask {
+            await existingRefresh.value
+        } else if sources.contains(where: { $0.source == nil }) || !isCatalogIndexBuilt {
+            await refreshAllSources()
+        }
+        if let rebuildTask = indexRebuildTask {
+            await rebuildTask.value
+        }
+    }
+
+    private func loadSourcesFromCache(triggerBackgroundRefresh: Bool) {
         guard !hasLoadedSources else { return }
         hasLoadedSources = true
 
         let defaults = UserDefaults.standard
         let stored = defaults.array(forKey: defaultsKey) as? [String] ?? []
         let urls = stored.compactMap { URL(string: $0) }
-        guard !urls.isEmpty else { return }
+        guard !urls.isEmpty else {
+            isCatalogIndexBuilt = true
+            return
+        }
 
         // Populate placeholders immediately on MainActor with zero blocking I/O
         self.sources = urls.map { SourceItem(url: $0, isLoading: false) }
@@ -244,46 +281,50 @@ final class AltStoreSourcesViewModel: ObservableObject {
         let expectedURLSet = Set(urls)
 
         // Decode cached repositories and build the version catalog index off-thread
-        Task.detached(priority: .utility) { [weak self] in
-            var loaded: [URL: AltStoreSource] = [:]
-            var snapshots: [AltStoreCatalogSourceSnapshot] = []
-            for url in urls {
-                if let data = Self.cachedData(for: url),
-                   let cachedSource = try? AltStoreSourceLoader.decode(from: data, baseURL: url) {
-                    loaded[url] = cachedSource
-                    snapshots.append(AltStoreCatalogSourceSnapshot(
-                        url: url,
-                        displayName: cachedSource.name,
-                        iconURL: cachedSource.iconURL ?? cachedSource.apps.first(where: { $0.iconURL != nil })?.iconURL,
-                        source: cachedSource
-                    ))
+        initialCacheLoadTask = Task { @MainActor [weak self] in
+            defer { self?.initialCacheLoadTask = nil }
+
+            let (loaded, builtIndex) = await Task.detached(priority: .utility) { () -> ([URL: AltStoreSource], AltStoreCatalogIndex) in
+                var loaded: [URL: AltStoreSource] = [:]
+                var snapshots: [AltStoreCatalogSourceSnapshot] = []
+                for url in urls {
+                    if let data = Self.cachedData(for: url),
+                       let cachedSource = try? AltStoreSourceLoader.decode(from: data, baseURL: url) {
+                        loaded[url] = cachedSource
+                        snapshots.append(AltStoreCatalogSourceSnapshot(
+                            url: url,
+                            displayName: cachedSource.name,
+                            iconURL: cachedSource.iconURL ?? cachedSource.apps.first(where: { $0.iconURL != nil })?.iconURL,
+                            source: cachedSource
+                        ))
+                    }
+                }
+                let builtIndex = AltStoreCatalogIndex.build(from: snapshots)
+                return (loaded, builtIndex)
+            }.value
+
+            guard let self else { return }
+            var updated = self.sources
+            var hasAnyChanges = false
+            for i in updated.indices {
+                if updated[i].source == nil, let source = loaded[updated[i].url] {
+                    updated[i].source = source
+                    hasAnyChanges = true
                 }
             }
-            let builtIndex = AltStoreCatalogIndex.build(from: snapshots)
-
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                var updated = self.sources
-                var hasAnyChanges = false
-                for i in updated.indices {
-                    if updated[i].source == nil, let source = loaded[updated[i].url] {
-                        updated[i].source = source
-                        hasAnyChanges = true
-                    }
+            if hasAnyChanges {
+                self.sources = updated
+                if self.indexGeneration == initialGeneration && Set(updated.map(\.url)) == expectedURLSet {
+                    self.indexGeneration += 1
+                    self.catalogIndex = builtIndex
+                    self.isCatalogIndexBuilt = true
+                    self.recomputeAvailableUpdates()
+                } else {
+                    self.scheduleIndexRebuild()
                 }
-                if hasAnyChanges {
-                    self.sources = updated
-                    if self.indexGeneration == initialGeneration && Set(updated.map(\.url)) == expectedURLSet {
-                        self.indexGeneration += 1
-                        self.catalogIndex = builtIndex
-                        self.recomputeAvailableUpdates()
-                    } else {
-                        Task { [weak self] in
-                            await self?.rebuildCatalogIndexAndUpdates()
-                        }
-                    }
-                }
+            }
 
+            if triggerBackgroundRefresh {
                 Task { [weak self] in
                     await self?.refreshAllSources()
                 }
@@ -314,8 +355,13 @@ final class AltStoreSourcesViewModel: ObservableObject {
         Task.detached(priority: .background) {
             Self.removeCache(for: urlToRemove)
         }
-        Task { [weak self] in
-            await self?.rebuildCatalogIndexAndUpdates()
+        scheduleIndexRebuild()
+    }
+
+    func removeSourceAndWait(_ item: SourceItem) async {
+        removeSource(item)
+        if let task = indexRebuildTask {
+            await task.value
         }
     }
 
@@ -324,12 +370,50 @@ final class AltStoreSourcesViewModel: ObservableObject {
         await rebuildCatalogIndexAndUpdates()
     }
 
+    @discardableResult
+    func refreshSource(url rawURL: String) async -> Bool {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalized = normalizeSourceURL(from: trimmed)
+        let matched = sources.first(where: { item in
+            if let normalized {
+                return item.url.absoluteString.caseInsensitiveCompare(normalized.absoluteString) == .orderedSame
+            }
+            return false
+        }) ?? sources.first(where: {
+            $0.url.absoluteString.caseInsensitiveCompare(trimmed) == .orderedSame
+        }) ?? sources.first(where: {
+            $0.displayName.caseInsensitiveCompare(trimmed) == .orderedSame
+        })
+        guard let matched else {
+            return false
+        }
+        await refreshSource(matched)
+        return true
+    }
+
     func refreshAllSources() async {
+        if let existing = activeRefreshTask {
+            await existing.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activeRefreshTask = nil }
+            await self.performRefreshAllSources()
+        }
+        activeRefreshTask = task
+        await task.value
+    }
+
+    private func performRefreshAllSources() async {
+        isRefreshingAll = true
+        defer { isRefreshingAll = false }
+
         guard !sources.isEmpty else {
             await rebuildCatalogIndexAndUpdates()
             return
         }
-        isRefreshingAll = true
         let urlsToFetch = sources.map { $0.url }
         var initialSources = sources
         for index in initialSources.indices {
@@ -338,7 +422,7 @@ final class AltStoreSourcesViewModel: ObservableObject {
         }
         sources = initialSources
 
-        await withTaskGroup(of: (URL, Result<(AltStoreSource, Data, Bool), Error>).self) { group in
+        let results: [URL: Result<(AltStoreSource, Data, Bool), Error>] = await withTaskGroup(of: (URL, Result<(AltStoreSource, Data, Bool), Error>).self) { group in
             for url in urlsToFetch {
                 group.addTask {
                     do {
@@ -355,35 +439,49 @@ final class AltStoreSourcesViewModel: ObservableObject {
                 }
             }
 
-            var results: [URL: Result<(AltStoreSource, Data, Bool), Error>] = [:]
+            var collected: [URL: Result<(AltStoreSource, Data, Bool), Error>] = [:]
             for await (url, result) in group {
-                results[url] = result
+                collected[url] = result
             }
+            return collected
+        }
 
-            // Re-read `self.sources` after network wait so concurrent add/remove edits are preserved.
-            var updatedSources = self.sources
-            var didChangeAnySource = false
+        // Re-read `self.sources` after network wait so concurrent add/remove edits are preserved.
+        var updatedSources = self.sources
+        var didChangeAnySource = false
 
-            for (url, result) in results {
-                guard let idx = updatedSources.firstIndex(where: { $0.url == url }) else { continue }
-                switch result {
-                case .success(let (source, _, changed)):
-                    if changed || updatedSources[idx].source == nil {
-                        updatedSources[idx].source = source
-                        didChangeAnySource = true
-                    }
-                    updatedSources[idx].isLoading = false
-                    updatedSources[idx].error = nil
-                case .failure(let error):
-                    updatedSources[idx].isLoading = false
-                    updatedSources[idx].error = error.localizedDescription
+        for (url, result) in results {
+            guard let idx = updatedSources.firstIndex(where: { $0.url == url }) else { continue }
+            switch result {
+            case .success(let (source, _, changed)):
+                if changed || updatedSources[idx].source == nil {
+                    updatedSources[idx].source = source
+                    didChangeAnySource = true
                 }
+                updatedSources[idx].isLoading = false
+                updatedSources[idx].error = nil
+            case .failure(let error):
+                updatedSources[idx].isLoading = false
+                updatedSources[idx].error = error.localizedDescription
             }
+        }
 
-            sources = updatedSources
-            isRefreshingAll = false
-            if didChangeAnySource {
-                await rebuildCatalogIndexAndUpdates()
+        sources = updatedSources
+        let hasLoadedSource = updatedSources.contains(where: { $0.source != nil })
+        if didChangeAnySource || !isCatalogIndexBuilt || (isCatalogIndexEmpty && hasLoadedSource) {
+            await rebuildCatalogIndexAndUpdates()
+        } else {
+            recomputeAvailableUpdates()
+        }
+    }
+
+    private func scheduleIndexRebuild() {
+        indexRebuildTaskGeneration &+= 1
+        let token = indexRebuildTaskGeneration
+        indexRebuildTask = Task { @MainActor [weak self] in
+            await self?.rebuildCatalogIndexAndUpdates()
+            if let self, self.indexRebuildTaskGeneration == token {
+                self.indexRebuildTask = nil
             }
         }
     }
@@ -407,6 +505,7 @@ final class AltStoreSourcesViewModel: ObservableObject {
 
         guard generation == indexGeneration else { return }
         catalogIndex = builtIndex
+        isCatalogIndexBuilt = true
         recomputeAvailableUpdates()
     }
 
@@ -618,7 +717,7 @@ final class AltStoreSourcesViewModel: ObservableObject {
         UserDefaults.standard.set(urls, forKey: defaultsKey)
     }
 
-    private func normalizeSourceURL(from rawValue: String) -> URL? {
+    func normalizeSourceURL(from rawValue: String) -> URL? {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return nil

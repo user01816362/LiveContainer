@@ -185,19 +185,29 @@ final class LCAgentSessionManager {
             ?? 128_000
     }
 
-    var lastTurnUsage: LCAgentTokenUsage? {
-        currentThread.messages.reversed().compactMap(\.usage).first { usage in
-            usage.inputTokens > 0 || usage.outputTokens > 0
+    private var lastUsageMessageIndex: Int? {
+        currentThread.messages.lastIndex { message in
+            guard let usage = message.usage else { return false }
+            return usage.inputTokens > 0 || usage.outputTokens > 0
         }
     }
 
+    var lastTurnUsage: LCAgentTokenUsage? {
+        lastUsageMessageIndex.flatMap { currentThread.messages[$0].usage }
+    }
+
     var isActiveContextEstimated: Bool {
-        lastTurnUsage == nil && !currentThread.messages.isEmpty
+        guard !currentThread.messages.isEmpty else { return false }
+        guard let idx = lastUsageMessageIndex else { return true }
+        return idx + 1 < currentThread.messages.count
     }
 
     var activeContextTokens: Int {
-        if let last = lastTurnUsage {
-            return last.inputTokens + last.outputTokens
+        if let idx = lastUsageMessageIndex, let last = currentThread.messages[idx].usage {
+            let base = last.inputTokens + last.outputTokens
+            guard idx + 1 < currentThread.messages.count else { return base }
+            let trailing = Array(currentThread.messages[(idx + 1)...])
+            return base + Self.estimateTokenCount(trailing)
         }
         guard !currentThread.messages.isEmpty else { return 0 }
         return Self.estimateTokenCount(currentThread.messages)
@@ -1388,16 +1398,22 @@ final class LCAgentSessionManager {
 
     // MARK: - Non-Destructive Context Compaction
 
+    private nonisolated static let cachedToolsEstimatedTokens: Int = estimateToolDefinitionsTokens(
+        LCAgentToolRegistry.allDefinitions
+    )
+
     /// Returns a compacted copy of `messages` ready for provider transmission without
     /// ever mutating `currentThread.messages`. Keeps recent turns intact while stripping
     /// old thinking blocks, old base64 screenshots, and oversized historical file payloads.
     nonisolated static func compactMessagesForAPI(
         _ messages: [LCAgentMessage],
-        contextWindow: Int
+        contextWindow: Int,
+        reservedOverheadTokens: Int = 0
     ) -> [LCAgentMessage] {
         guard !messages.isEmpty else { return [] }
 
-        let targetTokenBudget = max(2_048, Int(Double(max(4_096, contextWindow)) * 0.72))
+        let available = max(512, max(0, contextWindow) - max(0, reservedOverheadTokens))
+        let targetTokenBudget = max(512, Int(Double(available) * 0.78))
         let recentFullCount = 6
 
         var compacted = compactPass(
@@ -1598,6 +1614,28 @@ final class LCAgentSessionManager {
         return groups
     }
 
+    private nonisolated static func estimateTextTokens(_ text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        return max(1, (text.count + 3) / 4)
+    }
+
+    private nonisolated static func estimateToolDefinitionsTokens(_ tools: [LCAgentToolDefinition]) -> Int {
+        guard !tools.isEmpty else { return 0 }
+        let payload: [[String: Any]] = tools.map { tool in
+            [
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": LCJSONValue.object(tool.inputSchema).toFoundationObject()
+            ]
+        }
+        if JSONSerialization.isValidJSONObject(payload),
+           let data = try? JSONSerialization.data(withJSONObject: payload, options: []) {
+            return max(1, (data.count + 3) / 4)
+        }
+        let fallbackChars = tools.reduce(0) { $0 + $1.name.count + $1.description.count + 64 }
+        return max(1, (fallbackChars + 3) / 4)
+    }
+
     private nonisolated static func estimateTokenCount(_ messages: [LCAgentMessage]) -> Int {
         var chars = 0
         for msg in messages {
@@ -1746,10 +1784,15 @@ final class LCAgentSessionManager {
                 refreshStatusSummary()
                 updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: phaseText)
 
-                let systemPrompt = buildSystemPrompt()
+                let isAppleOnDevice = isAppleOnDeviceMode
+                let systemPrompt = buildSystemPrompt(compactForOnDevice: isAppleOnDevice)
+                let toolsToSend = isAppleOnDevice ? [] : LCAgentToolRegistry.allDefinitions
+                let reservedOverheadTokens = Self.estimateTextTokens(systemPrompt)
+                    + (toolsToSend.isEmpty ? 0 : Self.cachedToolsEstimatedTokens)
                 let apiMessages = Self.compactMessagesForAPI(
                     currentThread.messages,
-                    contextWindow: resolvedContextWindow()
+                    contextWindow: resolvedContextWindow(),
+                    reservedOverheadTokens: reservedOverheadTokens
                 )
 
                 var scannersByToolId: [String: LCPartialToolInputScanner] = [:]
@@ -1760,7 +1803,7 @@ final class LCAgentSessionManager {
                     config: config,
                     systemPrompt: systemPrompt,
                     messages: apiMessages,
-                    tools: LCAgentToolRegistry.allDefinitions
+                    tools: toolsToSend
                 )
 
                 for try await event in stream {
@@ -1823,10 +1866,9 @@ final class LCAgentSessionManager {
                 liveThinking = ""
                 liveWritePreview = nil
 
-                currentThread.totalInputTokens += completedUsage.inputTokens
-                currentThread.totalOutputTokens += completedUsage.outputTokens
-
                 if !finalBlocks.isEmpty {
+                    currentThread.totalInputTokens += max(0, completedUsage.inputTokens)
+                    currentThread.totalOutputTokens += max(0, completedUsage.outputTokens)
                     currentThread.messages.append(
                         LCAgentMessage(
                             role: .assistant,
@@ -1836,6 +1878,8 @@ final class LCAgentSessionManager {
                     )
                     currentThread.updatedAt = Date()
                     persistCurrentThread(saveEvenIfEmpty: true)
+                } else if queuedSteers.isEmpty {
+                    throw LCAgentError.networkError("The model returned an empty response without text or tool calls.")
                 }
 
                 let toolCalls: [LCAgentToolCall] = finalBlocks.compactMap { block in
@@ -2078,26 +2122,78 @@ final class LCAgentSessionManager {
 
     // MARK: - System Prompt & Helpers
 
-    private func buildSystemPrompt() -> String {
+    private var isAppleOnDeviceMode: Bool {
+        config.activeWireFormat == .appleOnDevice || config.activeProvider == .appleFoundationModels
+    }
+
+    private func buildLiveContainerStateLine() -> String {
+        let sharedModel = DataManager.shared.model
+        let runningVirtualCount = MultitaskDockManager.shared.apps.filter { $0.view != nil }.count
+        let runningNativeCount = MultitaskWindowManager.appDict.count
+        let sourcesVM = AltStoreSourcesViewModel.shared
+        let sourcesSummary: String
+        if sourcesVM.hasLoadedSources {
+            let configuredSourcesCount = sourcesVM.sources.count
+            let loadedSourcesCount = sourcesVM.sources.filter { $0.source != nil }.count
+            let availableUpdatesCount = sourcesVM.availableUpdates.count
+            sourcesSummary = "\(configuredSourcesCount) configured source(s) (\(loadedSourcesCount) loaded), \(availableUpdatesCount) available update(s)"
+        } else {
+            sourcesSummary = "sources not yet loaded (call sources_manage)"
+        }
+        let activeDownloadsCount = LCDownloadManager.shared.activeCount
+        let strictHiding = LCUtils.appGroupUserDefault.bool(forKey: "LCStrictHiding")
+        let hiddenSummary = (sharedModel.isHiddenAppUnlocked || !strictHiding)
+            ? "\(sharedModel.hiddenApps.count) hidden"
+            : "hidden locked"
+        let dumpsCount = LCDumpStore.shared.entries.count
+        let dumpsSummary = dumpsCount > 0 ? "\(dumpsCount) binary dump(s) loaded" : "0 binary dump(s) loaded (call dumps_list)"
+        return "LiveContainer State: \(sharedModel.apps.count) installed app(s), \(hiddenSummary), \(runningVirtualCount + runningNativeCount) running Multitask window(s), \(sourcesSummary), \(activeDownloadsCount) active download(s), \(dumpsSummary), instance=\(sharedModel.multiLCStatus == 2 ? "secondary" : "primary")."
+    }
+
+    private func buildSystemPrompt(compactForOnDevice: Bool = false) -> String {
+        let promptProjectId = isRunning ? activeRunProjectId : activeProjectId
+
+        if compactForOnDevice {
+            let compactPrefix = """
+            You are LiveContainer Studio Agent on iOS 27 / Swift 6.0 (Apple On-Device mode). Tools cannot be invoked directly here; give direct, concise guidance and code.
+
+            This is an extended custom fork of LiveContainer (not upstream). Do not assume upstream limitations: it includes native AltStore/SideStore Sources, update tracking, Download Manager, Privacy/Spoof Container Profiles, Organized Binary Dumps, Mach-O Binary Patcher & IPA Repacker/Signer, Studio IDE & Multi-SDK Manager, read-only SQLite & File Inspector, and Debug Studio. Note when a live tool check is needed to verify current state.
+            """
+            var dynamicParts: [String] = []
+            if let projectId = promptProjectId,
+               let project = projects.first(where: { $0.id == projectId }) ?? LCStudioProjectStore.loadProject(id: projectId) {
+                dynamicParts.append("Active Studio Project: \(project.name) (\(project.bundleIdentifier)).")
+            }
+            dynamicParts.append(buildLiveContainerStateLine())
+            return compactPrefix + LCAgentLLMClient.runtimeContextSplitMarker + dynamicParts.joined(separator: "\n")
+        }
+
         var sections: [String] = [
             """
             You are LiveContainer Studio Agent, an autonomous iOS 27 / Swift 6.0 engineering, reverse-engineering, and full LiveContainer operations expert running natively inside LiveContainer on iOS.
 
+            This is an **extended custom fork of LiveContainer** (not upstream LiveContainer). Do NOT rely on training-data assumptions about upstream LiveContainer lacking features. This build includes native AltStore/SideStore **Sources**, automatic **update tracking**, **Download Manager**, **Privacy/Spoof Container Profiles**, **Organized Binary Dumps**, **Native Mach-O Binary Patcher & IPA Repacker/Signer**, **Studio IDE & Multi-SDK Manager**, **read-only SQLite & File Inspector**, and **Debug Studio**. Always invoke the corresponding tool (e.g. `sources_manage` for sources/updates) before stating a feature or item is absent.
+
             Core capabilities via tools:
-            1. Static Binary Inspector & Organized Dumps (`dump_create_from_app`, `dumps_list`, `dump_summary`, `dump_search`, `dump_read_file`, `dump_diff`, `dump_write_note`, `dump_delete`, `app_list_files`, `app_read_file`):
+            1. Static Binary Inspector & Organized Dumps (`dump_create_from_app`, `dumps_list`, `dump_summary`, `dump_search`, `dump_read_file`, `dump_diff`, `dump_write_note`, `dump_delete`, `dumps_manage`, `package_inspect`, `app_list_files`, `app_read_file`):
                - `dump_create_from_app` runs completely statically on disk in the background with realtime progress (ZERO Debug Mode needed, never leaves Chat!) and saves permanent Organized Dumps (ObjC headers with `// IMP`, Swift types, `LC_FUNCTION_STARTS`, symbols, entitlements, dylibs, categorized strings, and SQLite FTS5 search index).
+               - `dumps_manage`: dump headers, prune caches, retention `keep_latest`/`delete_older_than`, export zip, cancel. `package_inspect`: pre-flight staged IPA/bundle & exportable binary inspection.
                - `app_list_files` and `app_read_file` inspect `.app` bundles and data containers directly (auto-decoding binary plists and `.mobileprovision`).
-            2. Installed Apps, Settings, Execution & Multitask Control (`list_installed_apps`, `app_get_details`, `app_update_settings`, `run_app`, `launch_app_multitask`, `list_running_apps`, `control_running_app`, `install_ipa`, `uninstall_app`, `resign_app`):
+            2. Installed Apps, Settings, Execution & Multitask Control (`list_installed_apps`, `app_get_details`, `app_update_settings`, `app_lifecycle_manage`, `run_app`, `list_running_apps`, `control_running_app`, `install_ipa`, `uninstall_app`, `resign_app`):
                - Inspect full metadata/sizes/schemes/settings, mutate per-app settings, launch apps (prefer `run_app` with `mode: "multitask"` so Chat stays open live!), list/focus/minimize/terminate running Multitask apps, install local `.ipa`/`.tipa`/`.app` bundles with realtime progress, safely uninstall private apps, and force re-sign apps.
-            3. Data Containers, Cache/Temp Cleanup, Sandboxed Data Edits & Diagnostics (`app_list_containers`, `app_manage_container`, `app_clear_cache`, `app_write_data_file`, `app_delete_data_file`, `livecontainer_diagnostics`):
+               - `app_lifecycle_manage`: metadata/Info.plist edit & reset, clone, export IPA/data/binaries, move private↔AppGroup, lock/hide, URL schemes/SideStore.
+            3. Data Containers, Profiles, SQLite, Cleanup & Settings (`app_list_containers`, `app_manage_container`, `container_profile_manage`, `app_query_sqlite`, `app_clear_cache`, `app_write_data_file`, `app_delete_data_file`, `livecontainer_settings`, `livecontainer_diagnostics`):
                - Create/select/set-default/clear/delete containers, clean up orphan data folders, clear per-app or global caches/temp with exact MB freed, safely read/write/delete files inside data containers (`LCContainerInfo.plist` protected), and diagnose LiveContainer version, store, JIT-less/signing certificate health, multitask state, and full storage breakdown.
+               - `container_profile_manage`: privacy/spoof profiles, leak audit/autofix, telemetry, hardware catalog, presets, default policy. `app_query_sqlite`: read-only SQLite tables/rows/queries in app containers. `livecontainer_settings`: global/multitask settings, sort order, multi-LC priority & IPA build, notifications, symbol offsets, dangling/AppGroup folders, guest keychain wipe.
             4. Tweaks, AltStore/SideStore Sources & Download Queue (`tweaks_list`, `tweak_manage`, `sources_manage`, `downloads_manage`):
                - List/enable/disable/create/assign/sign/install/delete tweaks (protecting `TweakLoader.dylib` and `TweakInfo.plist`), browse/search/refresh/add/remove AltStore/SideStore sources, check app updates, and manage background IPA/tweak downloads.
             5. Native Mach-O Binary Patching, Dylib Injection, IPA Repacking & Signing (`binary_inspect_macho`, `binary_patch_macho`, `ipa_repack_and_sign`, `patched_ipas_list`):
                - Inspect 64-bit/FAT ARM64 Mach-O headers, `LC_UUID`, FairPlay `cryptid`, `vmaddr <-> file_offset` mapping, hex/ARM64 bytes, and `__TEXT` hex patterns.
                - Apply atomic, UUID- and `expected_hex`-verified ARM64 byte patches (`ret`, `nop`, `return_0`/`return_1`, or custom hex, with `dry_run` & stock `.lc_patch_backup` revert).
                - Repack any installed app or local `.ipa`/`.app` into `Documents/PatchedIPAs/<name>.ipa` with composed binary patches, `.dylib`/`.framework`/`.deb` injection (auto ElleKit/Substrate & `@rpath` remapping), Mach-O load-command edits, component removal, Info.plist metadata edits, signing (`livecontainer_cert` / `unsigned` / `adhoc`), and optional direct install into LiveContainer.
-            6. Studio IDE, Multi-SDK Build/Export & Live Debug Studio (`list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `build_project`, `open_app_debug_studio`, `debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`, `apple_docs_lookup`, `ask_user`).
+            6. Studio IDE, Multi-SDK Build/Export & Live Debug Studio (`list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `build_project`, `studio_manage`, `open_app_debug_studio`, `debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`, `debug_inspect`, `apple_docs_lookup`, `ask_user`):
+               - `studio_manage`: Studio projects delete, settings, toolchain, remote builder test, build/cancel, diagnostics, zip/GitHub import/export, SDKs.
+               - `debug_inspect`: network body/replay/HAR, export logs, events, dylibs, ObjC, sandbox, Frida, X-Ray, tap-inspect, notifications, memory warning, clear, network settings, Mac LAN, JIT attach, close.
 
             Guidelines:
             - Static analysis first: when asked to inspect, reverse-engineer, security-audit, or dump any installed app, ALWAYS call `dump_create_from_app` (and/or `app_get_details`, `app_list_files`, `app_read_file`) FIRST — zero Debug Mode needed, runs in background with realtime progress into Organized Dumps. Only call `open_app_debug_studio` when live runtime console logs, network capture, screenshots, or automated UI driving are specifically needed.
@@ -2108,7 +2204,6 @@ final class LCAgentSessionManager {
             """
         ]
 
-        let promptProjectId = isRunning ? activeRunProjectId : activeProjectId
         if let projectId = promptProjectId,
            let project = projects.first(where: { $0.id == projectId }) ?? LCStudioProjectStore.loadProject(id: projectId) {
             let files = LCStudioProjectStore.listRelativeFiles(projectId: project.id)
@@ -2133,11 +2228,7 @@ final class LCAgentSessionManager {
         }
 
         let sharedModel = DataManager.shared.model
-        let runningVirtualCount = MultitaskDockManager.shared.apps.count
-        let runningNativeCount = MultitaskWindowManager.appDict.count
-        sections.append(
-            "LiveContainer State: \(sharedModel.apps.count) installed app(s), \(runningVirtualCount + runningNativeCount) running Multitask window(s), instance=\(sharedModel.multiLCStatus == 2 ? "secondary" : "primary")."
-        )
+        sections.append(buildLiveContainerStateLine())
         if let debugManager = sharedModel.activeDebugManager {
             let appName = sharedModel.activeDebugApp?.displayName ?? "Guest App"
             sections.append(

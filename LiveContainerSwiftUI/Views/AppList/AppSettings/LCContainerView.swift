@@ -769,9 +769,14 @@ struct LCContainerView: View {
 
     /// Generates a physically coherent device, OS/kernel, Metal GPU, display, and geo profile.
     func applyRandomDeviceProfileValues() {
-        let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        let spec = LCDeviceModelSpec.random(isPad: isPad)
-        let allowedMajors = (parsedRotationOSMajors() ?? [26, 27]).filter { $0 >= spec.minOSMajor }
+        Self.applyRandomDeviceProfile(to: container)
+        syncDraftStateFromContainer()
+    }
+
+    static func applyRandomDeviceProfile(to container: LCContainer, isPad: Bool? = nil) {
+        let resolvedIsPad = isPad ?? (UIDevice.current.userInterfaceIdiom == .pad)
+        let spec = LCDeviceModelSpec.random(isPad: resolvedIsPad)
+        let allowedMajors = (parseRotationOSMajors(container.rotateOSMajorVersions) ?? [26, 27]).filter { $0 >= spec.minOSMajor }
         let chosenMajor = allowedMajors.randomElement() ?? max(27, spec.minOSMajor)
         let minorVersion = Int.random(in: 0...3)
         let patchVersion = Int.random(in: 0...2)
@@ -819,11 +824,14 @@ struct LCContainerView: View {
         container.spoofAudioOtherPlaying = false
         container.spoofAudioOutputChannels = 2
         container.spoofAudioInputChannels = 1
-        syncDraftStateFromContainer()
     }
 
     private func parsedRotationOSMajors() -> [Int]? {
-        let values = container.rotateOSMajorVersions
+        Self.parseRotationOSMajors(container.rotateOSMajorVersions)
+    }
+
+    nonisolated static func parseRotationOSMajors(_ raw: String) -> [Int]? {
+        let values = raw
             .split(separator: ",", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard !values.isEmpty,
@@ -837,6 +845,10 @@ struct LCContainerView: View {
     }
 
     func normalizedLocaleIdentifier(_ raw: String) -> String? {
+        Self.normalizedLocaleIdentifier(raw)
+    }
+
+    nonisolated static func normalizedLocaleIdentifier(_ raw: String) -> String? {
         let bcp47Normalized = raw.replacingOccurrences(of: "-", with: "_")
         let canonical = Locale.identifier(.icu, from: bcp47Normalized)
         let components = NSLocale.components(fromLocaleIdentifier: canonical)
@@ -847,6 +859,10 @@ struct LCContainerView: View {
     }
 
     func normalizedTimeZoneIdentifier(_ raw: String) -> String? {
+        Self.normalizedTimeZoneIdentifier(raw)
+    }
+
+    nonisolated static func normalizedTimeZoneIdentifier(_ raw: String) -> String? {
         if let zone = TimeZone(identifier: raw) {
             return zone.identifier
         }
@@ -875,6 +891,10 @@ struct LCContainerView: View {
     }
 
     func isValidSystemVersion(_ value: String) -> Bool {
+        Self.isValidSystemVersion(value)
+    }
+
+    nonisolated static func isValidSystemVersion(_ value: String) -> Bool {
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
         guard !parts.isEmpty && parts.count <= 3 else { return false }
         return parts.allSatisfy { !$0.isEmpty && $0.allSatisfy(\.isNumber) }

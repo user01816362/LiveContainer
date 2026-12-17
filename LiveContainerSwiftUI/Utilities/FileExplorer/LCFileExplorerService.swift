@@ -505,7 +505,7 @@ enum LCFileExplorerService {
 
     // MARK: - Read-Only SQLite Browser
 
-    private static func quoteSQLiteIdentifier(_ name: String) throws -> String {
+    static func quoteSQLiteIdentifier(_ name: String) throws -> String {
         guard !name.contains("\0") else {
             throw LCFileExplorerError.sqliteFailed("Invalid table identifier.")
         }
@@ -513,22 +513,23 @@ enum LCFileExplorerService {
         return "\"\(escaped)\""
     }
 
-    private static func openSQLiteReadOnly(at url: URL) throws -> OpaquePointer {
+    static func openSQLiteReadOnly(at url: URL) throws -> OpaquePointer {
         // Verify regular file with O_NONBLOCK first so FIFOs/sockets with `.db` extension never block
         _ = try LCBoundedFileReader(url: url)
 
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI
-        let encodedPath = url.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? url.path
+        let baseFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
 
-        func tryOpen(uri: String) -> (db: OpaquePointer?, errorMessage: String?) {
+        func tryOpen(target: String, flags: Int32) -> (db: OpaquePointer?, errorMessage: String?) {
             var db: OpaquePointer?
-            let rc = sqlite3_open_v2(uri, &db, flags, nil)
+            let rc = sqlite3_open_v2(target, &db, flags, nil)
             guard rc == SQLITE_OK, let opened = db else {
                 let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "Unable to open database (code \(rc))"
                 if let db { sqlite3_close(db) }
                 return (nil, msg)
             }
             sqlite3_exec(opened, "PRAGMA query_only = ON;", nil, nil, nil)
+            sqlite3_exec(opened, "PRAGMA busy_timeout = 2000;", nil, nil, nil)
+            sqlite3_limit(opened, SQLITE_LIMIT_ATTACHED, 0)
             // Probe sqlite_master eagerly so WAL-mode DBs in read-only directories trigger the immutable fallback
             var probeStmt: OpaquePointer?
             let prepRC = sqlite3_prepare_v2(opened, "SELECT 1 FROM sqlite_master LIMIT 1;", -1, &probeStmt, nil)
@@ -546,11 +547,12 @@ enum LCFileExplorerService {
             return (nil, msg)
         }
 
-        let roAttempt = tryOpen(uri: "file:\(encodedPath)?mode=ro")
+        let roAttempt = tryOpen(target: url.path, flags: baseFlags)
         if let opened = roAttempt.db {
             return opened
         }
-        let immutableAttempt = tryOpen(uri: "file:\(encodedPath)?immutable=1")
+        let encodedPath = url.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? url.path
+        let immutableAttempt = tryOpen(target: "file:\(encodedPath)?immutable=1", flags: baseFlags | SQLITE_OPEN_URI)
         if let opened = immutableAttempt.db {
             return opened
         }

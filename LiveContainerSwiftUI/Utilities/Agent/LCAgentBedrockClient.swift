@@ -2147,7 +2147,7 @@ enum LCAgentBedrockClient {
     // MARK: - JSON & Numeric Helpers
 
     private static func serializeJSON(_ object: Any) throws -> Data {
-        try JSONSerialization.data(withJSONObject: object, options: [])
+        try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
 
     private static func serializeCompactJSONString(_ object: Any) -> String? {
@@ -2174,7 +2174,12 @@ enum LCAgentBedrockClient {
 
     private static func intValue(_ raw: Any?) -> Int? {
         if let intVal = raw as? Int { return intVal }
-        if let doubleVal = raw as? Double, doubleVal.isFinite { return Int(doubleVal) }
+        if let doubleVal = raw as? Double,
+           doubleVal.isFinite,
+           doubleVal >= -9223372036854775808.0,
+           doubleVal < 9223372036854775808.0 {
+            return Int(doubleVal)
+        }
         if let num = raw as? NSNumber { return num.intValue }
         if let str = raw as? String { return Int(str.trimmingCharacters(in: .whitespacesAndNewlines)) }
         return nil

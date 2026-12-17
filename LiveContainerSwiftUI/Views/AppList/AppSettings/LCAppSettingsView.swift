@@ -855,57 +855,63 @@ struct LCAppSettingsView: View {
         }
         
         do {
-            try LCPath.ensureAppGroupPaths()
-
-            var moves: [(URL, URL)] = [];
-            moves.append((
-                URL(fileURLWithPath: appInfo.bundlePath()),
-                LCPath.lcGroupBundlePath.appendingPathComponent(appInfo.relativeBundlePath)
-            ))
-            for container in model.uiContainers {
-                if container.storageBookMark != nil {
-                    continue
-                }
-                
-                moves.append((
-                    LCPath.dataPath.appendingPathComponent(container.folderName),
-                    LCPath.lcGroupDataPath.appendingPathComponent(container.folderName)
-                ))
-            }
-            if let tweakFolder = appInfo.tweakFolder, tweakFolder.count > 0 {
-                moves.append((
-                    LCPath.tweakPath.appendingPathComponent(tweakFolder),
-                    LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder)
-                ))
-            }
-            
-            try LCUtils.moveFilesAtomicallyAfterPreflight(moves)
-            
-            for container in model.uiContainers {
-                if container.storageBookMark != nil {
-                    continue
-                }
-                sharedModel.appDataFolderNames.removeAll(where: { s in
-                    return s == container.folderName
-                })
-                container.isShared = true
-            }
-            
-            if let tweakFolder = appInfo.tweakFolder, tweakFolder.count > 0 {
-                sharedModel.tweakFolderNames.removeAll(where: { s in
-                    return s == tweakFolder
-                })
-            }
-            
-            appInfo.setBundlePath(LCPath.lcGroupBundlePath.appendingPathComponent(appInfo.relativeBundlePath).path)
-            appInfo.isShared = true
-            model.uiIsShared = true
-            LCLaunchCatalogSync.syncFromSharedModel()
+            try await Self.performMoveToAppGroup(model: model, sharedModel: sharedModel)
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
         }
-        
+    }
+
+    static func performMoveToAppGroup(model: LCAppModel, sharedModel: SharedModel) async throws {
+        let appInfo = model.appInfo
+        for container in appInfo.containers {
+            if let runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
+                throw "lc.appSettings.appOpenInOtherLc %@ %@".localizeWithFormat(runningLC, runningLC)
+            }
+        }
+        guard let bundlePath = appInfo.bundlePath(),
+              let relativeBundlePath = appInfo.relativeBundlePath,
+              !bundlePath.isEmpty,
+              !relativeBundlePath.isEmpty else {
+            throw "Unable to locate app bundle path."
+        }
+
+        try LCPath.ensureAppGroupPaths()
+
+        var moves: [(URL, URL)] = []
+        let destinationBundleURL = LCPath.lcGroupBundlePath.appendingPathComponent(relativeBundlePath)
+        moves.append((URL(fileURLWithPath: bundlePath), destinationBundleURL))
+        for container in model.uiContainers where container.storageBookMark == nil {
+            moves.append((
+                LCPath.dataPath.appendingPathComponent(container.folderName),
+                LCPath.lcGroupDataPath.appendingPathComponent(container.folderName)
+            ))
+        }
+        let tweakFolder = appInfo.tweakFolder
+        if let tweakFolder, !tweakFolder.isEmpty {
+            moves.append((
+                LCPath.tweakPath.appendingPathComponent(tweakFolder),
+                LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder)
+            ))
+        }
+
+        let pendingMoves = moves
+        try await lcRunOffMain {
+            try LCUtils.moveFilesAtomicallyAfterPreflight(pendingMoves)
+        }
+
+        for container in model.uiContainers where container.storageBookMark == nil {
+            sharedModel.appDataFolderNames.removeAll(where: { $0 == container.folderName })
+            container.isShared = true
+        }
+        if let tweakFolder, !tweakFolder.isEmpty {
+            sharedModel.tweakFolderNames.removeAll(where: { $0 == tweakFolder })
+        }
+
+        appInfo.setBundlePath(destinationBundleURL.path)
+        appInfo.isShared = true
+        model.uiIsShared = true
+        LCLaunchCatalogSync.syncFromSharedModel()
     }
     
     func movePrivateDoc() async {
@@ -922,52 +928,64 @@ struct LCAppSettingsView: View {
         }
         
         do {
-            var moves: [(URL, URL)] = [];
-            moves.append((
-                URL(fileURLWithPath: appInfo.bundlePath()),
-                LCPath.bundlePath.appendingPathComponent(appInfo.relativeBundlePath)
-            ))
-            for container in model.uiContainers {
-                if container.storageBookMark != nil {
-                    continue
-                }
-                moves.append((
-                    LCPath.lcGroupDataPath.appendingPathComponent(container.folderName),
-                    LCPath.dataPath.appendingPathComponent(container.folderName)
-                ))
-            }
-            if let tweakFolder = appInfo.tweakFolder, tweakFolder.count > 0 {
-                moves.append((
-                    LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder),
-                    LCPath.tweakPath.appendingPathComponent(tweakFolder)
-                ))
-            }
-            
-            try LCUtils.moveFilesAtomicallyAfterPreflight(moves)
-            
-            for container in model.uiContainers {
-                if container.storageBookMark != nil {
-                    continue
-                }
-                sharedModel.appDataFolderNames.append(container.folderName)
-            }
-            if let tweakFolder = appInfo.tweakFolder, tweakFolder.count > 0 {
-                sharedModel.tweakFolderNames.append(tweakFolder)
-                model.uiTweakFolder = tweakFolder
-            }
-            
-            appInfo.setBundlePath(LCPath.bundlePath.appendingPathComponent(appInfo.relativeBundlePath).path)
-            appInfo.isShared = false
-            model.uiIsShared = false
-            for container in model.uiContainers {
-                container.isShared = false
-            }
-            LCLaunchCatalogSync.syncFromSharedModel()
+            try await Self.performMoveToPrivateDoc(model: model, sharedModel: sharedModel)
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
         }
-        
+    }
+
+    static func performMoveToPrivateDoc(model: LCAppModel, sharedModel: SharedModel) async throws {
+        let appInfo = model.appInfo
+        for container in appInfo.containers {
+            if let runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
+                throw "lc.appSettings.appOpenInOtherLc %@ %@".localizeWithFormat(runningLC, runningLC)
+            }
+        }
+        guard let bundlePath = appInfo.bundlePath(),
+              let relativeBundlePath = appInfo.relativeBundlePath,
+              !bundlePath.isEmpty,
+              !relativeBundlePath.isEmpty else {
+            throw "Unable to locate app bundle path."
+        }
+
+        var moves: [(URL, URL)] = []
+        let destinationBundleURL = LCPath.bundlePath.appendingPathComponent(relativeBundlePath)
+        moves.append((URL(fileURLWithPath: bundlePath), destinationBundleURL))
+        for container in model.uiContainers where container.storageBookMark == nil {
+            moves.append((
+                LCPath.lcGroupDataPath.appendingPathComponent(container.folderName),
+                LCPath.dataPath.appendingPathComponent(container.folderName)
+            ))
+        }
+        let tweakFolder = appInfo.tweakFolder
+        if let tweakFolder, !tweakFolder.isEmpty {
+            moves.append((
+                LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder),
+                LCPath.tweakPath.appendingPathComponent(tweakFolder)
+            ))
+        }
+
+        let pendingMoves = moves
+        try await lcRunOffMain {
+            try LCUtils.moveFilesAtomicallyAfterPreflight(pendingMoves)
+        }
+
+        for container in model.uiContainers where container.storageBookMark == nil {
+            sharedModel.appDataFolderNames.append(container.folderName)
+        }
+        if let tweakFolder, !tweakFolder.isEmpty {
+            sharedModel.tweakFolderNames.append(tweakFolder)
+            model.uiTweakFolder = tweakFolder
+        }
+
+        appInfo.setBundlePath(destinationBundleURL.path)
+        appInfo.isShared = false
+        model.uiIsShared = false
+        for container in model.uiContainers {
+            container.isShared = false
+        }
+        LCLaunchCatalogSync.syncFromSharedModel()
     }
     
     func loadSupportedLanguages() {

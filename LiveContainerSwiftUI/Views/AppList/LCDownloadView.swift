@@ -339,6 +339,7 @@ final class LCAppInstaller {
     static func installCompiledAppBundle(
         at appBundleURL: URL,
         replacingBundleId: String? = nil,
+        allowReplaceExisting: Bool = true,
         progressHandler: (@MainActor (Double, String) -> Void)? = nil
     ) async throws -> LCAppModel {
         progressHandler?(0.05, "Staging app bundle…")
@@ -390,7 +391,7 @@ final class LCAppInstaller {
         progressHandler?(0.45, "Installing…")
 
         var preferredTargetRelativePath: String? = nil
-        if let replacingBundleId, !replacingBundleId.isEmpty {
+        if allowReplaceExisting, let replacingBundleId, !replacingBundleId.isEmpty {
             let sharedModel = DataManager.shared.model
             let allInstalled = sharedModel.apps + sharedModel.hiddenApps
             if let existing = allInstalled.first(where: { $0.appInfo.bundleIdentifier() == replacingBundleId }) {
@@ -398,9 +399,19 @@ final class LCAppInstaller {
             }
         }
 
+        let chooseAppToReplace: (@MainActor ([AppReplaceOption]) async -> AppReplaceOption?)?
+        if allowReplaceExisting {
+            chooseAppToReplace = nil
+        } else {
+            chooseAppToReplace = { @MainActor options in
+                options.first(where: { !$0.isReplace })
+            }
+        }
+
         let outcome = try await finalizeStagedInstall(
             session: session,
             preferredTargetRelativePath: preferredTargetRelativePath,
+            chooseAppToReplace: chooseAppToReplace,
             progressHandler: progressHandler
         )
         guard let installedApp = outcome.installedApp else {

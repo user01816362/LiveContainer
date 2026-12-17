@@ -37,8 +37,8 @@ enum LCAgentBinaryPatchTools {
                         "name": prop("string", "Display name of an installed LiveContainer app (used if bundle_id is omitted)."),
                         "source_path": prop("string", "Allowed local path to an .app, .ipa, .tipa, .dylib, or Mach-O inside Documents/, Tweaks/, StudioProjects/, AppGroup/, or tmp/."),
                         "binary_relative_path": prop("string", "Optional relative path inside an .app bundle (e.g. 'Frameworks/Foo.framework/Foo'); defaults to the main executable."),
-                        "vmaddr": prop("string", "Optional hex virtual address (e.g. '0x1008157d4') to translate to file_offset and inspect bytes."),
-                        "file_offset": prop("string", "Optional hex ('0x8157d4') or decimal offset inside the ARM64 slice (or file) to read bytes."),
+                        "vmaddr": prop("string", "Optional virtual address in hex (prefer '0x' prefix, e.g. '0x1008157d4'; unprefixed strings default to hex, JSON integers are decimal) to translate to file_offset and inspect bytes. Mutually exclusive with file_offset."),
+                        "file_offset": prop("string", "Optional offset inside the ARM64 slice (or file). Prefix '0x' for hex (e.g. '0x8157d4'); digit-only strings without '0x' (e.g. '8476628') are parsed as decimal. Mutually exclusive with vmaddr."),
                         "length": prop("integer", "Number of bytes to dump in hex + ARM64 summary (default 64, max 256)."),
                         "find_hex": prop("string", "Optional hex byte pattern (e.g. 'ff c3 00 d1' or 'c0035fd6') to search inside __TEXT (returns up to 25 matches).")
                     ],
@@ -62,8 +62,8 @@ enum LCAgentBinaryPatchTools {
                                 "type": .string("object"),
                                 "properties": .object([
                                     "label": prop("string", "Optional human label (e.g. '+[FIRInstallations load]')."),
-                                    "vmaddr": prop("string", "Hex virtual address (e.g. '0x1008157d4'); mutually exclusive with file_offset."),
-                                    "file_offset": prop("string", "Hex ('0x8157d4') or decimal offset inside the ARM64 slice; mutually exclusive with vmaddr."),
+                                    "vmaddr": prop("string", "Virtual address in hex (prefer '0x' prefix, e.g. '0x1008157d4'; unprefixed strings are hex, JSON integers are decimal); mutually exclusive with file_offset."),
+                                    "file_offset": prop("string", "Offset inside the ARM64 slice: prefix '0x' for hex (e.g. '0x8157d4'); digit-only strings without '0x' are parsed as decimal; mutually exclusive with vmaddr."),
                                     "expected_hex": prop("string", "Optional original bytes in hex verified byte-for-byte before patching."),
                                     "patch_hex": prop("string", "Replacement bytes in hex (e.g. 'c0 03 5f d6'); mutually exclusive with preset."),
                                     "preset": .object([
@@ -108,8 +108,8 @@ enum LCAgentBinaryPatchTools {
                                     "binary_relative_path": prop("string", "Optional relative path inside the .app bundle (defaults to main executable)."),
                                     "expected_uuid": prop("string", "Optional LC_UUID guard for this binary."),
                                     "label": prop("string", "Optional human description of this patch."),
-                                    "vmaddr": prop("string", "Hex virtual address."),
-                                    "file_offset": prop("string", "Hex or decimal offset inside the ARM64 slice."),
+                                    "vmaddr": prop("string", "Virtual address in hex (prefer '0x' prefix, e.g. '0x1008157d4'; unprefixed strings are hex, JSON integers are decimal); mutually exclusive with file_offset."),
+                                    "file_offset": prop("string", "Offset inside the ARM64 slice: prefix '0x' for hex (e.g. '0x8157d4'); digit-only strings without '0x' are parsed as decimal; mutually exclusive with vmaddr."),
                                     "expected_hex": prop("string", "Optional original hex bytes to verify before patching."),
                                     "patch_hex": prop("string", "Replacement hex bytes."),
                                     "preset": prop("string", "ARM64 preset ('ret', 'nop', 'return_0', 'return_false', 'return_nil', 'return_1', 'return_true', 'b_plus_4').")
@@ -118,7 +118,16 @@ enum LCAgentBinaryPatchTools {
                         ]),
                         "inject_tweaks": .object([
                             "type": .string("array"),
-                            "description": .string("Optional list of tweak paths (string) or objects {path, weak_link?, inject_into_extensions?} pointing to .dylib, .framework, .deb, or .zip files in allowed directories.")
+                            "description": .string("Optional list of tweaks (.dylib, .framework, .deb, or .zip in allowed directories) to inject."),
+                            "items": .object([
+                                "type": .string("object"),
+                                "properties": .object([
+                                    "path": prop("string", "Path to .dylib, .framework, .deb, or .zip in an allowed directory."),
+                                    "weak_link": prop("boolean", "Use LC_LOAD_WEAK_DYLIB (default false)."),
+                                    "inject_into_extensions": prop("boolean", "Also inject into app extensions (default false).")
+                                ]),
+                                "required": .array([.string("path")])
+                            ])
                         ]),
                         "remove_components": .object([
                             "type": .string("array"),
@@ -164,6 +173,7 @@ enum LCAgentBinaryPatchTools {
                                 "build_version": prop("string", "CFBundleVersion override."),
                                 "min_ios_version": prop("string", "MinimumOSVersion override."),
                                 "update_extension_bundle_ids": prop("boolean", "Propagate bundle ID change to PlugIns/Watch (default true)."),
+                                "update_localized_names": prop("boolean", "Also update InfoPlist.strings display/bundle names across .lproj localizations when renaming (default true)."),
                                 "remove_supported_devices": prop("boolean", "Strip UISupportedDevices (default true for standalone export)."),
                                 "enable_file_sharing": prop("boolean", "Set UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace."),
                                 "remove_url_schemes": prop("boolean", "Strip CFBundleURLTypes.")
@@ -175,7 +185,8 @@ enum LCAgentBinaryPatchTools {
                             "description": .string("Output signing mode: 'unsigned' (default, stripped + ARM64e fixup for sideloaders), 'livecontainer_cert' (sign with imported LiveContainer certificate), or 'adhoc' (ad-hoc sign main executable).")
                         ]),
                         "output_name": prop("string", "Optional output IPA filename stem (defaults to '<AppName>_Patched')."),
-                        "install_to_livecontainer": prop("boolean", "Immediately install the generated IPA into LiveContainer (default false).")
+                        "install_to_livecontainer": prop("boolean", "Immediately install the generated IPA into LiveContainer (default false)."),
+                        "replace_existing": prop("boolean", "When install_to_livecontainer=true, replace an existing app with the same bundle ID (default true). Set false to install alongside.")
                     ],
                     required: []
                 )
@@ -187,6 +198,18 @@ enum LCAgentBinaryPatchTools {
                     properties: [
                         "delete_filename": prop("string", "Optional filename inside Documents/PatchedIPAs/ to delete."),
                         "confirm": prop("boolean", "Required true when deleting a file with delete_filename.")
+                    ],
+                    required: []
+                )
+            ),
+            LCAgentToolDefinition(
+                name: "package_inspect",
+                description: "Read-only pre-flight inspection of an .ipa, .tipa, .app bundle, or installed LiveContainer app before ipa_repack_and_sign: bundle metadata, Info.plist highlights, architectures, encryption (cryptid), PlugIns/extensions, Watch apps, frameworks, linked dylibs, exportable Mach-O binaries, entitlements summary, and provisioning profile summary.",
+                inputSchema: schema(
+                    properties: [
+                        "bundle_id": prop("string", "Bundle identifier or folder name of an installed LiveContainer app."),
+                        "name": prop("string", "Display name of an installed LiveContainer app (used if bundle_id is omitted)."),
+                        "source_path": prop("string", "Allowed local path to an .ipa, .tipa, or .app inside Documents/, Tweaks/, StudioProjects/, AppGroup/, or tmp/.")
                     ],
                     required: []
                 )
@@ -210,6 +233,8 @@ enum LCAgentBinaryPatchTools {
             return await executeIPARepackAndSign(args: args, progressHandler: progressHandler)
         case "patched_ipas_list":
             return await executePatchedIPAsList(args: args)
+        case "package_inspect":
+            return await executePackageInspect(args: args, progressHandler: progressHandler)
         default:
             return nil
         }
@@ -226,14 +251,14 @@ enum LCAgentBinaryPatchTools {
             defer { target.cleanup() }
 
             let requestedVMAddr: UInt64?
-            if let rawVM = args["vmaddr"] {
+            if isPresentArgument(args["vmaddr"]), let rawVM = args["vmaddr"] {
                 requestedVMAddr = try parseFlexibleAddress(rawVM, fieldName: "vmaddr", defaultHex: true)
             } else {
                 requestedVMAddr = nil
             }
 
             let requestedFileOffset: UInt64?
-            if let rawOff = args["file_offset"] {
+            if isPresentArgument(args["file_offset"]), let rawOff = args["file_offset"] {
                 requestedFileOffset = try parseFlexibleAddress(rawOff, fieldName: "file_offset", defaultHex: false)
             } else {
                 requestedFileOffset = nil
@@ -649,6 +674,7 @@ enum LCAgentBinaryPatchTools {
             }
 
             let installAfter = args["install_to_livecontainer"]?.boolValue ?? false
+            let replaceExisting = args["replace_existing"]?.boolValue ?? true
             let explicitOutputName = args["output_name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
 
             // Parse optional operation inputs before staging so invalid JSON fails fast.
@@ -749,6 +775,10 @@ enum LCAgentBinaryPatchTools {
                 if let v = meta["update_extension_bundle_ids"]?.boolValue {
                     metadataDraft.updateExtensionBundleIds = v
                     metadataChanges.append("update_extension_bundle_ids=\(v)")
+                }
+                if let v = meta["update_localized_names"]?.boolValue {
+                    metadataDraft.updateLocalizedNames = v
+                    metadataChanges.append("update_localized_names=\(v)")
                 }
                 if let v = meta["remove_supported_devices"]?.boolValue {
                     metadataDraft.removeSupportedDevices = v
@@ -953,7 +983,11 @@ enum LCAgentBinaryPatchTools {
             var installReport = "Not requested (install_to_livecontainer: false)"
             if installAfter {
                 await emitProgress(progressHandler, stage: "Installing", detail: "Installing \(finalArtifact.finalURL.lastPathComponent) into LiveContainer…")
-                installReport = try await installGeneratedIPA(at: finalArtifact.finalURL, progressHandler: progressHandler)
+                installReport = try await installGeneratedIPA(
+                    at: finalArtifact.finalURL,
+                    replaceExisting: replaceExisting,
+                    progressHandler: progressHandler
+                )
             }
 
             // 13. Build detailed report.
@@ -1060,6 +1094,378 @@ enum LCAgentBinaryPatchTools {
         } catch {
             return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
         }
+    }
+
+    // MARK: - Tool 5: package_inspect
+
+    private struct ResolvedPackageTarget: Sendable {
+        let displayLabel: String
+        let sourceKind: String
+        let appBundleURL: URL
+        let archiveSize: Int64?
+        let tempCleanupURL: URL?
+
+        func cleanup() {
+            if let tempCleanupURL {
+                LCPackageStagingManager.unregisterActiveSession(tempCleanupURL.lastPathComponent)
+                try? FileManager.default.removeItem(at: tempCleanupURL)
+            }
+        }
+    }
+
+    private static func resolvePackageInspectTarget(
+        args: [String: LCJSONValue],
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)?
+    ) async throws -> ResolvedPackageTarget {
+        let sourcePath = args["source_path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let bundleId = args["bundle_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = args["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if !sourcePath.isEmpty {
+            let resolvedURL = try resolveAllowedLocalPath(sourcePath, preferTweaks: false)
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: resolvedURL.path, isDirectory: &isDir) else {
+                throw LCBinaryPatchError.fileNotFound("Source path not found: '\(sourcePath)'.")
+            }
+            try await requireUnlockedIfPathInsideInstalledApp(resolvedURL)
+
+            let ext = resolvedURL.pathExtension.lowercased()
+            if !isDir.boolValue && (ext == "ipa" || ext == "tipa") {
+                await emitProgress(progressHandler, stage: "Extracting", detail: "Extracting \(resolvedURL.lastPathComponent) for inspection…")
+                return try await lcRunOffMain { () throws -> ResolvedPackageTarget in
+                    let fm = FileManager.default
+                    let archiveSize = (try? fm.attributesOfItem(atPath: resolvedURL.path)[.size] as? NSNumber)?.int64Value
+                    let tempDir = try LCPackageStagingManager.makeSessionDirectory(fileManager: fm)
+                    do {
+                        if let extractError = LCExtractArchiveAtPath(resolvedURL.path, tempDir.path, .normalizePermissions, nil) {
+                            throw LCBinaryPatchError.ioFailed("Failed to extract archive '\(resolvedURL.lastPathComponent)': \(extractError)")
+                        }
+                        let appURL = try locateAppBundleInExtractedIPA(rootDir: tempDir, fileManager: fm)
+                        return ResolvedPackageTarget(
+                            displayLabel: "\(resolvedURL.lastPathComponent)/\(appURL.lastPathComponent)",
+                            sourceKind: ext.uppercased(),
+                            appBundleURL: appURL,
+                            archiveSize: archiveSize,
+                            tempCleanupURL: tempDir
+                        )
+                    } catch {
+                        LCPackageStagingManager.unregisterActiveSession(tempDir.lastPathComponent)
+                        try? fm.removeItem(at: tempDir)
+                        throw error
+                    }
+                }
+            }
+
+            if isDir.boolValue && ext == "app" {
+                return ResolvedPackageTarget(
+                    displayLabel: resolvedURL.lastPathComponent,
+                    sourceKind: ".app bundle",
+                    appBundleURL: resolvedURL,
+                    archiveSize: nil,
+                    tempCleanupURL: nil
+                )
+            }
+
+            throw LCBinaryPatchError.invalidArgument(
+                "package_inspect requires an .ipa, .tipa, or .app bundle (got '\(resolvedURL.lastPathComponent)'). For a standalone Mach-O file, use binary_inspect_macho."
+            )
+        }
+
+        let app = try await lookupInstalledApp(bundleId: bundleId, name: name)
+        let bundleURL = URL(fileURLWithPath: app.bundlePath, isDirectory: true)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: bundleURL.path, isDirectory: &isDir), isDir.boolValue else {
+            throw LCBinaryPatchError.fileNotFound("App bundle directory does not exist on disk for '\(app.displayName)'.")
+        }
+        return ResolvedPackageTarget(
+            displayLabel: "\(app.displayName) (\(app.bundleId))",
+            sourceKind: "Installed App",
+            appBundleURL: bundleURL,
+            archiveSize: nil,
+            tempCleanupURL: nil
+        )
+    }
+
+    private static func executePackageInspect(
+        args: [String: LCJSONValue],
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)?
+    ) async -> LCAgentToolExecutionOutcome {
+        do {
+            let target = try await resolvePackageInspectTarget(args: args, progressHandler: progressHandler)
+            defer { target.cleanup() }
+
+            await emitProgress(progressHandler, stage: "Inspecting", detail: "Inspecting \(target.displayLabel)…")
+            let snapshot = try await LCPackageStagingManager.inspectStagedBundle(
+                at: target.appBundleURL,
+                mode: .standaloneExport
+            )
+
+            let report = try await lcRunOffMain { () throws -> String in
+                let fm = FileManager.default
+                let bundleURL = target.appBundleURL
+                let meta = snapshot.metadata
+                let iso = ISO8601DateFormatter()
+
+                var lines: [String] = []
+                lines.append("Package Inspection: \(target.displayLabel) [\(target.sourceKind)]")
+                lines.append("- Display Name: \(meta.displayName) | Bundle Name: \(meta.bundleName)")
+                lines.append("- Bundle ID: \(meta.bundleIdentifier)")
+                lines.append("- Version: \(meta.shortVersion) (build \(meta.buildVersion)) | Min iOS: \(meta.minimumOSVersion.isEmpty ? "unspecified" : meta.minimumOSVersion)")
+                lines.append("- Main Executable: \(snapshot.executableName) | Architectures: \(snapshot.architectures.isEmpty ? "unknown" : snapshot.architectures.joined(separator: ", "))")
+                var sizeLine = "- Bundle Size: \(snapshot.formattedBundleSize) (\(snapshot.bundleSize) bytes)"
+                if let archiveSize = target.archiveSize {
+                    sizeLine += " | Archive Size: \(ByteCountFormatter.string(fromByteCount: archiveSize, countStyle: .file)) (\(archiveSize) bytes)"
+                }
+                lines.append(sizeLine)
+                lines.append("- Substrate/ElleKit Embedded: \(snapshot.alreadyHasSubstrate)")
+
+                // Info.plist highlights
+                let infoURL = bundleURL.appendingPathComponent("Info.plist")
+                if let infoData = try? Data(contentsOf: infoURL),
+                   let infoDict = try? PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any] {
+                    var highlights: [String] = []
+                    if let sdk = infoDict["DTSDKName"] as? String, !sdk.isEmpty {
+                        highlights.append("sdk=\(sdk)")
+                    }
+                    if let families = infoDict["UIDeviceFamily"] as? [Int], !families.isEmpty {
+                        let names = families.map { $0 == 1 ? "iPhone" : ($0 == 2 ? "iPad" : "\($0)") }
+                        highlights.append("deviceFamily=\(names.joined(separator: "/"))")
+                    }
+                    if let supported = infoDict["UISupportedDevices"] as? [String], !supported.isEmpty {
+                        highlights.append("UISupportedDevices=\(supported.count)")
+                    }
+                    highlights.append("fileSharing=\(meta.hasFileSharingEnabled)")
+                    if let urlTypes = infoDict["CFBundleURLTypes"] as? [[String: Any]] {
+                        let schemes = Array(Set(urlTypes.flatMap { ($0["CFBundleURLSchemes"] as? [String]) ?? [] }.filter { !$0.isEmpty })).sorted()
+                        if !schemes.isEmpty {
+                            let preview = schemes.prefix(10).joined(separator: ", ")
+                            let more = schemes.count > 10 ? " (+\(schemes.count - 10) more)" : ""
+                            highlights.append("urlSchemes=[\(preview)\(more)]")
+                        }
+                    }
+                    if let bgModes = infoDict["UIBackgroundModes"] as? [String], !bgModes.isEmpty {
+                        highlights.append("backgroundModes=[\(bgModes.joined(separator: ", "))]")
+                    }
+                    if let ats = infoDict["NSAppTransportSecurity"] as? [String: Any],
+                       (ats["NSAllowsArbitraryLoads"] as? NSNumber)?.boolValue == true {
+                        highlights.append("ATS.allowsArbitraryLoads=true")
+                    }
+                    if let queries = infoDict["LSApplicationQueriesSchemes"] as? [String], !queries.isEmpty {
+                        highlights.append("querySchemes=\(queries.count)")
+                    }
+                    let lprojCount = ((try? fm.contentsOfDirectory(at: bundleURL, includingPropertiesForKeys: nil, options: [])) ?? [])
+                        .filter { $0.pathExtension.lowercased() == "lproj" }
+                        .count
+                    if lprojCount > 0 {
+                        highlights.append("localizations=\(lprojCount)")
+                    }
+                    if !highlights.isEmpty {
+                        lines.append("- Info.plist: \(highlights.joined(separator: " | "))")
+                    }
+                }
+
+                // Main executable Mach-O status (encryption, UUID, signature, rpaths)
+                let mainExecURL = snapshot.executableURL ?? LCBoundedFileReader.resolveMachOExecutableURL(for: bundleURL)
+                if let execURL = mainExecURL, let parsed = try? LCMachOBinaryEngine.parseMachO(at: execURL) {
+                    let encText: String
+                    if let enc = parsed.encryptionInfo {
+                        encText = enc.cryptid != 0 ? "ENCRYPTED (cryptid=\(enc.cryptid))" : "decrypted (cryptid=0)"
+                    } else {
+                        encText = "none (unencrypted)"
+                    }
+                    let sigValid = execURL.path.withCString { checkCodeSignature($0) }
+                    let sigText = parsed.codeSignature != nil
+                        ? "present (checkCodeSignature=\(sigValid ? "valid" : "invalid/unsigned"))"
+                        : "unsigned"
+                    let hasTweakLoader = parsed.dylibs.contains { $0.path.contains("TweakLoader.dylib") }
+                    let lcPatchedNote = (parsed.fileTypeName == "MH_DYLIB" || hasTweakLoader) ? " | lcPatched=true" : ""
+                    lines.append("- Main Mach-O: type=\(parsed.fileTypeName) | uuid=\(parsed.uuid ?? "None") | encryption=\(encText) | signature=\(sigText)\(lcPatchedNote)")
+                    if !parsed.rpaths.isEmpty {
+                        lines.append("- LC_RPATH: \(parsed.rpaths.joined(separator: ", "))")
+                    }
+                } else {
+                    lines.append("- Main Mach-O: 64-bit header details unavailable (e.g., 32-bit or non-standard Mach-O)")
+                }
+
+                // Provisioning profile summary (embedded.mobileprovision)
+                var provisionEntitlements: [String: Any]? = nil
+                let provURL = bundleURL.appendingPathComponent("embedded.mobileprovision")
+                if let provData = try? Data(contentsOf: provURL),
+                   let startRange = provData.range(of: Data("<?xml".utf8)) ?? provData.range(of: Data("<plist".utf8)),
+                   let endRange = provData.range(of: Data("</plist>".utf8), in: startRange.lowerBound..<provData.endIndex),
+                   let provObj = try? PropertyListSerialization.propertyList(
+                       from: Data(provData[startRange.lowerBound..<endRange.upperBound]),
+                       options: [],
+                       format: nil
+                   ) as? [String: Any] {
+                    var provParts: [String] = []
+                    if let pName = provObj["Name"] as? String { provParts.append("name=\(pName)") }
+                    if let team = provObj["TeamName"] as? String { provParts.append("team=\(team)") }
+                    if let teamIds = provObj["TeamIdentifier"] as? [String], !teamIds.isEmpty {
+                        provParts.append("teamId=\(teamIds.joined(separator: ","))")
+                    }
+                    if let uuid = provObj["UUID"] as? String { provParts.append("uuid=\(uuid)") }
+                    if let exp = provObj["ExpirationDate"] as? Date { provParts.append("expires=\(iso.string(from: exp))") }
+                    if (provObj["ProvisionsAllDevices"] as? NSNumber)?.boolValue == true {
+                        provParts.append("provisionsAllDevices=true")
+                    } else if let devices = provObj["ProvisionedDevices"] as? [String] {
+                        provParts.append("devices=\(devices.count)")
+                    }
+                    if let ents = provObj["Entitlements"] as? [String: Any] {
+                        provisionEntitlements = ents
+                        if let appId = ents["application-identifier"] as? String {
+                            provParts.append("appId=\(appId)")
+                        }
+                        if let taskAllow = ents["get-task-allow"] as? NSNumber {
+                            provParts.append("get-task-allow=\(taskAllow.boolValue)")
+                        }
+                    }
+                    lines.append("- Provisioning Profile: \(provParts.isEmpty ? "present" : provParts.joined(separator: " | "))")
+                } else {
+                    lines.append("- Provisioning Profile: none (no embedded.mobileprovision)")
+                }
+
+                // Entitlements summary (embedded Mach-O code signature, fallback note to provisioning profile)
+                let execEntXML: String? = mainExecURL.flatMap { url in
+                    let xml: String? = getExecutableEntitlementXML(url.path)
+                    return (xml?.isEmpty == false) ? xml : nil
+                }
+                if let execEntXML,
+                   let xmlData = execEntXML.data(using: .utf8),
+                   let entDict = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil) as? [String: Any],
+                   !entDict.isEmpty {
+                    let keys = entDict.keys.sorted()
+                    lines.append("")
+                    lines.append("Entitlements (\(keys.count) key(s) in main executable):")
+                    for key in keys.prefix(25) {
+                        lines.append("  - \(key): \(formatPlistSummaryValue(entDict[key]))")
+                    }
+                    if keys.count > 25 {
+                        lines.append("  … (\(keys.count - 25) more entitlement key(s))")
+                    }
+                } else if let provisionEntitlements, !provisionEntitlements.isEmpty {
+                    let keys = provisionEntitlements.keys.sorted()
+                    lines.append("")
+                    lines.append("Entitlements: none embedded in main executable; provisioning profile template has \(keys.count) key(s):")
+                    for key in keys.prefix(20) {
+                        lines.append("  - \(key): \(formatPlistSummaryValue(provisionEntitlements[key]))")
+                    }
+                    if keys.count > 20 {
+                        lines.append("  … (\(keys.count - 20) more key(s))")
+                    }
+                } else {
+                    lines.append("- Entitlements: none (unsigned/empty)")
+                }
+
+                // Components: PlugIns, Watch, Frameworks, Linked Dylibs
+                let plugins = snapshot.components.filter { $0.kind == .appExtension }
+                let watchApps = snapshot.components.filter { $0.kind == .watchApp }
+                let frameworks = snapshot.components.filter { $0.kind == .framework }
+                let linkedDylibs = snapshot.components.filter { $0.kind == .linkedDylib }
+
+                lines.append("")
+                lines.append("Components: \(plugins.count) extension(s), \(watchApps.count) Watch app(s), \(frameworks.count) framework/embedded dylib(s), \(linkedDylibs.count) extra non-system dylib(s), \(snapshot.hiddenSystemDylibCount) system dylib(s)")
+
+                if !plugins.isEmpty {
+                    lines.append("App Extensions / PlugIns (\(plugins.count)):")
+                    for item in plugins.prefix(30) {
+                        var extMeta = ""
+                        if let rel = item.bundleRelativePath,
+                           let extData = try? Data(contentsOf: bundleURL.appendingPathComponent(rel).appendingPathComponent("Info.plist")),
+                           let extPlist = try? PropertyListSerialization.propertyList(from: extData, format: nil) as? [String: Any] {
+                            let extId = extPlist["CFBundleIdentifier"] as? String
+                            let extPt = (extPlist["NSExtension"] as? [String: Any])?["NSExtensionPointIdentifier"] as? String
+                            let parts = [extId, extPt].compactMap { $0 }.filter { !$0.isEmpty }
+                            if !parts.isEmpty { extMeta = " | \(parts.joined(separator: ", "))" }
+                        }
+                        let sizeStr = item.formattedSize.isEmpty ? "" : " (\(item.formattedSize))"
+                        lines.append("  - \(item.name)\(sizeStr) [\(item.bundleRelativePath ?? item.subtitle)]\(extMeta)")
+                    }
+                    if plugins.count > 30 {
+                        lines.append("  … (\(plugins.count - 30) more extension(s))")
+                    }
+                }
+
+                if !watchApps.isEmpty {
+                    lines.append("Watch Apps (\(watchApps.count)):")
+                    for item in watchApps.prefix(15) {
+                        let sizeStr = item.formattedSize.isEmpty ? "" : " (\(item.formattedSize))"
+                        lines.append("  - \(item.name)\(sizeStr) [\(item.bundleRelativePath ?? item.subtitle)]")
+                    }
+                }
+
+                if !frameworks.isEmpty {
+                    lines.append("Frameworks & Embedded Dylibs (\(frameworks.count)):")
+                    for item in frameworks.prefix(40) {
+                        let sizeStr = item.formattedSize.isEmpty ? "" : " (\(item.formattedSize))"
+                        let weakTag = item.isWeakLinked ? " [weak]" : ""
+                        let depTag = item.dependentNames.isEmpty ? "" : " (usedBy: \(item.dependentNames.prefix(3).joined(separator: ", "))\(item.dependentNames.count > 3 ? "…" : ""))"
+                        lines.append("  - \(item.name)\(sizeStr)\(weakTag) [\(item.bundleRelativePath ?? item.subtitle)]\(depTag)")
+                    }
+                    if frameworks.count > 40 {
+                        lines.append("  … (\(frameworks.count - 40) more omitted)")
+                    }
+                }
+
+                if !linkedDylibs.isEmpty {
+                    lines.append("Additional Non-System Linked Dylibs (\(linkedDylibs.count)):")
+                    for item in linkedDylibs.prefix(30) {
+                        let weakTag = item.isWeakLinked ? " [weak]" : ""
+                        let sizeStr = item.formattedSize.isEmpty ? "" : " (\(item.formattedSize))"
+                        lines.append("  - \(item.name)\(sizeStr)\(weakTag) [\(item.loadCommandPath ?? item.subtitle)]")
+                    }
+                    if linkedDylibs.count > 30 {
+                        lines.append("  … (\(linkedDylibs.count - 30) more omitted)")
+                    }
+                }
+
+                // Exportable Mach-O binaries summary
+                let exportable = (try? lcListExportableBinaries(bundlePath: bundleURL.path)) ?? []
+                let allTargets = LCMachOParser.listBundleTargets(bundleURL: bundleURL)
+                lines.append("")
+                lines.append("Exportable Binaries: \(exportable.count) (total inspectable Mach-O targets: \(allTargets.count))")
+                for item in exportable.prefix(40) {
+                    lines.append("  - [\(item.kind.rawValue)] \(item.relativePath)")
+                }
+                if exportable.count > 40 {
+                    lines.append("  … (\(exportable.count - 40) more exportable item(s) omitted)")
+                }
+
+                return LCAgentKeychain.scrubSecrets(from: lines.joined(separator: "\n"))
+            }
+
+            return LCAgentToolExecutionOutcome(content: truncateOutput(report))
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
+
+    private static func formatPlistSummaryValue(_ value: Any?) -> String {
+        guard let value else { return "null" }
+        if let str = value as? String {
+            return str.count > 120 ? String(str.prefix(120)) + "…" : str
+        }
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return num.boolValue ? "true" : "false"
+            }
+            return num.stringValue
+        }
+        if let arr = value as? [Any] {
+            let preview = arr.prefix(5).map { formatPlistSummaryValue($0) }.joined(separator: ", ")
+            let suffix = arr.count > 5 ? ", … (\(arr.count) total)" : ""
+            return "[\(preview)\(suffix)]"
+        }
+        if let dict = value as? [String: Any] {
+            return "{\(dict.count) key(s)}"
+        }
+        if let data = value as? Data {
+            return "<\(data.count) bytes>"
+        }
+        if let date = value as? Date {
+            return ISO8601DateFormatter().string(from: date)
+        }
+        return String(describing: value)
     }
 
     // MARK: - Signing & Installation Helpers
@@ -1210,20 +1616,29 @@ enum LCAgentBinaryPatchTools {
         guard let method = class_getClassMethod(signerClass, selector) else {
             return false
         }
-        typealias AdhocSignIMP = @convention(c) (AnyObject, Selector, NSURL, NSString?, NSData) -> Bool
+        typealias AdhocSignIMP = @convention(c) (AnyObject, Selector, NSURL, NSString?, NSData) -> ObjCBool
         let imp = method_getImplementation(method)
         let fn = unsafeBitCast(imp, to: AdhocSignIMP.self)
-        return fn(signerClass as AnyObject, selector, fileURL as NSURL, bundleId as NSString, entitlementData as NSData)
+        return fn(signerClass as AnyObject, selector, fileURL as NSURL, bundleId as NSString, entitlementData as NSData).boolValue
     }
 
     @MainActor
     private static func installGeneratedIPA(
         at ipaURL: URL,
+        replaceExisting: Bool = true,
         progressHandler: (@MainActor @Sendable (String, String) -> Void)?
     ) async throws -> String {
+        let chooser: (@MainActor ([AppReplaceOption]) async -> AppReplaceOption?)?
+        if replaceExisting {
+            chooser = nil
+        } else {
+            chooser = { @MainActor options in
+                options.first(where: { !$0.isReplace })
+            }
+        }
         let outcome = try await LCAppInstaller.installIPA(
             at: ipaURL,
-            chooseAppToReplace: nil,
+            chooseAppToReplace: chooser,
             progressHandler: { _, stage in
                 progressHandler?("Installing", stage)
             }
@@ -1290,6 +1705,7 @@ enum LCAgentBinaryPatchTools {
             guard FileManager.default.fileExists(atPath: resolvedURL.path, isDirectory: &isDir) else {
                 throw LCBinaryPatchError.fileNotFound("Path not found: '\(sourcePath)'.")
             }
+            try await requireUnlockedIfPathInsideInstalledApp(resolvedURL)
 
             let ext = resolvedURL.pathExtension.lowercased()
             if !isDir.boolValue && (ext == "ipa" || ext == "tipa") {
@@ -1359,6 +1775,7 @@ enum LCAgentBinaryPatchTools {
             guard FileManager.default.fileExists(atPath: resolvedURL.path, isDirectory: &isDir) else {
                 throw LCBinaryPatchError.fileNotFound("Path not found: '\(sourcePath)'.")
             }
+            try await requireUnlockedIfPathInsideInstalledApp(resolvedURL)
 
             let ext = resolvedURL.pathExtension.lowercased()
             if !isDir.boolValue && (ext == "ipa" || ext == "tipa") {
@@ -1410,6 +1827,7 @@ enum LCAgentBinaryPatchTools {
             guard FileManager.default.fileExists(atPath: resolvedURL.path, isDirectory: &isDir) else {
                 throw LCBinaryPatchError.fileNotFound("Source path not found: '\(sourcePath)'.")
             }
+            try await requireUnlockedIfPathInsideInstalledApp(resolvedURL)
 
             let ext = resolvedURL.pathExtension.lowercased()
             if !isDir.boolValue && (ext == "ipa" || ext == "tipa") {
@@ -1468,7 +1886,7 @@ enum LCAgentBinaryPatchTools {
     }
 
     @MainActor
-    private static func lookupInstalledApp(bundleId: String, name: String) throws -> ResolvedInstalledAppInfo {
+    private static func lookupInstalledApp(bundleId: String, name: String) async throws -> ResolvedInstalledAppInfo {
         guard !bundleId.isEmpty || !name.isEmpty else {
             throw LCBinaryPatchError.invalidArgument(
                 "Provide either 'bundle_id', 'name', or 'source_path' to identify the target binary/app."
@@ -1481,6 +1899,7 @@ enum LCAgentBinaryPatchTools {
                 "Could not find installed app matching bundle_id='\(bundleId)' name='\(name)'. Available apps: \(sample)"
             )
         }
+        try await LCAgentLiveContainerTools.requireUnlockedIfNeeded(app)
         guard let bundlePath = app.appInfo.bundlePath(), !bundlePath.isEmpty else {
             throw LCBinaryPatchError.fileNotFound("Installed app '\(app.displayName)' has no valid .app bundle path on disk.")
         }
@@ -1491,6 +1910,37 @@ enum LCAgentBinaryPatchTools {
             relativeBundlePath: app.appInfo.relativeBundlePath,
             tweakFolder: app.appInfo.tweakFolder
         )
+    }
+
+    /// Prompts for unlock if `url` resolves inside an installed LiveContainer `.app` bundle.
+    static func requireUnlockedIfPathInsideInstalledApp(_ url: URL) async throws {
+        let canonical = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let bundleRoots = [LCPath.bundlePath, LCPath.lcGroupBundlePath].map { root -> String in
+            let p = root.resolvingSymlinksInPath().standardizedFileURL.path
+            return p.hasSuffix("/") ? p : p + "/"
+        }
+        guard bundleRoots.contains(where: { canonical.hasPrefix($0) }) else {
+            return
+        }
+        try await unlockInstalledAppContaining(canonicalPath: canonical)
+    }
+
+    @MainActor
+    private static func unlockInstalledAppContaining(canonicalPath: String) async throws {
+        let model = DataManager.shared.model
+        let allApps = model.apps + model.arm32EmuApps + model.hiddenApps
+        for app in allApps {
+            guard let bundlePath = app.appInfo.bundlePath(), !bundlePath.isEmpty else { continue }
+            let canonicalBundle = URL(fileURLWithPath: bundlePath, isDirectory: true)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path
+            let bundlePrefix = canonicalBundle.hasSuffix("/") ? canonicalBundle : canonicalBundle + "/"
+            if canonicalPath == canonicalBundle || canonicalPath.hasPrefix(bundlePrefix) {
+                try await LCAgentLiveContainerTools.requireUnlockedIfNeeded(app)
+                return
+            }
+        }
     }
 
     @MainActor
@@ -1583,7 +2033,7 @@ enum LCAgentBinaryPatchTools {
 
     /// Enforces strict canonical path containment within LiveContainer's allowed roots:
     /// `Documents/`, `Tweaks/`, `StudioProjects/`, `AppGroup/`, and `tmp/`.
-    private static func resolveAllowedLocalPath(_ rawPath: String, preferTweaks: Bool) throws -> URL {
+    static func resolveAllowedLocalPath(_ rawPath: String, preferTweaks: Bool) throws -> URL {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !trimmed.contains("\\"),
@@ -1759,7 +2209,7 @@ enum LCAgentBinaryPatchTools {
         return resolved
     }
 
-    private static func locateAppBundleInExtractedIPA(rootDir: URL, fileManager fm: FileManager) throws -> URL {
+    static func locateAppBundleInExtractedIPA(rootDir: URL, fileManager fm: FileManager) throws -> URL {
         let directPayload = rootDir.appendingPathComponent("Payload", isDirectory: true)
         let payloadDir: URL
         if fm.fileExists(atPath: directPayload.path) {
@@ -1800,6 +2250,18 @@ enum LCAgentBinaryPatchTools {
     }
 
     // MARK: - Argument Parsers
+
+    private static func isPresentArgument(_ value: LCJSONValue?) -> Bool {
+        guard let value else { return false }
+        switch value {
+        case .null:
+            return false
+        case .string(let str):
+            return !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        default:
+            return true
+        }
+    }
 
     private static func parseFlexibleAddress(
         _ value: LCJSONValue,
@@ -1876,15 +2338,15 @@ enum LCAgentBinaryPatchTools {
         index: Int
     ) throws -> LCMachOBinaryEngine.PatchSpec {
         let label = obj["label"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasVM = obj["vmaddr"] != nil
-        let hasOff = obj["file_offset"] != nil
+        let hasVM = isPresentArgument(obj["vmaddr"])
+        let hasOff = isPresentArgument(obj["file_offset"])
         guard hasVM != hasOff else {
             throw LCBinaryPatchError.invalidArgument(
                 "Patch #\(index + 1) must specify exactly one of 'vmaddr' or 'file_offset'."
             )
         }
         let target: LCMachOBinaryEngine.PatchAddress
-        if let rawVM = obj["vmaddr"] {
+        if hasVM, let rawVM = obj["vmaddr"] {
             target = .vmaddr(try parseFlexibleAddress(rawVM, fieldName: "patches[\(index)].vmaddr", defaultHex: true))
         } else {
             target = .fileOffset(try parseFlexibleAddress(obj["file_offset"]!, fieldName: "patches[\(index)].file_offset", defaultHex: false))

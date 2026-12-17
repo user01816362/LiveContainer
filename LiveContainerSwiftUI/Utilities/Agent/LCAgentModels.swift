@@ -1724,7 +1724,11 @@ enum LCJSONValue: Codable, Equatable, Sendable {
     var intValue: Int? {
         switch self {
         case .int(let value): return value
-        case .double(let value): return Int(value)
+        case .double(let value):
+            guard value.isFinite, value >= -9223372036854775808.0, value < 9223372036854775808.0 else {
+                return nil
+            }
+            return Int(value)
         default: return nil
         }
     }

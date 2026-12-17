@@ -2196,8 +2196,19 @@ enum LCAgentLLMClient {
     }
 
     private static func applyOpenAIChatUsage(_ rawUsage: [String: Any], to usage: inout LCAgentTokenUsage) {
-        if let promptTokens = intValue(rawUsage["prompt_tokens"]) ?? intValue(rawUsage["input_tokens"]) {
+        let promptTokens = intValue(rawUsage["prompt_tokens"])
+        let rawInputTokens = intValue(rawUsage["input_tokens"])
+        let cacheReadInput = intValue(rawUsage["cache_read_input_tokens"])
+        let cacheCreationInput = intValue(rawUsage["cache_creation_input_tokens"])
+
+        if let promptTokens {
             usage.inputTokens = promptTokens
+        } else if let rawInputTokens {
+            if cacheReadInput != nil || cacheCreationInput != nil {
+                usage.inputTokens = rawInputTokens + (cacheReadInput ?? 0) + (cacheCreationInput ?? 0)
+            } else {
+                usage.inputTokens = rawInputTokens
+            }
         }
         if let completionTokens = intValue(rawUsage["completion_tokens"]) ?? intValue(rawUsage["output_tokens"]) {
             usage.outputTokens = completionTokens
@@ -2210,14 +2221,11 @@ enum LCAgentLLMClient {
         } else if let cacheHit = intValue(rawUsage["prompt_cache_hit_tokens"]) {
             usage.cachedTokens = cacheHit
             usage.cacheReadTokens = cacheHit
-        } else if let cacheRead = intValue(rawUsage["cache_read_input_tokens"]) {
-            usage.cachedTokens = cacheRead
-            usage.cacheReadTokens = cacheRead
-            if usage.inputTokens < cacheRead {
-                usage.inputTokens += cacheRead + (intValue(rawUsage["cache_creation_input_tokens"]) ?? 0)
-            }
+        } else if let cacheReadInput {
+            usage.cachedTokens = cacheReadInput
+            usage.cacheReadTokens = cacheReadInput
         }
-        if let cacheWrite = intValue(details?["cache_write_tokens"]) ?? intValue(rawUsage["cache_creation_input_tokens"]) {
+        if let cacheWrite = intValue(details?["cache_write_tokens"]) ?? cacheCreationInput {
             usage.cacheWriteTokens = cacheWrite
         }
         if let completionDetails = rawUsage["completion_tokens_details"] as? [String: Any],
@@ -3229,8 +3237,10 @@ enum LCAgentLLMClient {
                     "description": tool.description
                 ]
                 let sanitized = sanitizeSchemaForGemini(.object(tool.inputSchema))
-                if let schemaDict = sanitized as? [String: Any], !schemaDict.isEmpty {
-                    declaration["parameters"] = schemaDict
+                if let params = sanitized as? [String: Any],
+                   let props = params["properties"] as? [String: Any],
+                   !props.isEmpty {
+                    declaration["parameters"] = params
                 }
                 return declaration
             }
@@ -3486,17 +3496,49 @@ enum LCAgentLLMClient {
         return result
     }
 
-    private static func sanitizeSchemaForGemini(_ value: LCJSONValue) -> Any {
+    private static func sanitizeSchemaForGemini(_ value: LCJSONValue, isRoot: Bool = true) -> Any {
         let disallowedKeys: Set<String> = ["$schema", "$id", "additionalProperties", "default", "examples"]
         switch value {
         case .object(let dict):
             var sanitized: [String: Any] = [:]
             for (key, nested) in dict where !disallowedKeys.contains(key) {
-                sanitized[key] = sanitizeSchemaForGemini(nested)
+                if key == "properties", case .object(let propertiesDict) = nested {
+                    var sanitizedProps: [String: Any] = [:]
+                    for (propName, propSchema) in propertiesDict {
+                        sanitizedProps[propName] = sanitizeSchemaForGemini(propSchema, isRoot: false)
+                    }
+                    sanitized["properties"] = sanitizedProps
+                } else {
+                    sanitized[key] = sanitizeSchemaForGemini(nested, isRoot: false)
+                }
             }
+
+            let schemaType = (sanitized["type"] as? String)?.lowercased()
+            if schemaType == "object" {
+                if (sanitized["properties"] as? [String: Any])?.isEmpty != false {
+                    sanitized.removeValue(forKey: "properties")
+                    sanitized.removeValue(forKey: "required")
+                    if !isRoot {
+                        sanitized["type"] = "string"
+                        let suffix = " (JSON object string)"
+                        if let desc = sanitized["description"] as? String, !desc.isEmpty {
+                            if !desc.hasSuffix(suffix) {
+                                sanitized["description"] = desc + suffix
+                            }
+                        } else {
+                            sanitized["description"] = "JSON object string"
+                        }
+                    }
+                }
+            } else if schemaType == "array" {
+                if (sanitized["items"] as? [String: Any])?.isEmpty != false {
+                    sanitized["items"] = ["type": "string"]
+                }
+            }
+
             return sanitized
         case .array(let array):
-            return array.map { sanitizeSchemaForGemini($0) }
+            return array.map { sanitizeSchemaForGemini($0, isRoot: false) }
         default:
             return value.toFoundationObject()
         }
@@ -4259,7 +4301,10 @@ enum LCAgentLLMClient {
         if let intVal = raw as? Int {
             return intVal
         }
-        if let doubleVal = raw as? Double, doubleVal.isFinite {
+        if let doubleVal = raw as? Double,
+           doubleVal.isFinite,
+           doubleVal >= -9223372036854775808.0,
+           doubleVal < 9223372036854775808.0 {
             return Int(doubleVal)
         }
         if let num = raw as? NSNumber {
@@ -5018,7 +5063,7 @@ enum LCAgentLLMClient {
     }
 
     private static func serializeJSON(_ object: Any) throws -> Data {
-        try JSONSerialization.data(withJSONObject: object, options: [])
+        try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
 
     private static func serializeCompactJSONString(_ object: Any) -> String? {

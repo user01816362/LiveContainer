@@ -284,31 +284,38 @@ struct LCDataManagementView : View {
             return
         }
 
-        guard let teamId = LCSharedUtils.teamIdentifier(), !teamId.isEmpty else {
-            errorInfo = "Missing Team Identifier; unable to scope guest keychain cleanup."
+        do {
+            try await Self.wipeGuestKeychain()
+            successInfo = "lc.settings.cleanKeychainComplete".loc
+            successShow = true
+        } catch {
+            errorInfo = error.localizedDescription
             errorShow = true
-            return
         }
+    }
 
-        let guestAccessGroups = ["\(teamId).com.kdt.livecontainer.shared"]
-            + (1..<SharedModel.keychainAccessGroupCount).map { "\(teamId).com.kdt.livecontainer.shared.\($0)" }
+    static func wipeGuestKeychain() async throws {
+        guard let teamId = LCSharedUtils.teamIdentifier(), !teamId.isEmpty else {
+            throw "Missing Team Identifier; unable to scope guest keychain cleanup."
+        }
+        let groupCount = SharedModel.keychainAccessGroupCount
+        try await lcRunOffMain {
+            let guestAccessGroups = ["\(teamId).com.kdt.livecontainer.shared"]
+                + (1..<groupCount).map { "\(teamId).com.kdt.livecontainer.shared.\($0)" }
 
-        for group in guestAccessGroups {
-            for secClass in [kSecClassGenericPassword, kSecClassInternetPassword, kSecClassCertificate, kSecClassKey, kSecClassIdentity] {
-                let status = SecItemDelete([
-                    kSecClass: secClass,
-                    kSecAttrAccessGroup: group,
-                    kSecAttrSynchronizable: kSecAttrSynchronizableAny
-                ] as CFDictionary)
-                if status != errSecSuccess && status != errSecItemNotFound {
-                    errorInfo = status.description
-                    errorShow = true
-                    return
+            for group in guestAccessGroups {
+                for secClass in [kSecClassGenericPassword, kSecClassInternetPassword, kSecClassCertificate, kSecClassKey, kSecClassIdentity] {
+                    let status = SecItemDelete([
+                        kSecClass: secClass,
+                        kSecAttrAccessGroup: group,
+                        kSecAttrSynchronizable: kSecAttrSynchronizableAny
+                    ] as CFDictionary)
+                    if status != errSecSuccess && status != errSecItemNotFound {
+                        throw status.description
+                    }
                 }
             }
         }
-        successInfo = "lc.settings.cleanKeychainComplete".loc
-        successShow = true
     }
 
     func clearTemporaryFiles() async {
@@ -392,89 +399,66 @@ struct LCDataManagementView : View {
 
 
     func moveDanglingFolders() async {
-        let fm = FileManager()
         do {
-            var appDataFoldersInUse : Set<String> = Set();
-            var tweakFoldersInUse : Set<String> = Set();
-            for app in sharedModel.apps {
-                if !app.appInfo.isShared {
-                    continue
-                }
-                for container in app.appInfo.containers {
-                    appDataFoldersInUse.update(with: container.folderName);
-                }
-
-                
-                if let folder = app.appInfo.tweakFolder {
-                    tweakFoldersInUse.update(with: folder);
-                }
-
-            }
-            
-            for app in sharedModel.hiddenApps {
-                if !app.appInfo.isShared {
-                    continue
-                }
-                for container in app.appInfo.containers {
-                    appDataFoldersInUse.update(with: container.folderName);
-                }
-                if let folder = app.appInfo.tweakFolder {
-                    tweakFoldersInUse.update(with: folder);
-                }
-
-            }
-            
-            var movedDataFolderCount = 0
-            let sharedDataFolders = try fm.contentsOfDirectory(atPath: LCPath.lcGroupDataPath.path)
-            for sharedDataFolder in sharedDataFolders {
-                if appDataFoldersInUse.contains(sharedDataFolder) {
-                    continue
-                }
-                try fm.moveItem(at: LCPath.lcGroupDataPath.appendingPathComponent(sharedDataFolder), to: LCPath.dataPath.appendingPathComponent(sharedDataFolder))
-                movedDataFolderCount += 1
-            }
-            
-            var movedTweakFolderCount = 0
-            let sharedTweakFolders = try fm.contentsOfDirectory(atPath: LCPath.lcGroupTweakPath.path)
-            for tweakFolderInUse in sharedTweakFolders {
-                if tweakFoldersInUse.contains(tweakFolderInUse) || tweakFolderInUse == "TweakLoader.dylib" {
-                    continue
-                }
-                try fm.moveItem(at: LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolderInUse), to: LCPath.tweakPath.appendingPathComponent(tweakFolderInUse))
-                movedTweakFolderCount += 1
-            }
-            successInfo = "lc.settings.moveDanglingFolderComplete %lld %lld".localizeWithFormat(movedDataFolderCount,movedTweakFolderCount)
+            let moved = try await Self.performMoveDanglingFolders(sharedModel: sharedModel)
+            successInfo = "lc.settings.moveDanglingFolderComplete %lld %lld".localizeWithFormat(moved.dataFolders, moved.tweakFolders)
             successShow = true
-            
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
         }
     }
+
+    static func performMoveDanglingFolders(sharedModel: SharedModel) async throws -> (dataFolders: Int, tweakFolders: Int) {
+        var appDataFoldersInUse: Set<String> = []
+        var tweakFoldersInUse: Set<String> = []
+        for app in sharedModel.apps + sharedModel.hiddenApps where app.appInfo.isShared {
+            for container in app.appInfo.containers {
+                appDataFoldersInUse.insert(container.folderName)
+            }
+            if let folder = app.appInfo.tweakFolder {
+                tweakFoldersInUse.insert(folder)
+            }
+        }
+
+        let inUseData = appDataFoldersInUse
+        let inUseTweaks = tweakFoldersInUse
+        return try await lcRunOffMain {
+            let fm = FileManager()
+            var movedDataFolderCount = 0
+            if fm.fileExists(atPath: LCPath.lcGroupDataPath.path) {
+                try fm.createDirectory(at: LCPath.dataPath, withIntermediateDirectories: true)
+                let sharedDataFolders = try fm.contentsOfDirectory(atPath: LCPath.lcGroupDataPath.path)
+                for sharedDataFolder in sharedDataFolders where !inUseData.contains(sharedDataFolder) {
+                    try fm.moveItem(
+                        at: LCPath.lcGroupDataPath.appendingPathComponent(sharedDataFolder),
+                        to: LCPath.dataPath.appendingPathComponent(sharedDataFolder)
+                    )
+                    movedDataFolderCount += 1
+                }
+            }
+
+            var movedTweakFolderCount = 0
+            if fm.fileExists(atPath: LCPath.lcGroupTweakPath.path) {
+                try fm.createDirectory(at: LCPath.tweakPath, withIntermediateDirectories: true)
+                let sharedTweakFolders = try fm.contentsOfDirectory(atPath: LCPath.lcGroupTweakPath.path)
+                for tweakFolder in sharedTweakFolders where !inUseTweaks.contains(tweakFolder) && tweakFolder != "TweakLoader.dylib" {
+                    try fm.moveItem(
+                        at: LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder),
+                        to: LCPath.tweakPath.appendingPathComponent(tweakFolder)
+                    )
+                    movedTweakFolderCount += 1
+                }
+            }
+            return (movedDataFolderCount, movedTweakFolderCount)
+        }
+    }
     
     func moveAppGroupFolderFromAppGroupToPrivate() {
-        let fm = FileManager()
         do {
-            if !fm.fileExists(atPath: LCPath.appGroupPath.path) {
-                try fm.createDirectory(atPath: LCPath.appGroupPath.path, withIntermediateDirectories: true)
-            }
-            if !fm.fileExists(atPath: LCPath.lcGroupAppGroupPath.path) {
-                try fm.createDirectory(atPath: LCPath.lcGroupAppGroupPath.path, withIntermediateDirectories: true)
-            }
-            
-            let privateFolderContents = try fm.contentsOfDirectory(at: LCPath.appGroupPath, includingPropertiesForKeys: nil)
-            let sharedFolderContents = try fm.contentsOfDirectory(at: LCPath.lcGroupAppGroupPath, includingPropertiesForKeys: nil)
-            if privateFolderContents.count > 0 {
-                errorInfo = "lc.settings.appGroupExistPrivate".loc
-                errorShow = true
-                return
-            }
-            for file in sharedFolderContents {
-                try fm.moveItem(at: file, to: LCPath.appGroupPath.appendingPathComponent(file.lastPathComponent))
-            }
+            _ = try Self.performMoveAppGroupFolderSync(toShared: false)
             successInfo = "lc.settings.appGroup.moveSuccess".loc
             successShow = true
-            
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
@@ -482,32 +466,36 @@ struct LCDataManagementView : View {
     }
     
     func moveAppGroupFolderFromPrivateToAppGroup() {
-        let fm = FileManager()
         do {
-            if !fm.fileExists(atPath: LCPath.appGroupPath.path) {
-                try fm.createDirectory(atPath: LCPath.appGroupPath.path, withIntermediateDirectories: true)
-            }
-            if !fm.fileExists(atPath: LCPath.lcGroupAppGroupPath.path) {
-                try fm.createDirectory(atPath: LCPath.lcGroupAppGroupPath.path, withIntermediateDirectories: true)
-            }
-            
-            let privateFolderContents = try fm.contentsOfDirectory(at: LCPath.appGroupPath, includingPropertiesForKeys: nil)
-            let sharedFolderContents = try fm.contentsOfDirectory(at: LCPath.lcGroupAppGroupPath, includingPropertiesForKeys: nil)
-            if sharedFolderContents.count > 0 {
-                errorInfo = "lc.settings.appGroupExist Shared".loc
-                errorShow = true
-                return
-            }
-            for file in privateFolderContents {
-                try fm.moveItem(at: file, to: LCPath.lcGroupAppGroupPath.appendingPathComponent(file.lastPathComponent))
-            }
+            _ = try Self.performMoveAppGroupFolderSync(toShared: true)
             successInfo = "lc.settings.appGroup.moveSuccess".loc
             successShow = true
-            
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
         }
+    }
+
+    nonisolated static func performMoveAppGroupFolderSync(toShared: Bool) throws -> Int {
+        let fm = FileManager()
+        if !fm.fileExists(atPath: LCPath.appGroupPath.path) {
+            try fm.createDirectory(atPath: LCPath.appGroupPath.path, withIntermediateDirectories: true)
+        }
+        if !fm.fileExists(atPath: LCPath.lcGroupAppGroupPath.path) {
+            try fm.createDirectory(atPath: LCPath.lcGroupAppGroupPath.path, withIntermediateDirectories: true)
+        }
+
+        let sourceDir = toShared ? LCPath.appGroupPath : LCPath.lcGroupAppGroupPath
+        let destDir = toShared ? LCPath.lcGroupAppGroupPath : LCPath.appGroupPath
+        let sourceContents = try fm.contentsOfDirectory(at: sourceDir, includingPropertiesForKeys: nil)
+        let destContents = try fm.contentsOfDirectory(at: destDir, includingPropertiesForKeys: nil)
+        if !destContents.isEmpty {
+            throw (toShared ? "lc.settings.appGroupExist Shared".loc : "lc.settings.appGroupExistPrivate".loc)
+        }
+        for file in sourceContents {
+            try fm.moveItem(at: file, to: destDir.appendingPathComponent(file.lastPathComponent))
+        }
+        return sourceContents.count
     }
     
     func copy(text: String) {

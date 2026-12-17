@@ -23,12 +23,16 @@ extension LCAppBannerViewController {
     }
 
     private func createClonedAppModel() async throws -> LCAppModel {
-        let appInfo = configuration.model.appInfo
+        try await Self.cloneAppModel(from: configuration.model)
+    }
+
+    static func cloneAppModel(from model: LCAppModel) async throws -> LCAppModel {
+        let appInfo = model.appInfo
         guard let sourceBundlePath = appInfo.bundlePath() else {
             throw "Unable to read app bundle path."
         }
 
-        let isShared = configuration.model.uiIsShared
+        let isShared = model.uiIsShared
         let sourceBundleURL = URL(fileURLWithPath: sourceBundlePath, isDirectory: true)
         let targetRootURL = isShared ? LCPath.lcGroupBundlePath : LCPath.bundlePath
         let stemSource = (appInfo.bundleIdentifier() ?? appInfo.displayName() ?? "ClonedApp").sanitizeNonACSII()
@@ -67,7 +71,7 @@ extension LCAppBannerViewController {
             clonedAppInfo.isShared = isShared
             clonedAppInfo.spoofSDKVersion = true
             clonedAppInfo.installationDate = Date.now
-            try await signClonedAppIfNeeded(clonedAppInfo)
+            try await Self.signClonedAppIfNeeded(clonedAppInfo)
             if !clonedAppInfo.is32bit,
                let bundleId = clonedAppInfo.bundleIdentifier(), !bundleId.isEmpty {
                 let folderName = UUID().uuidString
@@ -84,7 +88,7 @@ extension LCAppBannerViewController {
                 clonedAppInfo.dataUUID = folderName
                 clonedAppInfo.save()
             }
-            return LCAppModel(appInfo: clonedAppInfo, delegate: configuration.model.delegate)
+            return LCAppModel(appInfo: clonedAppInfo, delegate: model.delegate ?? DataManager.shared.model.appModelDelegate)
         } catch {
             try? FileManager.default.removeItem(at: destinationBundleURL)
             throw error
@@ -135,7 +139,7 @@ extension LCAppBannerViewController {
         }
     }
 
-    private func signClonedAppIfNeeded(_ clonedAppInfo: LCAppInfo) async throws {
+    private static func signClonedAppIfNeeded(_ clonedAppInfo: LCAppInfo) async throws {
         let (signSuccess, signError) = await withCheckedContinuation { (continuation: CheckedContinuation<(Bool, String?), Never>) in
             clonedAppInfo.patchExecAndSignIfNeed(completionHandler: { success, error in
                 continuation.resume(returning: (success, error))
@@ -371,15 +375,11 @@ extension LCAppBannerViewController {
     }
 
     private func createExportIPA(includeData: Bool) async throws -> URL {
-        let appInfo = configuration.model.appInfo
-        guard let bundlePath = appInfo.bundlePath() else {
-            throw "Unable to read app bundle path."
-        }
-
+        let model = configuration.model
         var containerDataURL: URL? = nil
         var containerHasBookmark = false
         if includeData {
-            guard let container = configuration.model.uiSelectedContainer else {
+            guard let container = model.uiSelectedContainer else {
                 throw "Select a container before exporting app data."
             }
             if container.storageBookMark != nil && container.resolvedContainerURL == nil {
@@ -389,6 +389,28 @@ extension LCAppBannerViewController {
             }
             containerDataURL = container.containerURL
             containerHasBookmark = (container.storageBookMark != nil)
+        }
+        return try await Self.exportIPAArchive(
+            for: model,
+            containerURL: containerDataURL,
+            containerNeedsSecurityScope: containerHasBookmark,
+            includeData: includeData
+        )
+    }
+
+    static func exportIPAArchive(
+        for model: LCAppModel,
+        containerURL: URL?,
+        containerNeedsSecurityScope: Bool,
+        includeData: Bool,
+        destinationDirectory: URL? = nil
+    ) async throws -> URL {
+        let appInfo = model.appInfo
+        guard let bundlePath = appInfo.bundlePath() else {
+            throw "Unable to read app bundle path."
+        }
+        if includeData && containerURL == nil {
+            throw "Select a container before exporting app data."
         }
         let appName = Self.sanitizedFileStem(appInfo.displayName() ?? "App")
         let fallbackExecStem = Self.sanitizedFileStem(appInfo.info()?["CFBundleExecutable"] as? String ?? appName)
@@ -415,12 +437,12 @@ extension LCAppBannerViewController {
                 "skipSymlinks": false
             ]]
 
-            if let dataURL = containerDataURL {
-                if containerHasBookmark && !dataURL.startAccessingSecurityScopedResource() {
+            if includeData, let dataURL = containerURL {
+                if containerNeedsSecurityScope && !dataURL.startAccessingSecurityScopedResource() {
                     throw "Unable to access selected external container."
                 }
                 defer {
-                    if containerHasBookmark {
+                    if containerNeedsSecurityScope {
                         dataURL.stopAccessingSecurityScopedResource()
                     }
                 }
@@ -437,7 +459,7 @@ extension LCAppBannerViewController {
             }
 
             let fileName = includeData ? "\(appName)-with-data.ipa" : "\(appName).ipa"
-            let exportURL = try Self.makeScopedExportArtifactURL(fileName: fileName, fileManager: fm)
+            let exportURL = try Self.makeExportOutputURL(fileName: fileName, destinationDirectory: destinationDirectory, fileManager: fm)
             if let archiveError = LCCreateZipArchive(exportURL.path, mappings) {
                 throw archiveError
             }
@@ -454,18 +476,30 @@ extension LCAppBannerViewController {
                 ? "lc.container.externalStorageUnavailable".loc
                 : "lc.container.bookmarkResolveInProgress".loc
         }
+        return try await Self.exportDataArchive(
+            appDisplayName: configuration.model.appInfo.displayName() ?? "App",
+            containerName: container.name,
+            containerURL: container.containerURL,
+            needsSecurityScope: container.storageBookMark != nil
+        )
+    }
 
-        let containerURL = container.containerURL
-        let needsSecurityAccess = container.storageBookMark != nil
-        let appName = Self.sanitizedFileStem(configuration.model.appInfo.displayName() ?? "App")
-        let containerName = Self.sanitizedFileStem(container.name)
+    static func exportDataArchive(
+        appDisplayName: String,
+        containerName rawContainerName: String,
+        containerURL: URL,
+        needsSecurityScope: Bool,
+        destinationDirectory: URL? = nil
+    ) async throws -> URL {
+        let appName = Self.sanitizedFileStem(appDisplayName)
+        let containerName = Self.sanitizedFileStem(rawContainerName)
 
         return try await Task.detached(priority: .userInitiated) {
-            if needsSecurityAccess && !containerURL.startAccessingSecurityScopedResource() {
+            if needsSecurityScope && !containerURL.startAccessingSecurityScopedResource() {
                 throw "Unable to access selected external container."
             }
             defer {
-                if needsSecurityAccess {
+                if needsSecurityScope {
                     containerURL.stopAccessingSecurityScopedResource()
                 }
             }
@@ -476,7 +510,11 @@ extension LCAppBannerViewController {
                 throw "Selected container path is not a directory."
             }
 
-            let exportURL = try Self.makeScopedExportArtifactURL(fileName: "\(appName)-\(containerName)-data.zip", fileManager: fm)
+            let exportURL = try Self.makeExportOutputURL(
+                fileName: "\(appName)-\(containerName)-data.zip",
+                destinationDirectory: destinationDirectory,
+                fileManager: fm
+            )
             let mappings: [[String: Any]] = [[
                 "sourcePath": containerURL.path,
                 "archivePrefix": "",
@@ -491,7 +529,15 @@ extension LCAppBannerViewController {
     }
 
     private func createSelectedBinaryArchive(selectedItems: [AppBinaryExportItem]) async throws -> URL {
-        let appInfo = configuration.model.appInfo
+        try await Self.exportBinaryArchive(for: configuration.model, selectedItems: selectedItems)
+    }
+
+    static func exportBinaryArchive(
+        for model: LCAppModel,
+        selectedItems: [AppBinaryExportItem],
+        destinationDirectory: URL? = nil
+    ) async throws -> URL {
+        let appInfo = model.appInfo
         guard appInfo.bundlePath() != nil else {
             throw "Unable to read app bundle path."
         }
@@ -512,7 +558,11 @@ extension LCAppBannerViewController {
                 try fm.copyItem(at: item.url, to: destinationURL)
             }
 
-            let archiveURL = try Self.makeScopedExportArtifactURL(fileName: "\(appName)-dylibs-frameworks.zip", fileManager: fm)
+            let archiveURL = try Self.makeExportOutputURL(
+                fileName: "\(appName)-dylibs-frameworks.zip",
+                destinationDirectory: destinationDirectory,
+                fileManager: fm
+            )
             let mappings: [[String: Any]] = [[
                 "sourcePath": contentRoot.path,
                 "archivePrefix": "",
@@ -523,6 +573,18 @@ extension LCAppBannerViewController {
             }
             return archiveURL
         }.value
+    }
+
+    nonisolated private static func makeExportOutputURL(
+        fileName: String,
+        destinationDirectory: URL?,
+        fileManager: FileManager
+    ) throws -> URL {
+        if let destinationDirectory {
+            try fileManager.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+            return Self.nextAvailableCopyURL(for: destinationDirectory.appendingPathComponent(fileName))
+        }
+        return try Self.makeScopedExportArtifactURL(fileName: fileName, fileManager: fileManager)
     }
 
     nonisolated private static func makeScopedExportArtifactURL(fileName: String, fileManager: FileManager) throws -> URL {

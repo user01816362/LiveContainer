@@ -1937,7 +1937,7 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         activeBuildTask?.cancel()
     }
 
-    private func performBuild(
+    func performBuild(
         projectId: String,
         launchMode: LCStudioLaunchMode,
         optimizationOverride: String?
