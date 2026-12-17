@@ -223,15 +223,23 @@ enum LCDumpSearchIndex {
         let safeOffset = max(0, offset)
 
         let dbURL = dumpDirectoryURL.appendingPathComponent(databaseFileName)
-        if FileManager.default.fileExists(atPath: dbURL.path) {
-            return try searchSQLite(
-                databaseURL: dbURL,
-                query: trimmed,
-                scope: scope,
-                targetSlug: targetSlug,
-                limit: safeLimit,
-                offset: safeOffset
-            )
+        if FileManager.default.fileExists(atPath: dbURL.path),
+           let ftsQuery = makeSafeFTS5Query(trimmed) {
+            do {
+                return try searchSQLite(
+                    databaseURL: dbURL,
+                    ftsQuery: ftsQuery,
+                    scope: scope,
+                    targetSlug: targetSlug,
+                    limit: safeLimit,
+                    offset: safeOffset
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Fall back to bounded streaming scan when the SQLite FTS5 index is corrupt,
+                // unreadable, or rejects an unusual query expression.
+            }
         }
 
         return try searchStreamingFallback(
@@ -246,36 +254,66 @@ enum LCDumpSearchIndex {
 
     // MARK: - Safe FTS5 Query Escaping
 
-    /// Escapes arbitrary user input into a safe FTS5 MATCH expression by quoting
-    /// every token so operators and punctuation (`@`, `+`, `-`, `:`, `.`, `"`)
-    /// never cause SQLite FTS5 syntax errors.
+    /// Extracts Unicode alphanumeric/connector token sequences into a safe FTS5 MATCH
+    /// expression, skipping standalone punctuation tokens (`-`, `+`, `*`, `:`, `(`, `)`,
+    /// `[`, `]`, `->`, `::`, `//`). Returns `nil` when no searchable FTS5 tokens remain
+    /// so callers fall back cleanly to `searchStreamingFallback`.
     static func makeSafeFTS5Query(_ rawQuery: String) -> String? {
-        let tokens = rawQuery
-            .replacingOccurrences(of: "\0", with: "")
-            .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
-            .filter { !$0.isEmpty }
+        let cleaned = rawQuery.replacingOccurrences(of: "\0", with: "")
+        var tokens: [String] = []
+        var currentScalars: [UnicodeScalar] = []
+        var currentHasAlphanumeric = false
+
+        func flushCurrentToken() {
+            if currentHasAlphanumeric, !currentScalars.isEmpty {
+                tokens.append(String(String.UnicodeScalarView(currentScalars)))
+            }
+            currentScalars.removeAll(keepingCapacity: true)
+            currentHasAlphanumeric = false
+        }
+
+        for scalar in cleaned.unicodeScalars {
+            let isAlnum = CharacterSet.alphanumerics.contains(scalar)
+            let isConnector = scalar == "_" || scalar.properties.generalCategory == .connectorPunctuation
+            if isAlnum || isConnector {
+                currentScalars.append(scalar)
+                if isAlnum {
+                    currentHasAlphanumeric = true
+                }
+            } else {
+                flushCurrentToken()
+            }
+        }
+        flushCurrentToken()
 
         guard !tokens.isEmpty else { return nil }
 
-        let clauses = tokens.map { token -> String in
+        var seen = Set<String>()
+        var clauses: [String] = []
+        clauses.reserveCapacity(min(tokens.count, 24))
+        for token in tokens {
+            let key = token.lowercased()
+            guard seen.insert(key).inserted else { continue }
             let escaped = token.replacingOccurrences(of: "\"", with: "\"\"")
-            return "{title body} : \"\(escaped)\"*"
+            clauses.append("{title body} : \"\(escaped)\"*")
+            if clauses.count >= 24 {
+                break
+            }
         }
-        return clauses.joined(separator: " AND ")
+        return clauses.isEmpty ? nil : clauses.joined(separator: " AND ")
     }
 
     // MARK: - SQLite3 FTS5 Query Runner
 
     private static func searchSQLite(
         databaseURL: URL,
-        query: String,
+        ftsQuery: String,
         scope: LCDumpSearchScope,
         targetSlug: String?,
         limit: Int,
         offset: Int
     ) throws -> [LCDumpSearchHit] {
-        guard let ftsQuery = makeSafeFTS5Query(query) else { return [] }
+        guard !ftsQuery.isEmpty else { return [] }
 
         var openedDB: OpaquePointer?
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
@@ -464,20 +502,57 @@ enum LCDumpSearchIndex {
                 }
             }
 
-            // 3. Entitlements
+            // 3. Entitlements (XML plist, decoded DER XML, and codesign summary)
             if scope == .all || scope == .entitlements {
                 let codesignURL = targetDir.appendingPathComponent("macho/codesign.json")
                 if let codesign: LCDumpStoredCodeSign = decodeBoundedJSON(at: codesignURL, decoder: decoder) {
-                    let entRel = codesign.hasXMLEntitlements
-                        ? "targets/\(slug)/macho/entitlements.plist"
-                        : "targets/\(slug)/macho/codesign.json"
+                    let entRel: String
+                    if codesign.hasXMLEntitlements {
+                        entRel = "targets/\(slug)/macho/entitlements.plist"
+                    } else if codesign.hasDEREntitlementsXML {
+                        entRel = "targets/\(slug)/macho/der_entitlements.xml"
+                    } else {
+                        entRel = "targets/\(slug)/macho/codesign.json"
+                    }
+
+                    var matchedKeys = Set<String>()
                     for item in codesign.entitlements {
                         try Task.checkCancellation()
                         let haystack = "\(item.key) \(item.value)".lowercased()
                         if matchesAllTokens(tokens, in: haystack) {
+                            matchedKeys.insert(item.key)
                             if recordHit(slug: slug, hitScope: .entitlements, title: item.key, subtitle: item.value, relativePath: entRel) {
                                 return hits
                             }
+                        }
+                    }
+
+                    if codesign.hasDEREntitlementsXML {
+                        let derRel = "targets/\(slug)/macho/der_entitlements.xml"
+                        let derURL = targetDir.appendingPathComponent("macho/der_entitlements.xml")
+                        if FileManager.default.fileExists(atPath: derURL.path) {
+                            var reachedLimit = false
+                            try streamLines(at: derURL) { line in
+                                let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !trimmedLine.isEmpty else { return true }
+                                guard matchesAllTokens(tokens, in: trimmedLine.lowercased()) else { return true }
+                                // Skip lines that simply repeat an already-reported entitlement key
+                                if matchedKeys.contains(where: { trimmedLine.contains($0) }) {
+                                    return true
+                                }
+                                if recordHit(
+                                    slug: slug,
+                                    hitScope: .entitlements,
+                                    title: String(trimmedLine.prefix(180)),
+                                    subtitle: "DER Entitlements XML",
+                                    relativePath: derRel
+                                ) {
+                                    reachedLimit = true
+                                    return false
+                                }
+                                return true
+                            }
+                            if reachedLimit { return hits }
                         }
                     }
                 }

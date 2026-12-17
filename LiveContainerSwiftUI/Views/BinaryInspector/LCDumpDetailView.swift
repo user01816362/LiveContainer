@@ -56,6 +56,12 @@ private enum LCDumpNoteFile: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+private struct LCDumpPendingNoteDraft: Equatable {
+    let dumpId: String
+    let fileName: String
+    let content: String
+}
+
 private struct LCDumpFileReaderRequest: Identifiable, Sendable {
     var id: String { "\(dumpId)::\(relativePath)" }
     let dumpId: String
@@ -86,6 +92,7 @@ struct LCDumpDetailView: View {
     let dumpId: String
     let initialTitle: String
     let showsDoneButton: Bool
+    let onAskAgent: ((String) -> Void)?
 
     private let store = LCDumpStore.shared
     @Environment(\.dismiss) private var dismiss
@@ -98,10 +105,14 @@ struct LCDumpDetailView: View {
     @State private var summaryMarkdown: String = ""
     @State private var isLoadingManifest = true
     @State private var loadError: String?
+    @State private var isDumpRemoved = false
+    @State private var hasObservedEntryInStore = false
 
     @State private var excludeCachesOnExport = true
     @State private var isExportingZip = false
     @State private var isRedumping = false
+    @State private var isDeleting = false
+    @State private var pendingNoteDraft: LCDumpPendingNoteDraft?
     @State private var shareItem: LCDumpShareItem?
     @State private var fileReaderRequest: LCDumpFileReaderRequest?
     @State private var showDiffSheet = false
@@ -109,10 +120,16 @@ struct LCDumpDetailView: View {
     @State private var actionError: String?
     @State private var toastMessage: String?
 
-    init(dumpId: String, initialTitle: String, showsDoneButton: Bool = false) {
+    init(
+        dumpId: String,
+        initialTitle: String,
+        showsDoneButton: Bool = false,
+        onAskAgent: ((String) -> Void)? = nil
+    ) {
         self.dumpId = dumpId
         self.initialTitle = initialTitle
         self.showsDoneButton = showsDoneButton
+        self.onAskAgent = onAskAgent
     }
 
     private var currentDumpId: String {
@@ -123,17 +140,52 @@ struct LCDumpDetailView: View {
         manifest?.displayName ?? initialTitle
     }
 
+    private var storeDumpIds: [String] {
+        store.entries.map(\.dumpId)
+    }
+
+    private func askAgentAboutDumpPrompt() -> String {
+        let name = manifest?.displayName ?? initialTitle
+        let bundlePart = LCDumpDisplayHelpers.nonEmpty(manifest?.bundleIdentifier).map { " (`\($0)`)" } ?? ""
+        return "Analyze organized binary dump `\(currentDumpId)` for \(name)\(bundlePart). Inspect its manifest, entitlements, ObjC/Swift surface, linked dylibs, and notable security or compatibility findings."
+    }
+
+    private func showToast(_ message: String) {
+        withAnimation(.snappy(duration: 0.25)) {
+            toastMessage = message
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            LCDumpDetailTabBar(activeTab: $activeTab)
-
-            if store.isDumping || isRedumping {
-                LCDumpProgressBanner(progress: store.activeProgress, compact: true)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 8)
+            if !isDumpRemoved {
+                LCDumpDetailTabBar(activeTab: $activeTab)
             }
 
-            if isLoadingManifest && manifest == nil {
+            if store.isDumping || isRedumping {
+                LCDumpProgressBanner(
+                    progress: store.activeProgress,
+                    compact: true,
+                    onCancel: isRedumping ? { store.cancelActiveDump() } : nil
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+            }
+
+            if isDumpRemoved {
+                ContentUnavailableView {
+                    Label("Dump Removed", systemImage: "trash.slash")
+                } description: {
+                    Text("This binary dump is no longer available on disk.")
+                } actions: {
+                    Button("Close") { dismiss() }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.regular)
+                        .buttonBorderShape(.capsule)
+                        .fixedSize()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if isLoadingManifest && manifest == nil {
                 ProgressView("Loading binary dump…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let loadError, manifest == nil {
@@ -146,6 +198,9 @@ struct LCDumpDetailView: View {
                         Task { await loadDumpData() }
                     }
                     .buttonStyle(.glassProminent)
+                    .controlSize(.regular)
+                    .buttonBorderShape(.capsule)
+                    .fixedSize()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let manifest {
@@ -159,7 +214,11 @@ struct LCDumpDetailView: View {
                         excludeCachesOnExport: $excludeCachesOnExport,
                         isExportingZip: isExportingZip,
                         isRedumping: isRedumping || store.isDumping,
+                        isDeleting: isDeleting,
                         canCompare: store.entries.count >= 2,
+                        onAskAgent: onAskAgent.map { callback in
+                            { callback(askAgentAboutDumpPrompt()) }
+                        },
                         onExportZip: {
                             Task { await exportZip() }
                         },
@@ -188,7 +247,7 @@ struct LCDumpDetailView: View {
                             activeTab = .metadata
                         },
                         onCopyFeedback: { label in
-                            toastMessage = "Copied \(label)"
+                            showToast("Copied \(label)")
                         }
                     )
                 case .search:
@@ -203,7 +262,7 @@ struct LCDumpDetailView: View {
                             )
                         },
                         onCopiedHit: { title in
-                            toastMessage = "Copied \(title)"
+                            showToast("Copied \(title)")
                         }
                     )
                 case .headers:
@@ -236,8 +295,9 @@ struct LCDumpDetailView: View {
                 case .notes:
                     LCDumpNotesTabView(
                         dumpId: currentDumpId,
+                        pendingNoteDraft: $pendingNoteDraft,
                         onSaved: { fileName in
-                            toastMessage = "Saved \(fileName)"
+                            showToast("Saved \(fileName)")
                         }
                     )
                 }
@@ -253,11 +313,28 @@ struct LCDumpDetailView: View {
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if isExportingZip {
+                if let onAskAgent, !isDumpRemoved, manifest != nil {
+                    Button {
+                        onAskAgent(askAgentAboutDumpPrompt())
+                    } label: {
+                        Image(systemName: "sparkles")
+                    }
+                    .accessibilityLabel("Ask Agent")
+                    .accessibilityHint("Open AI Agent with this binary dump")
+                }
+
+                if isExportingZip || isDeleting {
                     ProgressView()
-                        .accessibilityLabel("Exporting ZIP archive")
-                } else if let manifest {
+                        .accessibilityLabel(isDeleting ? "Deleting dump" : "Exporting ZIP archive")
+                } else if !isDumpRemoved, let manifest {
                     Menu {
+                        if let onAskAgent {
+                            Button("Ask Agent to Analyze", systemImage: "sparkles") {
+                                onAskAgent(askAgentAboutDumpPrompt())
+                            }
+                            Divider()
+                        }
+
                         Button("Export ZIP Archive", systemImage: "doc.zipper") {
                             Task { await exportZip() }
                         }
@@ -282,6 +359,7 @@ struct LCDumpDetailView: View {
                         Button("Delete Dump", systemImage: "trash", role: .destructive) {
                             showDeleteConfirmation = true
                         }
+                        .disabled(isDeleting)
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
@@ -293,29 +371,41 @@ struct LCDumpDetailView: View {
             LCDumpFileReaderSheet(
                 dumpId: request.dumpId,
                 title: request.title,
-                relativePath: request.relativePath
+                relativePath: request.relativePath,
+                onAskAgent: onAskAgent
             )
         }
         .sheet(item: $shareItem) { item in
             ActivityViewController(activityItems: [item.url])
+                .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showDiffSheet) {
+            let currentEntry = store.entries.first(where: { $0.dumpId == currentDumpId })
+            let currentBundleId = LCDumpDisplayHelpers.nonEmpty(manifest?.bundleIdentifier)
             let otherEntry = store.entries.first { candidate in
                 candidate.dumpId != currentDumpId
-                    && LCDumpDisplayHelpers.nonEmpty(candidate.bundleIdentifier)
-                        == LCDumpDisplayHelpers.nonEmpty(manifest?.bundleIdentifier)
+                    && currentBundleId != nil
+                    && LCDumpDisplayHelpers.nonEmpty(candidate.bundleIdentifier) == currentBundleId
             } ?? store.entries.first(where: { $0.dumpId != currentDumpId })
+
+            let currentTime = currentEntry.map { LCDumpDisplayHelpers.sortTimestamp($0.createdAt) }
+                ?? manifest.map { LCDumpDisplayHelpers.sortTimestamp($0.createdAt) }
+                ?? 0
+            let otherTime = otherEntry.map { LCDumpDisplayHelpers.sortTimestamp($0.createdAt) } ?? 0
+            let orderedOldId: String? = (otherEntry != nil && currentTime < otherTime) ? currentDumpId : otherEntry?.dumpId
+            let orderedNewId: String? = (otherEntry != nil && currentTime < otherTime) ? otherEntry?.dumpId : currentDumpId
 
             LCDumpDiffSheet(
                 entries: store.entries,
-                initialOldDumpId: otherEntry?.dumpId,
-                initialNewDumpId: currentDumpId
+                initialOldDumpId: orderedOldId,
+                initialNewDumpId: orderedNewId
             )
         }
         .confirmationDialog("Delete This Dump?", isPresented: $showDeleteConfirmation, titleVisibility: .visible) {
             Button("Delete \"\(navigationTitleText)\"", role: .destructive) {
                 Task { await deleteCurrentDump() }
             }
+            .disabled(isDeleting)
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("All extracted headers, metadata, search indexes, and notes for this dump will be permanently removed.")
@@ -334,15 +424,31 @@ struct LCDumpDetailView: View {
                     .glassEffect(.regular, in: .capsule)
                     .padding(.bottom, 18)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .allowsHitTesting(false)
             }
         }
+        .animation(.snappy(duration: 0.25), value: toastMessage)
         .task(id: currentDumpId) {
+            isDumpRemoved = false
+            hasObservedEntryInStore = store.entries.contains(where: { $0.dumpId == currentDumpId })
             await loadDumpData()
+        }
+        .onChange(of: storeDumpIds) { _, ids in
+            if ids.contains(currentDumpId) {
+                hasObservedEntryInStore = true
+                if isDumpRemoved {
+                    isDumpRemoved = false
+                }
+            } else if hasObservedEntryInStore {
+                isDumpRemoved = true
+            }
         }
         .task(id: toastMessage) {
             guard toastMessage != nil else { return }
             try? await Task.sleep(for: .seconds(1.8))
-            toastMessage = nil
+            withAnimation(.snappy(duration: 0.25)) {
+                toastMessage = nil
+            }
         }
     }
 
@@ -362,12 +468,19 @@ struct LCDumpDetailView: View {
             guard !Task.isCancelled else { return }
             manifest = resolvedManifest
             summaryMarkdown = resolvedSummary
+            if store.entries.contains(where: { $0.dumpId == currentDumpId }) {
+                hasObservedEntryInStore = true
+            }
             if selectedTargetSlug.isEmpty || !resolvedManifest.targets.contains(where: { $0.slug == selectedTargetSlug }) {
                 selectedTargetSlug = resolvedManifest.targets.first?.slug ?? ""
             }
         } catch {
             guard !Task.isCancelled else { return }
-            loadError = error.localizedDescription
+            if case LCDumpStoreError.dumpNotFound = error {
+                isDumpRemoved = true
+            } else {
+                loadError = error.localizedDescription
+            }
         }
     }
 
@@ -391,6 +504,22 @@ struct LCDumpDetailView: View {
             return
         }
 
+        // Flush any unsaved note edits before copying `notes/` into the new dump snapshot.
+        if let pending = pendingNoteDraft, pending.dumpId == currentDumpId {
+            do {
+                try await store.saveNote(
+                    dumpId: pending.dumpId,
+                    fileName: pending.fileName,
+                    content: pending.content,
+                    append: false
+                )
+                pendingNoteDraft = nil
+            } catch {
+                actionError = "Could not save pending note changes before re-dumping: \(error.localizedDescription)"
+                return
+            }
+        }
+
         isRedumping = true
         defer { isRedumping = false }
         do {
@@ -404,15 +533,21 @@ struct LCDumpDetailView: View {
                 preservingNotesFrom: currentDumpId
             )
             overrideDumpId = newManifest.dumpId
-            toastMessage = "Re-dumped with notes preserved"
+            showToast("Re-dumped with notes preserved")
+        } catch is CancellationError {
+            return
         } catch {
             actionError = error.localizedDescription
         }
     }
 
     private func deleteCurrentDump() async {
+        guard !isDeleting else { return }
+        isDeleting = true
+        defer { isDeleting = false }
         do {
             try await store.deleteDump(dumpId: currentDumpId)
+            isDumpRemoved = true
             dismiss()
         } catch {
             actionError = error.localizedDescription
@@ -451,7 +586,8 @@ struct LCDumpDetailView: View {
                 LCPath.bundlePath,
                 LCPath.lcGroupDocPath,
                 LCPath.lcGroupBundlePath,
-                LCPath.tweakPath
+                LCPath.tweakPath,
+                LCPath.lcGroupTweakPath
             ]
             for base in baseCandidates {
                 let candidate = base.appendingPathComponent(sourceRel)
@@ -472,20 +608,33 @@ private struct LCDumpDetailTabBar: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(LCDumpDetailTab.allCases) { tab in
-                    let isSelected = activeTab == tab
-                    Button {
-                        activeTab = tab
-                    } label: {
-                        Label(tab.rawValue, systemImage: tab.systemImage)
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    ForEach(LCDumpDetailTab.allCases) { tab in
+                        let isSelected = activeTab == tab
+                        if isSelected {
+                            Button {
+                                activeTab = tab
+                            } label: {
+                                Label(tab.rawValue, systemImage: tab.systemImage)
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.small)
+                            .fixedSize()
+                            .accessibilityAddTraits(.isSelected)
+                        } else {
+                            Button {
+                                activeTab = tab
+                            } label: {
+                                Label(tab.rawValue, systemImage: tab.systemImage)
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                            .fixedSize()
+                        }
                     }
-                    .buttonStyle(.glass)
-                    .tint(isSelected ? .accentColor : .secondary)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
             .padding(.horizontal, 14)
@@ -504,7 +653,9 @@ private struct LCDumpSummaryTabView: View {
     @Binding var excludeCachesOnExport: Bool
     let isExportingZip: Bool
     let isRedumping: Bool
+    let isDeleting: Bool
     let canCompare: Bool
+    let onAskAgent: (() -> Void)?
     let onExportZip: () -> Void
     let onRedump: (LCDumpProfile) -> Void
     let onCompare: () -> Void
@@ -535,7 +686,8 @@ private struct LCDumpSummaryTabView: View {
                 totalObjCCategories: manifest.totalObjCCategories,
                 totalSwiftTypes: manifest.totalSwiftTypes,
                 totalSymbols: manifest.totalSymbols,
-                totalStrings: manifest.totalStrings
+                totalStrings: manifest.totalStrings,
+                onAskAgent: onAskAgent
             )
 
             LCDumpSummaryActionsSection(
@@ -545,7 +697,9 @@ private struct LCDumpSummaryTabView: View {
                 excludeCachesOnExport: $excludeCachesOnExport,
                 isExportingZip: isExportingZip,
                 isRedumping: isRedumping,
+                isDeleting: isDeleting,
                 canCompare: canCompare,
+                onAskAgent: onAskAgent,
                 onExportZip: onExportZip,
                 onRedump: onRedump,
                 onCompare: onCompare,
@@ -605,17 +759,32 @@ private struct LCDumpSummaryOverviewSection: View {
     let totalSwiftTypes: Int
     let totalSymbols: Int
     let totalStrings: Int
+    let onAskAgent: (() -> Void)?
 
     var body: some View {
         Section("Overview & Disk Usage") {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(displayName)
-                    .font(.headline)
-                if let bundleIdentifier {
-                    Text(bundleIdentifier)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(displayName)
+                            .font(.headline)
+                        if let bundleIdentifier {
+                            Text(bundleIdentifier)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+
+                    if let onAskAgent {
+                        Spacer(minLength: 8)
+                        Button("Ask Agent", systemImage: "sparkles", action: onAskAgent)
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .buttonBorderShape(.capsule)
+                            .fixedSize()
+                    }
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -674,7 +843,9 @@ private struct LCDumpSummaryActionsSection: View {
     @Binding var excludeCachesOnExport: Bool
     let isExportingZip: Bool
     let isRedumping: Bool
+    let isDeleting: Bool
     let canCompare: Bool
+    let onAskAgent: (() -> Void)?
     let onExportZip: () -> Void
     let onRedump: (LCDumpProfile) -> Void
     let onCompare: () -> Void
@@ -682,6 +853,12 @@ private struct LCDumpSummaryActionsSection: View {
 
     var body: some View {
         Section("Actions") {
+            if let onAskAgent {
+                Button(action: onAskAgent) {
+                    Label("Ask Agent to Analyze Dump", systemImage: "sparkles")
+                }
+            }
+
             Toggle(isOn: $excludeCachesOnExport) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Exclude Search & String Caches")
@@ -735,8 +912,9 @@ private struct LCDumpSummaryActionsSection: View {
             .disabled(!canCompare)
 
             Button(role: .destructive, action: onRequestDelete) {
-                Label("Delete Dump", systemImage: "trash")
+                Label(isDeleting ? "Deleting Dump…" : "Delete Dump", systemImage: "trash")
             }
+            .disabled(isDeleting)
         }
     }
 }
@@ -879,7 +1057,14 @@ private struct LCDumpTargetCardRow: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Image(systemName: "doc.on.doc")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                     }
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Copy UUID \(uuid)")
@@ -889,11 +1074,15 @@ private struct LCDumpTargetCardRow: View {
                 if hasObjCHeaders || hasSwiftFiles {
                     Button("Headers", systemImage: "chevron.left.forwardslash.chevron.right", action: onOpenHeaders)
                         .font(.caption.weight(.semibold))
-                        .buttonStyle(.glass)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
                 }
                 Button("Metadata", systemImage: "list.bullet.rectangle", action: onOpenMetadata)
                     .font(.caption.weight(.semibold))
-                    .buttonStyle(.glass)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
             }
         }
         .padding(.vertical, 4)
@@ -921,11 +1110,15 @@ private struct LCDumpSummaryMarkdownSection: View {
                     HStack(spacing: 8) {
                         Button("Copy", systemImage: "doc.on.doc", action: onCopy)
                             .font(.caption.weight(.semibold))
-                            .buttonStyle(.glass)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize()
 
                         Button("Full Reader", systemImage: "arrow.up.left.and.arrow.down.right", action: onOpenFullReader)
                             .font(.caption.weight(.semibold))
-                            .buttonStyle(.glass)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize()
                     }
 
                     Text(markdown)
@@ -960,7 +1153,9 @@ private struct LCDumpSearchTabView: View {
     @State private var isLoadingMore = false
     @State private var canLoadMore = false
     @State private var searchError: String?
+    @State private var paginationError: String?
     @State private var hasExecutedQuery = false
+    @State private var searchGeneration = 0
 
     private var searchTaskKey: String {
         "\(dumpId)|\(selectedScope.id)|\(targetFilterSlug)|\(query)"
@@ -1021,7 +1216,22 @@ private struct LCDumpSearchTabView: View {
                             )
                         }
 
-                        if canLoadMore {
+                        if let paginationError {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Label(paginationError, systemImage: "exclamationmark.triangle")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                Button("Retry Loading More") {
+                                    Task { await loadMoreHits() }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize()
+                                .disabled(isLoadingMore)
+                            }
+                            .padding(.vertical, 2)
+                        } else if canLoadMore {
                             Button {
                                 Task { await loadMoreHits() }
                             } label: {
@@ -1045,12 +1255,27 @@ private struct LCDumpSearchTabView: View {
                 .listStyle(.insetGrouped)
             }
         }
+        .onChange(of: dumpId) { _, _ in
+            targetFilterSlug = ""
+            paginationError = nil
+            searchGeneration += 1
+        }
+        .onChange(of: targets.map(\.slug)) { _, slugs in
+            if !targetFilterSlug.isEmpty && !slugs.contains(targetFilterSlug) {
+                targetFilterSlug = ""
+            }
+        }
         .task(id: searchTaskKey) {
             await runDebouncedSearch()
         }
     }
 
     private func runDebouncedSearch() async {
+        searchGeneration += 1
+        let generation = searchGeneration
+        paginationError = nil
+        isLoadingMore = false
+
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             hits = []
@@ -1065,7 +1290,7 @@ private struct LCDumpSearchTabView: View {
         searchError = nil
         do {
             try await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == searchGeneration else { return }
             let scope = selectedScope
             let slug = targetFilterSlug.isEmpty ? nil : targetFilterSlug
             let results = try await store.searchDump(
@@ -1076,7 +1301,7 @@ private struct LCDumpSearchTabView: View {
                 limit: pageSize,
                 offset: 0
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == searchGeneration else { return }
             hits = results
             canLoadMore = results.count >= pageSize
             hasExecutedQuery = true
@@ -1084,7 +1309,7 @@ private struct LCDumpSearchTabView: View {
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == searchGeneration else { return }
             searchError = error.localizedDescription
             isSearching = false
         }
@@ -1093,22 +1318,37 @@ private struct LCDumpSearchTabView: View {
     private func loadMoreHits() async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isLoadingMore else { return }
+        let generation = searchGeneration
+        let requestDumpId = dumpId
+        let requestScope = selectedScope
+        let requestSlug = targetFilterSlug.isEmpty ? nil : targetFilterSlug
+        let requestOffset = hits.count
+
         isLoadingMore = true
-        defer { isLoadingMore = false }
+        paginationError = nil
+        defer {
+            if generation == searchGeneration {
+                isLoadingMore = false
+            }
+        }
+
         do {
-            let slug = targetFilterSlug.isEmpty ? nil : targetFilterSlug
             let more = try await store.searchDump(
-                dumpId: dumpId,
+                dumpId: requestDumpId,
                 query: trimmed,
-                scope: selectedScope,
-                targetSlug: slug,
+                scope: requestScope,
+                targetSlug: requestSlug,
                 limit: pageSize,
-                offset: hits.count
+                offset: requestOffset
             )
+            guard !Task.isCancelled, generation == searchGeneration else { return }
             hits.append(contentsOf: more)
             canLoadMore = more.count >= pageSize
+        } catch is CancellationError {
+            return
         } catch {
-            searchError = error.localizedDescription
+            guard !Task.isCancelled, generation == searchGeneration else { return }
+            paginationError = error.localizedDescription
         }
     }
 }
@@ -1135,67 +1375,84 @@ private struct LCDumpSearchControlsBar: View {
                 if isSearching {
                     ProgressView()
                         .controlSize(.small)
+                        .frame(width: 44, height: 44)
                 } else if !query.isEmpty {
                     Button {
                         query = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Clear search")
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.leading, 12)
+            .padding(.trailing, (isSearching || !query.isEmpty) ? 2 : 12)
+            .frame(minHeight: 44)
             .glassEffect(.regular, in: .rect(cornerRadius: 14))
             .padding(.horizontal, 14)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    if targets.count > 1 {
-                        Menu {
-                            Button {
-                                targetFilterSlug = ""
-                            } label: {
-                                Label("All Targets", systemImage: targetFilterSlug.isEmpty ? "checkmark" : "square.stack.3d.up")
-                            }
-                            ForEach(targets) { target in
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        if targets.count > 1 {
+                            Menu {
                                 Button {
-                                    targetFilterSlug = target.slug
+                                    targetFilterSlug = ""
                                 } label: {
-                                    Label(target.displayName, systemImage: targetFilterSlug == target.slug ? "checkmark" : "cpu")
+                                    Label("All Targets", systemImage: targetFilterSlug.isEmpty ? "checkmark" : "square.stack.3d.up")
+                                }
+                                ForEach(targets) { target in
+                                    Button {
+                                        targetFilterSlug = target.slug
+                                    } label: {
+                                        Label(target.displayName, systemImage: targetFilterSlug == target.slug ? "checkmark" : "cpu")
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "cpu")
+                                        .font(.caption2)
+                                    Text(selectedTargetLabel)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.caption2)
                                 }
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "cpu")
-                                    .font(.caption2)
-                                Text(selectedTargetLabel)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption2)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .buttonStyle(.glass)
+                            .controlSize(.small)
+                            .fixedSize()
                         }
-                        .buttonStyle(.glass)
-                    }
 
-                    ForEach(LCDumpSearchScope.allCases) { scope in
-                        let isSelected = selectedScope == scope
-                        Button {
-                            selectedScope = scope
-                        } label: {
-                            Text(scope.displayName)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
+                        ForEach(LCDumpSearchScope.allCases) { scope in
+                            let isSelected = selectedScope == scope
+                            if isSelected {
+                                Button {
+                                    selectedScope = scope
+                                } label: {
+                                    Text(scope.displayName)
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.glassProminent)
+                                .controlSize(.small)
+                                .fixedSize()
+                                .accessibilityAddTraits(.isSelected)
+                            } else {
+                                Button {
+                                    selectedScope = scope
+                                } label: {
+                                    Text(scope.displayName)
+                                        .font(.caption.weight(.medium))
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.small)
+                                .fixedSize()
+                            }
                         }
-                        .buttonStyle(.glass)
-                        .tint(isSelected ? .accentColor : .secondary)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, 14)
@@ -1233,7 +1490,7 @@ private struct LCDumpSearchHitRow: View {
                     Spacer(minLength: 4)
                     Image(systemName: relativeFilePath != nil ? "chevron.right" : "doc.on.doc")
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                 }
 
@@ -1337,6 +1594,9 @@ private struct LCDumpHeadersTabView: View {
                         Task { await loadHeaders() }
                     }
                     .buttonStyle(.glassProminent)
+                    .controlSize(.regular)
+                    .buttonBorderShape(.capsule)
+                    .fixedSize()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if visibleHeaderRows.isEmpty {
@@ -1475,6 +1735,8 @@ private struct LCDumpHeadersFilterBar: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Clear header filter")
@@ -1484,10 +1746,12 @@ private struct LCDumpHeadersFilterBar: View {
                     Text("\(visibleCount)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .padding(.trailing, 4)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.leading, 12)
+            .padding(.trailing, !filterText.isEmpty ? 4 : 12)
+            .frame(minHeight: 44)
             .glassEffect(.regular, in: .rect(cornerRadius: 12))
             .padding(.horizontal, 14)
             .padding(.bottom, 6)
@@ -1525,7 +1789,7 @@ private struct LCDumpHeaderListRowView: View {
                     if let vmAddressText {
                         Text(vmAddressText)
                             .font(.caption2.monospaced())
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -1699,7 +1963,7 @@ private struct LCDumpMetadataRowView: View {
                     .lineLimit(2)
                 Text(relativePath)
                     .font(.caption2.monospaced())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -1713,7 +1977,7 @@ private struct LCDumpMetadataRowView: View {
             } else if !exists {
                 Text("Not Present")
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 2)
@@ -1724,9 +1988,11 @@ private struct LCDumpMetadataRowView: View {
 
 private struct LCDumpNotesTabView: View {
     let dumpId: String
+    @Binding var pendingNoteDraft: LCDumpPendingNoteDraft?
     let onSaved: (String) -> Void
 
     private let store = LCDumpStore.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedFile: LCDumpNoteFile = .findings
     @State private var savedText = ""
@@ -1738,7 +2004,7 @@ private struct LCDumpNotesTabView: View {
     @State private var pendingSwitchFile: LCDumpNoteFile?
 
     private var hasUnsavedChanges: Bool {
-        draftText != savedText
+        !isLoading && loadError == nil && draftText != savedText
     }
 
     var body: some View {
@@ -1757,18 +2023,27 @@ private struct LCDumpNotesTabView: View {
                 },
                 onRevert: {
                     draftText = savedText
+                    pendingNoteDraft = nil
                 },
                 onSave: {
-                    Task { await saveCurrentNote() }
+                    Task { await saveCurrentNote(showToast: true) }
                 }
             )
 
             if let loadError {
-                ContentUnavailableView(
-                    "Unable to Read Note",
-                    systemImage: "exclamationmark.triangle",
-                    description: Text(loadError)
-                )
+                ContentUnavailableView {
+                    Label("Unable to Read Note", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(loadError)
+                } actions: {
+                    Button("Retry") {
+                        Task { await loadSelectedNote() }
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.regular)
+                    .buttonBorderShape(.capsule)
+                    .fixedSize()
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if isLoading {
                 ProgressView("Loading \(selectedFile.rawValue)…")
@@ -1776,18 +2051,20 @@ private struct LCDumpNotesTabView: View {
             } else {
                 VStack(spacing: 0) {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            LCDumpNoteSnippetChip(title: "# Heading") {
-                                appendSnippet("\n## ")
-                            }
-                            LCDumpNoteSnippetChip(title: "- Bullet") {
-                                appendSnippet("\n- ")
-                            }
-                            LCDumpNoteSnippetChip(title: "`Symbol`") {
-                                appendSnippet(" `symbol`")
-                            }
-                            LCDumpNoteSnippetChip(title: "Timestamp") {
-                                appendSnippet("\n### \(Date().formatted(date: .abbreviated, time: .shortened))\n")
+                        GlassEffectContainer(spacing: 6) {
+                            HStack(spacing: 6) {
+                                LCDumpNoteSnippetChip(title: "# Heading") {
+                                    appendSnippet("\n## ")
+                                }
+                                LCDumpNoteSnippetChip(title: "- Bullet") {
+                                    appendSnippet("\n- ")
+                                }
+                                LCDumpNoteSnippetChip(title: "`Symbol`") {
+                                    appendSnippet(" `symbol`")
+                                }
+                                LCDumpNoteSnippetChip(title: "Timestamp") {
+                                    appendSnippet("\n### \(Date().formatted(date: .abbreviated, time: .shortened))\n")
+                                }
                             }
                         }
                         .padding(.horizontal, 14)
@@ -1812,13 +2089,14 @@ private struct LCDumpNotesTabView: View {
         .confirmationDialog("Unsaved Changes", item: $pendingSwitchFile, titleVisibility: .visible) { nextFile in
             Button("Save & Switch") {
                 Task {
-                    if await saveCurrentNote() {
+                    if await saveCurrentNote(showToast: true) {
                         selectedFile = nextFile
                     }
                 }
             }
             Button("Discard Changes", role: .destructive) {
                 draftText = savedText
+                pendingNoteDraft = nil
                 selectedFile = nextFile
             }
             Button("Cancel", role: .cancel) {}
@@ -1833,6 +2111,68 @@ private struct LCDumpNotesTabView: View {
         .task(id: "\(dumpId)|\(selectedFile.rawValue)") {
             await loadSelectedNote()
         }
+        .onChange(of: draftText) { _, _ in
+            syncPendingNoteDraft()
+        }
+        .task(id: "\(dumpId)|\(selectedFile.rawValue)|\(draftText)") {
+            guard hasUnsavedChanges else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(800))
+            } catch {
+                return
+            }
+            while isSaving && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard !Task.isCancelled, hasUnsavedChanges else { return }
+            await saveCurrentNote(showToast: false)
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                flushPendingSaveInBackground()
+            }
+        }
+        .onDisappear {
+            flushPendingSaveInBackground()
+        }
+    }
+
+    private func syncPendingNoteDraft() {
+        if hasUnsavedChanges {
+            pendingNoteDraft = LCDumpPendingNoteDraft(
+                dumpId: dumpId,
+                fileName: selectedFile.rawValue,
+                content: draftText
+            )
+        } else if pendingNoteDraft?.dumpId == dumpId && pendingNoteDraft?.fileName == selectedFile.rawValue {
+            pendingNoteDraft = nil
+        }
+    }
+
+    private func flushPendingSaveInBackground() {
+        guard hasUnsavedChanges, !isSaving else { return }
+        let targetDumpId = dumpId
+        let fileName = selectedFile.rawValue
+        let contentToSave = draftText
+        let storeRef = store
+        Task {
+            do {
+                try await storeRef.saveNote(
+                    dumpId: targetDumpId,
+                    fileName: fileName,
+                    content: contentToSave,
+                    append: false
+                )
+                if dumpId == targetDumpId && selectedFile.rawValue == fileName && draftText == contentToSave {
+                    savedText = contentToSave
+                    if pendingNoteDraft?.dumpId == targetDumpId && pendingNoteDraft?.fileName == fileName {
+                        pendingNoteDraft = nil
+                    }
+                }
+            } catch {
+                // Best-effort flush during backgrounding/navigation; draft stays intact if still mounted
+            }
+        }
     }
 
     private func loadSelectedNote() async {
@@ -1844,27 +2184,38 @@ private struct LCDumpNotesTabView: View {
             guard !Task.isCancelled else { return }
             savedText = content
             draftText = content
+            if pendingNoteDraft?.dumpId == dumpId && pendingNoteDraft?.fileName == selectedFile.rawValue {
+                pendingNoteDraft = nil
+            }
         } catch {
             guard !Task.isCancelled else { return }
-            // Treat missing note file gracefully as an empty starter notebook
-            savedText = ""
-            draftText = ""
+            if case LCDumpStoreError.fileNotFound = error {
+                savedText = ""
+                draftText = ""
+            } else {
+                loadError = error.localizedDescription
+            }
         }
     }
 
     @discardableResult
-    private func saveCurrentNote() async -> Bool {
+    private func saveCurrentNote(showToast: Bool) async -> Bool {
+        let contentToSave = draftText
+        let fileName = selectedFile.rawValue
         isSaving = true
         defer { isSaving = false }
         do {
             try await store.saveNote(
                 dumpId: dumpId,
-                fileName: selectedFile.rawValue,
-                content: draftText,
+                fileName: fileName,
+                content: contentToSave,
                 append: false
             )
-            savedText = draftText
-            onSaved(selectedFile.rawValue)
+            savedText = contentToSave
+            syncPendingNoteDraft()
+            if showToast {
+                onSaved(fileName)
+            }
             return true
         } catch {
             saveError = error.localizedDescription
@@ -1889,30 +2240,23 @@ private struct LCDumpNotesToolbarHeader: View {
     let onRevert: () -> Void
     let onSave: () -> Void
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var fileSelectionBinding: Binding<LCDumpNoteFile> {
+        Binding(
+            get: { selectedFile },
+            set: { onSelectFile($0) }
+        )
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
-                ForEach(LCDumpNoteFile.allCases) { file in
-                    let isSelected = file == selectedFile
-                    Button {
-                        onSelectFile(file)
-                    } label: {
-                        Text(file.displayName)
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.glass)
-                    .tint(isSelected ? .accentColor : .secondary)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-
-                Spacer(minLength: 4)
-
                 if hasUnsavedChanges {
                     Button("Revert", action: onRevert)
                         .font(.caption.weight(.semibold))
                         .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .fixedSize()
                 }
 
                 Button(action: onSave) {
@@ -1925,16 +2269,54 @@ private struct LCDumpNotesToolbarHeader: View {
                     }
                 }
                 .buttonStyle(.glassProminent)
+                .controlSize(.small)
+                .buttonBorderShape(.capsule)
+                .fixedSize()
+                .layoutPriority(1)
                 .disabled(!hasUnsavedChanges || isSaving)
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Picker("Note File", selection: fileSelectionBinding) {
+                        ForEach(LCDumpNoteFile.allCases) { file in
+                            Text(file.displayName).tag(file)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    Spacer(minLength: 8)
+
+                    actionButtons
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("Note File", selection: fileSelectionBinding) {
+                        ForEach(LCDumpNoteFile.allCases) { file in
+                            Text(file.displayName).tag(file)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack {
+                        Spacer(minLength: 8)
+                        actionButtons
+                    }
+                }
             }
 
             HStack(spacing: 8) {
                 LCDumpBadgePill(
-                    hasUnsavedChanges ? "Unsaved edits" : "Saved",
-                    systemImage: hasUnsavedChanges ? "circle.fill" : "checkmark.circle.fill",
-                    tint: hasUnsavedChanges ? .orange : .green
+                    isSaving ? "Saving…" : (hasUnsavedChanges ? "Unsaved edits" : "Saved"),
+                    systemImage: isSaving ? "arrow.trianglehead.2.clockwise" : (hasUnsavedChanges ? "circle.fill" : "checkmark.circle.fill"),
+                    tint: isSaving ? .blue : (hasUnsavedChanges ? .orange : .green)
                 )
-                Text("Preserved automatically across re-dumps")
+                Text("Auto-saves & preserved across re-dumps")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -1952,6 +2334,8 @@ private struct LCDumpNoteSnippetChip: View {
         Button(title, action: action)
             .font(.caption.monospaced())
             .buttonStyle(.glass)
+            .controlSize(.small)
+            .fixedSize()
     }
 }
 
@@ -1989,10 +2373,10 @@ private struct LCDumpTargetSelectorMenu: View {
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
         }
         .buttonStyle(.glass)
+        .controlSize(.small)
+        .fixedSize()
         .accessibilityLabel("Select Mach-O target: \(activeTargetName)")
     }
 }
@@ -2000,11 +2384,12 @@ private struct LCDumpTargetSelectorMenu: View {
 // MARK: - Monospaced File & Header Reader Sheet
 
 /// Monospaced selectable code/text sheet for reading dumped `.h`, `.swift`,
-/// `.json`, `.txt`, and `.md` files with pagination, Copy, and Share actions.
+/// `.json`, `.txt`, and `.md` files with pagination, Copy, Share, and Ask Agent actions.
 struct LCDumpFileReaderSheet: View {
     let dumpId: String
     let title: String
     let relativePath: String
+    let onAskAgent: ((String) -> Void)?
 
     private let store = LCDumpStore.shared
     private let pageLineCount = 400
@@ -2020,6 +2405,18 @@ struct LCDumpFileReaderSheet: View {
     @State private var loadError: String?
     @State private var shareItem: LCDumpShareItem?
     @State private var shareError: String?
+
+    init(
+        dumpId: String,
+        title: String,
+        relativePath: String,
+        onAskAgent: ((String) -> Void)? = nil
+    ) {
+        self.dumpId = dumpId
+        self.title = title
+        self.relativePath = relativePath
+        self.onAskAgent = onAskAgent
+    }
 
     var body: some View {
         NavigationStack {
@@ -2038,6 +2435,8 @@ struct LCDumpFileReaderSheet: View {
                             .font(.caption2.weight(.semibold))
                     }
                     .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .fixedSize()
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
@@ -2073,7 +2472,8 @@ struct LCDumpFileReaderSheet: View {
                                             .font(.subheadline.weight(.semibold))
                                     }
                                 }
-                                .buttonStyle(.glass)
+                                .buttonStyle(.bordered)
+                                .fixedSize()
                                 .disabled(isLoadingMore)
                             }
                         }
@@ -2089,6 +2489,17 @@ struct LCDumpFileReaderSheet: View {
                     Button("Close") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let onAskAgent {
+                        Button {
+                            let prompt = "Inspect `\(relativePath)` inside binary dump `\(dumpId)` and explain its key symbols, methods, or findings."
+                            dismiss()
+                            onAskAgent(prompt)
+                        } label: {
+                            Image(systemName: "sparkles")
+                        }
+                        .accessibilityLabel("Ask Agent About File")
+                    }
+
                     Button {
                         UIPasteboard.general.string = content
                         copied = true
@@ -2109,6 +2520,7 @@ struct LCDumpFileReaderSheet: View {
             }
             .sheet(item: $shareItem) { item in
                 ActivityViewController(activityItems: [item.url])
+                    .presentationDetents([.medium, .large])
             }
             .alert("Share Failed", item: $shareError) { _ in
                 Button("lc.common.ok".loc, role: .cancel) {}
@@ -2137,17 +2549,16 @@ struct LCDumpFileReaderSheet: View {
         defer { isLoading = false }
 
         do {
-            let chunk = try await store.readRelativeTextFile(
+            let page = try await store.readRelativeTextPage(
                 dumpId: dumpId,
                 relativePath: relativePath,
                 maxLines: pageLineCount,
                 startLine: 1
             )
             guard !Task.isCancelled else { return }
-            content = chunk
-            let lineCount = chunk.split(separator: "\n", omittingEmptySubsequences: false).count
-            nextStartLine = 1 + lineCount
-            canLoadMore = lineCount >= pageLineCount
+            content = page.text
+            nextStartLine = page.nextStartLine
+            canLoadMore = page.hasMore
         } catch {
             guard !Task.isCancelled else { return }
             loadError = error.localizedDescription
@@ -2159,23 +2570,22 @@ struct LCDumpFileReaderSheet: View {
         isLoadingMore = true
         defer { isLoadingMore = false }
         do {
-            let chunk = try await store.readRelativeTextFile(
+            let page = try await store.readRelativeTextPage(
                 dumpId: dumpId,
                 relativePath: relativePath,
                 maxLines: pageLineCount,
                 startLine: nextStartLine
             )
             guard !Task.isCancelled else { return }
-            if chunk.isEmpty {
+            if page.lineCount == 0 {
                 canLoadMore = false
             } else {
                 if !content.isEmpty && !content.hasSuffix("\n") {
                     content.append("\n")
                 }
-                content.append(chunk)
-                let lineCount = chunk.split(separator: "\n", omittingEmptySubsequences: false).count
-                nextStartLine += lineCount
-                canLoadMore = lineCount >= pageLineCount
+                content.append(page.text)
+                nextStartLine = page.nextStartLine
+                canLoadMore = page.hasMore
             }
         } catch {
             shareError = error.localizedDescription
@@ -2183,26 +2593,15 @@ struct LCDumpFileReaderSheet: View {
     }
 
     private func shareFile() async {
-        let dumpRoot = store.dumpDirectoryURL(for: dumpId).standardizedFileURL
-        let relPath = relativePath
-        let fallbackText = content
-        let suggestedName = (relPath as NSString).lastPathComponent.isEmpty ? "\(title).txt" : (relPath as NSString).lastPathComponent
-
+        let suggestedName = (relativePath as NSString).lastPathComponent.isEmpty
+            ? "\(title).txt"
+            : (relativePath as NSString).lastPathComponent
         do {
-            let url = try await lcRunOffMain { () throws -> URL in
-                let fm = FileManager.default
-                let candidate = dumpRoot.appendingPathComponent(relPath).standardizedFileURL
-                let safeDest = try lcExportArtifactFileURL(fileName: suggestedName)
-                if fm.fileExists(atPath: safeDest.path) {
-                    try? fm.removeItem(at: safeDest)
-                }
-                if candidate.path.hasPrefix(dumpRoot.path), fm.fileExists(atPath: candidate.path) {
-                    try fm.copyItem(at: candidate, to: safeDest)
-                } else {
-                    try fallbackText.write(to: safeDest, atomically: true, encoding: .utf8)
-                }
-                return safeDest
-            }
+            let url = try await store.copyRelativeFileForSharing(
+                dumpId: dumpId,
+                relativePath: relativePath,
+                suggestedName: suggestedName
+            )
             shareItem = LCDumpShareItem(url: url)
         } catch {
             shareError = error.localizedDescription

@@ -160,6 +160,18 @@ enum LCAgentDisplayHelpers {
         }
     }
 
+    static func adaptiveBadgeForeground(for tint: Color, colorScheme: ColorScheme) -> Color {
+        if tint == .secondary {
+            return colorScheme == .light ? Color.primary.opacity(0.74) : .secondary
+        }
+        if tint == .primary {
+            return .primary
+        }
+        return colorScheme == .light
+            ? tint.mix(with: .black, by: 0.32)
+            : tint.mix(with: .white, by: 0.12)
+    }
+
     nonisolated static func fileDisplayName(for path: String) -> String {
         let components = path.split(separator: "/")
         return components.last.map(String.init) ?? path
@@ -318,8 +330,8 @@ struct LCAgentImagePreviewSheet: View {
                     Image(uiImage: item.image)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(16)
+                        .containerRelativeFrame([.horizontal, .vertical])
                 }
 
                 if let caption = LCAgentDisplayHelpers.nonEmpty(item.caption) {
@@ -364,6 +376,7 @@ enum LCAgentMarkdownBlock: Identifiable, Equatable, Sendable {
     case bulletItem(id: Int, indent: Int, text: String)
     case numberedItem(id: Int, number: String, indent: Int, text: String)
     case blockquote(id: Int, text: String)
+    case table(id: Int, headers: [String], rows: [[String]])
     case thematicBreak(id: Int)
 
     var id: Int {
@@ -374,6 +387,7 @@ enum LCAgentMarkdownBlock: Identifiable, Equatable, Sendable {
              .bulletItem(let id, _, _),
              .numberedItem(let id, _, _, _),
              .blockquote(let id, _),
+             .table(let id, _, _),
              .thematicBreak(let id):
             return id
         }
@@ -478,7 +492,14 @@ enum LCAgentMarkdownParser {
                 continue
             }
 
-            // 7. Paragraph (coalesce contiguous plain lines)
+            // 7. GFM Pipe Table (header + separator + body rows, streaming-safe)
+            if let table = parseTable(startingAt: index, in: lines) {
+                blocks.append(.table(id: makeID(), headers: table.headers, rows: table.rows))
+                index = table.nextIndex
+                continue
+            }
+
+            // 8. Paragraph (coalesce contiguous plain lines)
             var paragraphLines: [String] = [line]
             index += 1
             while index < lines.count {
@@ -490,7 +511,8 @@ enum LCAgentMarkdownParser {
                     || isThematicBreak(nextTrimmed)
                     || parseHeading(nextTrimmed) != nil
                     || parseBullet(nextLine) != nil
-                    || parseNumbered(nextLine) != nil {
+                    || parseNumbered(nextLine) != nil
+                    || isTableStart(at: index, in: lines) {
                     break
                 }
                 paragraphLines.append(nextLine)
@@ -500,6 +522,134 @@ enum LCAgentMarkdownParser {
         }
 
         return blocks
+    }
+
+    private nonisolated static func isTableStart(at index: Int, in lines: [String]) -> Bool {
+        guard index + 1 < lines.count else { return false }
+        let headerLine = lines[index]
+        let separatorLine = lines[index + 1]
+        guard headerLine.contains("|") else { return false }
+        let headers = parseTableCells(headerLine)
+        guard !headers.isEmpty else { return false }
+        return isTableSeparatorRow(separatorLine, expectedColumnCount: headers.count)
+    }
+
+    private nonisolated static func parseTable(
+        startingAt startIndex: Int,
+        in lines: [String]
+    ) -> (headers: [String], rows: [[String]], nextIndex: Int)? {
+        guard isTableStart(at: startIndex, in: lines) else { return nil }
+        let headers = parseTableCells(lines[startIndex])
+        let columnCount = headers.count
+        guard columnCount > 0 else { return nil }
+
+        var rows: [[String]] = []
+        var cursor = startIndex + 2
+
+        while cursor < lines.count {
+            let candidate = lines[cursor]
+            let trimmed = candidate.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty
+                || trimmed.hasPrefix("```")
+                || trimmed.hasPrefix(">")
+                || isThematicBreak(trimmed)
+                || parseHeading(trimmed) != nil
+                || !trimmed.contains("|") {
+                break
+            }
+
+            var cells = parseTableCells(candidate)
+            if cells.count < columnCount {
+                cells.append(contentsOf: Array(repeating: "", count: columnCount - cells.count))
+            } else if cells.count > columnCount {
+                cells = Array(cells.prefix(columnCount))
+            }
+            rows.append(cells)
+            cursor += 1
+        }
+
+        return (headers: headers, rows: rows, nextIndex: cursor)
+    }
+
+    private nonisolated static func parseTableCells(_ line: String) -> [String] {
+        var working = line.trimmingCharacters(in: .whitespaces)
+        if working.hasPrefix("|") {
+            working.removeFirst()
+        }
+        // Strip a single unescaped trailing pipe if present
+        if working.hasSuffix("|") {
+            var backslashCount = 0
+            var scan = working.index(before: working.endIndex)
+            while scan > working.startIndex {
+                scan = working.index(before: scan)
+                if working[scan] == "\\" {
+                    backslashCount += 1
+                } else {
+                    break
+                }
+            }
+            if backslashCount.isMultiple(of: 2) {
+                working.removeLast()
+            }
+        }
+
+        var cells: [String] = []
+        var current = ""
+        var escaped = false
+
+        for ch in working {
+            if escaped {
+                if ch == "|" {
+                    current.append("|")
+                } else {
+                    current.append("\\")
+                    current.append(ch)
+                }
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "|" {
+                cells.append(current.trimmingCharacters(in: .whitespaces))
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        if escaped {
+            current.append("\\")
+        }
+        cells.append(current.trimmingCharacters(in: .whitespaces))
+        return cells
+    }
+
+    private nonisolated static func isTableSeparatorRow(_ line: String, expectedColumnCount: Int) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, trimmed.contains("-") else { return false }
+        if expectedColumnCount > 1 && !trimmed.contains("|") {
+            return false
+        }
+        let cells = parseTableCells(trimmed)
+        guard !cells.isEmpty else { return false }
+        // Match exact column count normally; allow partially streamed trailing separator row
+        guard cells.count == expectedColumnCount || (expectedColumnCount > 1 && cells.count < expectedColumnCount && cells.allSatisfy { isSeparatorCell($0, allowShort: true) }) else {
+            return false
+        }
+        let allowShort = expectedColumnCount > 1
+        return cells.allSatisfy { isSeparatorCell($0, allowShort: allowShort) }
+    }
+
+    private nonisolated static func isSeparatorCell(_ cell: String, allowShort: Bool) -> Bool {
+        let trimmed = cell.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return false }
+        var body = Substring(trimmed)
+        if body.first == ":" {
+            body = body.dropFirst()
+        }
+        if body.last == ":" {
+            body = body.dropLast()
+        }
+        let minDashes = allowShort ? 1 : 3
+        return body.count >= minDashes && body.allSatisfy { $0 == "-" }
     }
 
     private nonisolated static func isThematicBreak(_ trimmed: String) -> Bool {
@@ -721,12 +871,18 @@ struct LCAgentCodeBlockView: View {
 
     @State private var copyTick = 0
     @State private var showCopied = false
+    @State private var highlightedCode: AttributedString? = nil
+    @State private var highlightedSource: String = ""
 
     private var languageTitle: String {
         if let language = LCAgentDisplayHelpers.nonEmpty(language) {
             return language.uppercased()
         }
         return "CODE"
+    }
+
+    private var highlightTaskID: String {
+        "\(language ?? "")|\(code.count)|\(isClosed)"
     }
 
     var body: some View {
@@ -740,6 +896,7 @@ struct LCAgentCodeBlockView: View {
                     Text(languageTitle)
                         .font(.caption2.monospaced().weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     if !isClosed {
                         ProgressView()
                             .controlSize(.mini)
@@ -776,12 +933,18 @@ struct LCAgentCodeBlockView: View {
             Divider()
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(LCAgentCodeSyntaxHighlighter.highlight(code, language: language))
-                    .font(.footnote.monospaced())
-                    .foregroundStyle(.primary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
+                Group {
+                    if let highlightedCode, highlightedSource == code {
+                        Text(highlightedCode)
+                    } else {
+                        Text(code)
+                    }
+                }
+                .font(.footnote.monospaced())
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -793,10 +956,100 @@ struct LCAgentCodeBlockView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
         }
+        .task(id: highlightTaskID) {
+            let snapshotCode = code
+            let snapshotLanguage = language
+            if highlightedSource == snapshotCode && highlightedCode != nil {
+                return
+            }
+            if !isClosed {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+            }
+            let rendered = await Task.detached(priority: .userInitiated) {
+                LCAgentCodeSyntaxHighlighter.highlight(snapshotCode, language: snapshotLanguage)
+            }.value
+            guard !Task.isCancelled else { return }
+            highlightedCode = rendered
+            highlightedSource = snapshotCode
+        }
         .task(id: copyTick) {
             guard copyTick > 0 else { return }
             try? await Task.sleep(for: .seconds(1.8))
             showCopied = false
+        }
+    }
+}
+
+private struct LCAgentMarkdownTableView: View {
+    let headers: [String]
+    let rows: [[String]]
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
+                    ForEach(Array(headers.enumerated()), id: \.offset) { colIndex, header in
+                        LCAgentMarkdownView.inlineMarkdownText(header.isEmpty ? " " : header)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .frame(minWidth: 64, maxWidth: 260, alignment: .leading)
+                            .overlay(alignment: .leading) {
+                                if colIndex > 0 {
+                                    Rectangle()
+                                        .fill(Color.primary.opacity(0.10))
+                                        .frame(width: 0.5)
+                                }
+                            }
+                    }
+                }
+                .background {
+                    Color.accentColor.opacity(colorScheme == .light ? 0.10 : 0.18)
+                }
+
+                ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                    Divider()
+                        .gridCellUnsizedAxes(.horizontal)
+
+                    GridRow {
+                        ForEach(Array(row.enumerated()), id: \.offset) { colIndex, cell in
+                            LCAgentMarkdownView.inlineMarkdownText(cell.isEmpty ? " " : cell)
+                                .font(.footnote)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .frame(minWidth: 64, maxWidth: 260, alignment: .leading)
+                                .overlay(alignment: .leading) {
+                                    if colIndex > 0 {
+                                        Rectangle()
+                                            .fill(Color.primary.opacity(0.08))
+                                            .frame(width: 0.5)
+                                    }
+                                }
+                        }
+                    }
+                    .background {
+                        rowIndex.isMultiple(of: 2)
+                            ? Color.clear
+                            : Color.primary.opacity(colorScheme == .light ? 0.035 : 0.05)
+                    }
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(.tertiarySystemGroupedBackground))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
         }
     }
 }
@@ -811,12 +1064,12 @@ struct LCAgentMarkdownView: View {
             ForEach(blocks) { block in
                 switch block {
                 case .heading(_, let level, let headingText):
-                    inlineMarkdownText(headingText)
+                    Self.inlineMarkdownText(headingText)
                         .font(headingFont(for: level))
                         .foregroundStyle(.primary)
                         .padding(.top, level <= 2 ? 4 : 2)
                 case .paragraph(_, let bodyText):
-                    inlineMarkdownText(bodyText)
+                    Self.inlineMarkdownText(bodyText)
                         .font(.body)
                         .foregroundStyle(.primary)
                 case .codeBlock(_, let language, let code, let isClosed):
@@ -826,7 +1079,7 @@ struct LCAgentMarkdownView: View {
                         Text("•")
                             .font(.body.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        inlineMarkdownText(itemText)
+                        Self.inlineMarkdownText(itemText)
                             .font(.body)
                             .foregroundStyle(.primary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -837,7 +1090,7 @@ struct LCAgentMarkdownView: View {
                         Text("\(number).")
                             .font(.callout.monospacedDigit().weight(.semibold))
                             .foregroundStyle(.secondary)
-                        inlineMarkdownText(itemText)
+                        Self.inlineMarkdownText(itemText)
                             .font(.body)
                             .foregroundStyle(.primary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -848,12 +1101,14 @@ struct LCAgentMarkdownView: View {
                         RoundedRectangle(cornerRadius: 2, style: .continuous)
                             .fill(Color.accentColor.opacity(0.65))
                             .frame(width: 3)
-                        inlineMarkdownText(quoteText)
+                        Self.inlineMarkdownText(quoteText)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(.vertical, 2)
+                case .table(_, let headers, let rows):
+                    LCAgentMarkdownTableView(headers: headers, rows: rows)
                 case .thematicBreak:
                     Divider()
                         .padding(.vertical, 4)
@@ -875,7 +1130,7 @@ struct LCAgentMarkdownView: View {
         }
     }
 
-    private func inlineMarkdownText(_ raw: String) -> Text {
+    fileprivate static func inlineMarkdownText(_ raw: String) -> Text {
         if let parsed = try? AttributedString(
             markdown: raw,
             options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -889,6 +1144,8 @@ struct LCAgentMarkdownView: View {
 // MARK: - Badge Pill
 
 struct LCAgentBadgePill: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     let label: String
     let systemImage: String?
     let tint: Color
@@ -900,6 +1157,8 @@ struct LCAgentBadgePill: View {
     }
 
     var body: some View {
+        let foreground = LCAgentDisplayHelpers.adaptiveBadgeForeground(for: tint, colorScheme: colorScheme)
+
         HStack(spacing: 4) {
             if let systemImage {
                 Image(systemName: systemImage)
@@ -910,12 +1169,12 @@ struct LCAgentBadgePill: View {
                 .font(.caption2.weight(.semibold))
                 .lineLimit(1)
         }
-        .foregroundStyle(tint)
+        .foregroundStyle(foreground)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background {
             Capsule()
-                .fill(tint.opacity(0.14))
+                .fill(tint.opacity(colorScheme == .light ? 0.14 : 0.20))
         }
     }
 }
@@ -931,6 +1190,22 @@ struct LCAgentModelPickerRow: View {
     let isSelected: Bool
     let onSelect: () -> Void
 
+    @ViewBuilder
+    private var capabilityBadges: some View {
+        if contextWindow > 0 {
+            LCAgentBadgePill(
+                "\(LCAgentDisplayHelpers.formatContextWindow(contextWindow)) ctx",
+                tint: .secondary
+            )
+        }
+        if supportsThinking {
+            LCAgentBadgePill("Thinking", systemImage: "brain", tint: .purple)
+        }
+        if supportsVision {
+            LCAgentBadgePill("Vision", systemImage: "eye", tint: .blue)
+        }
+    }
+
     var body: some View {
         Button(action: onSelect) {
             HStack(spacing: 10) {
@@ -945,18 +1220,12 @@ struct LCAgentModelPickerRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
 
-                    HStack(spacing: 6) {
-                        if contextWindow > 0 {
-                            LCAgentBadgePill(
-                                "\(LCAgentDisplayHelpers.formatContextWindow(contextWindow)) ctx",
-                                tint: .secondary
-                            )
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            capabilityBadges
                         }
-                        if supportsThinking {
-                            LCAgentBadgePill("Thinking", systemImage: "brain", tint: .purple)
-                        }
-                        if supportsVision {
-                            LCAgentBadgePill("Vision", systemImage: "eye", tint: .blue)
+                        VStack(alignment: .leading, spacing: 4) {
+                            capabilityBadges
                         }
                     }
                 }
@@ -974,6 +1243,7 @@ struct LCAgentModelPickerRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -1021,6 +1291,8 @@ struct LCAgentTopBarButton: View {
 
 /// Sleek Liquid Glass MiniPlayer status bar hosted inside `TabView.tabViewBottomAccessory`.
 struct LCAgentStatusAccessoryBar: View {
+    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+
     let status: LCAgentStatusSummary
     let onTap: () -> Void
 
@@ -1033,37 +1305,60 @@ struct LCAgentStatusAccessoryBar: View {
             ?? (status.hasPendingQuestions ? "Tap to answer pending question" : "Working in background…")
 
         Button(action: onTap) {
-            HStack(spacing: 10) {
-                accessoryIcon
-                    .frame(width: 24, height: 24)
+            if placement == .inline {
+                HStack(spacing: 8) {
+                    accessoryIcon
+                        .frame(width: 20, height: 20)
 
-                VStack(alignment: .leading, spacing: 1) {
                     Text(headline)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
                         .truncationMode(.tail)
-                }
 
-                Spacer(minLength: 8)
-
-                if status.hasPendingQuestions {
-                    LCAgentBadgePill("Reply", systemImage: "bubble.left.fill", tint: .orange)
-                } else {
-                    Image(systemName: "chevron.up")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
+                    if status.hasPendingQuestions {
+                        Image(systemName: "bubble.left.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                    }
                 }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 36)
+                .contentShape(Capsule())
+            } else {
+                HStack(spacing: 10) {
+                    accessoryIcon
+                        .frame(width: 24, height: 24)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(headline)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if status.hasPendingQuestions {
+                        LCAgentBadgePill("Reply", systemImage: "bubble.left.fill", tint: .orange)
+                    } else {
+                        Image(systemName: "chevron.up")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
@@ -1101,9 +1396,11 @@ struct LCAgentLiveWriteCard: View {
     let tailLines: String
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let preview = LCAgentDisplayHelpers.tailLines(of: tailLines, maxLines: 10)
+        let greenForeground = LCAgentDisplayHelpers.adaptiveBadgeForeground(for: .green, colorScheme: colorScheme)
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -1118,16 +1415,16 @@ struct LCAgentLiveWriteCard: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 6)
-                Text("+\(lineCount) lines")
+                Text("+^[\(lineCount) line](inflect: true)")
                     .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(greenForeground)
                     .contentTransition(reduceMotion ? .identity : .numericText())
                     .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: lineCount)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background {
                         Capsule()
-                            .fill(Color.green.opacity(0.14))
+                            .fill(Color.green.opacity(colorScheme == .light ? 0.14 : 0.20))
                     }
             }
 
@@ -1192,6 +1489,28 @@ struct LCAgentDiffCard: View {
 
     @State private var isExpanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var additionForeground: Color {
+        LCAgentDisplayHelpers.adaptiveBadgeForeground(for: .green, colorScheme: colorScheme)
+    }
+
+    private var deletionForeground: Color {
+        LCAgentDisplayHelpers.adaptiveBadgeForeground(for: .red, colorScheme: colorScheme)
+    }
+
+    private var diffStatsView: some View {
+        HStack(spacing: 6) {
+            Text("+\(additions)")
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .foregroundStyle(additionForeground)
+            Text("-\(deletions)")
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .foregroundStyle(deletionForeground)
+            LCAgentDiffChangeBar(additions: additions, deletions: deletions)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1204,42 +1523,97 @@ struct LCAgentDiffCard: View {
                     }
                 }
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "doc.badge.gearshape")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tint)
-                        .accessibilityHidden(true)
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.badge.gearshape")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tint)
+                                    .accessibilityHidden(true)
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(LCAgentDisplayHelpers.fileDisplayName(for: filePath))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        if filePath.contains("/") {
-                            Text(filePath)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                                Text(LCAgentDisplayHelpers.fileDisplayName(for: filePath))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .multilineTextAlignment(.leading)
+
+                                Spacer(minLength: 6)
+
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+
+                            if filePath.contains("/") {
+                                Text(filePath)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                            }
+
+                            diffStatsView
+                        }
+                        .padding(.vertical, 4)
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.badge.gearshape")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tint)
+                                    .accessibilityHidden(true)
+
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(LCAgentDisplayHelpers.fileDisplayName(for: filePath))
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    if filePath.contains("/") {
+                                        Text(filePath)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+
+                                Spacer(minLength: 6)
+
+                                diffStatsView
+                                    .fixedSize()
+
+                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "doc.badge.gearshape")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tint)
+                                        .accessibilityHidden(true)
+
+                                    Text(LCAgentDisplayHelpers.fileDisplayName(for: filePath))
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+
+                                    Spacer(minLength: 6)
+
+                                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
+                                }
+
+                                diffStatsView
+                            }
+                            .padding(.vertical, 4)
                         }
                     }
-
-                    Spacer(minLength: 6)
-
-                    HStack(spacing: 6) {
-                        Text("+\(additions)")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.green)
-                        Text("-\(deletions)")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.red)
-                        LCAgentDiffChangeBar(additions: additions, deletions: deletions)
-                    }
-
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
                 }
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
@@ -1260,10 +1634,10 @@ struct LCAgentDiffCard: View {
                             Label("Open in IDE", systemImage: "chevron.left.forwardslash.chevron.right")
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 10)
-                                .frame(minHeight: 36)
+                                .frame(minHeight: 44)
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.regular)
                     }
                 }
             }
@@ -1333,6 +1707,8 @@ private struct LCAgentDiffChangeBar: View {
 private struct LCAgentDiffHunkBody: View {
     let unifiedDiff: String
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
         let lines = LCAgentDisplayHelpers.parseDiffLines(unifiedDiff)
 
@@ -1365,7 +1741,7 @@ private struct LCAgentDiffHunkBody: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("+")
                     .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(LCAgentDisplayHelpers.adaptiveBadgeForeground(for: .green, colorScheme: colorScheme))
                     .frame(width: 10, alignment: .center)
                 Text(content.isEmpty ? " " : content)
                     .font(.caption2.monospaced())
@@ -1375,14 +1751,14 @@ private struct LCAgentDiffHunkBody: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
             .background {
-                Color.green.opacity(0.14)
+                Color.green.opacity(colorScheme == .light ? 0.14 : 0.18)
             }
         case .deletion:
             let content = line.text.hasPrefix("-") ? String(line.text.dropFirst()) : line.text
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("-")
                     .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(LCAgentDisplayHelpers.adaptiveBadgeForeground(for: .red, colorScheme: colorScheme))
                     .frame(width: 10, alignment: .center)
                 Text(content.isEmpty ? " " : content)
                     .font(.caption2.monospaced())
@@ -1392,7 +1768,7 @@ private struct LCAgentDiffHunkBody: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
             .background {
-                Color.red.opacity(0.14)
+                Color.red.opacity(colorScheme == .light ? 0.14 : 0.18)
             }
         case .hunk:
             Text(line.text)
@@ -1557,7 +1933,7 @@ private struct LCAgentToolPayloadBlock: View {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         .font(.caption)
                         .foregroundStyle(copied ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
-                        .frame(minWidth: 44, minHeight: 32)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1688,6 +2064,7 @@ struct LCAgentEncryptedReasoningCapsule: View {
 struct LCAgentQuestionCard: View {
     let questions: [LCAgentQuestion]
     let onSubmit: ([String: String]) -> Void
+    var onCancel: () -> Void = { LCAgentSessionManager.shared.cancelRun() }
 
     @State private var selectedOptions: [String: String] = [:]
     @State private var customAnswers: [String: String] = [:]
@@ -1709,27 +2086,49 @@ struct LCAgentQuestionCard: View {
                 LCAgentSingleQuestionBlock(
                     question: question,
                     selectedOption: selectedOptions[question.id],
+                    customAnswer: customAnswerBinding(for: question.id),
                     onSelectOption: { option in
                         selectedOptions[question.id] = option
                         customAnswers[question.id] = ""
-                    },
-                    onCustomTextChanged: { newValue in
-                        customAnswers[question.id] = newValue
                     }
                 )
             }
 
-            HStack {
-                Spacer()
-                Button {
-                    submitCollectedAnswers()
-                } label: {
-                    Label("Submit Answer", systemImage: "paperplane.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 36)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Button("Cancel", role: .cancel, action: onCancel)
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+
+                    Button {
+                        submitCollectedAnswers()
+                    } label: {
+                        Label("Submit Answer", systemImage: "paperplane.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                    .buttonSizing(.flexible)
+                    .disabled(!allQuestionsAnswered)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!allQuestionsAnswered)
+
+                VStack(spacing: 8) {
+                    Button {
+                        submitCollectedAnswers()
+                    } label: {
+                        Label("Submit Answer", systemImage: "paperplane.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                    .buttonSizing(.flexible)
+                    .disabled(!allQuestionsAnswered)
+
+                    Button("Cancel", role: .cancel, action: onCancel)
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                        .buttonSizing(.flexible)
+                }
             }
         }
         .padding(14)
@@ -1741,6 +2140,21 @@ struct LCAgentQuestionCard: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
         }
+        .onChange(of: questions.map(\.id)) { _, _ in
+            selectedOptions = [:]
+            customAnswers = [:]
+        }
+        .onChange(of: questions) { _, _ in
+            selectedOptions = [:]
+            customAnswers = [:]
+        }
+    }
+
+    private func customAnswerBinding(for questionID: String) -> Binding<String> {
+        Binding(
+            get: { customAnswers[questionID] ?? "" },
+            set: { customAnswers[questionID] = $0 }
+        )
     }
 
     private var allQuestionsAnswered: Bool {
@@ -1777,10 +2191,8 @@ struct LCAgentQuestionCard: View {
 private struct LCAgentSingleQuestionBlock: View {
     let question: LCAgentQuestion
     let selectedOption: String?
+    @Binding var customAnswer: String
     let onSelectOption: (String) -> Void
-    let onCustomTextChanged: (String) -> Void
-
-    @State private var customText = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1790,17 +2202,18 @@ private struct LCAgentSingleQuestionBlock: View {
 
             if !question.options.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(question.options, id: \.self) { option in
-                        let isSelected = selectedOption == option && customText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ForEach(Array(question.options.enumerated()), id: \.offset) { _, option in
+                        let isSelected = selectedOption == option && customAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
                         Button {
-                            customText = ""
+                            customAnswer = ""
                             onSelectOption(option)
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
                                     .font(.subheadline)
                                     .foregroundStyle(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                                    .accessibilityHidden(true)
                                 Text(option)
                                     .font(.subheadline)
                                     .foregroundStyle(.primary)
@@ -1817,12 +2230,13 @@ private struct LCAgentSingleQuestionBlock: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
             }
 
             if question.allowFreeText || question.options.isEmpty {
-                TextField(question.options.isEmpty ? "Type your answer…" : "Or enter a custom answer…", text: $customText)
+                TextField(question.options.isEmpty ? "Type your answer…" : "Or enter a custom answer…", text: $customAnswer)
                     .textFieldStyle(.plain)
                     .font(.subheadline)
                     .padding(.horizontal, 12)
@@ -1831,9 +2245,6 @@ private struct LCAgentSingleQuestionBlock: View {
                     .background {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(Color(.tertiarySystemGroupedBackground))
-                    }
-                    .onChange(of: customText) { _, newValue in
-                        onCustomTextChanged(newValue)
                     }
             }
         }
@@ -1861,13 +2272,13 @@ struct LCAgentQueuedSteerChip: View {
                 Image(systemName: "xmark.circle.fill")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .frame(minWidth: 36, minHeight: 36)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Remove queued steer: \(text)")
         }
-        .frame(minHeight: 36)
+        .frame(minHeight: 44)
         .glassEffect(.regular, in: .capsule)
     }
 }
@@ -1921,25 +2332,16 @@ struct LCAgentInterruptedBanner: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 Image(systemName: iconName)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(accentColor)
-                    .padding(.top, 2)
                     .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    if !detail.isEmpty {
-                        Text(detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 Spacer(minLength: 4)
 
@@ -1971,13 +2373,28 @@ struct LCAgentInterruptedBanner: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Dismiss error banner")
                 }
-                .padding(.top, -8)
+                .padding(.vertical, -8)
                 .padding(.trailing, -8)
             }
 
-            HStack(spacing: 8) {
-                actionButtons
-                Spacer(minLength: 0)
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    actionButtons(flexible: false)
+                    Spacer(minLength: 0)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    actionButtons(flexible: true)
+                }
             }
         }
         .padding(12)
@@ -1997,76 +2414,78 @@ struct LCAgentInterruptedBanner: View {
     }
 
     @ViewBuilder
-    private var actionButtons: some View {
+    private func actionButtons(flexible: Bool) -> some View {
+        let sizing: ButtonSizing = flexible ? .flexible : .automatic
+
         if showResume {
             Button(action: onResume) {
                 Label("Resume", systemImage: "play.fill")
-                    .font(.caption.weight(.semibold))
-                    .frame(minHeight: 32)
+                    .font(.subheadline.weight(.semibold))
             }
             .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .controlSize(.regular)
+            .buttonSizing(sizing)
 
             Button(action: onRetry) {
                 Label("Retry", systemImage: "arrow.clockwise")
-                    .font(.caption.weight(.semibold))
-                    .frame(minHeight: 32)
+                    .font(.subheadline.weight(.semibold))
             }
             .buttonStyle(.bordered)
-            .controlSize(.small)
+            .controlSize(.regular)
+            .buttonSizing(sizing)
         } else {
             switch errorKind {
             case .auth, .invalidURL:
                 Button(action: onOpenSettings) {
                     Label("Open Settings", systemImage: "key.fill")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 32)
+                        .font(.subheadline.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .controlSize(.regular)
+                .buttonSizing(sizing)
 
                 Button(action: onRetry) {
                     Label("Retry", systemImage: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 32)
+                        .font(.subheadline.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.regular)
+                .buttonSizing(sizing)
 
             case .modelNotFound:
                 Button(action: onSwitchModel) {
                     Label("Switch Model", systemImage: "sparkles")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 32)
+                        .font(.subheadline.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .controlSize(.regular)
+                .buttonSizing(sizing)
 
                 Button(action: onOpenSettings) {
                     Label("Open Settings", systemImage: "slider.horizontal.3")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 32)
+                        .font(.subheadline.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.regular)
+                .buttonSizing(sizing)
 
             case .contextFull:
                 Button(action: onNewSession) {
                     Label("New Session", systemImage: "square.and.pencil")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 32)
+                        .font(.subheadline.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .controlSize(.regular)
+                .buttonSizing(sizing)
 
             case .rateLimited, .network, .serverError, .other, .cancelled, .none:
                 Button(action: onRetry) {
                     Label("Retry", systemImage: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 32)
+                        .font(.subheadline.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .controlSize(.regular)
+                .buttonSizing(sizing)
             }
         }
     }
@@ -2162,6 +2581,7 @@ struct LCAgentSessionHistorySheet: View {
                         manager.renameSession(id: session.id, title: trimmed)
                     }
                 }
+                .disabled(renameTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Button("Cancel", role: .cancel) {}
             } message: { _ in
                 Text("Enter a new title for this conversation.")
@@ -2179,7 +2599,7 @@ struct LCAgentSessionHistorySheet: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { session in
-                Text("This permanently removes the conversation (\(session.messageCount) messages) from LiveContainer Studio.")
+                Text("This permanently removes the conversation (^[\(session.messageCount) message](inflect: true)) from LiveContainer Studio.")
             }
         }
     }
@@ -2204,7 +2624,7 @@ private struct LCAgentSessionRow: View {
                     HStack(spacing: 8) {
                         Text(LCAgentDisplayHelpers.formatTimestamp(updatedAt))
                         Text("·")
-                        Text("\(messageCount) messages")
+                        Text("^[\(messageCount) message](inflect: true)")
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -2222,6 +2642,7 @@ private struct LCAgentSessionRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 }
 
@@ -2241,22 +2662,44 @@ struct LCAgentCheckpointSheet: View {
         NavigationStack {
             List {
                 Section {
-                    HStack(spacing: 10) {
-                        TextField("Checkpoint label (optional)", text: $newLabel)
-                            .textFieldStyle(.plain)
-                        Button {
-                            createCheckpoint()
-                        } label: {
-                            Text("Snapshot")
-                                .font(.subheadline.weight(.semibold))
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            TextField("Checkpoint label (optional)", text: $newLabel)
+                                .textFieldStyle(.plain)
+                            Button {
+                                createCheckpoint()
+                            } label: {
+                                Text("Snapshot")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .disabled(manager.activeProjectId == nil)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextField("Checkpoint label (optional)", text: $newLabel)
+                                .textFieldStyle(.plain)
+                            Button {
+                                createCheckpoint()
+                            } label: {
+                                Text("Snapshot")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .buttonSizing(.flexible)
+                            .disabled(manager.activeProjectId == nil)
+                        }
                     }
                 } header: {
                     Text("Create Workspace Snapshot")
                 } footer: {
-                    Text("Creates a fast APFS copy-on-write snapshot of the active Studio project so you can safely roll back agent edits.")
+                    Text(
+                        manager.activeProjectId == nil
+                            ? "Select or create a Studio project first to create an APFS snapshot."
+                            : "Creates a fast APFS copy-on-write snapshot of the active Studio project so you can safely roll back agent edits."
+                    )
                 }
 
                 if let statusBanner {
@@ -2281,6 +2724,7 @@ struct LCAgentCheckpointSheet: View {
                                 label: checkpoint.label,
                                 createdAt: checkpoint.createdAt,
                                 fileCount: checkpoint.fileCount,
+                                isRestoreDisabled: manager.isRunning,
                                 onRestore: {
                                     pendingRestore = checkpoint
                                 }
@@ -2362,30 +2806,45 @@ private struct LCAgentCheckpointRow: View {
     let label: String
     let createdAt: Date
     let fileCount: Int
+    let isRestoreDisabled: Bool
     let onRestore: () -> Void
 
-    var body: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(label)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(2)
-                HStack(spacing: 6) {
-                    Text(LCAgentDisplayHelpers.formatTimestamp(createdAt))
-                    if fileCount > 0 {
-                        Text("·")
-                        Text("\(fileCount) files")
-                    }
+    private var metadataView: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(2)
+            HStack(spacing: 6) {
+                Text(LCAgentDisplayHelpers.formatTimestamp(createdAt))
+                if fileCount > 0 {
+                    Text("·")
+                    Text("^[\(fileCount) file](inflect: true)")
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                metadataView
+                Spacer(minLength: 8)
+                Button("Restore", action: onRestore)
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(isRestoreDisabled)
             }
 
-            Spacer(minLength: 8)
-
-            Button("Restore", action: onRestore)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            VStack(alignment: .leading, spacing: 8) {
+                metadataView
+                Button("Restore", action: onRestore)
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .buttonSizing(.flexible)
+                    .disabled(isRestoreDisabled)
+            }
         }
         .frame(minHeight: 44)
     }
@@ -2399,76 +2858,99 @@ struct LCAgentReviewSheet: View {
 
     var body: some View {
         let selectedCount = manager.reviewFindings.filter(\.isSelected).count
+        let hasFileChanges = !manager.currentThread.fileChanges.isEmpty
 
         NavigationStack {
-            VStack(spacing: 0) {
-                List {
-                    if manager.isReviewing {
-                        Section {
-                            HStack(spacing: 12) {
-                                ProgressView()
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Running Fresh-Eyes Review…")
-                                        .font(.subheadline.weight(.semibold))
-                                    Text("Auditing recent diffs, Swift 6 concurrency, and edge cases.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+            List {
+                if manager.isReviewing {
+                    Section {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Running Fresh-Eyes Review…")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Auditing recent diffs, Swift 6 concurrency, and edge cases.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
-                            .padding(.vertical, 4)
                         }
-                    }
-
-                    if manager.reviewFindings.isEmpty && !manager.isReviewing {
-                        Section {
-                            ContentUnavailableView(
-                                "No Review Findings",
-                                systemImage: "checkmark.seal",
-                                description: Text("Run a Fresh-Eyes Review to scan the active project and recent edits for bugs or regressions.")
-                            )
-                            .listRowBackground(Color.clear)
-                        }
-                    } else if !manager.reviewFindings.isEmpty {
-                        Section {
-                            ForEach(manager.reviewFindings) { finding in
-                                LCAgentReviewFindingRow(
-                                    title: finding.title,
-                                    detail: finding.detail,
-                                    severity: finding.severity,
-                                    filePath: finding.file,
-                                    lineNumber: finding.line,
-                                    isSelected: finding.isSelected,
-                                    onToggle: {
-                                        toggleSelection(for: finding.id)
-                                    }
-                                )
-                            }
-                        } header: {
-                            Text("Findings (\(manager.reviewFindings.count))")
-                        }
+                        .padding(.vertical, 4)
                     }
                 }
-                .listStyle(.insetGrouped)
 
-                if !manager.reviewFindings.isEmpty {
-                    HStack(spacing: 12) {
-                        Text("\(selectedCount) selected")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button {
-                            manager.fixSelectedReviewFindings()
-                            dismiss()
-                        } label: {
-                            Label("Fix Selected", systemImage: "wand.and.stars")
-                                .font(.subheadline.weight(.semibold))
+                if manager.reviewFindings.isEmpty && !manager.isReviewing {
+                    Section {
+                        ContentUnavailableView(
+                            "No Review Findings",
+                            systemImage: "checkmark.seal",
+                            description: Text("Run a Fresh-Eyes Review to scan the active project and recent edits for bugs or regressions.")
+                        )
+                        .listRowBackground(Color.clear)
+                    }
+                } else if !manager.reviewFindings.isEmpty {
+                    Section {
+                        ForEach(manager.reviewFindings) { finding in
+                            LCAgentReviewFindingRow(
+                                title: finding.title,
+                                detail: finding.detail,
+                                severity: finding.severity,
+                                filePath: finding.file,
+                                lineNumber: finding.line,
+                                isSelected: finding.isSelected,
+                                onToggle: {
+                                    toggleSelection(for: finding.id)
+                                }
+                            )
                         }
-                        .buttonStyle(.glassProminent)
-                        .disabled(selectedCount == 0 || manager.isRunning)
+                    } header: {
+                        Text("Findings (\(manager.reviewFindings.count))")
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !manager.reviewFindings.isEmpty {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            Text("\(selectedCount) selected")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                manager.fixSelectedReviewFindings()
+                                dismiss()
+                            } label: {
+                                Label("Fix Selected", systemImage: "wand.and.stars")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .disabled(selectedCount == 0 || manager.isRunning)
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("\(selectedCount) selected")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Button {
+                                manager.fixSelectedReviewFindings()
+                                dismiss()
+                            } label: {
+                                Label("Fix Selected", systemImage: "wand.and.stars")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                            .buttonSizing(.flexible)
+                            .disabled(selectedCount == 0 || manager.isRunning)
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
-                    .glassEffect(.regular, in: .rect(cornerRadius: 0))
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
                 }
             }
             .navigationTitle("Fresh-Eyes Review")
@@ -2483,7 +2965,7 @@ struct LCAgentReviewSheet: View {
                     } label: {
                         Label("Run Review", systemImage: "sparkles.rectangle.stack")
                     }
-                    .disabled(manager.isReviewing || manager.isRunning)
+                    .disabled(manager.isReviewing || manager.isRunning || !hasFileChanges)
                 }
             }
         }
@@ -2552,6 +3034,7 @@ private struct LCAgentReviewFindingRow: View {
         .accessibilityLabel("\(severity) finding: \(title)")
         .accessibilityValue(isSelected ? "Selected" : "Not selected")
         .accessibilityHint("Toggles whether this finding is included in Fix Selected.")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func locationLabel(filePath: String, line: Int?) -> String {

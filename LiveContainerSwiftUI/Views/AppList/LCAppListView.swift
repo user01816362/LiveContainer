@@ -76,6 +76,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     
     @EnvironmentObject private var downloadManager: LCDownloadManager
     @ObservedObject private var sourcesVM = AltStoreSourcesViewModel.shared
+    private let agentManager = LCAgentSessionManager.shared
     @StateObject private var installUrlInput = InputHelper()
     
     @State private var jitLog = ""
@@ -148,29 +149,36 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     @ViewBuilder
     private var updatesReadyBanner: some View {
         if !sourcesVM.availableUpdates.isEmpty && sharedModel.multiLCStatus != 2 {
-            GlassEffectContainer(spacing: 12) {
-                HStack(spacing: 12) {
-                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(.tint)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("lc.appBanner.updatesReady %lld".localizeWithFormat(sourcesVM.availableUpdates.count))
-                            .font(.subheadline.weight(.semibold))
-                        Text(sourcesVM.availableUpdates.map(\.installedApp.displayName).joined(separator: ", "))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button("lc.appBanner.updateAll".loc) {
-                        sourcesVM.enqueueUpdateAll()
-                    }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.small)
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.tint)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("lc.appBanner.updatesReady %lld".localizeWithFormat(sourcesVM.availableUpdates.count))
+                        .font(.subheadline.weight(.semibold))
+                    Text(sourcesVM.availableUpdates.map(\.installedApp.displayName).joined(separator: ", "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .glassEffect(.regular, in: .rect(cornerRadius: 18))
+                Spacer(minLength: 8)
+                Button("lc.appBanner.updateAll".loc) {
+                    sourcesVM.enqueueUpdateAll()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color(.secondarySystemGroupedBackground))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color(.separator).opacity(0.35), lineWidth: 0.5)
             }
             .padding(.horizontal)
             .padding(.top, 8)
@@ -304,11 +312,18 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         }
     }
 
+    private func openStudioHub() {
+        if agentManager.statusSummary.hasPendingQuestions {
+            sharedModel.activeStudioSection = .agent
+        }
+        sharedModel.isStudioPresented = true
+    }
+
     @ToolbarContentBuilder
     private var appListToolbar: some ToolbarContent {
         if UserDefaults.sideStoreExist() {
             ToolbarItemGroup(placement: .topBarLeading) {
-                let iconSize = UIFont.preferredFont(forTextStyle: .body).lineHeight
+                let iconSize = min(24, max(20, UIFont.preferredFont(forTextStyle: .body).lineHeight))
                 Button {
                     LCUtils.openSideStore(delegate: self)
                 } label: {
@@ -316,18 +331,19 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                         .frame(width: iconSize, height: iconSize)
                 }
                 .accessibilityLabel("Open SideStore")
+                .accessibilityShowsLargeContentViewer {
+                    Label("Open SideStore", systemImage: "arrow.up.forward.app")
+                }
 
                 LCAgentTopBarButton {
-                    sharedModel.activeStudioSection = .agent
-                    sharedModel.isStudioPresented = true
+                    openStudioHub()
                 }
             }
             .visibilityPriority(.high)
         } else {
             ToolbarItem(placement: .topBarLeading) {
                 LCAgentTopBarButton {
-                    sharedModel.activeStudioSection = .agent
-                    sharedModel.isStudioPresented = true
+                    openStudioHub()
                 }
             }
             .visibilityPriority(.high)

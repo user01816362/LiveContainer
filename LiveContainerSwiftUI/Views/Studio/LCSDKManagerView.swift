@@ -13,34 +13,33 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 
-private enum LCSDKImportKind {
-    case archive
-    case folder
-
-    var allowedContentTypes: [UTType] {
-        switch self {
-        case .archive: return [.zip, .archive]
-        case .folder: return [.folder]
-        }
-    }
-}
-
 struct LCSDKManagerView: View {
     @Environment(\.dismiss) private var dismiss
 
     var showsDoneButton: Bool = true
 
     private let sdkManager = LCSDKManager.shared
+    private let buildManager = LCStudioBuildManager.shared
 
-    @State private var showFileImporter = false
-    @State private var activeImportKind: LCSDKImportKind = .archive
+    @State private var showArchiveImporter = false
+    @State private var showFolderImporter = false
+    @State private var activeImportTask: Task<Void, Never>?
     @State private var showAppleDownloadsSafari = false
     @State private var copiedMacSliceScript = false
     @State private var pendingDeleteSDK: LCInstalledSDK?
+    @State private var pendingDeleteAffectedProjects: [String] = []
     @State private var statusToast: String?
     @State private var alertMessage: String?
 
     private static let appleDownloadsURL = URL(string: "https://developer.apple.com/download/all/")!
+
+    private static let archiveContentTypes: [UTType] = {
+        var types: [UTType] = [.zip, .archive]
+        if let xipType = UTType(filenameExtension: "xip") {
+            types.append(xipType)
+        }
+        return types
+    }()
 
     private var installedVersions: Set<String> {
         Set(sdkManager.installedSDKs.map(\.version))
@@ -51,6 +50,7 @@ struct LCSDKManagerView: View {
             LCSDKInstalledSection(
                 installedSDKs: sdkManager.installedSDKs,
                 defaultSDKVersion: sdkManager.defaultSDKVersion,
+                isBuildInProgress: buildManager.isBuilding,
                 onSetDefault: { version in
                     sdkManager.setDefaultSDK(version)
                     statusToast = "Default SDK set to iOS \(version)"
@@ -59,6 +59,11 @@ struct LCSDKManagerView: View {
                     clearModuleCache(version: version)
                 },
                 onRequestDelete: { sdk in
+                    guard !buildManager.isBuilding else {
+                        statusToast = "Finish or stop the active build before deleting an SDK"
+                        return
+                    }
+                    pendingDeleteAffectedProjects = sdkManager.projectsUsingSDK(version: sdk.version).map(\.name)
                     pendingDeleteSDK = sdk
                 }
             )
@@ -70,12 +75,14 @@ struct LCSDKManagerView: View {
                 lastError: sdkManager.lastError,
                 copiedMacSliceScript: copiedMacSliceScript,
                 onImportArchive: {
-                    activeImportKind = .archive
-                    showFileImporter = true
+                    showArchiveImporter = true
                 },
                 onImportFolder: {
-                    activeImportKind = .folder
-                    showFileImporter = true
+                    showFolderImporter = true
+                },
+                onCancelImport: cancelActiveImport,
+                onDismissError: {
+                    sdkManager.lastError = nil
                 },
                 onCopyMacSliceScript: copyMacSliceScript
             )
@@ -110,16 +117,18 @@ struct LCSDKManagerView: View {
             sdkManager.reloadSDKs()
         }
         .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: activeImportKind.allowedContentTypes,
+            isPresented: $showArchiveImporter,
+            allowedContentTypes: Self.archiveContentTypes,
             allowsMultipleSelection: false
         ) { result in
-            switch activeImportKind {
-            case .archive:
-                handleArchiveImportResult(result)
-            case .folder:
-                handleFolderImportResult(result)
-            }
+            handleArchiveImportResult(result)
+        }
+        .fileImporter(
+            isPresented: $showFolderImporter,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
+        ) { result in
+            handleFolderImportResult(result)
         }
         .sheet(isPresented: $showAppleDownloadsSafari) {
             SafariView(url: .constant(Self.appleDownloadsURL))
@@ -133,9 +142,21 @@ struct LCSDKManagerView: View {
             Button("Delete \(sdk.displayName)", role: .destructive) {
                 deleteSDK(sdk)
             }
-            Button("Cancel", role: .cancel) {}
+            .disabled(buildManager.isBuilding)
+            Button("Cancel", role: .cancel) {
+                pendingDeleteAffectedProjects = []
+            }
         } message: { sdk in
-            Text("This removes \(sdk.displayName) (\(sdk.installedBytes.formatted(.byteCount(style: .file)))) and its module caches from LiveContainer Studio storage.")
+            let sizeText = sdk.installedBytes.formatted(.byteCount(style: .file))
+            if pendingDeleteAffectedProjects.isEmpty {
+                Text("This removes \(sdk.displayName) (\(sizeText)) and its module caches from LiveContainer Studio storage.")
+            } else {
+                let listed = pendingDeleteAffectedProjects.prefix(5).joined(separator: ", ")
+                let overflow = pendingDeleteAffectedProjects.count > 5
+                    ? " and \(pendingDeleteAffectedProjects.count - 5) more"
+                    : ""
+                Text("This removes \(sdk.displayName) (\(sizeText)) and its module caches. Currently configured by: \(listed)\(overflow).")
+            }
         }
         .alert("SDK Manager", item: $alertMessage) { _ in
             Button("OK", role: .cancel) {}
@@ -178,20 +199,28 @@ struct LCSDKManagerView: View {
 
     // MARK: - Actions
 
+    private func cancelActiveImport() {
+        activeImportTask?.cancel()
+        activeImportTask = nil
+        sdkManager.cancelImport()
+    }
+
     private func handleArchiveImportResult(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
             guard let sourceURL = urls.first else { return }
-            Task {
-                let didAccess = sourceURL.startAccessingSecurityScopedResource()
-                defer {
-                    if didAccess { sourceURL.stopAccessingSecurityScopedResource() }
-                }
+            activeImportTask?.cancel()
+            activeImportTask = Task {
+                defer { activeImportTask = nil }
                 do {
                     let installed = try await sdkManager.importSDKArchive(from: sourceURL)
                     statusToast = "Imported \(installed.displayName)"
+                } catch is CancellationError {
+                    statusToast = "SDK import cancelled"
                 } catch {
-                    alertMessage = error.localizedDescription
+                    if sdkManager.lastError == nil {
+                        alertMessage = error.localizedDescription
+                    }
                 }
             }
         case .failure(let error):
@@ -203,16 +232,18 @@ struct LCSDKManagerView: View {
         switch result {
         case .success(let urls):
             guard let sourceURL = urls.first else { return }
-            Task {
-                let didAccess = sourceURL.startAccessingSecurityScopedResource()
-                defer {
-                    if didAccess { sourceURL.stopAccessingSecurityScopedResource() }
-                }
+            activeImportTask?.cancel()
+            activeImportTask = Task {
+                defer { activeImportTask = nil }
                 do {
                     let installed = try await sdkManager.importSDKFolder(from: sourceURL)
                     statusToast = "Imported \(installed.displayName)"
+                } catch is CancellationError {
+                    statusToast = "SDK import cancelled"
                 } catch {
-                    alertMessage = error.localizedDescription
+                    if sdkManager.lastError == nil {
+                        alertMessage = error.localizedDescription
+                    }
                 }
             }
         case .failure(let error):
@@ -236,6 +267,7 @@ struct LCSDKManagerView: View {
     }
 
     private func deleteSDK(_ sdk: LCInstalledSDK) {
+        pendingDeleteAffectedProjects = []
         Task {
             do {
                 try await sdkManager.deleteSDK(version: sdk.version)
@@ -258,6 +290,7 @@ struct LCSDKManagerView: View {
 private struct LCSDKInstalledSection: View {
     let installedSDKs: [LCInstalledSDK]
     let defaultSDKVersion: String
+    let isBuildInProgress: Bool
     let onSetDefault: (String) -> Void
     let onClearModuleCache: (String) -> Void
     let onRequestDelete: (LCInstalledSDK) -> Void
@@ -285,10 +318,12 @@ private struct LCSDKInstalledSection: View {
                         isDefault: sdk.version == defaultSDKVersion
                     )
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button(role: .destructive) {
-                            onRequestDelete(sdk)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
+                        if !isBuildInProgress {
+                            Button(role: .destructive) {
+                                onRequestDelete(sdk)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
                         }
 
                         Button {
@@ -305,7 +340,7 @@ private struct LCSDKInstalledSection: View {
                             } label: {
                                 Label("Set Default", systemImage: "star.fill")
                             }
-                            .tint(.yellow)
+                            .tint(.orange)
                         }
                     }
                     .contextMenu {
@@ -330,6 +365,7 @@ private struct LCSDKInstalledSection: View {
                         } label: {
                             Label("Delete SDK", systemImage: "trash")
                         }
+                        .disabled(isBuildInProgress)
                     }
                 }
             }
@@ -337,7 +373,11 @@ private struct LCSDKInstalledSection: View {
             Text("Installed SDKs (\(installedSDKs.count))")
         } footer: {
             if !installedSDKs.isEmpty {
-                Text("Swipe or press and hold an SDK to set it as default, clear its Clang/Swift module cache, or delete it.")
+                if isBuildInProgress {
+                    Text("SDK deletion is temporarily disabled while a Studio build is in progress.")
+                } else {
+                    Text("Swipe or press and hold an SDK to set it as default, clear its Clang/Swift module cache, or delete it.")
+                }
             }
         }
     }
@@ -366,11 +406,12 @@ private struct LCSDKInstalledRow: View {
                 Text(displayName)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
+                    .lineLimit(2)
 
                 if isDefault {
                     Image(systemName: "star.fill")
                         .font(.caption)
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(.orange)
                         .accessibilityLabel("Default SDK")
                 }
 
@@ -379,28 +420,44 @@ private struct LCSDKInstalledRow: View {
                 Text(formattedSize)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .fixedSize()
             }
 
-            HStack(spacing: 8) {
-                Label(platformName, systemImage: "iphone")
-                Label(deploymentRangeText, systemImage: "arrow.up.right.square")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    Label(platformName, systemImage: "iphone")
+                        .fixedSize()
+                    Label(deploymentRangeText, systemImage: "arrow.up.right.square")
+                        .fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Label(platformName, systemImage: "iphone")
+                    Label(deploymentRangeText, systemImage: "arrow.up.right.square")
+                }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
 
-            HStack(spacing: 6) {
-                if tbdNormalizedForArm64 {
-                    LCAgentBadgePill("arm64-ios TBD", systemImage: "checkmark.circle.fill", tint: .green)
-                } else {
-                    LCAgentBadgePill("TBD Raw", systemImage: "exclamationmark.triangle.fill", tint: .orange)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    tbdPill
+                    if hasSwiftTesting {
+                        swiftTestingPill
+                    }
+                    if !sourceKind.isEmpty {
+                        sourceKindPill
+                    }
                 }
-
-                if hasSwiftTesting {
-                    LCAgentBadgePill("Swift Testing", systemImage: "checkmark.diamond", tint: .blue)
-                }
-
-                if !sourceKind.isEmpty {
-                    LCAgentBadgePill(sourceKind, tint: .secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        tbdPill
+                        if hasSwiftTesting {
+                            swiftTestingPill
+                        }
+                    }
+                    if !sourceKind.isEmpty {
+                        sourceKindPill
+                    }
                 }
             }
         }
@@ -409,6 +466,27 @@ private struct LCSDKInstalledRow: View {
         .accessibilityLabel(
             "\(displayName)\(isDefault ? ", Default" : ""), \(platformName), \(deploymentRangeText), \(formattedSize)"
         )
+    }
+
+    @ViewBuilder
+    private var tbdPill: some View {
+        if tbdNormalizedForArm64 {
+            LCAgentBadgePill("arm64-ios TBD", systemImage: "checkmark.circle.fill", tint: .green)
+                .fixedSize()
+        } else {
+            LCAgentBadgePill("TBD Raw", systemImage: "exclamationmark.triangle.fill", tint: .orange)
+                .fixedSize()
+        }
+    }
+
+    private var swiftTestingPill: some View {
+        LCAgentBadgePill("Swift Testing", systemImage: "checkmark.diamond", tint: .blue)
+            .fixedSize()
+    }
+
+    private var sourceKindPill: some View {
+        LCAgentBadgePill(sourceKind, tint: .secondary)
+            .fixedSize()
     }
 }
 
@@ -422,6 +500,8 @@ private struct LCSDKImportSection: View {
     let copiedMacSliceScript: Bool
     let onImportArchive: () -> Void
     let onImportFolder: () -> Void
+    let onCancelImport: () -> Void
+    let onDismissError: () -> Void
     let onCopyMacSliceScript: () -> Void
 
     var body: some View {
@@ -435,6 +515,12 @@ private struct LCSDKImportSection: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button("Cancel", role: .cancel, action: onCancelImport)
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .fixedSize()
                     }
 
                     ProgressView(value: min(max(importProgress, 0), 1))
@@ -477,6 +563,17 @@ private struct LCSDKImportSection: View {
                     Text(lastError)
                         .font(.caption)
                         .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(action: onDismissError) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 32, minHeight: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss SDK Import Error")
                 }
                 .padding(.vertical, 2)
             }
@@ -541,25 +638,39 @@ private struct LCSDKCatalogRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text(displayName)
-                    .font(.subheadline.weight(.semibold))
-                Spacer(minLength: 4)
-                LCAgentBadgePill(
-                    isInstalled ? "Installed" : "Not Installed",
-                    systemImage: isInstalled ? "checkmark.circle.fill" : "arrow.down.circle",
-                    tint: isInstalled ? .green : .secondary
-                )
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text(displayName)
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize()
+                    Spacer(minLength: 4)
+                    installedBadge
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(displayName)
+                        .font(.subheadline.weight(.semibold))
+                    installedBadge
+                }
             }
 
-            HStack(spacing: 10) {
-                Label(xcodeVersionLabel, systemImage: "hammer")
-                Label("Min iOS \(minimumDeploymentTarget)", systemImage: "iphone")
-                Label("~\(estimatedDownloadMB) MB zip / \(installedSizeMB) MB disk", systemImage: "internaldrive")
+            VStack(alignment: .leading, spacing: 3) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        Label(xcodeVersionLabel, systemImage: "hammer")
+                            .fixedSize()
+                        Label("Min iOS \(minimumDeploymentTarget)", systemImage: "iphone")
+                            .fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label(xcodeVersionLabel, systemImage: "hammer")
+                        Label("Min iOS \(minimumDeploymentTarget)", systemImage: "iphone")
+                    }
+                }
+
+                Label("~\(estimatedDownloadMB) MB zip · \(installedSizeMB) MB disk", systemImage: "internaldrive")
             }
             .font(.caption2)
             .foregroundStyle(.secondary)
-            .lineLimit(1)
 
             if supportsSwiftTesting {
                 LCAgentBadgePill("Swift Testing", systemImage: "checkmark.diamond", tint: .blue)
@@ -568,8 +679,18 @@ private struct LCSDKCatalogRow: View {
             Text(notes)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 3)
         .accessibilityElement(children: .combine)
+    }
+
+    private var installedBadge: some View {
+        LCAgentBadgePill(
+            isInstalled ? "Installed" : "Not Installed",
+            systemImage: isInstalled ? "checkmark.circle.fill" : "arrow.down.circle",
+            tint: isInstalled ? .green : .secondary
+        )
+        .fixedSize()
     }
 }

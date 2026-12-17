@@ -34,6 +34,10 @@ struct LCStudioBuildSettingsView: View {
     @State private var copiedCompanionScript = false
     @State private var hasLoaded = false
     @State private var saveDebounceTask: Task<Void, Never>?
+    @State private var remoteTestTask: Task<Void, Never>?
+    @State private var remoteTestGeneration = 0
+    @State private var didFlushOnDone = false
+    @State private var lastPersistedSettings: LCStudioBuildSettings?
 
     private struct RemoteBuilderTestBanner: Equatable {
         let isSuccess: Bool
@@ -76,7 +80,7 @@ struct LCStudioBuildSettingsView: View {
                 LCStudioSDKPickerOption(
                     version: settings.sdkVersion,
                     displayName: "iOS \(settings.sdkVersion) SDK",
-                    isInstalled: sdkManager.resolveSDK(version: settings.sdkVersion) != nil
+                    isInstalled: sdkManager.installedSDKs.contains { $0.version == settings.sdkVersion }
                 ),
                 at: 0
             )
@@ -91,7 +95,10 @@ struct LCStudioBuildSettingsView: View {
             targets = ["16.0", "17.0", "18.0", "26.0", "27.0"]
         }
         let current = settings.minimumIOSVersion.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !current.isEmpty && !targets.contains(current) {
+        let sdkTrimmed = settings.sdkVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !current.isEmpty,
+           !targets.contains(current),
+           (sdkTrimmed.isEmpty || LCSDKManager.compareVersions(current, sdkTrimmed) != .orderedDescending) {
             targets.insert(current, at: 0)
         }
         return targets
@@ -150,7 +157,7 @@ struct LCStudioBuildSettingsView: View {
                 onSaveRemoteToken: saveRemoteToken,
                 onRequestClearRemoteToken: { showClearRemoteTokenConfirmation = true },
                 onTestRemoteBuilder: {
-                    Task { await testRemoteBuilder() }
+                    startRemoteBuilderTest()
                 },
                 onCopyCompanionScript: copyCompanionScript
             )
@@ -162,6 +169,7 @@ struct LCStudioBuildSettingsView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") {
                         flushPendingSave(commitTypedToken: true)
+                        didFlushOnDone = true
                         dismiss()
                     }
                     .fontWeight(.semibold)
@@ -184,14 +192,17 @@ struct LCStudioBuildSettingsView: View {
             loadInitialSettings()
         }
         .onDisappear {
-            flushPendingSave(commitTypedToken: true)
+            cancelRemoteTest(clearBanner: false)
+            if !didFlushOnDone {
+                flushPendingSave(commitTypedToken: true)
+            }
         }
         // Immediate persistence for discrete picker & stepper controls
         .onChange(of: settings.sdkVersion) { _, newVersion in
             guard hasLoaded else { return }
-            let valid = sdkManager.validDeploymentTargets(for: newVersion)
-            if !valid.isEmpty && !valid.contains(settings.minimumIOSVersion) {
-                settings.minimumIOSVersion = valid.first ?? settings.minimumIOSVersion
+            let clamped = clampedMinimumIOSVersion(settings.minimumIOSVersion, forSDK: newVersion)
+            if settings.minimumIOSVersion != clamped {
+                settings.minimumIOSVersion = clamped
             }
             persistSettings(commitTypedToken: false)
         }
@@ -225,24 +236,39 @@ struct LCStudioBuildSettingsView: View {
         }
         .onChange(of: settings.remoteBuilderAuthMode) { _, _ in
             guard hasLoaded else { return }
-            remoteTestBanner = nil
+            cancelRemoteTest(clearBanner: true)
             persistSettings(commitTypedToken: false)
         }
         // Debounced persistence for free-form text inputs
         .onChange(of: settings.marketingVersion) { _, _ in
             scheduleDebouncedPersist()
         }
-        .onChange(of: settings.remoteBuilderURL) { _, _ in
-            remoteTestBanner = nil
+        .onChange(of: settings.remoteBuilderURL) { _, newValue in
+            let stripped = newValue
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+            if stripped != newValue {
+                settings.remoteBuilderURL = stripped
+                return
+            }
+            guard hasLoaded else { return }
+            cancelRemoteTest(clearBanner: true)
             scheduleDebouncedPersist()
         }
         .onChange(of: settings.remoteBuilderAuthHeaderName) { _, _ in
-            remoteTestBanner = nil
+            guard hasLoaded else { return }
+            cancelRemoteTest(clearBanner: true)
             scheduleDebouncedPersist()
+        }
+        .onChange(of: remoteTokenInput) { _, _ in
+            guard hasLoaded else { return }
+            if isTestingRemoteBuilder {
+                cancelRemoteTest(clearBanner: true)
+            }
         }
         .onChange(of: conditionsText) { _, newValue in
             guard hasLoaded else { return }
-            let parsed = Self.parseCSVTokens(newValue)
+            let parsed = Self.parseCompilationConditions(newValue)
             if settings.customCompilationConditions != parsed {
                 settings.customCompilationConditions = parsed
             }
@@ -274,16 +300,46 @@ struct LCStudioBuildSettingsView: View {
     // MARK: - Persistence & Remote Token Helpers
 
     private func loadInitialSettings() {
+        didFlushOnDone = false
         sdkManager.reloadSDKs()
         buildManager.refreshToolchainAvailability()
         var loaded = buildManager.loadSettings(for: project.id)
         // Never hold plaintext remote builder token inside settings JSON state
         loaded.remoteBuilderToken = ""
+        loaded.minimumIOSVersion = clampedMinimumIOSVersion(loaded.minimumIOSVersion, forSDK: loaded.sdkVersion)
         settings = loaded
+        lastPersistedSettings = loaded
         conditionsText = loaded.customCompilationConditions.joined(separator: ", ")
-        linkerFlagsText = loaded.extraLinkerFlags.joined(separator: " ")
+        linkerFlagsText = loaded.extraLinkerFlags.map { flag in
+            if flag.contains(where: { $0.isWhitespace }) {
+                return "\"\(flag.replacingOccurrences(of: "\"", with: "\\\""))\""
+            }
+            return flag
+        }.joined(separator: " ")
         refreshRemoteTokenIndicators()
         hasLoaded = true
+    }
+
+    private func clampedMinimumIOSVersion(_ candidate: String, forSDK sdkVersion: String) -> String {
+        let valid = sdkManager.validDeploymentTargets(for: sdkVersion)
+        guard !valid.isEmpty else { return candidate }
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        if valid.contains(trimmed) {
+            return trimmed
+        }
+        guard let first = valid.first, let last = valid.last else {
+            return trimmed.isEmpty ? "17.0" : trimmed
+        }
+        if trimmed.isEmpty {
+            return first
+        }
+        if LCSDKManager.compareVersions(trimmed, last) == .orderedDescending {
+            return last
+        }
+        if LCSDKManager.compareVersions(trimmed, first) == .orderedAscending {
+            return first
+        }
+        return valid.last(where: { LCSDKManager.compareVersions($0, trimmed) != .orderedDescending }) ?? first
     }
 
     private func refreshRemoteTokenIndicators() {
@@ -310,13 +366,20 @@ struct LCStudioBuildSettingsView: View {
 
     private func normalizedSettings() -> LCStudioBuildSettings {
         var finalSettings = settings
-        finalSettings.customCompilationConditions = Self.parseCSVTokens(conditionsText)
+        finalSettings.minimumIOSVersion = clampedMinimumIOSVersion(
+            finalSettings.minimumIOSVersion,
+            forSDK: finalSettings.sdkVersion
+        )
+        finalSettings.customCompilationConditions = Self.parseCompilationConditions(conditionsText)
         finalSettings.extraLinkerFlags = Self.parseLinkerFlags(linkerFlagsText)
         finalSettings.marketingVersion = finalSettings.marketingVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         if finalSettings.marketingVersion.isEmpty {
             finalSettings.marketingVersion = "1.0"
         }
-        finalSettings.remoteBuilderURL = finalSettings.remoteBuilderURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        finalSettings.remoteBuilderURL = finalSettings.remoteBuilderURL
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         finalSettings.remoteBuilderAuthHeaderName = LCAgentKeychain.sanitizeHeaderName(finalSettings.remoteBuilderAuthHeaderName)
         finalSettings.remoteBuilderToken = ""
         return finalSettings
@@ -333,7 +396,11 @@ struct LCStudioBuildSettingsView: View {
                 revealRemoteToken = false
             }
         }
+        if finalSettings == lastPersistedSettings && tokenToPersist == nil {
+            return
+        }
         buildManager.saveSettings(finalSettings, for: project.id, remoteToken: tokenToPersist)
+        lastPersistedSettings = finalSettings
         if tokenToPersist != nil {
             refreshRemoteTokenIndicators()
         }
@@ -343,8 +410,10 @@ struct LCStudioBuildSettingsView: View {
     private func saveRemoteToken() {
         let sanitized = LCAgentKeychain.sanitizeSecret(remoteTokenInput)
         guard !sanitized.isEmpty else { return }
+        cancelRemoteTest(clearBanner: false)
         let finalSettings = normalizedSettings()
         buildManager.saveSettings(finalSettings, for: project.id, remoteToken: sanitized)
+        lastPersistedSettings = finalSettings
         remoteTokenInput = ""
         revealRemoteToken = false
         refreshRemoteTokenIndicators()
@@ -359,17 +428,36 @@ struct LCStudioBuildSettingsView: View {
     }
 
     private func clearRemoteToken() {
+        cancelRemoteTest(clearBanner: true)
         LCAgentKeychain.deleteRemoteBuilderToken(for: project.id)
         remoteTokenInput = ""
         revealRemoteToken = false
         refreshRemoteTokenIndicators()
         let finalSettings = normalizedSettings()
         buildManager.saveSettings(finalSettings, for: project.id, remoteToken: nil)
+        lastPersistedSettings = finalSettings
         onSettingsSaved?(finalSettings)
-        remoteTestBanner = nil
     }
 
-    private func testRemoteBuilder() async {
+    private func cancelRemoteTest(clearBanner: Bool) {
+        remoteTestGeneration += 1
+        remoteTestTask?.cancel()
+        remoteTestTask = nil
+        isTestingRemoteBuilder = false
+        if clearBanner {
+            remoteTestBanner = nil
+        }
+    }
+
+    private func startRemoteBuilderTest() {
+        cancelRemoteTest(clearBanner: true)
+        let generation = remoteTestGeneration
+        remoteTestTask = Task {
+            await testRemoteBuilder(generation: generation)
+        }
+    }
+
+    private func testRemoteBuilder(generation: Int) async {
         let finalSettings = normalizedSettings()
         let sanitizedInput = LCAgentKeychain.sanitizeSecret(remoteTokenInput)
         let tokenOverride: String? = (finalSettings.remoteBuilderAuthMode != .none && !sanitizedInput.isEmpty)
@@ -378,7 +466,12 @@ struct LCStudioBuildSettingsView: View {
 
         isTestingRemoteBuilder = true
         remoteTestBanner = nil
-        defer { isTestingRemoteBuilder = false }
+        defer {
+            if generation == remoteTestGeneration {
+                isTestingRemoteBuilder = false
+                remoteTestTask = nil
+            }
+        }
 
         do {
             let result = try await buildManager.testRemoteBuilderConnection(
@@ -387,9 +480,12 @@ struct LCStudioBuildSettingsView: View {
                 tokenOverride: tokenOverride
             )
 
+            guard !Task.isCancelled, generation == remoteTestGeneration else { return }
+
             if result.ok {
                 // Auto-save newly entered token to Keychain & persist settings on success
                 buildManager.saveSettings(finalSettings, for: project.id, remoteToken: tokenOverride)
+                lastPersistedSettings = finalSettings
                 if tokenOverride != nil {
                     remoteTokenInput = ""
                     revealRemoteToken = false
@@ -408,7 +504,10 @@ struct LCStudioBuildSettingsView: View {
                 availableSDKs: result.availableSDKs,
                 latencyMs: result.latencyMs
             )
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled, generation == remoteTestGeneration else { return }
             remoteTestBanner = RemoteBuilderTestBanner(
                 isSuccess: false,
                 message: error.localizedDescription,
@@ -424,18 +523,76 @@ struct LCStudioBuildSettingsView: View {
         copiedCompanionScript = true
     }
 
-    private static func parseCSVTokens(_ text: String) -> [String] {
-        text
-            .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "\n" })
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+    private static func parseCompilationConditions(_ text: String) -> [String] {
+        var results: [String] = []
+        var seen = Set<String>()
+        let rawTokens = text.split(whereSeparator: {
+            $0 == "," || $0 == ";" || $0.isWhitespace || $0.isNewline
+        })
+        var idx = 0
+        while idx < rawTokens.count {
+            var token = String(rawTokens[idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            idx += 1
+            if token == "-D" {
+                if idx < rawTokens.count {
+                    token = String(rawTokens[idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    idx += 1
+                } else {
+                    continue
+                }
+            } else if token.hasPrefix("-D") && token.count > 2 {
+                token = String(token.dropFirst(2))
+            }
+            guard !token.isEmpty, seen.insert(token).inserted else { continue }
+            results.append(token)
+        }
+        return results
     }
 
     private static func parseLinkerFlags(_ text: String) -> [String] {
-        text
-            .split(whereSeparator: { $0 == "," || $0 == " " || $0 == "\t" || $0 == "\n" })
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        var tokens: [String] = []
+        var current = ""
+        var activeQuote: Character? = nil
+        var isEscaping = false
+
+        for ch in text {
+            if isEscaping {
+                current.append(ch)
+                isEscaping = false
+                continue
+            }
+            if ch == "\\" && activeQuote != "'" {
+                isEscaping = true
+                continue
+            }
+            if let quote = activeQuote {
+                if ch == quote {
+                    activeQuote = nil
+                } else {
+                    current.append(ch)
+                }
+                continue
+            }
+            if ch == "\"" || ch == "'" {
+                activeQuote = ch
+                continue
+            }
+            if ch.isWhitespace || ch.isNewline {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if isEscaping {
+            current.append("\\")
+        }
+        if !current.isEmpty {
+            tokens.append(current)
+        }
+        return tokens
     }
 }
 
@@ -529,12 +686,8 @@ private struct LCStudioBuildSDKSection: View {
         Section {
             Picker("iOS SDK", selection: $sdkVersion) {
                 ForEach(sdkOptions) { option in
-                    HStack(spacing: 6) {
-                        Text(option.displayName)
-                        Text(option.isInstalled ? "Installed" : "Not Installed")
-                            .foregroundStyle(.secondary)
-                    }
-                    .tag(option.version)
+                    Text("\(option.displayName) (\(option.isInstalled ? "Installed" : "Not Installed"))")
+                        .tag(option.version)
                 }
             }
             .accessibilityLabel("iOS SDK Version")
@@ -634,7 +787,7 @@ private struct LCStudioBuildCompilerSection: View {
         } header: {
             Text("Compiler Options")
         } footer: {
-            Text("Separate `#if` compilation conditions with commas, and extra linker flags with spaces.")
+            Text("Separate `#if` compilation conditions with commas or spaces (optional `-D` prefix stripped), and extra linker flags with spaces.")
         }
     }
 }
@@ -678,6 +831,17 @@ private struct LCStudioBuildToolchainSection: View {
         LCAgentKeychain.sanitizeSecret(remoteTokenInput)
     }
 
+    private var customHeaderValidationMessage: String? {
+        guard remoteBuilderAuthMode == .customHeader else { return nil }
+        let trimmed = remoteBuilderAuthHeaderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let checked = LCAgentKeychain.sanitizeHeaderName(trimmed, fallback: " ")
+        if checked == " " {
+            return "Invalid or forbidden HTTP header name — requests will fall back to X-API-Key."
+        }
+        return nil
+    }
+
     var body: some View {
         Section {
             Picker("Toolchain Backend", selection: $preferredBackend) {
@@ -716,12 +880,12 @@ private struct LCStudioBuildToolchainSection: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Remote Mac Builder URL")
                         .font(.subheadline)
-                    TextField("http://my-mac.local:8787", text: $remoteBuilderURL, axis: .vertical)
-                        .lineLimit(1...3)
+                    TextField("http://my-mac.local:8787", text: $remoteBuilderURL)
                         .font(.caption.monospaced())
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .submitLabel(.done)
                         .accessibilityLabel("Remote Mac Xcode Builder URL")
                 }
 
@@ -757,7 +921,14 @@ private struct LCStudioBuildToolchainSection: View {
                             .font(.subheadline.monospaced())
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .submitLabel(.done)
                             .accessibilityLabel("Remote Builder Custom Auth Header Name")
+                    }
+
+                    if let customHeaderValidationMessage {
+                        Label(customHeaderValidationMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                     }
 
                     remoteTokenRows
@@ -799,7 +970,10 @@ private struct LCStudioBuildToolchainSection: View {
 
                                 HStack(spacing: 6) {
                                     if let xcodeVersion = LCAgentDisplayHelpers.nonEmpty(testBannerXcodeVersion) {
-                                        LCAgentBadgePill("Xcode \(xcodeVersion)", systemImage: "hammer.fill", tint: .blue)
+                                        let formattedXcode = xcodeVersion.lowercased().hasPrefix("xcode")
+                                            ? xcodeVersion
+                                            : "Xcode \(xcodeVersion)"
+                                        LCAgentBadgePill(formattedXcode, systemImage: "hammer.fill", tint: .blue)
                                     }
                                     if let latencyMs = testBannerLatencyMs {
                                         LCAgentBadgePill("\(latencyMs) ms", systemImage: "speedometer", tint: testBannerSuccess ? .green : .secondary)
@@ -886,16 +1060,16 @@ private struct LCStudioBuildToolchainSection: View {
             .accessibilityLabel(revealRemoteToken ? "Hide remote builder token" : "Show remote builder token")
         }
 
-        if !sanitizedRemoteToken.isEmpty || hasStoredRemoteToken {
-            HStack(spacing: 12) {
-                if !sanitizedRemoteToken.isEmpty {
-                    Button("Save Token", action: onSaveRemoteToken)
-                        .fontWeight(.medium)
-                }
-                Spacer()
-                if hasStoredRemoteToken {
-                    Button("Clear Token", role: .destructive, action: onRequestClearRemoteToken)
-                }
+        if !sanitizedRemoteToken.isEmpty {
+            Button(action: onSaveRemoteToken) {
+                Label("Save Token to Keychain", systemImage: "key.fill")
+                    .fontWeight(.medium)
+            }
+        }
+
+        if hasStoredRemoteToken {
+            Button(role: .destructive, action: onRequestClearRemoteToken) {
+                Label("Clear Saved Token", systemImage: "trash")
             }
         }
     }

@@ -173,12 +173,14 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
             )
         }
 
+        try Task.checkCancellation()
+
         let moduleCacheURL = await MainActor.run {
             LCSDKManager.shared.moduleCacheURL(for: sdk.version)
         }
 
         let adapterName = self.name
-        return try await withCheckedThrowingContinuation { continuation in
+        let result: LCStudioBuildResult = try await withCheckedThrowingContinuation { continuation in
             Self.executionQueue.async {
                 let result = Self.executeSynchronously(
                     adapterName: adapterName,
@@ -193,6 +195,8 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
                 continuation.resume(returning: result)
             }
         }
+        try Task.checkCancellation()
+        return result
     }
 
     private static func executeSynchronously(
@@ -900,7 +904,16 @@ struct LCRemoteBuilderAdapter: LCStudioCompilerAdapter {
         Self.applyAuthHeaders(to: &urlRequest, settings: sanitizedSettings, token: resolvedToken)
         urlRequest.httpBody = payloadData
 
-        let (responseData, response) = try await Self.builderSession.data(for: urlRequest)
+        let responseData: Data
+        let response: URLResponse
+        do {
+            (responseData, response) = try await Self.builderSession.data(for: urlRequest)
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            let scrubbed = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
+            throw LCStudioBuildError.remoteBuilderFailed("Could not reach \(buildEndpointURL.host ?? rawEndpoint): \(scrubbed)")
+        }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw LCStudioBuildError.remoteBuilderFailed("Server returned a non-HTTP response.")
         }
@@ -1443,6 +1456,7 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
     private(set) var buildStatus = ""
     private(set) var lastBuildByProject: [String: LCStudioBuildResult] = [:]
     private(set) var toolchainAvailability: LCStudioToolchainAvailability
+    @ObservationIgnored private var activeBuildTask: Task<LCStudioBuildResult, Never>?
 
     private init() {
         self.toolchainAvailability = LCStudioToolchainAvailability.detect()
@@ -1917,6 +1931,12 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         await performBuild(projectId: projectId, launchMode: launchMode, optimizationOverride: nil)
     }
 
+    func cancelBuild() {
+        guard isBuilding else { return }
+        buildStatus = "Cancelling build…"
+        activeBuildTask?.cancel()
+    }
+
     private func performBuild(
         projectId: String,
         launchMode: LCStudioLaunchMode,
@@ -1951,82 +1971,125 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         }
 
         isBuilding = true
-        defer { isBuilding = false }
-
-        let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
-        var settings = loadSettings(for: projectId)
-        var effectiveSettings = settings
-        if let optimizationOverride, !optimizationOverride.isEmpty {
-            effectiveSettings.optimizationLevel = optimizationOverride
-        }
-
-        let resolvedSDK = LCSDKManager.shared.resolveSDK(version: effectiveSettings.sdkVersion)
-        toolchainAvailability = LCStudioToolchainAvailability.detect()
-
-        let adapter = selectAdapter(for: effectiveSettings)
-        buildStatus = "Compiling \(project.name) with \(adapter.name)…"
-
-        var buildResult: LCStudioBuildResult
-        do {
-            buildResult = try await adapter.compile(
-                project: project,
-                projectDir: projectDir,
-                settings: effectiveSettings,
-                sdk: resolvedSDK
-            )
-        } catch {
-            let errText = error.localizedDescription
-            var diags = LCDiagnosticsParser.parse(errText, projectRootPath: projectDir.path)
-            if diags.isEmpty {
-                diags = [LCStudioDiagnostic(severity: .error, message: errText)]
+        let task = Task<LCStudioBuildResult, Never> { @MainActor in
+            let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
+            var settings = self.loadSettings(for: projectId)
+            var effectiveSettings = settings
+            if let optimizationOverride, !optimizationOverride.isEmpty {
+                effectiveSettings.optimizationLevel = optimizationOverride
             }
-            buildResult = LCStudioBuildResult(
-                projectId: projectId,
-                succeeded: false,
-                durationSeconds: Date().timeIntervalSince(startTime),
-                backendUsed: adapter.name,
-                sdkVersion: resolvedSDK?.version ?? effectiveSettings.sdkVersion,
-                minimumIOSVersion: effectiveSettings.minimumIOSVersion,
-                diagnostics: diags,
-                rawLog: errText
-            )
-        }
 
-        // Post-build actions on success
-        if buildResult.succeeded {
-            settings.buildNumber = max(1, settings.buildNumber) + 1
-            saveSettings(settings, for: projectId)
+            let resolvedSDK = LCSDKManager.shared.resolveSDK(version: effectiveSettings.sdkVersion)
+            self.toolchainAvailability = LCStudioToolchainAvailability.detect()
 
-            if effectiveSettings.targetType == .tweakDylib, let dylibPath = buildResult.outputDylibPath {
-                buildResult = await installCompiledTweakDylib(
-                    dylibPath: dylibPath,
-                    priorResult: buildResult
-                )
-            } else if effectiveSettings.targetType == .app,
-                      let appPath = buildResult.outputAppPath,
-                      (launchMode == .installAndMultitask || launchMode == .installAndDebugStudio) {
-                buildResult = await installAndLaunchCompiledApp(
-                    appPath: appPath,
+            let adapter = self.selectAdapter(for: effectiveSettings, resolvedSDK: resolvedSDK)
+            self.buildStatus = "Compiling \(project.name) with \(adapter.name)…"
+
+            var wasCancelled = false
+            var buildResult: LCStudioBuildResult
+            do {
+                try Task.checkCancellation()
+                buildResult = try await adapter.compile(
                     project: project,
-                    launchMode: launchMode,
-                    priorResult: buildResult
+                    projectDir: projectDir,
+                    settings: effectiveSettings,
+                    sdk: resolvedSDK
+                )
+            } catch is CancellationError {
+                wasCancelled = true
+                buildResult = LCStudioBuildResult(
+                    projectId: projectId,
+                    succeeded: false,
+                    durationSeconds: Date().timeIntervalSince(startTime),
+                    backendUsed: adapter.name,
+                    sdkVersion: resolvedSDK?.version ?? effectiveSettings.sdkVersion,
+                    minimumIOSVersion: effectiveSettings.minimumIOSVersion,
+                    diagnostics: [LCStudioDiagnostic(severity: .note, message: "Build cancelled by user.")],
+                    rawLog: "Build cancelled by user."
+                )
+            } catch {
+                let errText = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
+                var diags = LCDiagnosticsParser.parse(errText, projectRootPath: projectDir.path)
+                if diags.isEmpty {
+                    diags = [LCStudioDiagnostic(severity: .error, message: errText)]
+                }
+                buildResult = LCStudioBuildResult(
+                    projectId: projectId,
+                    succeeded: false,
+                    durationSeconds: Date().timeIntervalSince(startTime),
+                    backendUsed: adapter.name,
+                    sdkVersion: resolvedSDK?.version ?? effectiveSettings.sdkVersion,
+                    minimumIOSVersion: effectiveSettings.minimumIOSVersion,
+                    diagnostics: diags,
+                    rawLog: errText
                 )
             }
+
+            if !wasCancelled && Task.isCancelled {
+                wasCancelled = true
+                buildResult = LCStudioBuildResult(
+                    projectId: projectId,
+                    succeeded: false,
+                    durationSeconds: Date().timeIntervalSince(startTime),
+                    backendUsed: adapter.name,
+                    sdkVersion: resolvedSDK?.version ?? effectiveSettings.sdkVersion,
+                    minimumIOSVersion: effectiveSettings.minimumIOSVersion,
+                    diagnostics: [LCStudioDiagnostic(severity: .note, message: "Build cancelled by user.")],
+                    rawLog: "Build cancelled by user."
+                )
+            }
+
+            // Post-build actions on success
+            if buildResult.succeeded && !wasCancelled {
+                settings.buildNumber = max(1, settings.buildNumber) + 1
+                self.saveSettings(settings, for: projectId)
+
+                if effectiveSettings.targetType == .tweakDylib, let dylibPath = buildResult.outputDylibPath {
+                    buildResult = await self.installCompiledTweakDylib(
+                        dylibPath: dylibPath,
+                        priorResult: buildResult
+                    )
+                } else if effectiveSettings.targetType == .app,
+                          let appPath = buildResult.outputAppPath,
+                          (launchMode == .installAndMultitask || launchMode == .installAndDebugStudio) {
+                    buildResult = await self.installAndLaunchCompiledApp(
+                        appPath: appPath,
+                        project: project,
+                        launchMode: launchMode,
+                        priorResult: buildResult
+                    )
+                }
+            }
+
+            self.lastBuildByProject[projectId] = buildResult
+            self.buildStatus = wasCancelled ? "Build cancelled" : buildResult.summaryText
+            return buildResult
         }
 
-        lastBuildByProject[projectId] = buildResult
-        buildStatus = buildResult.summaryText
-        return buildResult
+        activeBuildTask = task
+        defer {
+            activeBuildTask = nil
+            isBuilding = false
+        }
+
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
-    private func selectAdapter(for settings: LCStudioBuildSettings) -> any LCStudioCompilerAdapter {
+    private func selectAdapter(
+        for settings: LCStudioBuildSettings,
+        resolvedSDK: LCInstalledSDK?
+    ) -> any LCStudioCompilerAdapter {
         switch settings.preferredBackend {
         case .onDevice:
             return LCOnDeviceToolchainAdapter()
         case .remoteBuilder:
             return LCRemoteBuilderAdapter()
         case .auto:
-            if toolchainAvailability.onDeviceFrameworkPresent {
+            if toolchainAvailability.onDeviceFrameworkPresent && resolvedSDK != nil {
                 return LCOnDeviceToolchainAdapter()
             }
             if !settings.remoteBuilderURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2192,9 +2255,24 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         }
 
         let settings = loadSettings(for: projectId)
+        guard settings.targetType == .app else {
+            throw LCStudioBuildError.packagingFailed(
+                "Standalone IPA export is only available for iOS App targets (current target: \(settings.targetType.displayName)). Switch Target Type to iOS App in Build Settings."
+            )
+        }
+
         let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
 
         var appBundleURL = locateBuiltAppBundle(projectId: projectId, projectDir: projectDir)
+        if let existingAppURL = appBundleURL {
+            let isFresh: Bool = await lcRunOffMain {
+                Self.isBuiltAppBundleUpToDate(existingAppURL, in: projectDir)
+            }
+            if !isFresh {
+                appBundleURL = nil
+            }
+        }
+
         if appBundleURL == nil {
             let buildResult = await build(projectId: projectId, launchMode: .buildOnly)
             guard buildResult.succeeded else {
@@ -2212,11 +2290,13 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
             throw LCStudioBuildError.noBuildArtifact("Build produced no .app bundle (target type: \(settings.targetType.displayName)).")
         }
 
+        // Reload settings in case the fresh build incremented `buildNumber`.
+        let finalSettings = loadSettings(for: projectId)
         let ipaURL: URL = try await lcRunOffMain {
             try LCStudioIPAExporter.exportStandaloneIPA(
                 appBundleURL: resolvedAppURL,
                 project: project,
-                settings: settings
+                settings: finalSettings
             )
         }
 
@@ -2264,6 +2344,44 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
                 && vals?.isSymbolicLink != true
                 && url.lastPathComponent.hasSuffix(".app")
         }
+    }
+
+    private nonisolated static func isBuiltAppBundleUpToDate(_ appBundleURL: URL, in projectDir: URL) -> Bool {
+        let fm = FileManager.default
+        let targetURL = LCBoundedFileReader.resolveMachOExecutableURL(for: appBundleURL) ?? appBundleURL
+        guard let appDate = (try? targetURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                ?? (try? appBundleURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) else {
+            return false
+        }
+
+        guard let enumerator = fm.enumerator(
+            at: projectDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey],
+            options: [.skipsPackageDescendants]
+        ) else {
+            return false
+        }
+
+        for case let itemURL as URL in enumerator {
+            let name = itemURL.lastPathComponent
+            let vals = try? itemURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey])
+            if vals?.isSymbolicLink == true {
+                if vals?.isDirectory == true { enumerator.skipDescendants() }
+                continue
+            }
+            if vals?.isDirectory == true {
+                if name == ".build" || name == "agent" || name == ".git" || name == "__MACOSX" {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            guard vals?.isRegularFile == true, name != ".DS_Store" else { continue }
+            if let modDate = vals?.contentModificationDate, modDate > appDate {
+                return false
+            }
+        }
+
+        return true
     }
 
     // MARK: - LCAgentBuildBridge Conformance

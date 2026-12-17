@@ -29,8 +29,12 @@ struct LCAgentSettingsView: View {
     @State private var maskedAWSAccessKeyPreview: String?
     @State private var hasStoredOAuthToken = false
     @State private var isTestingConnection = false
+    @State private var testConnectionTask: Task<Void, Never>? = nil
+    @State private var testConnectionGeneration: Int = 0
     @State private var connectionBanner: ConnectionStatusBanner?
     @State private var isAuthenticatingOAuth = false
+    @State private var oauthTask: Task<Void, Never>? = nil
+    @State private var oauthGeneration: Int = 0
     @State private var oauthAuthenticator = LCAgentOAuthAuthenticator()
     @State private var showModelPicker = false
     @State private var showClearKeyConfirmation = false
@@ -83,9 +87,7 @@ struct LCAgentSettingsView: View {
                         onRequestClearBearerKey: { showClearKeyConfirmation = true },
                         onSaveAWSKeys: saveAWSCredentials,
                         onRequestClearAWSKeys: { showClearAWSKeysConfirmation = true },
-                        onTestConnection: {
-                            Task { await testConnection() }
-                        }
+                        onTestConnection: startTestConnection
                     )
 
                 case .azureOpenAI:
@@ -104,9 +106,7 @@ struct LCAgentSettingsView: View {
                         connectionUsedFallback: connectionBanner?.usedFallback ?? false,
                         onSaveKey: saveAPIKey,
                         onRequestClearKey: { showClearKeyConfirmation = true },
-                        onTestConnection: {
-                            Task { await testConnection() }
-                        }
+                        onTestConnection: startTestConnection
                     )
 
                 case .custom:
@@ -129,13 +129,9 @@ struct LCAgentSettingsView: View {
                         connectionUsedFallback: connectionBanner?.usedFallback ?? false,
                         onSaveKey: saveAPIKey,
                         onRequestClearKey: { showClearKeyConfirmation = true },
-                        onStartOAuth: {
-                            Task { await startOAuthLogin() }
-                        },
+                        onStartOAuth: startOAuthLoginTask,
                         onRequestSignOutOAuth: { showSignOutOAuthConfirmation = true },
-                        onTestConnection: {
-                            Task { await testConnection() }
-                        }
+                        onTestConnection: startTestConnection
                     )
 
                 case .appleFoundationModels:
@@ -144,9 +140,7 @@ struct LCAgentSettingsView: View {
                         connectionSuccess: connectionBanner?.isSuccess,
                         connectionMessage: connectionBanner?.message,
                         connectionLatencyMs: connectionBanner?.latencyMs,
-                        onTestConnection: {
-                            Task { await testConnection() }
-                        }
+                        onTestConnection: startTestConnection
                     )
 
                 case .anthropic, .openAI, .gemini, .deepSeek, .openRouter, .xAI, .groq, .mistral:
@@ -163,9 +157,7 @@ struct LCAgentSettingsView: View {
                         connectionUsedFallback: connectionBanner?.usedFallback ?? false,
                         onSaveKey: saveAPIKey,
                         onRequestClearKey: { showClearKeyConfirmation = true },
-                        onTestConnection: {
-                            Task { await testConnection() }
-                        }
+                        onTestConnection: startTestConnection
                     )
                 }
 
@@ -185,7 +177,6 @@ struct LCAgentSettingsView: View {
                     LCAgentExtraHeadersSection(
                         provider: draftConfig.activeProvider,
                         headers: activeExtraHeadersBinding,
-                        configuredCount: draftConfig.activeExtraHeaders.count,
                         onDeleteHeader: {
                             manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
                         }
@@ -304,6 +295,7 @@ struct LCAgentSettingsView: View {
             }
             .onChange(of: draftConfig.activeProvider) { oldProvider, newProvider in
                 guard hasAppeared, oldProvider != newProvider else { return }
+                cancelInFlightConnectionTestsAndOAuth()
                 // Save whatever custom model ID was being edited for the previous provider
                 let previousDraft = customModelIDDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                 if previousDraft.isEmpty {
@@ -311,6 +303,7 @@ struct LCAgentSettingsView: View {
                 } else {
                     draftConfig.selectedModelByProvider[oldProvider.rawValue] = previousDraft
                 }
+                pruneBlankExtraHeaders(for: oldProvider)
                 apiKeyInput = ""
                 revealAPIKey = false
                 awsAccessKeyIDInput = ""
@@ -334,22 +327,26 @@ struct LCAgentSettingsView: View {
             }
             .onChange(of: draftConfig.customWireFormat) { _, _ in
                 guard hasAppeared else { return }
+                cancelInFlightConnectionTestsAndOAuth()
                 connectionBanner = nil
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }
             .onChange(of: draftConfig.customAuthMode) { _, _ in
                 guard hasAppeared else { return }
+                cancelInFlightConnectionTestsAndOAuth()
                 connectionBanner = nil
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }
             .onChange(of: draftConfig.awsAuthMode) { _, _ in
                 guard hasAppeared else { return }
+                cancelInFlightConnectionTestsAndOAuth()
                 connectionBanner = nil
                 refreshKeychainIndicators()
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }
             .onChange(of: draftConfig.azureAuthMode) { _, _ in
                 guard hasAppeared else { return }
+                cancelInFlightConnectionTestsAndOAuth()
                 connectionBanner = nil
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }
@@ -384,7 +381,7 @@ struct LCAgentSettingsView: View {
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }
             .onDisappear {
-                oauthAuthenticator.cancel()
+                cancelInFlightConnectionTestsAndOAuth()
                 commitPendingChangesAndPersist()
             }
         }
@@ -688,95 +685,203 @@ struct LCAgentSettingsView: View {
         connectionBanner = nil
     }
 
-    private func testConnection() async {
-        let configToTest = normalizedDraftConfig()
-        let override = liveCredentialOverride()
+    private func cancelInFlightConnectionTestsAndOAuth() {
+        testConnectionTask?.cancel()
+        testConnectionTask = nil
+        testConnectionGeneration &+= 1
+        isTestingConnection = false
 
-        isTestingConnection = true
-        connectionBanner = nil
-        defer { isTestingConnection = false }
+        oauthTask?.cancel()
+        oauthTask = nil
+        oauthGeneration &+= 1
+        oauthAuthenticator.cancel()
+        isAuthenticatingOAuth = false
+    }
 
-        do {
-            let result = try await LCAgentLLMClient.testConnection(
-                config: configToTest,
-                credentialOverride: override
-            )
-
-            // Auto-save newly entered credentials on successful verification
-            if activeProviderUsesAWSSigV4 {
-                let accessKey = LCAgentKeychain.sanitizeSecret(awsAccessKeyIDInput)
-                let secretKey = LCAgentKeychain.sanitizeSecret(awsSecretAccessKeyInput)
-                let sessionToken = LCAgentKeychain.sanitizeSecret(awsSessionTokenInput)
-                if !accessKey.isEmpty && !secretKey.isEmpty {
-                    try? LCAgentKeychain.saveAWSCredentials(
-                        accessKeyID: accessKey,
-                        secretAccessKey: secretKey,
-                        sessionToken: sessionToken.isEmpty ? nil : sessionToken
-                    )
-                    awsAccessKeyIDInput = ""
-                    awsSecretAccessKeyInput = ""
-                    awsSessionTokenInput = ""
-                    revealAWSSecretKey = false
-                    revealAWSSessionToken = false
-                    refreshKeychainIndicators()
-                    manager.notifyCredentialsChanged()
-                }
-            } else if activeProviderAcceptsAPIKeyInput {
-                let sanitized = LCAgentKeychain.sanitizeSecret(apiKeyInput)
-                if !sanitized.isEmpty {
-                    try? LCAgentKeychain.saveAPIKey(sanitized, for: configToTest.activeProvider)
-                    apiKeyInput = ""
-                    revealAPIKey = false
-                    refreshKeychainIndicators()
-                    manager.notifyCredentialsChanged()
-                }
-            }
-
-            draftConfig = configToTest
-            manager.saveConfig(configToTest, refreshCatalogIfChanged: false)
-
-            if !result.fetchedModels.isEmpty {
-                manager.applyFetchedModels(result.fetchedModels, for: configToTest)
-            }
-
-            let cleaned = result.message.trimmingCharacters(in: .whitespacesAndNewlines)
-            connectionBanner = ConnectionStatusBanner(
-                isSuccess: true,
-                message: cleaned.isEmpty ? "Connected to \(configToTest.activeProvider.displayName)." : cleaned,
-                latencyMs: result.latencyMs,
-                usedFallback: result.probeUsedFallback
-            )
-        } catch {
-            connectionBanner = ConnectionStatusBanner(
-                isSuccess: false,
-                message: error.localizedDescription,
-                latencyMs: nil,
-                usedFallback: false
-            )
+    private func pruneBlankExtraHeaders(for provider: LCAgentProviderKind) {
+        let key = provider.rawValue
+        guard var list = draftConfig.extraHeadersByProvider[key] else { return }
+        list.removeAll { header in
+            header.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && header.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if list.isEmpty {
+            draftConfig.extraHeadersByProvider.removeValue(forKey: key)
+        } else {
+            draftConfig.extraHeadersByProvider[key] = list
         }
     }
 
-    private func startOAuthLogin() async {
+    private func acceptsAPIKeyInput(for config: LCAgentProviderConfig) -> Bool {
+        switch config.activeProvider {
+        case .appleFoundationModels:
+            return false
+        case .awsBedrock:
+            return config.awsAuthMode != .awsSigV4
+        case .azureOpenAI:
+            return true
+        case .custom:
+            return config.customAuthMode == .bearer
+                || config.customAuthMode == .xAPIKey
+                || config.customAuthMode == .customHeader
+        case .anthropic, .openAI, .gemini, .deepSeek, .openRouter, .xAI, .groq, .mistral:
+            return true
+        }
+    }
+
+    private func startTestConnection() {
+        testConnectionTask?.cancel()
+        testConnectionGeneration &+= 1
+        let gen = testConnectionGeneration
+
+        let configToTest = normalizedDraftConfig()
+        let override = liveCredentialOverride()
+        let testedUsesAWSSigV4 = configToTest.activeProvider == .awsBedrock && configToTest.awsAuthMode == .awsSigV4
+        let testedAcceptsAPIKey = acceptsAPIKeyInput(for: configToTest)
+        let testedSecret = LCAgentKeychain.sanitizeSecret(apiKeyInput)
+        let testedAWSAccessKey = LCAgentKeychain.sanitizeSecret(awsAccessKeyIDInput)
+        let testedAWSSecretKey = LCAgentKeychain.sanitizeSecret(awsSecretAccessKeyInput)
+        let testedAWSSessionToken = LCAgentKeychain.sanitizeSecret(awsSessionTokenInput)
+
+        isTestingConnection = true
+        connectionBanner = nil
+
+        testConnectionTask = Task { @MainActor in
+            defer {
+                if testConnectionGeneration == gen {
+                    isTestingConnection = false
+                    testConnectionTask = nil
+                }
+            }
+
+            do {
+                let result = try await LCAgentLLMClient.testConnection(
+                    config: configToTest,
+                    credentialOverride: override
+                )
+
+                guard !Task.isCancelled,
+                      testConnectionGeneration == gen,
+                      draftConfig.activeProvider == configToTest.activeProvider else {
+                    return
+                }
+
+                // Auto-save ONLY the captured tested credentials on successful verification
+                if testedUsesAWSSigV4 {
+                    if !testedAWSAccessKey.isEmpty && !testedAWSSecretKey.isEmpty {
+                        if (try? LCAgentKeychain.saveAWSCredentials(
+                            accessKeyID: testedAWSAccessKey,
+                            secretAccessKey: testedAWSSecretKey,
+                            sessionToken: testedAWSSessionToken.isEmpty ? nil : testedAWSSessionToken
+                        )) != nil {
+                            if LCAgentKeychain.sanitizeSecret(awsAccessKeyIDInput) == testedAWSAccessKey
+                                && LCAgentKeychain.sanitizeSecret(awsSecretAccessKeyInput) == testedAWSSecretKey
+                                && LCAgentKeychain.sanitizeSecret(awsSessionTokenInput) == testedAWSSessionToken {
+                                awsAccessKeyIDInput = ""
+                                awsSecretAccessKeyInput = ""
+                                awsSessionTokenInput = ""
+                                revealAWSSecretKey = false
+                                revealAWSSessionToken = false
+                            }
+                            refreshKeychainIndicators()
+                            manager.notifyCredentialsChanged()
+                        }
+                    }
+                } else if testedAcceptsAPIKey {
+                    if !testedSecret.isEmpty {
+                        if (try? LCAgentKeychain.saveAPIKey(testedSecret, for: configToTest.activeProvider)) != nil {
+                            if LCAgentKeychain.sanitizeSecret(apiKeyInput) == testedSecret {
+                                apiKeyInput = ""
+                                revealAPIKey = false
+                            }
+                            refreshKeychainIndicators()
+                            manager.notifyCredentialsChanged()
+                        }
+                    }
+                }
+
+                // Never overwrite live draftConfig with stale snapshot; persist sanitized current draft.
+                manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
+
+                if !result.fetchedModels.isEmpty {
+                    manager.applyFetchedModels(result.fetchedModels, for: configToTest)
+                }
+
+                let cleaned = result.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                connectionBanner = ConnectionStatusBanner(
+                    isSuccess: true,
+                    message: cleaned.isEmpty ? "Connected to \(configToTest.activeProvider.displayName)." : cleaned,
+                    latencyMs: result.latencyMs,
+                    usedFallback: result.probeUsedFallback
+                )
+            } catch is CancellationError {
+                return
+            } catch LCAgentError.cancelled {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      testConnectionGeneration == gen,
+                      draftConfig.activeProvider == configToTest.activeProvider else {
+                    return
+                }
+                connectionBanner = ConnectionStatusBanner(
+                    isSuccess: false,
+                    message: error.localizedDescription,
+                    latencyMs: nil,
+                    usedFallback: false
+                )
+            }
+        }
+    }
+
+    private func startOAuthLoginTask() {
+        oauthTask?.cancel()
+        oauthAuthenticator.cancel()
+        oauthGeneration &+= 1
+        let gen = oauthGeneration
+
         let config = normalizedDraftConfig()
         manager.saveConfig(config, refreshCatalogIfChanged: false)
         isAuthenticatingOAuth = true
-        defer { isAuthenticatingOAuth = false }
 
-        do {
-            _ = try await oauthAuthenticator.authenticate(config: config.oauthConfig)
-            refreshKeychainIndicators()
-            manager.notifyCredentialsChanged()
-            connectionBanner = ConnectionStatusBanner(
-                isSuccess: true,
-                message: "Signed in via OAuth PKCE. Token stored securely in Keychain.",
-                latencyMs: nil,
-                usedFallback: false
-            )
-            await manager.refreshModels(configOverride: config, force: true)
-        } catch LCAgentError.cancelled {
-            // User cancelled authentication sheet.
-        } catch {
-            errorAlertMessage = error.localizedDescription
+        oauthTask = Task { @MainActor in
+            defer {
+                if oauthGeneration == gen {
+                    isAuthenticatingOAuth = false
+                    oauthTask = nil
+                }
+            }
+
+            do {
+                _ = try await oauthAuthenticator.authenticate(config: config.oauthConfig)
+                guard !Task.isCancelled,
+                      oauthGeneration == gen,
+                      draftConfig.activeProvider == .custom,
+                      draftConfig.customAuthMode == .oauthPKCE else {
+                    return
+                }
+                refreshKeychainIndicators()
+                manager.notifyCredentialsChanged()
+                connectionBanner = ConnectionStatusBanner(
+                    isSuccess: true,
+                    message: "Signed in via OAuth PKCE. Token stored securely in Keychain.",
+                    latencyMs: nil,
+                    usedFallback: false
+                )
+                await manager.refreshModels(configOverride: normalizedDraftConfig(), force: true)
+            } catch is CancellationError {
+                return
+            } catch LCAgentError.cancelled {
+                // User cancelled authentication sheet.
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      oauthGeneration == gen,
+                      draftConfig.activeProvider == .custom else {
+                    return
+                }
+                errorAlertMessage = error.localizedDescription
+            }
         }
     }
 
@@ -803,9 +908,7 @@ private struct LCAgentProviderPickerSection: View {
                 }
             }
 
-            HStack {
-                Text("Protocol")
-                Spacer()
+            LabeledContent("Protocol") {
                 Text(wireFormatName)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -943,7 +1046,7 @@ private struct LCAgentCustomEndpointAndAuthSection: View {
                             .fontWeight(.semibold)
                     }
                 }
-                .frame(minHeight: 36)
+                .frame(minHeight: 44)
             }
             .disabled(isTestingConnection || endpointValidationMessage != nil)
 
@@ -965,9 +1068,7 @@ private struct LCAgentCustomEndpointAndAuthSection: View {
     @ViewBuilder
     private func optionalTokenRows(placeholder: String) -> some View {
         if hasStoredKey {
-            HStack {
-                Text("Saved Token")
-                Spacer()
+            LabeledContent("Saved Token") {
                 LCAgentBadgePill(
                     maskedKeyPreview ?? "Stored in Keychain",
                     systemImage: "lock.fill",
@@ -988,25 +1089,19 @@ private struct LCAgentCustomEndpointAndAuthSection: View {
             .font(.caption)
             .foregroundStyle(.secondary)
 
-        if !sanitizedInput.isEmpty || hasStoredKey {
-            HStack(spacing: 12) {
-                if !sanitizedInput.isEmpty {
-                    Button("Save Token", action: onSaveKey)
-                        .fontWeight(.medium)
-                }
-                Spacer()
-                if hasStoredKey {
-                    Button("Clear Token", role: .destructive, action: onRequestClearKey)
-                }
-            }
+        if !sanitizedInput.isEmpty {
+            Button("Save Token", action: onSaveKey)
+                .fontWeight(.medium)
+        }
+
+        if hasStoredKey {
+            Button("Clear Token", role: .destructive, action: onRequestClearKey)
         }
     }
 
     @ViewBuilder
     private var oauthControls: some View {
-        HStack {
-            Text("OAuth Session")
-            Spacer()
+        LabeledContent("OAuth Session") {
             if hasStoredOAuthToken {
                 LCAgentBadgePill("Signed In", systemImage: "checkmark.seal.fill", tint: .green)
             } else {
@@ -1014,44 +1109,66 @@ private struct LCAgentCustomEndpointAndAuthSection: View {
             }
         }
 
-        VStack(alignment: .leading, spacing: 8) {
-            TextField("Authorization URL (https://…/authorize)", text: $oauthConfig.authorizationEndpoint)
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Authorization URL")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("https://…/authorize", text: $oauthConfig.authorizationEndpoint, axis: .vertical)
+                .lineLimit(1...3)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
-                .font(.caption.monospaced())
+                .font(.subheadline.monospaced())
+                .accessibilityLabel("OAuth Authorization URL")
+        }
 
-            Divider()
-
-            TextField("Token URL (https://…/token)", text: $oauthConfig.tokenEndpoint)
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Token URL")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("https://…/token", text: $oauthConfig.tokenEndpoint, axis: .vertical)
+                .lineLimit(1...3)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
-                .font(.caption.monospaced())
+                .font(.subheadline.monospaced())
+                .accessibilityLabel("OAuth Token URL")
+        }
 
-            Divider()
-
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Client ID")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             TextField("Client ID", text: $oauthConfig.clientID)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .font(.caption.monospaced())
+                .font(.subheadline.monospaced())
+                .accessibilityLabel("OAuth Client ID")
+        }
 
-            Divider()
-
-            TextField("Redirect URI", text: $oauthConfig.redirectURI)
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Redirect URI")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("livecontainer://oauth/callback", text: $oauthConfig.redirectURI, axis: .vertical)
+                .lineLimit(1...2)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
-                .font(.caption.monospaced())
+                .font(.subheadline.monospaced())
+                .accessibilityLabel("OAuth Redirect URI")
+        }
 
-            Divider()
-
-            TextField("Scope", text: $oauthConfig.scope)
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Scope")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("openid profile", text: $oauthConfig.scope)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .font(.caption.monospaced())
+                .font(.subheadline.monospaced())
+                .accessibilityLabel("OAuth Scope")
         }
-        .padding(.vertical, 2)
 
         Button(action: onStartOAuth) {
             HStack(spacing: 8) {
@@ -1063,6 +1180,7 @@ private struct LCAgentCustomEndpointAndAuthSection: View {
                     Label("Sign In with OAuth (PKCE)", systemImage: "person.badge.key.fill")
                 }
             }
+            .frame(minHeight: 44)
         }
         .disabled(
             isAuthenticatingOAuth
@@ -1113,9 +1231,7 @@ private struct LCAgentStandardCredentialsSection: View {
 
     var body: some View {
         Section {
-            HStack {
-                Text("Keychain Status")
-                Spacer()
+            LabeledContent("Keychain Status") {
                 if hasStoredKey {
                     LCAgentBadgePill(
                         maskedKeyPreview ?? "Key Stored",
@@ -1135,15 +1251,12 @@ private struct LCAgentStandardCredentialsSection: View {
                 onSubmit: onSaveKey
             )
 
-            HStack(spacing: 12) {
-                Button("Save Key", action: onSaveKey)
-                    .fontWeight(.medium)
-                    .disabled(sanitizedInput.isEmpty)
+            Button("Save Key", action: onSaveKey)
+                .fontWeight(.medium)
+                .disabled(sanitizedInput.isEmpty)
 
-                if hasStoredKey {
-                    Spacer()
-                    Button("Clear Key", role: .destructive, action: onRequestClearKey)
-                }
+            if hasStoredKey {
+                Button("Clear Key", role: .destructive, action: onRequestClearKey)
             }
 
             Button(action: onTestConnection) {
@@ -1157,7 +1270,7 @@ private struct LCAgentStandardCredentialsSection: View {
                             .fontWeight(.semibold)
                     }
                 }
-                .frame(minHeight: 36)
+                .frame(minHeight: 44)
             }
             .disabled(isTestingConnection || (!hasStoredKey && sanitizedInput.isEmpty))
 
@@ -1210,14 +1323,14 @@ private struct LCAgentAWSBedrockSection: View {
     let onTestConnection: () -> Void
 
     private static let commonRegions: [(id: String, label: String)] = [
-        ("us-east-1", "US East (N. Virginia) · us-east-1"),
-        ("us-west-2", "US West (Oregon) · us-west-2"),
-        ("us-east-2", "US East (Ohio) · us-east-2"),
-        ("eu-west-1", "Europe (Ireland) · eu-west-1"),
-        ("eu-central-1", "Europe (Frankfurt) · eu-central-1"),
-        ("ap-northeast-1", "Asia Pacific (Tokyo) · ap-northeast-1"),
-        ("ap-southeast-1", "Asia Pacific (Singapore) · ap-southeast-1"),
-        ("ap-south-1", "Asia Pacific (Mumbai) · ap-south-1")
+        ("us-east-1", "us-east-1 · N. Virginia"),
+        ("us-west-2", "us-west-2 · Oregon"),
+        ("us-east-2", "us-east-2 · Ohio"),
+        ("eu-west-1", "eu-west-1 · Ireland"),
+        ("eu-central-1", "eu-central-1 · Frankfurt"),
+        ("ap-northeast-1", "ap-northeast-1 · Tokyo"),
+        ("ap-southeast-1", "ap-southeast-1 · Singapore"),
+        ("ap-south-1", "ap-south-1 · Mumbai")
     ]
 
     private var sanitizedAPIKey: String {
@@ -1271,11 +1384,11 @@ private struct LCAgentAWSBedrockSection: View {
                 Text("Custom Region").tag("__custom__")
             }
 
-            HStack {
+            VStack(alignment: .leading, spacing: 4) {
                 Text("Region ID")
-                Spacer()
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 TextField("us-east-1", text: $awsRegion)
-                    .multilineTextAlignment(.trailing)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.subheadline.monospaced())
@@ -1331,9 +1444,7 @@ private struct LCAgentAWSBedrockSection: View {
 
     @ViewBuilder
     private var bedrockBearerKeyRows: some View {
-        HStack {
-            Text("Keychain Status")
-            Spacer()
+        LabeledContent("Keychain Status") {
             if hasStoredKey {
                 LCAgentBadgePill(
                     maskedKeyPreview ?? "Key Stored",
@@ -1353,23 +1464,18 @@ private struct LCAgentAWSBedrockSection: View {
             onSubmit: onSaveBearerKey
         )
 
-        HStack(spacing: 12) {
-            Button("Save Key", action: onSaveBearerKey)
-                .fontWeight(.medium)
-                .disabled(sanitizedAPIKey.isEmpty)
+        Button("Save Key", action: onSaveBearerKey)
+            .fontWeight(.medium)
+            .disabled(sanitizedAPIKey.isEmpty)
 
-            if hasStoredKey {
-                Spacer()
-                Button("Clear Key", role: .destructive, action: onRequestClearBearerKey)
-            }
+        if hasStoredKey {
+            Button("Clear Key", role: .destructive, action: onRequestClearBearerKey)
         }
     }
 
     @ViewBuilder
     private var awsSigV4Rows: some View {
-        HStack {
-            Text("Keychain Status")
-            Spacer()
+        LabeledContent("Keychain Status") {
             if hasStoredAWSCredentials {
                 LCAgentBadgePill(
                     maskedAWSAccessKeyPreview ?? "AWS Keys Stored",
@@ -1421,15 +1527,12 @@ private struct LCAgentAWSBedrockSection: View {
             )
         }
 
-        HStack(spacing: 12) {
-            Button("Save AWS Keys", action: onSaveAWSKeys)
-                .fontWeight(.medium)
-                .disabled(!canSaveAWSKeys)
+        Button("Save AWS Keys", action: onSaveAWSKeys)
+            .fontWeight(.medium)
+            .disabled(!canSaveAWSKeys)
 
-            if hasStoredAWSCredentials {
-                Spacer()
-                Button("Clear AWS Keys", role: .destructive, action: onRequestClearAWSKeys)
-            }
+        if hasStoredAWSCredentials {
+            Button("Clear AWS Keys", role: .destructive, action: onRequestClearAWSKeys)
         }
     }
 }
@@ -1505,9 +1608,7 @@ private struct LCAgentAzureOpenAISection: View {
                 }
             }
 
-            HStack {
-                Text("Keychain Status")
-                Spacer()
+            LabeledContent("Keychain Status") {
                 if hasStoredKey {
                     LCAgentBadgePill(
                         maskedKeyPreview ?? "Key Stored",
@@ -1529,15 +1630,12 @@ private struct LCAgentAzureOpenAISection: View {
                 onSubmit: onSaveKey
             )
 
-            HStack(spacing: 12) {
-                Button("Save Key", action: onSaveKey)
-                    .fontWeight(.medium)
-                    .disabled(sanitizedInput.isEmpty)
+            Button("Save Key", action: onSaveKey)
+                .fontWeight(.medium)
+                .disabled(sanitizedInput.isEmpty)
 
-                if hasStoredKey {
-                    Spacer()
-                    Button("Clear Key", role: .destructive, action: onRequestClearKey)
-                }
+            if hasStoredKey {
+                Button("Clear Key", role: .destructive, action: onRequestClearKey)
             }
 
             Toggle("Use Responses API", isOn: $azureUseResponsesAPI)
@@ -1662,53 +1760,125 @@ private struct LCAgentAnthropicOptionsSection: View {
 private struct LCAgentExtraHeadersSection: View {
     let provider: LCAgentProviderKind
     @Binding var headers: [LCAgentExtraHeader]
-    let configuredCount: Int
     let onDeleteHeader: () -> Void
 
-    @State private var isExpanded = false
+    private enum HeaderFieldFocus: Hashable {
+        case name(UUID)
+        case value(UUID)
+    }
 
-    private var displayCount: Int {
-        max(configuredCount, headers.count)
+    @State private var isExpanded = false
+    @FocusState private var focusedField: HeaderFieldFocus?
+
+    private var normalizedNameCounts: [String: Int] {
+        var counts: [String: Int] = [:]
+        for header in headers {
+            let sanitized = LCAgentKeychain.sanitizeHeaderName(header.name, fallback: "")
+            guard !sanitized.isEmpty else { continue }
+            counts[sanitized.lowercased(), default: 0] += 1
+        }
+        return counts
+    }
+
+    private var validConfiguredCount: Int {
+        headers.filter { header in
+            let sanitized = LCAgentKeychain.sanitizeHeaderName(header.name, fallback: "")
+            let value = header.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !sanitized.isEmpty && !value.isEmpty
+        }.count
     }
 
     private var disclosureTitle: String {
-        displayCount > 0 ? "Extra HTTP Headers (\(displayCount))" : "Extra HTTP Headers"
+        validConfiguredCount > 0 ? "Extra HTTP Headers (\(validConfiguredCount))" : "Extra HTTP Headers"
+    }
+
+    private func warningMessage(for header: LCAgentExtraHeader, counts: [String: Int]) -> String? {
+        let trimmedName = header.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return nil }
+        let sanitized = LCAgentKeychain.sanitizeHeaderName(trimmedName, fallback: "")
+        if sanitized.isEmpty {
+            return "Invalid or restricted HTTP header name."
+        }
+        if (counts[sanitized.lowercased()] ?? 0) > 1 {
+            return "Duplicate header name (case-insensitive)."
+        }
+        return nil
+    }
+
+    private func nameBinding(for id: UUID) -> Binding<String> {
+        Binding(
+            get: {
+                headers.first(where: { $0.id == id })?.name ?? ""
+            },
+            set: { newValue in
+                guard let index = headers.firstIndex(where: { $0.id == id }) else { return }
+                headers[index].name = newValue
+            }
+        )
+    }
+
+    private func valueBinding(for id: UUID) -> Binding<String> {
+        Binding(
+            get: {
+                headers.first(where: { $0.id == id })?.value ?? ""
+            },
+            set: { newValue in
+                guard let index = headers.firstIndex(where: { $0.id == id }) else { return }
+                headers[index].value = newValue
+            }
+        )
     }
 
     var body: some View {
+        let nameCounts = normalizedNameCounts
+
         Section {
             DisclosureGroup(isExpanded: $isExpanded) {
-                ForEach($headers, id: \.id) { $header in
-                    HStack(alignment: .center, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            TextField("Header Name", text: $header.name)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.caption.monospaced())
-                                .accessibilityLabel("Extra HTTP Header Name")
+                ForEach(headers) { header in
+                    let targetID = header.id
+                    let trimmedName = header.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let warning = warningMessage(for: header, counts: nameCounts)
 
-                            Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .center, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                TextField("Header Name", text: nameBinding(for: targetID))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .font(.caption.monospaced())
+                                    .focused($focusedField, equals: .name(targetID))
+                                    .accessibilityLabel("Extra HTTP Header Name")
 
-                            TextField("Header Value", text: $header.value)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.caption.monospaced())
-                                .accessibilityLabel("Extra HTTP Header Value")
+                                Divider()
+
+                                TextField("Header Value", text: valueBinding(for: targetID))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .font(.caption.monospaced())
+                                    .focused($focusedField, equals: .value(targetID))
+                                    .accessibilityLabel("Extra HTTP Header Value")
+                            }
+
+                            Button(role: .destructive) {
+                                focusedField = nil
+                                headers.removeAll { $0.id == targetID }
+                                onDeleteHeader()
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.red)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(trimmedName.isEmpty ? "Remove empty header" : "Remove header \(trimmedName)")
                         }
 
-                        Button(role: .destructive) {
-                            let targetID = header.id
-                            headers.removeAll { $0.id == targetID }
-                            onDeleteHeader()
-                        } label: {
-                            Image(systemName: "minus.circle.fill")
-                                .font(.title3)
-                                .foregroundStyle(.red)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
+                        if let warning {
+                            Label(warning, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Remove header")
                     }
                     .padding(.vertical, 2)
                 }
@@ -1728,6 +1898,7 @@ private struct LCAgentExtraHeadersSection: View {
             }
         }
         .onChange(of: provider) { _, _ in
+            focusedField = nil
             isExpanded = false
         }
     }
@@ -1836,6 +2007,7 @@ private struct LCAgentAppleOnDeviceSection: View {
                         Label("Check On-Device Availability", systemImage: "checkmark.shield")
                     }
                 }
+                .frame(minHeight: 44)
             }
             .disabled(isTestingConnection)
 
@@ -1900,11 +2072,12 @@ private struct LCAgentModelSelectionSection: View {
             }
             .buttonStyle(.plain)
 
-            HStack {
+            VStack(alignment: .leading, spacing: 4) {
                 Text("Custom ID")
-                Spacer()
-                TextField(defaultModelPlaceholder, text: $customModelIDDraft)
-                    .multilineTextAlignment(.trailing)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField(defaultModelPlaceholder, text: $customModelIDDraft, axis: .vertical)
+                    .lineLimit(1...3)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.subheadline.monospaced())
@@ -1974,37 +2147,66 @@ private struct LCAgentModelPickerSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else if manager.isUsingFallbackModels {
-                        HStack(alignment: .center, spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                                .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Built-in Default Models")
-                                    .font(.caption.weight(.semibold))
-                                Text(manager.modelFetchError ?? "Live model catalog could not be fetched.")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 6)
-                            Button("Retry") {
-                                Task {
-                                    await manager.refreshModels(
-                                        configOverride: config,
-                                        credentialOverride: credentialOverride,
-                                        force: true
-                                    )
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .center, spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Built-in Default Models")
+                                        .font(.caption.weight(.semibold))
+                                    Text(manager.modelFetchError ?? "Live model catalog could not be fetched.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
+                                Spacer(minLength: 6)
+                                Button("Retry") {
+                                    Task {
+                                        await manager.refreshModels(
+                                            configOverride: config,
+                                            credentialOverride: credentialOverride,
+                                            force: true
+                                        )
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .top, spacing: 10) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Built-in Default Models")
+                                            .font(.caption.weight(.semibold))
+                                        Text(manager.modelFetchError ?? "Live model catalog could not be fetched.")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                Button("Retry") {
+                                    Task {
+                                        await manager.refreshModels(
+                                            configOverride: config,
+                                            credentialOverride: credentialOverride,
+                                            force: true
+                                        )
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .buttonSizing(.flexible)
+                            }
                         }
                     } else {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
                                 .accessibilityHidden(true)
-                            Text("\(providerModels.count) live models")
+                            Text("^[\(providerModels.count) live model](inflect: true)")
                                 .font(.caption.weight(.semibold))
                             Spacer()
                             if let fetchedAt = manager.lastModelsFetchedAt {
@@ -2130,9 +2332,7 @@ private struct LCAgentBehaviorSettingsSection: View {
             }
 
             Stepper(value: $maxTurns, in: 1...100, step: 5) {
-                HStack {
-                    Text("Max Turns")
-                    Spacer()
+                LabeledContent("Max Turns") {
                     Text("\(maxTurns)")
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)

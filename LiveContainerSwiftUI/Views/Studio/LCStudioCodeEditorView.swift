@@ -26,6 +26,7 @@ struct LCStudioCodeEditorView: View {
     let isEditable: Bool
     var readOnlyLabel: String = "Agent Editing — Read Only"
     var onSaveShortcut: (() -> Void)? = nil
+    var onBeginEditing: (() -> Void)? = nil
 
     var body: some View {
         LCCodeTextViewRepresentable(
@@ -34,7 +35,8 @@ struct LCStudioCodeEditorView: View {
             diagnostics: diagnostics,
             jumpToLine: $jumpToLine,
             isEditable: isEditable,
-            onSaveShortcut: onSaveShortcut
+            onSaveShortcut: onSaveShortcut,
+            onBeginEditing: onBeginEditing
         )
         .overlay(alignment: .topTrailing) {
             if !isEditable {
@@ -490,6 +492,8 @@ private final class LCCodeKeyboardAccessoryView: UIInputView {
     private weak var textView: LCCodeTextView?
     private var undoButton: UIButton?
     private var redoButton: UIButton?
+    private var symbolButtons: [(button: UIButton, title: String)] = []
+    private var iconButtons: [(button: UIButton, systemName: String)] = []
 
     private struct QuickSymbol {
         let title: String
@@ -513,9 +517,12 @@ private final class LCCodeKeyboardAccessoryView: UIInputView {
 
     init(textView: LCCodeTextView) {
         self.textView = textView
-        super.init(frame: CGRect(x: 0, y: 0, width: 320, height: 44), inputViewStyle: .keyboard)
+        super.init(frame: CGRect(x: 0, y: 0, width: 320, height: 48), inputViewStyle: .keyboard)
         autoresizingMask = [.flexibleWidth]
         buildBar()
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: LCCodeKeyboardAccessoryView, _) in
+            self.applyDynamicFonts()
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -525,6 +532,33 @@ private final class LCCodeKeyboardAccessoryView: UIInputView {
     func refreshUndoRedoState() {
         undoButton?.isEnabled = textView?.undoManager?.canUndo ?? false
         redoButton?.isEnabled = textView?.undoManager?.canRedo ?? false
+    }
+
+    private var scaledSymbolFont: UIFont {
+        let base = UIFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
+        return UIFontMetrics(forTextStyle: .footnote).scaledFont(for: base, maximumPointSize: 18)
+    }
+
+    private var scaledIconPointSize: CGFloat {
+        min(19, max(14, UIFontMetrics(forTextStyle: .body).scaledValue(for: 15)))
+    }
+
+    private func applyDynamicFonts() {
+        let symbolFont = scaledSymbolFont
+        for entry in symbolButtons {
+            var config = entry.button.configuration ?? UIButton.Configuration.tinted()
+            var titleAttr = AttributedString(entry.title)
+            titleAttr.font = symbolFont
+            config.attributedTitle = titleAttr
+            entry.button.configuration = config
+        }
+
+        let iconConfig = UIImage.SymbolConfiguration(pointSize: scaledIconPointSize, weight: .medium)
+        for entry in iconButtons {
+            var config = entry.button.configuration ?? UIButton.Configuration.plain()
+            config.image = UIImage(systemName: entry.systemName, withConfiguration: iconConfig)
+            entry.button.configuration = config
+        }
     }
 
     private func buildBar() {
@@ -538,12 +572,13 @@ private final class LCCodeKeyboardAccessoryView: UIInputView {
         symbolStack.alignment = .center
         symbolStack.translatesAutoresizingMaskIntoConstraints = false
 
+        let symbolFont = scaledSymbolFont
         for symbol in Self.symbols {
             var config = UIButton.Configuration.tinted()
             config.cornerStyle = .medium
-            config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 9, bottom: 5, trailing: 9)
+            config.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 10, bottom: 7, trailing: 10)
             var titleAttr = AttributedString(symbol.title)
-            titleAttr.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
+            titleAttr.font = symbolFont
             config.attributedTitle = titleAttr
             config.baseForegroundColor = .label
             config.baseBackgroundColor = .tertiarySystemFill
@@ -551,7 +586,13 @@ private final class LCCodeKeyboardAccessoryView: UIInputView {
             let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
                 self?.textView?.insertCodeSnippet(symbol.insert, cursorBackOffset: symbol.cursorBackOffset)
             })
+            button.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                button.widthAnchor.constraint(greaterThanOrEqualToConstant: 38),
+                button.heightAnchor.constraint(greaterThanOrEqualToConstant: 38)
+            ])
             button.accessibilityLabel = symbol.accessibilityName
+            symbolButtons.append((button, symbol.title))
             symbolStack.addArrangedSubview(button)
         }
 
@@ -559,7 +600,7 @@ private final class LCCodeKeyboardAccessoryView: UIInputView {
 
         let actionsStack = UIStackView()
         actionsStack.axis = .horizontal
-        actionsStack.spacing = 4
+        actionsStack.spacing = 2
         actionsStack.alignment = .center
         actionsStack.translatesAutoresizingMaskIntoConstraints = false
 
@@ -608,9 +649,9 @@ private final class LCCodeKeyboardAccessoryView: UIInputView {
             divider.widthAnchor.constraint(equalToConstant: 0.5),
             divider.topAnchor.constraint(equalTo: topAnchor, constant: 8),
             divider.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
-            divider.trailingAnchor.constraint(equalTo: actionsStack.leadingAnchor, constant: -6),
+            divider.trailingAnchor.constraint(equalTo: actionsStack.leadingAnchor, constant: -4),
 
-            actionsStack.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -8),
+            actionsStack.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -6),
             actionsStack.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
 
@@ -623,13 +664,22 @@ private final class LCCodeKeyboardAccessoryView: UIInputView {
         action: @escaping @MainActor () -> Void
     ) -> UIButton {
         var config = UIButton.Configuration.plain()
-        config.image = UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .medium))
-        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6)
+        config.image = UIImage(
+            systemName: systemName,
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: scaledIconPointSize, weight: .medium)
+        )
+        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8)
         config.baseForegroundColor = .label
         let button = UIButton(configuration: config, primaryAction: UIAction { _ in
             action()
         })
+        button.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 40),
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 40)
+        ])
         button.accessibilityLabel = label
+        iconButtons.append((button, systemName))
         return button
     }
 }
@@ -643,17 +693,14 @@ final class LCCodeTextView: UITextView {
     private var highlightDebounceTask: Task<Void, Never>?
     private var jumpFlashClearTask: Task<Void, Never>?
     private var flashedLine: Int?
+    private var pendingJumpLine: Int?
     private var isApplyingSyntaxHighlight = false
+    private var lastAppliedFont: UIFont?
+    private var needsFullFontPass = true
     private var cachedGutterWidth: CGFloat = 46
 
     fileprivate var language: LCCodeSyntaxLanguage = .swift
-    var diagnostics: [LCStudioDiagnostic] = [] {
-        didSet {
-            rebuildDiagnosticIndex()
-            applySyntaxHighlightingNow()
-            gutterView.setNeedsDisplay()
-        }
-    }
+    private(set) var diagnostics: [LCStudioDiagnostic] = []
     var onSaveShortcut: (() -> Void)?
 
     private(set) var lineStartOffsets: [Int] = [0]
@@ -705,6 +752,7 @@ final class LCCodeTextView: UITextView {
         keyboardDismissMode = .interactive
         alwaysBounceVertical = true
         isFindInteractionEnabled = true
+        allowsEditingTextAttributes = false
         adjustsFontForContentSizeCategory = true
         textContainer.lineFragmentPadding = 6
 
@@ -717,6 +765,7 @@ final class LCCodeTextView: UITextView {
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitPreferredContentSizeCategory.self]) { (self: LCCodeTextView, _) in
             self.font = self.codeFont
+            self.needsFullFontPass = true
             self.updateGutterMetrics()
             self.applySyntaxHighlightingNow()
             self.gutterView.setNeedsDisplay()
@@ -779,7 +828,25 @@ final class LCCodeTextView: UITextView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if let pending = pendingJumpLine, bounds.width > 0, bounds.height > 0 {
+            pendingJumpLine = nil
+            scrollToLine(pending, animated: false)
+        }
         syncGutterFrame()
+    }
+
+    func markNeedsFullFontPass() {
+        needsFullFontPass = true
+    }
+
+    func updateDiagnostics(_ newDiagnostics: [LCStudioDiagnostic], applyHighlight: Bool = true) {
+        guard diagnostics != newDiagnostics else { return }
+        diagnostics = newDiagnostics
+        rebuildDiagnosticIndex()
+        if applyHighlight {
+            applySyntaxHighlightingNow()
+        }
+        gutterView.setNeedsDisplay()
     }
 
     func syncGutterFrame() {
@@ -830,19 +897,28 @@ final class LCCodeTextView: UITextView {
         }
     }
 
+    func prepareLineMetricsWithoutHighlighting() {
+        rebuildLineStartIndex()
+        updateGutterMetrics()
+        updateCursorLine()
+        codingAccessoryView?.refreshUndoRedoState()
+        gutterView.setNeedsDisplay()
+    }
+
     func refreshAfterTextMutation(immediate: Bool) {
         rebuildLineStartIndex()
         updateGutterMetrics()
         updateCursorLine()
         codingAccessoryView?.refreshUndoRedoState()
 
-        if immediate || (text?.utf16.count ?? 0) <= 36_000 {
+        if immediate || (text?.utf16.count ?? 0) <= 4_096 {
             highlightDebounceTask?.cancel()
+            highlightDebounceTask = nil
             applySyntaxHighlightingNow()
         } else {
             highlightDebounceTask?.cancel()
             highlightDebounceTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(80))
+                try? await Task.sleep(for: .milliseconds(90))
                 guard !Task.isCancelled else { return }
                 self?.applySyntaxHighlightingNow()
             }
@@ -859,7 +935,7 @@ final class LCCodeTextView: UITextView {
         }
     }
 
-    func jumpTo(line targetLine: Int) {
+    func jumpTo(line targetLine: Int, applyHighlight: Bool = true) {
         rebuildLineStartIndex()
         guard !lineStartOffsets.isEmpty else { return }
         let clampedIndex = max(0, min(targetLine - 1, lineStartOffsets.count - 1))
@@ -870,17 +946,17 @@ final class LCCodeTextView: UITextView {
         selectedRange = NSRange(location: safeLocation, length: 0)
         updateCursorLine()
 
-        layoutManager.ensureLayout(for: textContainer)
-        guard layoutManager.numberOfGlyphs > 0, totalLength > 0 else { return }
-        let glyphIndex = layoutManager.glyphIndexForCharacter(at: min(safeLocation, totalLength - 1))
-        let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
-        let targetY = lineRect.minY + textContainerInset.top - bounds.height * 0.32
-        let maxOffsetY = max(-adjustedContentInset.top, contentSize.height - bounds.height + adjustedContentInset.bottom)
-        let clampedY = max(-adjustedContentInset.top, min(targetY, maxOffsetY))
-        setContentOffset(CGPoint(x: contentOffset.x, y: clampedY), animated: true)
+        if bounds.width > 0 && bounds.height > 0 {
+            pendingJumpLine = nil
+            scrollToLine(clampedIndex + 1, animated: true)
+        } else {
+            pendingJumpLine = clampedIndex + 1
+        }
 
         flashedLine = clampedIndex + 1
-        applySyntaxHighlightingNow()
+        if applyHighlight {
+            applySyntaxHighlightingNow()
+        }
         jumpFlashClearTask?.cancel()
         jumpFlashClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
@@ -888,6 +964,32 @@ final class LCCodeTextView: UITextView {
             self.flashedLine = nil
             self.applySyntaxHighlightingNow()
         }
+    }
+
+    private func scrollToLine(_ oneBasedLine: Int, animated: Bool) {
+        guard !lineStartOffsets.isEmpty else { return }
+        let clampedIndex = max(0, min(oneBasedLine - 1, lineStartOffsets.count - 1))
+        let startOffset = lineStartOffsets[clampedIndex]
+        let totalLength = (text as NSString?)?.length ?? 0
+        let safeLocation = min(startOffset, totalLength)
+
+        layoutManager.ensureLayout(for: textContainer)
+        guard layoutManager.numberOfGlyphs > 0 || !layoutManager.extraLineFragmentRect.isEmpty else { return }
+
+        let lineRect: CGRect
+        if safeLocation >= totalLength && !layoutManager.extraLineFragmentRect.isEmpty {
+            lineRect = layoutManager.extraLineFragmentRect
+        } else if totalLength > 0 {
+            let glyphIndex = layoutManager.glyphIndexForCharacter(at: max(0, min(safeLocation, totalLength - 1)))
+            lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+        } else {
+            return
+        }
+
+        let targetY = lineRect.minY + textContainerInset.top - bounds.height * 0.32
+        let maxOffsetY = max(-adjustedContentInset.top, contentSize.height - bounds.height + adjustedContentInset.bottom)
+        let clampedY = max(-adjustedContentInset.top, min(targetY, maxOffsetY))
+        setContentOffset(CGPoint(x: contentOffset.x, y: clampedY), animated: animated)
     }
 
     // MARK: - Indexing & Highlighting
@@ -968,10 +1070,16 @@ final class LCCodeTextView: UITextView {
 
         if totalLength > 0 {
             let plainColor = palette.plain.resolvedColor(with: traits)
-            textStorage.addAttributes([
-                .font: activeFont,
-                .foregroundColor: plainColor
-            ], range: fullRange)
+            if needsFullFontPass || lastAppliedFont != activeFont {
+                textStorage.addAttributes([
+                    .font: activeFont,
+                    .foregroundColor: plainColor
+                ], range: fullRange)
+                lastAppliedFont = activeFont
+                needsFullFontPass = false
+            } else {
+                textStorage.addAttribute(.foregroundColor, value: plainColor, range: fullRange)
+            }
             textStorage.removeAttribute(.backgroundColor, range: fullRange)
 
             // Guard extremely huge files from blocking the main thread while still coloring full code files.
@@ -1102,6 +1210,7 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
     @Binding var jumpToLine: Int?
     let isEditable: Bool
     let onSaveShortcut: (() -> Void)?
+    let onBeginEditing: (() -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1114,9 +1223,18 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
         textView.isEditable = isEditable
         textView.onSaveShortcut = onSaveShortcut
         textView.text = text
-        textView.diagnostics = diagnostics
+        textView.markNeedsFullFontPass()
+        textView.updateDiagnostics(diagnostics, applyHighlight: false)
         textView.accessibilityLabel = "Code editor for \((filePath as NSString).lastPathComponent)"
-        textView.refreshAfterTextMutation(immediate: true)
+        textView.prepareLineMetricsWithoutHighlighting()
+        if let initialJumpLine = jumpToLine {
+            textView.jumpTo(line: initialJumpLine, applyHighlight: false)
+            let coordinator = context.coordinator
+            Task { @MainActor in
+                coordinator.clearJumpToLineIfMatching(initialJumpLine)
+            }
+        }
+        textView.applySyntaxHighlightingNow()
         textView.updateInputAccessoryVisibility()
         return textView
     }
@@ -1139,20 +1257,24 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
             uiView.updateInputAccessoryVisibility()
         }
 
-        if uiView.diagnostics != diagnostics {
-            uiView.diagnostics = diagnostics
+        let diagnosticsChanged = uiView.diagnostics != diagnostics
+        if diagnosticsChanged {
+            uiView.updateDiagnostics(diagnostics, applyHighlight: false)
         }
 
         let isFileSwitch = context.coordinator.lastFilePath != filePath
         context.coordinator.lastFilePath = filePath
         uiView.accessibilityLabel = "Code editor for \((filePath as NSString).lastPathComponent)\(isEditable ? "" : ", read only")"
 
+        var needsHighlightPass = languageChanged || diagnosticsChanged
+
         if uiView.text != text && uiView.markedTextRange == nil {
             context.coordinator.isUpdatingFromSwiftUI = true
             let previousSelection = uiView.selectedRange
             let previousOffset = uiView.contentOffset
             uiView.text = text
-            uiView.refreshAfterTextMutation(immediate: true)
+            uiView.markNeedsFullFontPass()
+            uiView.prepareLineMetricsWithoutHighlighting()
 
             if isFileSwitch {
                 uiView.selectedRange = NSRange(location: 0, length: 0)
@@ -1165,16 +1287,21 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
                 uiView.setContentOffset(previousOffset, animated: false)
             }
             context.coordinator.isUpdatingFromSwiftUI = false
-        } else if languageChanged {
-            uiView.applySyntaxHighlightingNow()
+            needsHighlightPass = true
         }
 
         if let targetLine = jumpToLine {
-            uiView.jumpTo(line: targetLine)
+            uiView.jumpTo(line: targetLine, applyHighlight: false)
+            needsHighlightPass = true
             let coordinator = context.coordinator
             Task { @MainActor in
                 coordinator.clearJumpToLineIfMatching(targetLine)
             }
+        }
+
+        if needsHighlightPass {
+            uiView.applySyntaxHighlightingNow()
+            uiView.syncGutterFrame()
         }
     }
 
@@ -1193,6 +1320,10 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
             if parent.jumpToLine == line {
                 parent.jumpToLine = nil
             }
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            parent.onBeginEditing?()
         }
 
         func textViewDidChange(_ textView: UITextView) {

@@ -53,6 +53,7 @@ final class LCSDKManager {
 
     @ObservationIgnored private static let defaultSDKVersionKey = "LCStudio.DefaultSDKVersion"
     @ObservationIgnored private static let fallbackDeploymentTargets = ["16.0", "17.0", "18.0", "26.0", "27.0"]
+    @ObservationIgnored private var currentImportCancelHandler: (@Sendable () -> Void)?
 
     // MARK: - Initialization
 
@@ -111,32 +112,66 @@ final class LCSDKManager {
         return installedSDKs.first
     }
 
-    func validDeploymentTargets(for version: String?) -> [String] {
-        let requested = version?.trimmingCharacters(in: .whitespacesAndNewlines)
+    nonisolated static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        LCSDKImportPipeline.compareVersions(lhs, rhs)
+    }
 
-        if let requested, !requested.isEmpty {
+    func validDeploymentTargets(for version: String?) -> [String] {
+        let trimmed = version?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requested = (trimmed?.isEmpty == false) ? trimmed : nil
+
+        let rawTargets: [String]
+        if let requested {
             if let installed = installedSDKs.first(where: { $0.version == requested }),
                !installed.validDeploymentTargets.isEmpty {
-                return installed.validDeploymentTargets
+                rawTargets = installed.validDeploymentTargets
+            } else if let catalogEntry = LCSDKCatalogEntry.builtInCatalog.first(where: { $0.version == requested }),
+                      !catalogEntry.validDeploymentTargets.isEmpty {
+                rawTargets = catalogEntry.validDeploymentTargets
+            } else if let resolved = resolveSDK(version: requested),
+                      !resolved.validDeploymentTargets.isEmpty {
+                rawTargets = resolved.validDeploymentTargets
+            } else {
+                rawTargets = Self.fallbackDeploymentTargets
             }
-            if let catalogEntry = LCSDKCatalogEntry.builtInCatalog.first(where: { $0.version == requested }),
-               !catalogEntry.validDeploymentTargets.isEmpty {
-                return catalogEntry.validDeploymentTargets
+        } else if let resolved = resolveSDK(version: nil),
+                  !resolved.validDeploymentTargets.isEmpty {
+            rawTargets = resolved.validDeploymentTargets
+        } else if let catalogEntry = LCSDKCatalogEntry.builtInCatalog.first(where: { $0.version == defaultSDKVersion }),
+                  !catalogEntry.validDeploymentTargets.isEmpty {
+            rawTargets = catalogEntry.validDeploymentTargets
+        } else {
+            rawTargets = Self.fallbackDeploymentTargets
+        }
+
+        let effectiveMax = requested
+            ?? resolveSDK(version: nil)?.version
+            ?? defaultSDKVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !effectiveMax.isEmpty else {
+            return rawTargets
+        }
+
+        let filtered = rawTargets.filter { target in
+            LCSDKImportPipeline.compareVersions(target, effectiveMax) != .orderedDescending
+        }
+        return filtered.isEmpty ? [effectiveMax] : filtered
+    }
+
+    func projectsUsingSDK(version: String) -> [LCStudioProjectInfo] {
+        let target = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return [] }
+        return LCStudioProjectStore.listProjects().filter { project in
+            let settings = LCStudioBuildManager.shared.loadSettings(for: project.id)
+            let configured = settings.sdkVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !configured.isEmpty {
+                return configured == target
             }
+            return project.sdkVersion.trimmingCharacters(in: .whitespacesAndNewlines) == target
         }
+    }
 
-        if let resolved = resolveSDK(version: requested),
-           !resolved.validDeploymentTargets.isEmpty {
-            return resolved.validDeploymentTargets
-        }
-
-        let lookupVersion = (requested?.isEmpty == false ? requested : nil) ?? defaultSDKVersion
-        if let catalogEntry = LCSDKCatalogEntry.builtInCatalog.first(where: { $0.version == lookupVersion }),
-           !catalogEntry.validDeploymentTargets.isEmpty {
-            return catalogEntry.validDeploymentTargets
-        }
-
-        return Self.fallbackDeploymentTargets
+    func cancelImport() {
+        currentImportCancelHandler?()
     }
 
     // MARK: - Legal SDK Import (Archive & Folder)
@@ -159,6 +194,7 @@ final class LCSDKManager {
         lastError = nil
         defer {
             isImporting = false
+            currentImportCancelHandler = nil
         }
 
         let sdksRootURL = LCPath.studioSDKsPath
@@ -166,7 +202,7 @@ final class LCSDKManager {
 
         let tickerTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                guard let self else { break }
+                guard let self, self.isImporting else { break }
                 if progressBox.isExtracting {
                     let fraction = max(0, min(1, progressBox.fractionCompleted))
                     self.importProgress = 0.05 + fraction * 0.55
@@ -178,24 +214,31 @@ final class LCSDKManager {
             tickerTask.cancel()
         }
 
+        let detachedTask = Task.detached(priority: .userInitiated) {
+            try LCSDKImportPipeline.importArchive(
+                from: zipURL,
+                into: sdksRootURL,
+                progressBox: progressBox,
+                onStage: { [weak self] progress, status in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isImporting else { return }
+                        self.importProgress = progress
+                        self.importStatus = status
+                    }
+                }
+            )
+        }
+        currentImportCancelHandler = {
+            progressBox.cancel()
+            detachedTask.cancel()
+        }
+
         do {
             let installed = try await withTaskCancellationHandler {
-                try await Task.detached(priority: .userInitiated) {
-                    try LCSDKImportPipeline.importArchive(
-                        from: zipURL,
-                        into: sdksRootURL,
-                        progressBox: progressBox,
-                        onStage: { [weak self] progress, status in
-                            Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                self.importProgress = progress
-                                self.importStatus = status
-                            }
-                        }
-                    )
-                }.value
+                try await detachedTask.value
             } onCancel: {
                 progressBox.cancel()
+                detachedTask.cancel()
             }
 
             reloadSDKs()
@@ -205,6 +248,10 @@ final class LCSDKManager {
             importProgress = 1.0
             importStatus = "Installed \(installed.displayName)"
             return installed
+        } catch is CancellationError {
+            importStatus = ""
+            importProgress = 0
+            throw CancellationError()
         } catch {
             lastError = error.localizedDescription
             importStatus = ""
@@ -231,24 +278,33 @@ final class LCSDKManager {
         lastError = nil
         defer {
             isImporting = false
+            currentImportCancelHandler = nil
         }
 
         let sdksRootURL = LCPath.studioSDKsPath
+        let detachedTask = Task.detached(priority: .userInitiated) {
+            try LCSDKImportPipeline.importFolder(
+                from: folderURL,
+                into: sdksRootURL,
+                onStage: { [weak self] progress, status in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isImporting else { return }
+                        self.importProgress = progress
+                        self.importStatus = status
+                    }
+                }
+            )
+        }
+        currentImportCancelHandler = {
+            detachedTask.cancel()
+        }
 
         do {
-            let installed = try await Task.detached(priority: .userInitiated) {
-                try LCSDKImportPipeline.importFolder(
-                    from: folderURL,
-                    into: sdksRootURL,
-                    onStage: { [weak self] progress, status in
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            self.importProgress = progress
-                            self.importStatus = status
-                        }
-                    }
-                )
-            }.value
+            let installed = try await withTaskCancellationHandler {
+                try await detachedTask.value
+            } onCancel: {
+                detachedTask.cancel()
+            }
 
             reloadSDKs()
             if !installedSDKs.contains(where: { $0.version == defaultSDKVersion }) {
@@ -257,6 +313,10 @@ final class LCSDKManager {
             importProgress = 1.0
             importStatus = "Installed \(installed.displayName)"
             return installed
+        } catch is CancellationError {
+            importStatus = ""
+            importProgress = 0
+            throw CancellationError()
         } catch {
             lastError = error.localizedDescription
             importStatus = ""
@@ -268,6 +328,10 @@ final class LCSDKManager {
     // MARK: - Deletion & Module Cache Management
 
     func deleteSDK(version: String) async throws {
+        guard !LCStudioBuildManager.shared.isBuilding else {
+            throw LCSDKOperationError.buildInProgress
+        }
+
         let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw LCSDKManagerError.notFound("Empty SDK version.")
@@ -336,6 +400,19 @@ final class LCSDKManager {
 
             return bytesBefore
         }.value
+    }
+}
+
+// MARK: - Internal Operation Errors
+
+private enum LCSDKOperationError: LocalizedError, Sendable {
+    case buildInProgress
+
+    var errorDescription: String? {
+        switch self {
+        case .buildInProgress:
+            return "Cannot delete an iOS SDK while a Studio build is in progress. Stop or wait for the build to finish first."
+        }
     }
 }
 
@@ -870,7 +947,12 @@ private enum LCSDKImportPipeline: Sendable {
         var unique: [String] = []
         var seen = Set<String>()
         for item in resolved where seen.insert(item).inserted {
-            unique.append(item)
+            if compareVersions(item, version) != .orderedDescending {
+                unique.append(item)
+            }
+        }
+        if unique.isEmpty {
+            unique = [version]
         }
         return unique.sorted { compareVersions($0, $1) == .orderedAscending }
     }

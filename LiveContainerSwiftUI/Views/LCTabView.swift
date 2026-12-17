@@ -9,9 +9,9 @@ import Foundation
 import SwiftUI
 
 struct LCTabView: View {
-    @State var errorShow = false
-    @State var crashReportShow = false
-    @State var errorInfo = ""
+    @State private var errorShow = false
+    @State private var crashReportShow = false
+    @State private var errorInfo = ""
 
     @EnvironmentObject var sharedModel: SharedModel
     @EnvironmentObject var sceneDelegate: SceneDelegate
@@ -19,13 +19,32 @@ struct LCTabView: View {
     @ObservedObject var sourcesViewModel = AltStoreSourcesViewModel.shared
     private let agentManager = LCAgentSessionManager.shared
     @State private var studioDetent: PresentationDetent = .medium
-    @State var shouldToggleMainWindowOpen = false
+    @State private var shouldToggleMainWindowOpen = false
     @State private var lastPresentedDownloadRequest: LCPendingDownloadPreInstallRequest?
     @State private var handedOffDownloadRequestIds: Set<UUID> = []
     @Environment(\.scenePhase) var scenePhase
     @Environment(\.openWindow) private var openWindow
 
     let pub = NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)
+
+    private var isAgentBottomAccessoryEnabled: Bool {
+        agentManager.statusSummary.isRunning || agentManager.statusSummary.hasPendingQuestions
+    }
+
+    private var availableStudioDetents: Set<PresentationDetent> {
+        sharedModel.activeStudioSection == .agent ? [.medium, .large] : [.large]
+    }
+
+    private var tabDebugAppBinding: Binding<LCAppModel?> {
+        Binding(
+            get: { sharedModel.isStudioPresented ? nil : sharedModel.activeDebugApp },
+            set: { newValue in
+                if !sharedModel.isStudioPresented {
+                    sharedModel.activeDebugApp = newValue
+                }
+            }
+        )
+    }
 
     var body: some View {
         TabView(selection: $sharedModel.selectedTab) {
@@ -51,7 +70,7 @@ struct LCTabView: View {
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
-        .tabViewBottomAccessory(isEnabled: agentManager.statusSummary.isRunning || agentManager.statusSummary.hasPendingQuestions) {
+        .tabViewBottomAccessory(isEnabled: isAgentBottomAccessoryEnabled) {
             LCAgentStatusAccessoryBar(status: agentManager.statusSummary) {
                 sharedModel.activeStudioSection = .agent
                 sharedModel.isStudioPresented = true
@@ -59,14 +78,21 @@ struct LCTabView: View {
         }
         .sheet(isPresented: $sharedModel.isStudioPresented) {
             LCStudioHubView()
-                .presentationDetents([.medium, .large], selection: $studioDetent)
+                .presentationDetents(availableStudioDetents, selection: $studioDetent)
                 .presentationDragIndicator(.visible)
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                .presentationBackgroundInteraction(
+                    sharedModel.activeStudioSection == .agent ? .enabled(upThrough: .medium) : .disabled
+                )
                 .onAppear {
                     if sharedModel.activeStudioSection != .agent || agentManager.statusSummary.hasPendingQuestions {
                         studioDetent = .large
                     }
                 }
+        }
+        .onChange(of: sharedModel.isStudioPresented) { _, isPresented in
+            if isPresented && (sharedModel.activeStudioSection != .agent || agentManager.statusSummary.hasPendingQuestions) {
+                studioDetent = .large
+            }
         }
         .onChange(of: sharedModel.activeStudioSection) { _, newSection in
             if newSection != .agent {
@@ -107,13 +133,14 @@ struct LCTabView: View {
         }
         .overlay(alignment: .bottom) {
             LCDownloadPillBar()
-                .padding(.bottom, 76)
+                .padding(.bottom, isAgentBottomAccessoryEnabled ? 136 : 76)
+                .animation(.snappy(duration: 0.24), value: isAgentBottomAccessoryEnabled)
         }
         .sheet(isPresented: $downloadManager.isQueueSheetPresented) {
             LCDownloadQueueSheet()
                 .environmentObject(downloadManager)
         }
-        .fullScreenCover(item: $sharedModel.activeDebugApp) { debugApp in
+        .fullScreenCover(item: tabDebugAppBinding) { debugApp in
             LCDebugStudioView(appModel: debugApp)
         }
         .alert("lc.common.error".loc, isPresented: Binding(

@@ -210,10 +210,19 @@ struct LCDumpBadgePill: View {
     let systemImage: String?
     let tint: Color
 
+    @Environment(\.colorScheme) private var colorScheme
+
     init(_ label: String, systemImage: String? = nil, tint: Color) {
         self.label = label
         self.systemImage = systemImage
         self.tint = tint
+    }
+
+    private var foregroundColor: Color {
+        if tint == .secondary {
+            return colorScheme == .light ? Color.primary.opacity(0.76) : Color.secondary
+        }
+        return colorScheme == .light ? tint.mix(with: .black, by: 0.24) : tint.mix(with: .white, by: 0.12)
     }
 
     var body: some View {
@@ -225,21 +234,28 @@ struct LCDumpBadgePill: View {
             }
             Text(label)
                 .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
-        .foregroundStyle(tint)
+        .foregroundStyle(foregroundColor)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background {
             Capsule()
-                .fill(tint.opacity(0.14))
+                .fill(tint.opacity(colorScheme == .light ? 0.13 : 0.20))
+        }
+        .overlay {
+            Capsule()
+                .strokeBorder(tint.opacity(colorScheme == .light ? 0.24 : 0.30), lineWidth: 0.5)
         }
     }
 }
 
-/// Reusable Liquid Glass active dump progress banner.
+/// Reusable semantic grouped-surface active dump progress banner.
 struct LCDumpProgressBanner: View {
     let progress: LCDumpProgress?
     var compact: Bool = false
+    var onCancel: (() -> Void)? = nil
 
     var body: some View {
         let phaseText = progress.map { LCDumpDisplayHelpers.kindText($0.phase) } ?? "Preparing dump…"
@@ -247,6 +263,7 @@ struct LCDumpProgressBanner: View {
         let completed = progress?.completedTargets ?? 0
         let total = progress?.totalTargets ?? 0
         let fraction = progress.map { LCDumpDisplayHelpers.clampedFraction($0.fraction) } ?? 0
+        let radius: CGFloat = compact ? 14 : 16
 
         VStack(alignment: .leading, spacing: compact ? 6 : 8) {
             HStack(spacing: 8) {
@@ -260,6 +277,14 @@ struct LCDumpProgressBanner: View {
                     Text("\(completed)/\(total)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+                if let onCancel {
+                    Button("Cancel", action: onCancel)
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .fixedSize()
                 }
             }
 
@@ -276,8 +301,15 @@ struct LCDumpProgressBanner: View {
                 .tint(.accentColor)
         }
         .padding(compact ? 10 : 14)
-        .glassEffect(.regular, in: .rect(cornerRadius: compact ? 14 : 18))
-        .accessibilityElement(children: .combine)
+        .background {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(Color(.separator).opacity(0.45), lineWidth: 0.5)
+        }
+        .accessibilityElement(children: onCancel == nil ? .combine : .contain)
         .accessibilityLabel("Binary dump in progress: \(phaseText)")
         .accessibilityValue(total > 0 ? "\(completed) of \(total) targets, \(Int(fraction * 100)) percent" : "\(Int(fraction * 100)) percent")
     }
@@ -374,6 +406,7 @@ private struct LCDumpDiffRequest: Identifiable {
 /// and when presented modally (`showsDoneButton: true`).
 struct LCDumpLibraryView: View {
     let showsDoneButton: Bool
+    let onAskAgent: ((String) -> Void)?
 
     private let store = LCDumpStore.shared
     @Environment(\.dismiss) private var dismiss
@@ -397,8 +430,9 @@ struct LCDumpLibraryView: View {
     @State private var toastMessage: String?
     @State private var errorAlertMessage: String?
 
-    init(showsDoneButton: Bool = false) {
+    init(showsDoneButton: Bool = false, onAskAgent: ((String) -> Void)? = nil) {
         self.showsDoneButton = showsDoneButton
+        self.onAskAgent = onAskAgent
     }
 
     private var entriesSignature: String {
@@ -407,108 +441,146 @@ struct LCDumpLibraryView: View {
         }.joined(separator: ";")
     }
 
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var body: some View {
-        List {
+        VStack(spacing: 0) {
             if store.isDumping {
-                Section {
-                    LCDumpProgressBanner(progress: store.activeProgress)
-                        .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
-                        .listRowBackground(Color.clear)
-                }
+                LCDumpProgressBanner(
+                    progress: store.activeProgress,
+                    onCancel: { store.cancelActiveDump() }
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
             }
-
-            if let lastError = store.lastError, !lastError.isEmpty {
-                Section {
-                    LCDumpStoreErrorRow(message: lastError)
-                }
-            }
-
-            LCDumpLibrarySummarySection(
-                dumpCount: summaryMetrics.dumpCount,
-                totalBytes: summaryMetrics.totalBytes,
-                prunableCacheBytes: summaryMetrics.prunableCacheBytes,
-                totalObjCClasses: summaryMetrics.totalObjCClasses,
-                totalSwiftTypes: summaryMetrics.totalSwiftTypes,
-                isPruning: isRunningMaintenance,
-                onPruneCaches: {
-                    Task { await runPruneCaches() }
-                }
-            )
 
             if groupedSections.isEmpty {
-                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Section {
-                        ContentUnavailableView.search(text: searchQuery)
-                            .frame(maxWidth: .infinity)
-                            .listRowBackground(Color.clear)
-                    }
+                if !trimmedSearchQuery.isEmpty {
+                    ContentUnavailableView.search(text: searchQuery)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background {
+                            Color(.systemGroupedBackground)
+                                .ignoresSafeArea()
+                        }
                 } else {
-                    Section {
+                    VStack(spacing: 0) {
+                        if let lastError = store.lastError, !lastError.isEmpty {
+                            LCDumpStoreErrorBanner(message: lastError)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 8)
+                        }
+
                         LCDumpLibraryEmptyState(
                             isDumping: store.isDumping,
                             onCreateDump: { showNewDumpSheet = true }
                         )
-                        .listRowBackground(Color.clear)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .background {
+                        Color(.systemGroupedBackground)
+                            .ignoresSafeArea()
                     }
                 }
             } else {
-                ForEach(groupedSections) { group in
-                    Section {
-                        ForEach(group.rows) { row in
-                            NavigationLink {
-                                LCDumpDetailView(dumpId: row.dumpId, initialTitle: row.displayName)
-                            } label: {
-                                LCDumpLibraryRowView(
-                                    displayName: row.displayName,
-                                    versionSummary: row.versionSummary,
-                                    architecture: row.architecture,
-                                    profileName: row.profileName,
-                                    timestampText: row.timestampText,
-                                    formattedSize: row.formattedSize,
-                                    targetCount: row.targetCount,
-                                    objcCount: row.objcCount,
-                                    swiftCount: row.swiftCount,
-                                    symbolCount: row.symbolCount,
-                                    encryptedTargets: row.encryptedTargets,
-                                    compatibilityIssues: row.compatibilityIssues
-                                )
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    pendingDeleteRow = row
+                List {
+                    if let lastError = store.lastError, !lastError.isEmpty {
+                        Section {
+                            LCDumpStoreErrorRow(message: lastError)
+                        }
+                    }
+
+                    LCDumpLibrarySummarySection(
+                        dumpCount: summaryMetrics.dumpCount,
+                        totalBytes: summaryMetrics.totalBytes,
+                        prunableCacheBytes: summaryMetrics.prunableCacheBytes,
+                        totalObjCClasses: summaryMetrics.totalObjCClasses,
+                        totalSwiftTypes: summaryMetrics.totalSwiftTypes,
+                        isPruning: isRunningMaintenance,
+                        onPruneCaches: {
+                            Task { await runPruneCaches() }
+                        }
+                    )
+
+                    ForEach(groupedSections) { group in
+                        Section {
+                            ForEach(group.rows) { row in
+                                NavigationLink {
+                                    LCDumpDetailView(
+                                        dumpId: row.dumpId,
+                                        initialTitle: row.displayName,
+                                        onAskAgent: onAskAgent
+                                    )
                                 } label: {
-                                    Label("Delete", systemImage: "trash")
+                                    LCDumpLibraryRowView(
+                                        displayName: row.displayName,
+                                        versionSummary: row.versionSummary,
+                                        architecture: row.architecture,
+                                        profileName: row.profileName,
+                                        timestampText: row.timestampText,
+                                        formattedSize: row.formattedSize,
+                                        targetCount: row.targetCount,
+                                        objcCount: row.objcCount,
+                                        swiftCount: row.swiftCount,
+                                        symbolCount: row.symbolCount,
+                                        encryptedTargets: row.encryptedTargets,
+                                        compatibilityIssues: row.compatibilityIssues
+                                    )
                                 }
-                            }
-                            .contextMenu {
-                                if store.entries.count >= 2 {
-                                    Button("Compare With Another Dump…", systemImage: "arrow.left.arrow.right") {
-                                        openDiffPreselecting(row.dumpId)
+                                .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                                    if let onAskAgent {
+                                        Button {
+                                            onAskAgent(askAgentPrompt(for: row))
+                                        } label: {
+                                            Label("Ask Agent", systemImage: "sparkles")
+                                        }
+                                        .tint(.accentColor)
                                     }
                                 }
-                                Button("Delete Dump", systemImage: "trash", role: .destructive) {
-                                    pendingDeleteRow = row
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    Button(role: .destructive) {
+                                        pendingDeleteRow = row
+                                    } label: {
+                                        Label("Delete", systemImage: "trash")
+                                    }
+                                }
+                                .contextMenu {
+                                    if let onAskAgent {
+                                        Button("Ask Agent to Analyze", systemImage: "sparkles") {
+                                            onAskAgent(askAgentPrompt(for: row))
+                                        }
+                                    }
+                                    if store.entries.count >= 2 {
+                                        Button("Compare With Another Dump…", systemImage: "arrow.left.arrow.right") {
+                                            openDiffPreselecting(row.dumpId)
+                                        }
+                                    }
+                                    Button("Delete Dump", systemImage: "trash", role: .destructive) {
+                                        pendingDeleteRow = row
+                                    }
                                 }
                             }
+                        } header: {
+                            LCDumpGroupHeaderView(
+                                title: group.title,
+                                bundleIdentifier: group.bundleIdentifier,
+                                dumpCount: group.rows.count
+                            )
                         }
-                    } header: {
-                        LCDumpGroupHeaderView(
-                            title: group.title,
-                            bundleIdentifier: group.bundleIdentifier,
-                            dumpCount: group.rows.count
-                        )
                     }
+                }
+                .listStyle(.insetGrouped)
+                .refreshable {
+                    await store.reloadIndex()
+                    rebuildSections()
                 }
             }
         }
-        .listStyle(.insetGrouped)
         .navigationTitle("Dump Library")
-        .navigationBarTitleDisplayMode(.large)
+        .navigationBarTitleDisplayMode(showsDoneButton ? .large : .inline)
         .searchable(text: $searchQuery, prompt: "Search apps, bundle IDs, arch")
-        .refreshable {
-            await store.reloadIndex()
-            rebuildSections()
-        }
         .toolbar {
             if showsDoneButton {
                 ToolbarItem(placement: .topBarLeading) {
@@ -517,11 +589,6 @@ struct LCDumpLibraryView: View {
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if isRunningMaintenance {
-                    ProgressView()
-                        .accessibilityLabel("Running storage maintenance")
-                }
-
                 Button {
                     showNewDumpSheet = true
                 } label: {
@@ -531,48 +598,57 @@ struct LCDumpLibraryView: View {
                 .accessibilityLabel("New Organized Dump")
                 .accessibilityHint("Select an installed app and dump profile")
 
-                Menu {
-                    Button(
-                        summaryMetrics.prunableCacheBytes > 0
-                            ? "Prune Caches (\(LCDumpDisplayHelpers.formatBytes(summaryMetrics.prunableCacheBytes)))"
-                            : "Prune FTS & Raw String Caches",
-                        systemImage: "sparkles"
-                    ) {
-                        Task { await runPruneCaches() }
-                    }
-                    .disabled(isRunningMaintenance || summaryMetrics.prunableCacheBytes <= 0)
-
-                    Button("Keep Only Latest Per App", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90") {
-                        pendingMaintenance = .keepLatestPerApp
-                    }
-                    .disabled(isRunningMaintenance || store.entries.count < 2)
-
-                    Button("Delete Older Than 30 Days", systemImage: "calendar.badge.minus", role: .destructive) {
-                        pendingMaintenance = .deleteOlderThan30Days
-                    }
-                    .disabled(isRunningMaintenance || store.entries.isEmpty)
-
-                    Divider()
-
-                    Button("Compare Two Dumps…", systemImage: "arrow.left.arrow.right") {
-                        diffRequest = LCDumpDiffRequest(initialOldDumpId: nil, initialNewDumpId: nil)
-                    }
-                    .disabled(store.entries.count < 2)
-
-                    Button("Reload Index", systemImage: "arrow.clockwise") {
-                        Task {
-                            await store.reloadIndex()
-                            rebuildSections()
+                if isRunningMaintenance {
+                    ProgressView()
+                        .accessibilityLabel("Running storage maintenance")
+                } else {
+                    Menu {
+                        Button(
+                            summaryMetrics.prunableCacheBytes > 0
+                                ? "Prune Caches (\(LCDumpDisplayHelpers.formatBytes(summaryMetrics.prunableCacheBytes)))"
+                                : "Prune FTS & Raw String Caches",
+                            systemImage: "sparkles"
+                        ) {
+                            Task { await runPruneCaches() }
                         }
+                        .disabled(isRunningMaintenance || summaryMetrics.prunableCacheBytes <= 0)
+
+                        Button("Keep Only Latest Per App", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90") {
+                            pendingMaintenance = .keepLatestPerApp
+                        }
+                        .disabled(isRunningMaintenance || store.entries.count < 2)
+
+                        Button("Delete Older Than 30 Days", systemImage: "calendar.badge.minus", role: .destructive) {
+                            pendingMaintenance = .deleteOlderThan30Days
+                        }
+                        .disabled(isRunningMaintenance || store.entries.isEmpty)
+
+                        Divider()
+
+                        Button("Compare Two Dumps…", systemImage: "arrow.left.arrow.right") {
+                            diffRequest = LCDumpDiffRequest(initialOldDumpId: nil, initialNewDumpId: nil)
+                        }
+                        .disabled(store.entries.count < 2)
+
+                        Button("Reload Index", systemImage: "arrow.clockwise") {
+                            Task {
+                                await store.reloadIndex()
+                                rebuildSections()
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
+                    .accessibilityLabel("Manage Storage and Tools")
                 }
-                .accessibilityLabel("Manage Storage and Tools")
             }
         }
         .navigationDestination(item: $newlyCreatedDump) { target in
-            LCDumpDetailView(dumpId: target.dumpId, initialTitle: target.displayName)
+            LCDumpDetailView(
+                dumpId: target.dumpId,
+                initialTitle: target.displayName,
+                onAskAgent: onAskAgent
+            )
         }
         .sheet(isPresented: $showNewDumpSheet) {
             LCDumpCreateSheet(
@@ -626,8 +702,10 @@ struct LCDumpLibraryView: View {
                     .glassEffect(.regular, in: .capsule)
                     .padding(.bottom, 18)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .allowsHitTesting(false)
             }
         }
+        .animation(.snappy(duration: 0.25), value: toastMessage)
         .task {
             await store.reloadIndex()
             rebuildSections()
@@ -638,7 +716,9 @@ struct LCDumpLibraryView: View {
         .task(id: toastMessage) {
             guard toastMessage != nil else { return }
             try? await Task.sleep(for: .seconds(2.2))
-            toastMessage = nil
+            withAnimation(.snappy(duration: 0.25)) {
+                toastMessage = nil
+            }
         }
     }
 
@@ -748,24 +828,54 @@ struct LCDumpLibraryView: View {
 
     // MARK: - Actions
 
+    private func askAgentPrompt(for row: LCDumpLibraryRowModel) -> String {
+        let bundlePart = row.bundleIdentifier.map { " (`\($0)`)" } ?? ""
+        return "Analyze organized binary dump `\(row.dumpId)` for \(row.displayName)\(bundlePart). Review its manifest, highlight entitlements, ObjC/Swift surface, linked dylibs, and notable security or compatibility findings."
+    }
+
+    private func showToast(_ message: String) {
+        withAnimation(.snappy(duration: 0.25)) {
+            toastMessage = message
+        }
+    }
+
     private func openDiffPreselecting(_ dumpId: String) {
+        let selectedEntry = store.entries.first { $0.dumpId == dumpId }
+        let selectedBundleId = selectedEntry.flatMap { LCDumpDisplayHelpers.nonEmpty($0.bundleIdentifier) }
         let sameBundleOther = store.entries.first { candidate in
             candidate.dumpId != dumpId
-                && LCDumpDisplayHelpers.nonEmpty(candidate.bundleIdentifier)
-                    == LCDumpDisplayHelpers.nonEmpty(store.entries.first(where: { $0.dumpId == dumpId })?.bundleIdentifier)
+                && LCDumpDisplayHelpers.nonEmpty(candidate.bundleIdentifier) == selectedBundleId
+                && selectedBundleId != nil
         }
         let fallbackOther = store.entries.first { $0.dumpId != dumpId }
-        diffRequest = LCDumpDiffRequest(
-            initialOldDumpId: (sameBundleOther ?? fallbackOther)?.dumpId,
-            initialNewDumpId: dumpId
-        )
+
+        if let selected = selectedEntry, let other = sameBundleOther ?? fallbackOther {
+            let selectedTime = LCDumpDisplayHelpers.sortTimestamp(selected.createdAt)
+            let otherTime = LCDumpDisplayHelpers.sortTimestamp(other.createdAt)
+            if selectedTime < otherTime {
+                diffRequest = LCDumpDiffRequest(
+                    initialOldDumpId: selected.dumpId,
+                    initialNewDumpId: other.dumpId
+                )
+            } else {
+                diffRequest = LCDumpDiffRequest(
+                    initialOldDumpId: other.dumpId,
+                    initialNewDumpId: selected.dumpId
+                )
+            }
+        } else {
+            diffRequest = LCDumpDiffRequest(
+                initialOldDumpId: (sameBundleOther ?? fallbackOther)?.dumpId,
+                initialNewDumpId: dumpId
+            )
+        }
     }
 
     private func deleteDump(dumpId: String, name: String) async {
         do {
             try await store.deleteDump(dumpId: dumpId)
             rebuildSections()
-            toastMessage = "Deleted \(name)"
+            showToast("Deleted \(name)")
         } catch {
             errorAlertMessage = error.localizedDescription
         }
@@ -777,9 +887,11 @@ struct LCDumpLibraryView: View {
         do {
             let reclaimed = try await store.pruneCaches()
             rebuildSections()
-            toastMessage = reclaimed > 0
-                ? "Pruned \(LCDumpDisplayHelpers.formatBytes(reclaimed)) of caches"
-                : "No prunable caches found"
+            showToast(
+                reclaimed > 0
+                    ? "Pruned \(LCDumpDisplayHelpers.formatBytes(reclaimed)) of caches"
+                    : "No prunable caches found"
+            )
         } catch {
             errorAlertMessage = error.localizedDescription
         }
@@ -797,9 +909,11 @@ struct LCDumpLibraryView: View {
                 removedCount = try await store.deleteDumpsOlderThan(days: 30)
             }
             rebuildSections()
-            toastMessage = removedCount == 0
-                ? "No dumps needed cleanup"
-                : "Removed \(removedCount) \(removedCount == 1 ? "dump" : "dumps")"
+            showToast(
+                removedCount == 0
+                    ? "No dumps needed cleanup"
+                    : "Removed \(removedCount) \(removedCount == 1 ? "dump" : "dumps")"
+            )
         } catch {
             errorAlertMessage = error.localizedDescription
         }
@@ -807,6 +921,24 @@ struct LCDumpLibraryView: View {
 }
 
 // MARK: - Library Child Section Views
+
+private struct LCDumpStoreErrorBanner: View {
+    let message: String
+
+    var body: some View {
+        LCDumpStoreErrorRow(message: message)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color(.secondarySystemGroupedBackground))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.5)
+            }
+    }
+}
 
 private struct LCDumpStoreErrorRow: View {
     let message: String
@@ -879,7 +1011,9 @@ private struct LCDumpLibrarySummarySection: View {
                         if prunableCacheBytes > 0 {
                             Button("Prune", action: onPruneCaches)
                                 .font(.caption.weight(.semibold))
-                                .buttonStyle(.glass)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize()
                                 .disabled(isPruning)
                                 .accessibilityHint("Removes rebuildable search and raw string caches")
                         }
@@ -907,10 +1041,13 @@ private struct LCDumpMetricTile: View {
                 Text(title)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             Text(value)
                 .font(.subheadline.weight(.semibold).monospacedDigit())
                 .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
@@ -936,6 +1073,9 @@ private struct LCDumpLibraryEmptyState: View {
         } actions: {
             Button("Create First Dump", systemImage: "plus", action: onCreateDump)
                 .buttonStyle(.glassProminent)
+                .controlSize(.large)
+                .buttonBorderShape(.capsule)
+                .fixedSize()
                 .disabled(isDumping)
         }
         .frame(maxWidth: .infinity)
@@ -992,16 +1132,20 @@ private struct LCDumpLibraryRowView: View {
                     Text(displayName)
                         .font(.headline)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     if let versionSummary {
                         Text(versionSummary)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     Spacer(minLength: 4)
                     Text(formattedSize)
                         .font(.caption.monospacedDigit().weight(.medium))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -1051,7 +1195,7 @@ private struct LCDumpLibraryRowView: View {
 
             Text(timestampText)
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
         }
         .padding(.vertical, 3)
         .accessibilityElement(children: .combine)
@@ -1119,58 +1263,81 @@ struct LCDumpCreateSheet: View {
 
     var body: some View {
         NavigationStack {
-            List {
+            VStack(spacing: 0) {
                 if store.isDumping || isCreating {
-                    Section {
-                        LCDumpProgressBanner(progress: store.activeProgress)
-                            .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
-                            .listRowBackground(Color.clear)
-                    }
+                    LCDumpProgressBanner(
+                        progress: store.activeProgress,
+                        onCancel: isCreating ? { store.cancelActiveDump() } : nil
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 6)
                 }
 
-                if let fixedSource {
-                    LCDumpSelectedTargetSummarySection(target: fixedSource)
-                } else {
-                    LCDumpAppPickerSection(
-                        sources: filteredSources,
-                        selectedSourceId: selectedSourceId,
-                        filterText: $appFilter,
-                        onSelect: { selectedSourceId = $0 }
+                List {
+                    if let fixedSource {
+                        LCDumpSelectedTargetSummarySection(target: fixedSource)
+                    } else {
+                        LCDumpAppPickerSection(
+                            sources: filteredSources,
+                            selectedSourceId: selectedSourceId,
+                            filterText: $appFilter,
+                            onSelect: { selectedSourceId = $0 }
+                        )
+                    }
+
+                    LCDumpProfilePickerSection(
+                        selectedProfile: selectedProfile,
+                        onSelect: { selectedProfile = $0 }
                     )
                 }
-
-                LCDumpProfilePickerSection(
-                    selectedProfile: selectedProfile,
-                    onSelect: { selectedProfile = $0 }
-                )
-
-                Section {
-                    Button {
-                        Task { await startDump() }
-                    } label: {
-                        HStack {
-                            Spacer()
-                            Label(
-                                isCreating ? "Creating Dump…" : "Create Organized Dump",
-                                systemImage: "archivebox.fill"
-                            )
-                            .font(.headline)
-                            Spacer()
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    .buttonStyle(.glassProminent)
-                    .disabled(activeSource == nil || isCreating || store.isDumping)
-                    .listRowBackground(Color.clear)
+                .listStyle(.insetGrouped)
+            }
+            .background {
+                Color(.systemGroupedBackground)
+                    .ignoresSafeArea()
+            }
+            .safeAreaInset(edge: .bottom) {
+                Button {
+                    Task { await startDump() }
+                } label: {
+                    Label(
+                        isCreating ? "Creating Dump…" : "Create Organized Dump",
+                        systemImage: "archivebox.fill"
+                    )
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.large)
+                .buttonBorderShape(.capsule)
+                .disabled(activeSource == nil || isCreating || store.isDumping)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background {
+                    LinearGradient(
+                        colors: [
+                            Color(.systemGroupedBackground).opacity(0),
+                            Color(.systemGroupedBackground).opacity(0.92)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea(edges: .bottom)
                 }
             }
-            .listStyle(.insetGrouped)
+            .interactiveDismissDisabled(isCreating)
             .navigationTitle("New Binary Dump")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
-                        .disabled(isCreating)
+                    Button(isCreating ? "Cancel Dump" : "Cancel") {
+                        if isCreating {
+                            store.cancelActiveDump()
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
             }
             .alert("Dump Failed", item: $creationError) { _ in
@@ -1190,7 +1357,12 @@ struct LCDumpCreateSheet: View {
     }
 
     private func loadInstalledApps() {
-        let apps = DataManager.shared.model.apps
+        let model = DataManager.shared.model
+        var apps = model.apps + model.arm32EmuApps
+        if model.isHiddenAppUnlocked {
+            apps += model.hiddenApps
+        }
+        var seenPaths = Set<String>()
         var sources: [LCDumpSourceTarget] = []
         sources.reserveCapacity(apps.count)
         for app in apps {
@@ -1198,6 +1370,10 @@ struct LCDumpCreateSheet: View {
                 continue
             }
             let url = URL(fileURLWithPath: bundlePath, isDirectory: true)
+            let canonicalPath = url.standardizedFileURL.path
+            guard seenPaths.insert(canonicalPath).inserted else {
+                continue
+            }
             let name = app.appInfo.displayName() ?? app.displayName
             let bundleId = LCDumpDisplayHelpers.nonEmpty(app.appInfo.bundleIdentifier())
             let version = LCDumpDisplayHelpers.nonEmpty(app.appInfo.version())
@@ -1248,6 +1424,8 @@ struct LCDumpCreateSheet: View {
                 dismiss()
             }
             onDumpCreated?(manifest)
+        } catch is CancellationError {
+            return
         } catch {
             creationError = error.localizedDescription
         }
@@ -1397,6 +1575,11 @@ struct LCDumpDiffSheet: View {
     @State private var diffError: String?
     @State private var shareItem: LCDumpShareItem?
     @State private var copiedReport = false
+    @State private var showFullDiffReport = false
+
+    private var isSameDumpSelected: Bool {
+        !oldDumpId.isEmpty && oldDumpId == newDumpId
+    }
 
     private var canCompare: Bool {
         !oldDumpId.isEmpty && !newDumpId.isEmpty && oldDumpId != newDumpId && !isDiffing
@@ -1409,15 +1592,13 @@ struct LCDumpDiffSheet: View {
                     entries: entries,
                     oldDumpId: $oldDumpId,
                     newDumpId: $newDumpId,
-                    canCompare: canCompare,
+                    isSameDumpSelected: isSameDumpSelected,
                     isDiffing: isDiffing,
                     onSwap: {
                         let previousOld = oldDumpId
                         oldDumpId = newDumpId
                         newDumpId = previousOld
-                    },
-                    onCompare: {
-                        Task { await runDiff() }
+                        diffSummary = nil
                     }
                 )
 
@@ -1440,11 +1621,43 @@ struct LCDumpDiffSheet: View {
                         },
                         onShareMarkdown: {
                             Task { await shareDiffReport(diffSummary) }
+                        },
+                        onOpenFullReport: {
+                            showFullDiffReport = true
                         }
                     )
                 }
             }
             .listStyle(.insetGrouped)
+            .safeAreaInset(edge: .bottom) {
+                Button {
+                    Task { await runDiff() }
+                } label: {
+                    Label(
+                        isDiffing ? "Comparing…" : "Compare",
+                        systemImage: "arrow.left.arrow.right"
+                    )
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.large)
+                .buttonBorderShape(.capsule)
+                .disabled(!canCompare)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background {
+                    LinearGradient(
+                        colors: [
+                            Color(.systemGroupedBackground).opacity(0),
+                            Color(.systemGroupedBackground).opacity(0.92)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea(edges: .bottom)
+                }
+            }
             .navigationTitle("Compare Dumps")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1454,6 +1667,12 @@ struct LCDumpDiffSheet: View {
             }
             .sheet(item: $shareItem) { item in
                 ActivityViewController(activityItems: [item.url])
+                    .presentationDetents([.medium, .large])
+            }
+            .sheet(isPresented: $showFullDiffReport) {
+                if let diffSummary {
+                    LCDumpFullDiffReportSheet(diff: diffSummary)
+                }
             }
             .alert("Comparison Failed", item: $diffError) { _ in
                 Button("lc.common.ok".loc, role: .cancel) {}
@@ -1462,6 +1681,16 @@ struct LCDumpDiffSheet: View {
             }
             .task {
                 configureInitialSelection()
+            }
+            .onChange(of: oldDumpId) { _, _ in
+                if let current = diffSummary, current.oldDumpId != oldDumpId || current.newDumpId != newDumpId {
+                    diffSummary = nil
+                }
+            }
+            .onChange(of: newDumpId) { _, _ in
+                if let current = diffSummary, current.oldDumpId != oldDumpId || current.newDumpId != newDumpId {
+                    diffSummary = nil
+                }
             }
             .task(id: copiedReport) {
                 guard copiedReport else { return }
@@ -1521,10 +1750,9 @@ private struct LCDumpDiffSelectionSection: View {
     let entries: [LCDumpIndexEntry]
     @Binding var oldDumpId: String
     @Binding var newDumpId: String
-    let canCompare: Bool
+    let isSameDumpSelected: Bool
     let isDiffing: Bool
     let onSwap: () -> Void
-    let onCompare: () -> Void
 
     var body: some View {
         Section("Select Snapshots") {
@@ -1540,16 +1768,20 @@ private struct LCDumpDiffSelectionSection: View {
                 }
             }
 
-            HStack(spacing: 10) {
-                Button("Swap", systemImage: "arrow.up.arrow.down", action: onSwap)
-                    .buttonStyle(.glass)
-                    .disabled(isDiffing || entries.count < 2)
-
-                Button("Compare", systemImage: "arrow.left.arrow.right", action: onCompare)
-                    .buttonStyle(.glassProminent)
-                    .disabled(!canCompare)
+            if isSameDumpSelected {
+                Label("Choose two different snapshots to compare.", systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
-            .frame(maxWidth: .infinity, alignment: .trailing)
+
+            HStack {
+                Spacer(minLength: 8)
+                Button("Swap Order", systemImage: "arrow.up.arrow.down", action: onSwap)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(isDiffing || entries.count < 2)
+            }
             .padding(.vertical, 2)
         }
     }
@@ -1572,6 +1804,29 @@ private struct LCDumpDiffResultSection: View {
     let copiedReport: Bool
     let onCopyMarkdown: () -> Void
     let onShareMarkdown: () -> Void
+    let onOpenFullReport: () -> Void
+
+    private static let previewLineLimit = 60
+
+    private var hasAnyStructuralChanges: Bool {
+        !diff.addedObjCClasses.isEmpty
+            || !diff.removedObjCClasses.isEmpty
+            || !diff.addedSwiftTypes.isEmpty
+            || !diff.removedSwiftTypes.isEmpty
+            || !diff.addedEntitlements.isEmpty
+            || !diff.removedEntitlements.isEmpty
+            || !diff.addedDylibs.isEmpty
+            || !diff.removedDylibs.isEmpty
+    }
+
+    private var reportPreview: (text: String, totalLines: Int, isTruncated: Bool) {
+        let allLines = diff.markdownReport.split(separator: "\n", omittingEmptySubsequences: false)
+        if allLines.count <= Self.previewLineLimit {
+            return (diff.markdownReport, allLines.count, false)
+        }
+        let preview = allLines.prefix(Self.previewLineLimit).joined(separator: "\n")
+        return (preview, allLines.count, true)
+    }
 
     var body: some View {
         Section("Delta Summary") {
@@ -1597,49 +1852,173 @@ private struct LCDumpDiffResultSection: View {
                 .padding(.vertical, 2)
             }
 
-            LCDumpDiffCategoryDisclosure(
-                title: "ObjC Classes",
-                added: diff.addedObjCClasses,
-                removed: diff.removedObjCClasses
-            )
-            LCDumpDiffCategoryDisclosure(
-                title: "Swift Types",
-                added: diff.addedSwiftTypes,
-                removed: diff.removedSwiftTypes
-            )
-            LCDumpDiffCategoryDisclosure(
-                title: "Entitlements",
-                added: diff.addedEntitlements,
-                removed: diff.removedEntitlements
-            )
-            LCDumpDiffCategoryDisclosure(
-                title: "Linked Dylibs",
-                added: diff.addedDylibs,
-                removed: diff.removedDylibs
-            )
+            if !hasAnyStructuralChanges {
+                Label("No structural changes detected between these snapshots.", systemImage: "checkmark.circle")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                LCDumpDiffCategoryDisclosure(
+                    title: "ObjC Classes",
+                    added: diff.addedObjCClasses,
+                    removed: diff.removedObjCClasses
+                )
+                LCDumpDiffCategoryDisclosure(
+                    title: "Swift Types",
+                    added: diff.addedSwiftTypes,
+                    removed: diff.removedSwiftTypes
+                )
+                LCDumpDiffCategoryDisclosure(
+                    title: "Entitlements",
+                    added: diff.addedEntitlements,
+                    removed: diff.removedEntitlements
+                )
+                LCDumpDiffCategoryDisclosure(
+                    title: "Linked Dylibs",
+                    added: diff.addedDylibs,
+                    removed: diff.removedDylibs
+                )
+            }
         }
 
+        let preview = reportPreview
         Section("Markdown Diff Report") {
-            HStack(spacing: 10) {
-                Button {
-                    onCopyMarkdown()
-                } label: {
-                    Label(copiedReport ? "Copied" : "Copy Report", systemImage: copiedReport ? "checkmark" : "doc.on.doc")
-                }
-                .buttonStyle(.glass)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        onCopyMarkdown()
+                    } label: {
+                        Label(copiedReport ? "Copied" : "Copy Report", systemImage: copiedReport ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
 
-                Button("Share .md", systemImage: "square.and.arrow.up", action: onShareMarkdown)
-                    .buttonStyle(.glass)
+                    Button("Share .md", systemImage: "square.and.arrow.up", action: onShareMarkdown)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+
+                    Button("Open Full Diff", systemImage: "arrow.up.left.and.arrow.down.right", action: onOpenFullReport)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                }
+                .padding(.vertical, 2)
             }
 
-            ScrollView(.horizontal, showsIndicators: true) {
-                Text(diff.markdownReport)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(preview.text)
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if preview.isTruncated {
+                    Text("Showing first \(Self.previewLineLimit) of \(preview.totalLines) lines. Tap \"Open Full Diff\" to view the complete report.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
+            .padding(.vertical, 4)
             .environment(\.layoutDirection, .leftToRight)
+        }
+    }
+}
+
+private struct LCDumpFullDiffReportSheet: View {
+    let diff: LCDumpDiffSummary
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var wrapLines = true
+    @State private var copied = false
+    @State private var shareItem: LCDumpShareItem?
+    @State private var shareError: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("\(diff.oldDumpId) → \(diff.newDumpId)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    Button {
+                        wrapLines.toggle()
+                    } label: {
+                        Label(wrapLines ? "Wrapped" : "No Wrap", systemImage: wrapLines ? "text.justify.left" : "arrow.left.and.right.text.vertical")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+
+                ScrollView(wrapLines ? [.vertical] : [.vertical, .horizontal]) {
+                    Text(diff.markdownReport)
+                        .font(.caption.monospaced())
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: !wrapLines, vertical: false)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .environment(\.layoutDirection, .leftToRight)
+            }
+            .navigationTitle("Full Diff Report")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Close") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        UIPasteboard.general.string = diff.markdownReport
+                        copied = true
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    .accessibilityLabel(copied ? "Copied" : "Copy Diff Report")
+
+                    Button {
+                        Task { await exportMarkdownFile() }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("Share Markdown Diff")
+                }
+            }
+            .sheet(item: $shareItem) { item in
+                ActivityViewController(activityItems: [item.url])
+                    .presentationDetents([.medium, .large])
+            }
+            .alert("Share Failed", item: $shareError) { _ in
+                Button("lc.common.ok".loc, role: .cancel) {}
+            } message: { message in
+                Text(message)
+            }
+            .task(id: copied) {
+                guard copied else { return }
+                try? await Task.sleep(for: .seconds(1.5))
+                copied = false
+            }
+        }
+    }
+
+    private func exportMarkdownFile() async {
+        let report = diff.markdownReport
+        let fileName = "DumpDiff-\(diff.oldDumpId.prefix(8))-vs-\(diff.newDumpId.prefix(8)).md"
+        do {
+            let url = try await lcRunOffMain { () throws -> URL in
+                let dest = try lcExportArtifactFileURL(fileName: fileName)
+                try report.write(to: dest, atomically: true, encoding: .utf8)
+                return dest
+            }
+            shareItem = LCDumpShareItem(url: url)
+        } catch {
+            shareError = error.localizedDescription
         }
     }
 }

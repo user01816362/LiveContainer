@@ -282,15 +282,33 @@ struct LCAgentQueuedSteer: Identifiable, Codable, Equatable, Sendable {
     let id: UUID
     let text: String
     let createdAt: Date
+    let imageAttachments: [LCAgentImageAttachment]
 
     init(
         id: UUID = UUID(),
         text: String,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        imageAttachments: [LCAgentImageAttachment] = []
     ) {
         self.id = id
         self.text = text
         self.createdAt = createdAt
+        self.imageAttachments = imageAttachments
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case text
+        case createdAt
+        case imageAttachments
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.text = try container.decode(String.self, forKey: .text)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.imageAttachments = try container.decodeIfPresent([LCAgentImageAttachment].self, forKey: .imageAttachments) ?? []
     }
 }
 
@@ -1476,8 +1494,8 @@ struct LCStudioProjectInfo: Identifiable, Codable, Hashable, Sendable {
         id: String,
         name: String,
         bundleIdentifier: String,
-        sdkVersion: String = "27.0",
-        minimumIOSVersion: String = "16.0",
+        sdkVersion: String = "27.2",
+        minimumIOSVersion: String = "17.0",
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {

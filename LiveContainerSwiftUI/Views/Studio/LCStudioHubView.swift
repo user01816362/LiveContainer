@@ -19,9 +19,11 @@ struct LCStudioHubView: View {
     private let manager = LCAgentSessionManager.shared
 
     @State private var requestedIDEFilePath: String?
+    @State private var navigationPath = NavigationPath()
+    @State private var lastOpenFileByProject: [String: String] = [:]
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navigationPath) {
             Group {
                 switch sharedModel.activeStudioSection {
                 case .agent:
@@ -34,6 +36,7 @@ struct LCStudioHubView: View {
                 case .ide:
                     LCStudioIDEWorkspaceView(
                         requestedFilePath: $requestedIDEFilePath,
+                        lastOpenFileByProject: $lastOpenFileByProject,
                         onAskAgentAboutFile: { relativePath in
                             let projectName = manager.projects.first(where: { $0.id == manager.activeProjectId })?.name ?? "active project"
                             sharedModel.studioInitialPrompt = "Inspect `\(relativePath)` in \(projectName) and help me review or improve it."
@@ -47,7 +50,13 @@ struct LCStudioHubView: View {
                     .navigationTitle("")
                     .navigationBarTitleDisplayMode(.inline)
                 case .dumps:
-                    LCDumpLibraryView(showsDoneButton: false)
+                    LCDumpLibraryView(
+                        showsDoneButton: false,
+                        onAskAgent: { prompt in
+                            sharedModel.studioInitialPrompt = prompt
+                            sharedModel.activeStudioSection = .agent
+                        }
+                    )
                 }
             }
             .toolbar {
@@ -72,6 +81,12 @@ struct LCStudioHubView: View {
                     .accessibilityLabel("Studio Section")
                 }
             }
+        }
+        .onChange(of: sharedModel.activeStudioSection) { _, _ in
+            navigationPath = NavigationPath()
+        }
+        .fullScreenCover(item: $sharedModel.activeDebugApp) { debugApp in
+            LCDebugStudioView(appModel: debugApp)
         }
         .task {
             manager.buildBridge = LCStudioBuildManager.shared
@@ -170,6 +185,7 @@ private enum LCStudioProjectTemplate: String, CaseIterable, Identifiable {
 
 private struct LCStudioIDEWorkspaceView: View {
     @Binding var requestedFilePath: String?
+    @Binding var lastOpenFileByProject: [String: String]
     let onAskAgentAboutFile: (String) -> Void
     let onSendPromptToAgent: (String) -> Void
 
@@ -177,6 +193,7 @@ private struct LCStudioIDEWorkspaceView: View {
     private let buildManager = LCStudioBuildManager.shared
     private let sdkManager = LCSDKManager.shared
 
+    @State private var loadedProjectId: String?
     @State private var relativeFiles: [String] = []
     @State private var activeFilePath: String?
     @State private var editorContent = ""
@@ -207,6 +224,23 @@ private struct LCStudioIDEWorkspaceView: View {
     private var lastBuildResult: LCStudioBuildResult? {
         guard let projectId = activeProject?.id else { return nil }
         return buildManager.lastBuildByProject[projectId]
+    }
+
+    private var isBuildInfrastructureReady: Bool {
+        let onDeviceReady = buildManager.toolchainAvailability.onDeviceFrameworkPresent
+            && sdkManager.resolveSDK(version: activeBuildSettings.sdkVersion) != nil
+        let remoteReady = !activeBuildSettings.remoteBuilderURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty
+
+        switch activeBuildSettings.preferredBackend {
+        case .onDevice:
+            return onDeviceReady
+        case .remoteBuilder:
+            return remoteReady
+        case .auto:
+            return onDeviceReady || remoteReady
+        }
     }
 
     private var activeFileDiagnostics: [LCStudioDiagnostic] {
@@ -245,11 +279,24 @@ private struct LCStudioIDEWorkspaceView: View {
         return set
     }
 
+    @ViewBuilder
+    private var statusToastView: some View {
+        if let statusToast {
+            Text(statusToast)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassEffect(.regular, in: .capsule)
+                .transition(.opacity)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             LCStudioIDEToolbarBar(
                 projects: agentManager.projects,
                 activeProject: activeProject,
+                targetType: activeBuildSettings.targetType,
                 isBuilding: buildManager.isBuilding,
                 isExporting: isExporting,
                 isImportingProject: isImportingProject,
@@ -276,6 +323,9 @@ private struct LCStudioIDEWorkspaceView: View {
                 },
                 onBuild: { mode in
                     Task { await triggerBuild(launchMode: mode) }
+                },
+                onCancelBuild: {
+                    buildManager.cancelBuild()
                 },
                 onExportIPA: {
                     Task { await exportIPA() }
@@ -305,44 +355,65 @@ private struct LCStudioIDEWorkspaceView: View {
                         revertFile(relativePath: path)
                     },
                     onAskAgentAboutFile: { path in
+                        flushAllDirtyBuffersToDisk(silent: true)
                         onAskAgentAboutFile(path)
                     },
                     onRequestDeleteFile: { path in
+                        guard path.lowercased() != "project.json" else { return }
                         pendingDelete = .file(path)
                     }
                 )
 
                 Divider()
 
-                if let activeFilePath {
-                    LCStudioEditorMetaBar(
-                        filePath: activeFilePath,
-                        sdkVersion: activeBuildSettings.sdkVersion,
-                        minimumIOSVersion: activeBuildSettings.minimumIOSVersion,
-                        isDirty: isActiveFileDirty,
-                        isAgentRunning: agentManager.isRunning,
-                        onSave: { saveFile(relativePath: activeFilePath) },
-                        onRevert: { revertFile(relativePath: activeFilePath) },
-                        onTapSDKBadge: { activeSheet = .buildSettings(project) },
-                        onAskAgent: { onAskAgentAboutFile(activeFilePath) }
-                    )
+                Group {
+                    if let activeFilePath {
+                        VStack(spacing: 0) {
+                            LCStudioEditorMetaBar(
+                                filePath: activeFilePath,
+                                sdkVersion: activeBuildSettings.sdkVersion,
+                                minimumIOSVersion: activeBuildSettings.minimumIOSVersion,
+                                isDirty: isActiveFileDirty,
+                                isAgentRunning: agentManager.isRunning,
+                                onSave: { saveFile(relativePath: activeFilePath) },
+                                onRevert: { revertFile(relativePath: activeFilePath) },
+                                onTapSDKBadge: { activeSheet = .buildSettings(project) },
+                                onAskAgent: {
+                                    flushAllDirtyBuffersToDisk(silent: true)
+                                    onAskAgentAboutFile(activeFilePath)
+                                }
+                            )
 
-                    LCStudioCodeEditorView(
-                        text: $editorContent,
-                        filePath: activeFilePath,
-                        diagnostics: activeFileDiagnostics,
-                        jumpToLine: $jumpToLine,
-                        isEditable: !agentManager.isRunning,
-                        readOnlyLabel: "Agent Editing — Read Only",
-                        onSaveShortcut: {
-                            saveFile(relativePath: activeFilePath)
+                            LCStudioCodeEditorView(
+                                text: $editorContent,
+                                filePath: activeFilePath,
+                                diagnostics: activeFileDiagnostics,
+                                jumpToLine: $jumpToLine,
+                                isEditable: !agentManager.isRunning,
+                                readOnlyLabel: "Agent Editing — Read Only",
+                                onSaveShortcut: {
+                                    saveFile(relativePath: activeFilePath)
+                                },
+                                onBeginEditing: {
+                                    if isDiagnosticsTrayExpanded {
+                                        withAnimation(.snappy(duration: 0.2)) {
+                                            isDiagnosticsTrayExpanded = false
+                                        }
+                                    }
+                                }
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    LCStudioIDEEmptyFilesView {
-                        activeSheet = .newFile(projectId: project.id)
+                    } else {
+                        LCStudioIDEEmptyFilesView {
+                            activeSheet = .newFile(projectId: project.id)
+                        }
                     }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .bottom) {
+                    statusToastView
+                        .padding(.bottom, 12)
                 }
 
                 LCStudioDiagnosticsTray(
@@ -353,6 +424,7 @@ private struct LCStudioIDEWorkspaceView: View {
                     isBuilding: buildManager.isBuilding,
                     buildStatus: buildManager.buildStatus,
                     buildResult: lastBuildResult,
+                    isInfrastructureReady: isBuildInfrastructureReady,
                     isExpanded: $isDiagnosticsTrayExpanded,
                     activeTab: $activeTrayTab,
                     onTapDiagnostic: { diagnostic in
@@ -360,6 +432,12 @@ private struct LCStudioIDEWorkspaceView: View {
                     },
                     onAskAgentToFix: {
                         askAgentToFixBuildErrors()
+                    },
+                    onOpenBuildSettings: {
+                        activeSheet = .buildSettings(project)
+                    },
+                    onOpenSDKManager: {
+                        activeSheet = .sdkManager
                     },
                     onCopyRawLog: { log in
                         UIPasteboard.general.string = log
@@ -372,17 +450,10 @@ private struct LCStudioIDEWorkspaceView: View {
                     onImportZip: { showImportZipPicker = true },
                     onImportGitHub: { activeSheet = .importGitHub }
                 )
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if let statusToast {
-                Text(statusToast)
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .glassEffect(.regular, in: .capsule)
-                    .padding(.bottom, isDiagnosticsTrayExpanded ? 260 : 62)
-                    .transition(.opacity)
+                .overlay(alignment: .bottom) {
+                    statusToastView
+                        .padding(.bottom, 16)
+                }
             }
         }
         .sheet(item: $activeSheet) { sheet in
@@ -414,6 +485,7 @@ private struct LCStudioIDEWorkspaceView: View {
                 LCSDKManagerView(showsDoneButton: true)
             case .share(let url):
                 ActivityViewController(activityItems: [url])
+                    .presentationDetents([.medium, .large])
             }
         }
         .fileImporter(
@@ -454,8 +526,12 @@ private struct LCStudioIDEWorkspaceView: View {
         }
         .onAppear {
             sdkManager.reloadSDKs()
+            buildManager.refreshToolchainAvailability()
             syncActiveProjectAndFiles()
             openRequestedFileIfNeeded()
+        }
+        .onDisappear {
+            flushAllDirtyBuffersToDisk(silent: true)
         }
         .onChange(of: agentManager.activeProjectId) { _, _ in
             handleProjectChanged()
@@ -498,25 +574,30 @@ private struct LCStudioIDEWorkspaceView: View {
     }
 
     private func switchToProject(id projectId: String) {
-        flushAllDirtyBuffersToDisk(silent: true)
+        guard projectId != agentManager.activeProjectId else { return }
+        flushAllDirtyBuffersToDisk(forProjectId: loadedProjectId, silent: true)
         agentManager.selectProject(id: projectId)
-        handleProjectChanged()
     }
 
     private func handleProjectChanged() {
+        if let previousProjectId = loadedProjectId, previousProjectId != activeProject?.id {
+            flushAllDirtyBuffersToDisk(forProjectId: previousProjectId, silent: true)
+        }
         dirtyBuffers.removeAll()
         savedContentByFile.removeAll()
         activeFilePath = nil
         editorContent = ""
 
         guard let project = activeProject else {
+            loadedProjectId = nil
             relativeFiles = []
             activeBuildSettings = LCStudioBuildSettings()
             return
         }
 
+        loadedProjectId = project.id
         activeBuildSettings = buildManager.loadSettings(for: project.id)
-        reloadFiles(selecting: nil)
+        reloadFiles(selecting: lastOpenFileByProject[project.id])
     }
 
     private func reloadFiles(selecting preferredPath: String?) {
@@ -561,10 +642,8 @@ private struct LCStudioIDEWorkspaceView: View {
         }
     }
 
-    private func selectFile(_ relativePath: String, forceReloadIfClean: Bool = false) {
-        guard let projectId = activeProject?.id else { return }
-
-        if let current = activeFilePath, current != relativePath {
+    private func stashCurrentEditorBufferIfNeeded(switchingTo nextPath: String) {
+        if let current = activeFilePath, current != nextPath {
             let baseline = savedContentByFile[current] ?? ""
             if editorContent != baseline {
                 dirtyBuffers[current] = editorContent
@@ -572,20 +651,50 @@ private struct LCStudioIDEWorkspaceView: View {
                 dirtyBuffers.removeValue(forKey: current)
             }
         }
+    }
 
-        activeFilePath = relativePath
+    private func selectFile(_ relativePath: String, forceReloadIfClean: Bool = false) {
+        guard let projectId = activeProject?.id else { return }
 
         if let unsaved = dirtyBuffers[relativePath] {
-            if savedContentByFile[relativePath] == nil {
-                savedContentByFile[relativePath] = (try? readFileText(projectId: projectId, relativePath: relativePath)) ?? ""
+            let baseline: String
+            if let existing = savedContentByFile[relativePath] {
+                baseline = existing
+            } else {
+                do {
+                    baseline = try readFileText(projectId: projectId, relativePath: relativePath)
+                } catch {
+                    statusToast = "Cannot edit \(LCAgentDisplayHelpers.fileDisplayName(for: relativePath)): binary or non-UTF-8 file"
+                    return
+                }
             }
+            stashCurrentEditorBufferIfNeeded(switchingTo: relativePath)
+            savedContentByFile[relativePath] = baseline
+            activeFilePath = relativePath
+            lastOpenFileByProject[projectId] = relativePath
             editorContent = unsaved
             return
         }
 
-        if forceReloadIfClean || savedContentByFile[relativePath] == nil || editorContent != savedContentByFile[relativePath] {
-            loadFileFromDisk(relativePath: relativePath, projectId: projectId)
+        let needsDiskRead = forceReloadIfClean || savedContentByFile[relativePath] == nil
+        let loadedText: String
+        if needsDiskRead {
+            do {
+                loadedText = try readFileText(projectId: projectId, relativePath: relativePath)
+            } catch {
+                statusToast = "Cannot edit \(LCAgentDisplayHelpers.fileDisplayName(for: relativePath)): binary or non-UTF-8 file"
+                return
+            }
+        } else {
+            loadedText = savedContentByFile[relativePath] ?? ""
         }
+
+        stashCurrentEditorBufferIfNeeded(switchingTo: relativePath)
+        savedContentByFile[relativePath] = loadedText
+        dirtyBuffers.removeValue(forKey: relativePath)
+        activeFilePath = relativePath
+        lastOpenFileByProject[projectId] = relativePath
+        editorContent = loadedText
     }
 
     private func loadFileFromDisk(relativePath: String, projectId: String) {
@@ -597,17 +706,25 @@ private struct LCStudioIDEWorkspaceView: View {
                 editorContent = loaded
             }
         } catch {
-            errorMessage = error.localizedDescription
+            statusToast = "Cannot read \(LCAgentDisplayHelpers.fileDisplayName(for: relativePath)): \(error.localizedDescription)"
         }
     }
 
     private func readFileText(projectId: String, relativePath: String) throws -> String {
         let url = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: relativePath)
-        return try String(contentsOf: url, encoding: .utf8)
+        let data = try Data(contentsOf: url)
+        guard let decoded = String(data: data, encoding: .utf8), !decoded.contains("\0") else {
+            throw NSError(
+                domain: "LCStudioIDE",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Binary or non-UTF-8 file cannot be edited as text."]
+            )
+        }
+        return decoded
     }
 
     private func saveFile(relativePath: String) {
-        guard let projectId = activeProject?.id else { return }
+        guard let projectId = loadedProjectId ?? activeProject?.id else { return }
         let textToSave: String
         if relativePath == activeFilePath {
             textToSave = editorContent
@@ -636,8 +753,8 @@ private struct LCStudioIDEWorkspaceView: View {
         statusToast = "Reverted \(LCAgentDisplayHelpers.fileDisplayName(for: relativePath))"
     }
 
-    private func flushAllDirtyBuffersToDisk(silent: Bool) {
-        guard let projectId = activeProject?.id else { return }
+    private func flushAllDirtyBuffersToDisk(forProjectId explicitProjectId: String? = nil, silent: Bool) {
+        guard let projectId = explicitProjectId ?? loadedProjectId ?? activeProject?.id else { return }
         var toWrite = dirtyBuffers
         if let activeFilePath, isActiveFileDirty {
             toWrite[activeFilePath] = editorContent
@@ -660,12 +777,19 @@ private struct LCStudioIDEWorkspaceView: View {
     }
 
     private func deleteFile(relativePath: String) {
+        guard relativePath.lowercased() != "project.json" else {
+            errorMessage = "`project.json` is required by LiveContainer Studio and cannot be deleted."
+            return
+        }
         guard let projectId = activeProject?.id else { return }
         do {
             let url = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: relativePath)
             try FileManager.default.removeItem(at: url)
             dirtyBuffers.removeValue(forKey: relativePath)
             savedContentByFile.removeValue(forKey: relativePath)
+            if lastOpenFileByProject[projectId] == relativePath {
+                lastOpenFileByProject.removeValue(forKey: projectId)
+            }
             if activeFilePath == relativePath {
                 activeFilePath = nil
                 editorContent = ""
@@ -700,7 +824,10 @@ private struct LCStudioIDEWorkspaceView: View {
         activeBuildSettings = buildManager.loadSettings(for: project.id)
 
         let result = await buildManager.build(projectId: project.id, launchMode: launchMode)
-        if !result.succeeded || !result.diagnostics.isEmpty {
+        let isCancelled = !result.succeeded && result.errorCount == 0 && result.rawLog == "Build cancelled by user."
+        if isCancelled {
+            statusToast = "Build cancelled"
+        } else if !result.succeeded || !result.diagnostics.isEmpty {
             activeTrayTab = result.diagnostics.isEmpty ? .rawLog : .diagnostics
             isDiagnosticsTrayExpanded = true
         } else {
@@ -972,6 +1099,12 @@ private struct LCStudioIDEWorkspaceView: View {
         case .tweak:
             settings.targetType = .tweakDylib
             buildManager.saveSettings(settings, for: project.id)
+            for starterPath in ["Sources/App.swift", "Sources/ContentView.swift"] {
+                if let starterURL = try? LCStudioProjectStore.resolveSafePath(projectId: project.id, relativePath: starterPath),
+                   FileManager.default.fileExists(atPath: starterURL.path) {
+                    try? FileManager.default.removeItem(at: starterURL)
+                }
+            }
             let tweakSource = """
             //
             //  TweakEntry.swift
@@ -995,8 +1128,17 @@ private struct LCStudioIDEWorkspaceView: View {
 
     private func deleteProject(_ project: LCStudioProjectInfo) {
         do {
+            if loadedProjectId == project.id {
+                dirtyBuffers.removeAll()
+                savedContentByFile.removeAll()
+                activeFilePath = nil
+                editorContent = ""
+                loadedProjectId = nil
+            }
+            lastOpenFileByProject.removeValue(forKey: project.id)
             try agentManager.deleteProject(id: project.id)
             handleProjectChanged()
+            statusToast = "Deleted \(project.name)"
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -1066,6 +1208,7 @@ private struct LCStudioIDEWorkspaceView: View {
 private struct LCStudioIDEToolbarBar: View {
     let projects: [LCStudioProjectInfo]
     let activeProject: LCStudioProjectInfo?
+    let targetType: LCStudioTargetType
     let isBuilding: Bool
     let isExporting: Bool
     let isImportingProject: Bool
@@ -1076,155 +1219,179 @@ private struct LCStudioIDEToolbarBar: View {
     let onExportProjectZip: () -> Void
     let onRequestDeleteProject: (LCStudioProjectInfo) -> Void
     let onBuild: (LCStudioLaunchMode) -> Void
+    let onCancelBuild: () -> Void
     let onExportIPA: () -> Void
     let onOpenBuildSettings: () -> Void
     let onOpenSDKManager: () -> Void
 
+    private var buildActionAccessibilityLabel: String {
+        switch targetType {
+        case .app: return "Build iOS App"
+        case .tweakDylib: return "Build and Install Tweak Dylib"
+        case .swiftTests: return "Build Swift Tests"
+        }
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
-            Menu {
-                if !projects.isEmpty {
-                    Section("Projects") {
-                        ForEach(projects) { project in
-                            Button {
-                                onSelectProject(project.id)
-                            } label: {
-                                if project.id == activeProject?.id {
-                                    Label(project.name, systemImage: "checkmark")
-                                } else {
-                                    Text(project.name)
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Menu {
+                    if !projects.isEmpty {
+                        Section("Projects") {
+                            ForEach(projects) { project in
+                                Button {
+                                    onSelectProject(project.id)
+                                } label: {
+                                    if project.id == activeProject?.id {
+                                        Label(project.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(project.name)
+                                    }
                                 }
                             }
                         }
+                        Divider()
                     }
-                    Divider()
-                }
 
-                Button("New Project…", systemImage: "folder.badge.plus", action: onCreateProject)
-                Button("Import Project ZIP…", systemImage: "doc.zipper", action: onImportZip)
-                Button("Import from GitHub…", systemImage: "arrow.down.circle", action: onImportGitHub)
+                    Button("New Project…", systemImage: "folder.badge.plus", action: onCreateProject)
+                    Button("Import Project ZIP…", systemImage: "doc.zipper", action: onImportZip)
+                    Button("Import from GitHub…", systemImage: "arrow.down.circle", action: onImportGitHub)
 
-                if let activeProject {
-                    Divider()
-                    Button("Export Project ZIP…", systemImage: "square.and.arrow.up", action: onExportProjectZip)
-                    Button("Build Settings…", systemImage: "slider.horizontal.3", action: onOpenBuildSettings)
-                    Button("iOS SDK Manager…", systemImage: "cpu", action: onOpenSDKManager)
-                    Divider()
-                    Button("Delete \"\(activeProject.name)\"…", systemImage: "trash", role: .destructive) {
-                        onRequestDeleteProject(activeProject)
+                    if let activeProject {
+                        Divider()
+                        Button("Export Project ZIP…", systemImage: "square.and.arrow.up", action: onExportProjectZip)
+                        Button("Build Settings…", systemImage: "slider.horizontal.3", action: onOpenBuildSettings)
+                        Button("iOS SDK Manager…", systemImage: "cpu", action: onOpenSDKManager)
+                        Divider()
+                        Button("Delete \"\(activeProject.name)\"…", systemImage: "trash", role: .destructive) {
+                            onRequestDeleteProject(activeProject)
+                        }
                     }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    if isImportingProject {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Image(systemName: "folder.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tint)
+                } label: {
+                    HStack(spacing: 6) {
+                        if isImportingProject {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "folder.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tint)
+                                .accessibilityHidden(true)
+                        }
+                        Text(activeProject?.name ?? "Select Project")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                     }
-                    Text(activeProject?.name ?? "Select Project")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 40)
+                    .glassEffect(.regular.interactive(), in: .capsule)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .glassEffect(.regular.interactive(), in: .capsule)
-            }
-            .accessibilityLabel("Active Studio Project: \(activeProject?.name ?? "None")")
+                .accessibilityLabel("Active Studio Project: \(activeProject?.name ?? "None")")
 
-            Spacer(minLength: 4)
+                Spacer(minLength: 4)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                GlassEffectContainer(spacing: 4) {
-                    HStack(spacing: 2) {
-                        if activeProject != nil {
+                HStack(spacing: 2) {
+                    if activeProject != nil {
+                        if isBuilding {
+                            Button(action: onCancelBuild) {
+                                Image(systemName: "stop.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.red)
+                                    .frame(width: 40, height: 40)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("Stop Build")
+                        } else {
                             Button {
                                 onBuild(.buildOnly)
                             } label: {
-                                Group {
-                                    if isBuilding {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                    } else {
-                                        Image(systemName: "hammer.fill")
-                                            .font(.subheadline)
-                                    }
-                                }
-                                .frame(width: 30, height: 30)
-                            }
-                            .disabled(isBuilding)
-                            .accessibilityLabel("Build Project")
-
-                            Button {
-                                onBuild(.installAndMultitask)
-                            } label: {
-                                Image(systemName: "play.fill")
+                                Image(systemName: "hammer.fill")
                                     .font(.subheadline)
-                                    .foregroundStyle(isBuilding ? Color.secondary : Color.green)
-                                    .frame(width: 30, height: 30)
+                                    .frame(width: 40, height: 40)
+                                    .contentShape(Rectangle())
                             }
-                            .disabled(isBuilding)
-                            .accessibilityLabel("Build and Run in Multitask")
+                            .accessibilityLabel(buildActionAccessibilityLabel)
 
-                            Button {
-                                onBuild(.installAndDebugStudio)
-                            } label: {
-                                Image(systemName: "ladybug.fill")
-                                    .font(.subheadline)
-                                    .foregroundStyle(isBuilding ? Color.secondary : Color.orange)
-                                    .frame(width: 30, height: 30)
-                            }
-                            .disabled(isBuilding)
-                            .accessibilityLabel("Build and Launch in Debug Studio")
-
-                            Button(action: onExportIPA) {
-                                Group {
-                                    if isExporting {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                    } else {
-                                        Image(systemName: "square.and.arrow.up")
-                                            .font(.subheadline)
-                                    }
+                            if targetType == .app {
+                                Button {
+                                    onBuild(.installAndMultitask)
+                                } label: {
+                                    Image(systemName: "play.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.green)
+                                        .frame(width: 40, height: 40)
+                                        .contentShape(Rectangle())
                                 }
-                                .frame(width: 30, height: 30)
+                                .accessibilityLabel("Build and Run in Multitask")
+
+                                Button {
+                                    onBuild(.installAndDebugStudio)
+                                } label: {
+                                    Image(systemName: "ladybug.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.orange)
+                                        .frame(width: 40, height: 40)
+                                        .contentShape(Rectangle())
+                                }
+                                .accessibilityLabel("Build and Launch in Debug Studio")
                             }
-                            .disabled(isBuilding || isExporting)
-                            .accessibilityLabel("Export IPA")
+                        }
+                    }
+
+                    Menu {
+                        if activeProject != nil {
+                            if targetType == .app {
+                                Button(action: onExportIPA) {
+                                    Label(
+                                        isExporting ? "Exporting IPA…" : "Export Standalone IPA…",
+                                        systemImage: "square.and.arrow.up"
+                                    )
+                                }
+                                .disabled(isBuilding || isExporting)
+                            }
+
+                            Button(action: onExportProjectZip) {
+                                Label("Export Project ZIP…", systemImage: "doc.zipper")
+                            }
+                            .disabled(isExporting)
+
+                            Divider()
 
                             Button(action: onOpenBuildSettings) {
-                                Image(systemName: "slider.horizontal.3")
-                                    .font(.subheadline)
-                                    .frame(width: 30, height: 30)
+                                Label("Build Settings…", systemImage: "slider.horizontal.3")
                             }
-                            .accessibilityLabel("Build Settings")
                         }
 
                         Button(action: onOpenSDKManager) {
-                            Image(systemName: "cpu")
-                                .font(.subheadline)
-                                .frame(width: 30, height: 30)
+                            Label("iOS SDK Manager…", systemImage: "cpu")
                         }
-                        .accessibilityLabel("iOS SDK Manager")
+                    } label: {
+                        Group {
+                            if isExporting {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                        }
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
                     }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .glassEffect(.regular, in: .capsule)
+                    .accessibilityLabel("More IDE Actions")
                 }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 4)
+                .glassEffect(.regular, in: .capsule)
             }
-            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.vertical, 6)
     }
 }
 
@@ -1251,65 +1418,91 @@ private struct LCStudioFileTabStrip: View {
     }
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 6) {
-                ForEach(files, id: \.self) { path in
-                    let baseName = LCAgentDisplayHelpers.fileDisplayName(for: path)
-                    let displayLabel = duplicateFileNames.contains(baseName) ? path : baseName
-                    let isSelected = path == activeFilePath
-                    let isDirty = dirtyFiles.contains(path)
-                    let severity = diagnosticSeverityByFile[path]
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 6) {
+                    ForEach(files, id: \.self) { path in
+                        let baseName = LCAgentDisplayHelpers.fileDisplayName(for: path)
+                        let displayLabel = duplicateFileNames.contains(baseName) ? path : baseName
+                        let isSelected = path == activeFilePath
+                        let isDirty = dirtyFiles.contains(path)
+                        let severity = diagnosticSeverityByFile[path]
+                        let isProtectedManifest = path.lowercased() == "project.json"
 
-                    LCStudioFileTabPill(
-                        filePath: path,
-                        displayLabel: displayLabel,
-                        isSelected: isSelected,
-                        isDirty: isDirty,
-                        diagnosticSeverity: severity,
-                        onTap: { onSelectFile(path) }
-                    )
-                    .contextMenu {
-                        Button {
-                            onAskAgentAboutFile(path)
-                        } label: {
-                            Label("Ask Agent About File", systemImage: "sparkles")
-                        }
-
-                        if isDirty {
+                        LCStudioFileTabPill(
+                            filePath: path,
+                            displayLabel: displayLabel,
+                            isSelected: isSelected,
+                            isDirty: isDirty,
+                            diagnosticSeverity: severity,
+                            onTap: { onSelectFile(path) }
+                        )
+                        .id(path)
+                        .contextMenu {
                             Button {
-                                onSaveFile(path)
+                                onAskAgentAboutFile(path)
                             } label: {
-                                Label("Save File", systemImage: "square.and.arrow.down")
+                                Label("Ask Agent About File", systemImage: "sparkles")
                             }
 
-                            Button {
-                                onRevertFile(path)
-                            } label: {
-                                Label("Revert Changes", systemImage: "arrow.uturn.backward")
+                            if isDirty {
+                                Button {
+                                    onSaveFile(path)
+                                } label: {
+                                    Label("Save File", systemImage: "square.and.arrow.down")
+                                }
+
+                                Button {
+                                    onRevertFile(path)
+                                } label: {
+                                    Label("Revert Changes", systemImage: "arrow.uturn.backward")
+                                }
                             }
-                        }
 
-                        Divider()
+                            if !isProtectedManifest {
+                                Divider()
 
-                        Button(role: .destructive) {
-                            onRequestDeleteFile(path)
-                        } label: {
-                            Label("Delete File…", systemImage: "trash")
+                                Button(role: .destructive) {
+                                    onRequestDeleteFile(path)
+                                } label: {
+                                    Label("Delete File…", systemImage: "trash")
+                                }
+                            }
                         }
                     }
-                }
 
-                Button(action: onCreateFile) {
-                    Image(systemName: "plus")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 28, height: 28)
-                        .glassEffect(.regular.interactive(), in: .circle)
+                    Button(action: onCreateFile) {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.tint)
+                            .frame(width: 36, height: 36)
+                            .background {
+                                Circle()
+                                    .fill(Color.accentColor.opacity(0.14))
+                            }
+                            .overlay {
+                                Circle()
+                                    .strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 0.5)
+                            }
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("New Source File")
                 }
-                .accessibilityLabel("New Source File")
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .onChange(of: activeFilePath) { _, newPath in
+                guard let newPath else { return }
+                withAnimation(.snappy(duration: 0.25)) {
+                    proxy.scrollTo(newPath, anchor: .center)
+                }
+            }
+            .onAppear {
+                if let activeFilePath {
+                    proxy.scrollTo(activeFilePath, anchor: .center)
+                }
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -1345,13 +1538,13 @@ private struct LCStudioFileTabPill: View {
 
                 if let diagnosticSeverity, diagnosticSeverity != .note {
                     Circle()
-                        .fill(diagnosticSeverity == .error ? Color.red : Color.yellow)
+                        .fill(diagnosticSeverity == .error ? Color.red : Color.orange)
                         .frame(width: 6, height: 6)
                         .accessibilityLabel(diagnosticSeverity == .error ? "Has build errors" : "Has build warnings")
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 36)
             .background {
                 Capsule()
                     .fill(isSelected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08))
@@ -1363,6 +1556,7 @@ private struct LCStudioFileTabPill: View {
                         lineWidth: isSelected ? 1 : 0.5
                     )
             }
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -1406,48 +1600,60 @@ private struct LCStudioEditorMetaBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            LCAgentBadgePill(languageDisplayName(for: filePath), tint: languageTint(for: filePath))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    LCAgentBadgePill(languageDisplayName(for: filePath), tint: languageTint(for: filePath))
+                        .fixedSize()
 
-            Button(action: onTapSDKBadge) {
-                LCAgentBadgePill("SDK \(sdkVersion) · iOS \(minimumIOSVersion)+", tint: .blue)
+                    Button(action: onTapSDKBadge) {
+                        LCAgentBadgePill("SDK \(sdkVersion) · iOS \(minimumIOSVersion)+", tint: .blue)
+                            .fixedSize()
+                            .frame(minHeight: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Target SDK \(sdkVersion), minimum iOS \(minimumIOSVersion). Opens Build Settings.")
+
+                    Text(filePath)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Target SDK \(sdkVersion), minimum iOS \(minimumIOSVersion). Opens Build Settings.")
-
-            Text(filePath)
-                .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-
-            Spacer(minLength: 4)
 
             if isDirty && !isAgentRunning {
                 Button("Revert", action: onRevert)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
+                    .fixedSize()
 
                 Button("Save", action: onSave)
                     .font(.caption.weight(.semibold))
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    .controlSize(.small)
+                    .fixedSize()
             }
 
             Button(action: onAskAgent) {
                 Label("Ask Agent", systemImage: "sparkles")
                     .labelStyle(.iconOnly)
                     .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+                    .frame(width: 36, height: 36)
                     .background {
-                        Capsule()
+                        Circle()
                             .fill(Color.accentColor.opacity(0.14))
                     }
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .fixedSize()
             .accessibilityLabel("Ask AI Agent about \(LCAgentDisplayHelpers.fileDisplayName(for: filePath))")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.vertical, 4)
         .background {
             Color(uiColor: .secondarySystemBackground).opacity(0.6)
         }
@@ -1486,15 +1692,42 @@ private struct LCStudioDiagnosticsTray: View {
     let isBuilding: Bool
     let buildStatus: String
     let buildResult: LCStudioBuildResult?
+    let isInfrastructureReady: Bool
     @Binding var isExpanded: Bool
     @Binding var activeTab: LCStudioTrayTab
     let onTapDiagnostic: (LCStudioDiagnostic) -> Void
     let onAskAgentToFix: () -> Void
+    let onOpenBuildSettings: () -> Void
+    let onOpenSDKManager: () -> Void
     let onCopyRawLog: (String) -> Void
 
+    private var isBuildCancelled: Bool {
+        guard let buildResult, !buildResult.succeeded else { return false }
+        return buildResult.errorCount == 0 && buildResult.rawLog == "Build cancelled by user."
+    }
+
     private var hasFailureOrErrors: Bool {
-        guard let buildResult else { return false }
+        guard let buildResult, !isBuildCancelled else { return false }
         return !buildResult.succeeded || buildResult.errorCount > 0
+    }
+
+    private var isInfrastructureFailure: Bool {
+        guard let buildResult, !buildResult.succeeded, !isBuildCancelled else { return false }
+        if !isInfrastructureReady {
+            return true
+        }
+        let combined = (buildResult.diagnostics.map(\.message) + [buildResult.rawLog])
+            .joined(separator: "\n")
+            .lowercased()
+        return combined.contains("on-device toolchain not bundled")
+            || combined.contains("on-device swift compiler")
+            || combined.contains("no ios sdk installed")
+            || combined.contains("remote mac xcode builder url is not configured")
+    }
+
+    private var conciseFixLabel: String {
+        let count = buildResult?.errorCount ?? 0
+        return count > 0 ? "Fix (\(count))" : "Fix Build"
     }
 
     var body: some View {
@@ -1517,15 +1750,27 @@ private struct LCStudioDiagnosticsTray: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                         } else if let buildResult {
-                            Image(systemName: buildResult.succeeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                                .font(.subheadline)
-                                .foregroundStyle(buildResult.succeeded ? Color.green : Color.red)
-                                .accessibilityHidden(true)
+                            if isBuildCancelled {
+                                Image(systemName: "slash.circle")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
 
-                            Text(buildResult.summaryText)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
+                                Text("Build cancelled")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            } else {
+                                Image(systemName: buildResult.succeeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(buildResult.succeeded ? Color.green : Color.red)
+                                    .accessibilityHidden(true)
+
+                                Text(buildResult.summaryText)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            }
                         } else {
                             Image(systemName: "hammer")
                                 .font(.caption)
@@ -1539,12 +1784,14 @@ private struct LCStudioDiagnosticsTray: View {
 
                         Spacer(minLength: 4)
 
-                        if let buildResult, !isBuilding {
+                        if let buildResult, !isBuilding, !isBuildCancelled {
                             if buildResult.errorCount > 0 {
                                 LCAgentBadgePill("\(buildResult.errorCount)", systemImage: "xmark.octagon.fill", tint: .red)
+                                    .fixedSize()
                             }
                             if buildResult.warningCount > 0 {
                                 LCAgentBadgePill("\(buildResult.warningCount)", systemImage: "exclamationmark.triangle.fill", tint: .orange)
+                                    .fixedSize()
                             }
                         }
 
@@ -1553,69 +1800,82 @@ private struct LCStudioDiagnosticsTray: View {
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                     }
+                    .frame(minHeight: 32)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(isExpanded ? "Collapse Build Diagnostics Tray" : "Expand Build Diagnostics Tray")
 
                 if !isBuilding && hasFailureOrErrors && !isExpanded {
-                    Button(action: onAskAgentToFix) {
-                        let count = buildResult?.errorCount ?? 0
-                        Label(
-                            count > 0 ? "Fix (\(count))" : "Ask Agent",
-                            systemImage: "sparkles"
-                        )
-                        .font(.caption2.weight(.semibold))
+                    if isInfrastructureFailure {
+                        Button(action: onOpenBuildSettings) {
+                            Label("Build Settings", systemImage: "slider.horizontal.3")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .fixedSize()
+                        .accessibilityLabel("Open Build Settings to configure toolchain or Remote Builder")
+                    } else {
+                        Button(action: onAskAgentToFix) {
+                            Label(conciseFixLabel, systemImage: "sparkles")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .fixedSize()
+                        .accessibilityLabel("Ask Agent to Fix Build Errors")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                    .accessibilityLabel("Ask Agent to Fix Build Errors")
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.vertical, 8)
 
             if isExpanded {
                 Divider()
 
                 VStack(spacing: 8) {
-                    HStack(spacing: 8) {
-                        Picker("Build Output", selection: $activeTab) {
-                            Text("Issues (\(buildResult?.diagnostics.count ?? 0))")
-                                .tag(LCStudioTrayTab.diagnostics)
-                            Text("Build Log")
-                                .tag(LCStudioTrayTab.rawLog)
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(maxWidth: 220)
-
-                        Spacer(minLength: 4)
-
-                        if activeTab == .rawLog, let log = buildResult?.rawLog, !log.isEmpty {
-                            Button {
-                                onCopyRawLog(log)
-                            } label: {
-                                Label("Copy", systemImage: "doc.on.doc")
-                                    .font(.caption.weight(.medium))
-                            }
-                            .controlSize(.small)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            trayTabPicker
+                                .frame(minWidth: 160, maxWidth: 210)
+                            Spacer(minLength: 6)
+                            trayHeaderActions
                         }
 
-                        if !isBuilding, let buildResult, (!buildResult.succeeded || buildResult.errorCount > 0) {
-                            Button(action: onAskAgentToFix) {
-                                let labelText = buildResult.errorCount > 0
-                                    ? "Ask Agent to Fix (\(buildResult.errorCount) \(buildResult.errorCount == 1 ? "error" : "errors"))"
-                                    : "Ask Agent to Fix Build"
-                                Label(labelText, systemImage: "sparkles")
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 6) {
+                            trayTabPicker
+                            if hasTrayHeaderActions {
+                                HStack(spacing: 8) {
+                                    Spacer(minLength: 0)
+                                    trayHeaderActions
+                                }
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
                         }
                     }
                     .padding(.horizontal, 12)
                     .padding(.top, 8)
+
+                    if !isBuilding && isInfrastructureFailure {
+                        HStack(spacing: 8) {
+                            Button(action: onOpenBuildSettings) {
+                                Label("Build Settings", systemImage: "slider.horizontal.3")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+
+                            Button(action: onOpenSDKManager) {
+                                Label("SDK Manager", systemImage: "cpu")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 12)
+                    }
 
                     Group {
                         if activeTab == .diagnostics {
@@ -1636,6 +1896,56 @@ private struct LCStudioDiagnosticsTray: View {
         }
         .background {
             Color(uiColor: .secondarySystemBackground)
+        }
+    }
+
+    private var trayTabPicker: some View {
+        Picker("Build Output", selection: $activeTab) {
+            Text("Issues (\(buildResult?.diagnostics.count ?? 0))")
+                .tag(LCStudioTrayTab.diagnostics)
+            Text("Build Log")
+                .tag(LCStudioTrayTab.rawLog)
+        }
+        .pickerStyle(.segmented)
+    }
+
+    private var canShowCopyLog: Bool {
+        activeTab == .rawLog && !(buildResult?.rawLog.isEmpty ?? true)
+    }
+
+    private var canShowFixWithAgent: Bool {
+        !isBuilding && hasFailureOrErrors && !isInfrastructureFailure
+    }
+
+    private var hasTrayHeaderActions: Bool {
+        canShowCopyLog || canShowFixWithAgent
+    }
+
+    @ViewBuilder
+    private var trayHeaderActions: some View {
+        HStack(spacing: 6) {
+            if canShowCopyLog, let log = buildResult?.rawLog {
+                Button {
+                    onCopyRawLog(log)
+                } label: {
+                    Label("Copy", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+            }
+
+            if canShowFixWithAgent {
+                Button(action: onAskAgentToFix) {
+                    Label(conciseFixLabel, systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+                .accessibilityLabel("Ask Agent to Fix Build Errors")
+            }
         }
     }
 }
@@ -1778,25 +2088,27 @@ private struct LCStudioIDEEmptyProjectsView: View {
             } description: {
                 Text("Create an on-device Swift project, import a ZIP archive, or clone a GitHub repository to code, compile, and run inside LiveContainer.")
             } actions: {
-                VStack(spacing: 10) {
-                    Button(action: onCreateProject) {
-                        Label("Create Studio Project", systemImage: "folder.badge.plus")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .buttonStyle(.glassProminent)
-
-                    HStack(spacing: 10) {
-                        Button(action: onImportZip) {
-                            Label("Import ZIP", systemImage: "doc.zipper")
-                                .font(.caption.weight(.semibold))
+                GlassEffectContainer(spacing: 10) {
+                    VStack(spacing: 10) {
+                        Button(action: onCreateProject) {
+                            Label("Create Studio Project", systemImage: "folder.badge.plus")
+                                .font(.subheadline.weight(.semibold))
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(.glassProminent)
 
-                        Button(action: onImportGitHub) {
-                            Label("Import GitHub", systemImage: "arrow.down.circle")
-                                .font(.caption.weight(.semibold))
+                        HStack(spacing: 10) {
+                            Button(action: onImportZip) {
+                                Label("Import ZIP", systemImage: "doc.zipper")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.glass)
+
+                            Button(action: onImportGitHub) {
+                                Label("Import GitHub", systemImage: "arrow.down.circle")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.glass)
                         }
-                        .buttonStyle(.glass)
                     }
                 }
             }
@@ -1952,13 +2264,30 @@ private struct LCStudioNewFileSheet: View {
         let cleaned = relativePath
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !cleaned.isEmpty, !cleaned.contains("..") else {
-            errorMessage = "Enter a valid relative path without '..'."
+        guard !cleaned.isEmpty else {
+            errorMessage = "Enter a valid relative file path."
+            return
+        }
+
+        let lower = cleaned.lowercased()
+        if lower == "project.json"
+            || lower == "build-settings.json"
+            || lower == ".build"
+            || lower.hasPrefix(".build/") {
+            errorMessage = "'\(cleaned)' is a protected Studio workspace path and cannot be created or overwritten here."
             return
         }
 
         do {
             let destination = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: cleaned)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: destination.path, isDirectory: &isDir) {
+                errorMessage = isDir.boolValue
+                    ? "A folder already exists at '\(cleaned)'."
+                    : "A file already exists at '\(cleaned)'. Choose another name to avoid overwriting it."
+                return
+            }
+
             try FileManager.default.createDirectory(
                 at: destination.deletingLastPathComponent(),
                 withIntermediateDirectories: true

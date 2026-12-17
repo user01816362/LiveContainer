@@ -149,8 +149,8 @@ enum LCStudioProjectStore {
             id: projectId,
             name: trimmedName,
             bundleIdentifier: resolvedBundleId,
-            sdkVersion: "27.0",
-            minimumIOSVersion: "16.0",
+            sdkVersion: "27.2",
+            minimumIOSVersion: "17.0",
             createdAt: now,
             updatedAt: now
         )
@@ -228,14 +228,24 @@ enum LCStudioProjectStore {
 
         guard let enumerator = fm.enumerator(
             at: projectDir,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
             options: [.skipsPackageDescendants]
         ) else {
             return []
         }
 
+        let skippedNames: Set<String> = [".build", ".git", ".DS_Store", "build-settings.json"]
+
         var files: [String] = []
         for case let fileURL as URL in enumerator {
+            let itemName = fileURL.lastPathComponent
+            if skippedNames.contains(itemName) {
+                if let dirVals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey]),
+                   dirVals.isDirectory == true {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
             guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
                   values.isSymbolicLink != true,
                   values.isRegularFile == true else {
@@ -246,9 +256,14 @@ enum LCStudioProjectStore {
                 continue
             }
             let relPath = String(canonicalPath.dropFirst(rootPrefix.count))
-            if !relPath.isEmpty {
-                files.append(relPath)
+            if relPath.isEmpty {
+                continue
             }
+            let components = relPath.split(separator: "/").map(String.init)
+            if components.contains(where: { skippedNames.contains($0) }) {
+                continue
+            }
+            files.append(relPath)
         }
 
         return files.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
@@ -622,7 +637,7 @@ enum LCAgentToolRegistry {
             )
         ),
 
-        // 2. LiveContainer Apps & Multitask (3 tools)
+        // 2. LiveContainer Apps, Forensic Inspection & Multitask (5 tools)
         LCAgentToolDefinition(
             name: "list_installed_apps",
             description: "List apps installed in LiveContainer with display name, bundle ID, version, running status, and containers.",
@@ -635,8 +650,45 @@ enum LCAgentToolRegistry {
             )
         ),
         LCAgentToolDefinition(
+            name: "app_list_files",
+            description: "List files and directories inside an installed LiveContainer app's .app bundle (Info.plist, Frameworks, PlugIns, embedded.mobileprovision, executable, assets) or active data container (Documents, Library/Preferences, Caches). Read-only and strictly sandboxed.",
+            inputSchema: schema(
+                properties: [
+                    "bundle_id": prop("string", "Bundle identifier or folder name of the installed app."),
+                    "name": prop("string", "Display name of the installed app (used if bundle_id is omitted)."),
+                    "scope": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("bundle"), .string("data")]),
+                        "description": .string("Inspection root: 'bundle' (default, .app bundle contents) or 'data' (active LiveContainer data container).")
+                    ]),
+                    "path": prop("string", "Optional relative subdirectory inside the selected root (default '')."),
+                    "max_results": prop("integer", "Maximum entries to return (default 120, max 300).")
+                ],
+                required: []
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "app_read_file",
+            description: "Safely read a file from an installed LiveContainer app's .app bundle or active data container. Automatically decodes binary property lists (bplist00, .plist, compiled .strings, .mobileprovision) into readable XML text with secret scrubbing, returns line-numbered UTF-8 text (truncated to 16 KB), or reports Mach-O binary metadata with a reminder to run dump_create_from_app.",
+            inputSchema: schema(
+                properties: [
+                    "bundle_id": prop("string", "Bundle identifier or folder name of the installed app."),
+                    "name": prop("string", "Display name of the installed app (used if bundle_id is omitted)."),
+                    "scope": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("bundle"), .string("data")]),
+                        "description": .string("Inspection root: 'bundle' (default, .app bundle) or 'data' (active LiveContainer data container).")
+                    ]),
+                    "path": prop("string", "Relative file path inside the selected root (e.g., 'Info.plist', 'Library/Preferences/com.example.plist')."),
+                    "start_line": prop("integer", "1-based starting line number (default 1)."),
+                    "line_count": prop("integer", "Maximum lines to return (default 150, max 300).")
+                ],
+                required: ["path"]
+            )
+        ),
+        LCAgentToolDefinition(
             name: "open_app_debug_studio",
-            description: "Open an installed LiveContainer app in Debug Studio so debug_* runtime tools can inspect and drive it.",
+            description: "Open an installed LiveContainer app in Debug Studio so debug_* runtime tools can inspect live logs, network, screenshots, and UI. Not needed for static reverse-engineering (use dump_create_from_app / app_list_files / app_read_file instead).",
             inputSchema: schema(
                 properties: [
                     "bundle_id": prop("string", "Installed app bundle identifier."),
@@ -744,7 +796,19 @@ enum LCAgentToolRegistry {
             inputSchema: schema(properties: [:], required: [])
         ),
 
-        // 4. Organized Binary Dump Manager (6 tools)
+        // 4. Organized Binary Dump Manager (8 tools)
+        LCAgentToolDefinition(
+            name: "dump_create_from_app",
+            description: "Statically create a permanent Organized Binary Dump on disk for an installed LiveContainer app (ObjC headers with // IMP, Swift types, LC_FUNCTION_STARTS, symbols, entitlements, dylibs, categorized strings, and SQLite FTS5 search index). Runs completely offline with zero runtime execution or Debug Studio needed.",
+            inputSchema: schema(
+                properties: [
+                    "bundle_id": prop("string", "Bundle identifier or folder name of the installed app."),
+                    "name": prop("string", "Display name of the installed app (used if bundle_id is omitted)."),
+                    "include_embedded_frameworks": prop("boolean", "When true, also dumps embedded .framework, .appex, and .dylib Mach-O binaries inside the app bundle (Full Bundle Dump); default false dumps the main executable (Standard RE Dump).")
+                ],
+                required: []
+            )
+        ),
         LCAgentToolDefinition(
             name: "dumps_list",
             description: "List persistent Binary Inspector dumps available in LiveContainer.",
@@ -815,6 +879,16 @@ enum LCAgentToolRegistry {
                     "append": prop("boolean", "Append to existing note when true (default true), or overwrite when false.")
                 ],
                 required: ["dump_id", "content"]
+            )
+        ),
+        LCAgentToolDefinition(
+            name: "dump_delete",
+            description: "Delete a saved binary dump from LiveContainer's Binary Inspector Dump Manager.",
+            inputSchema: schema(
+                properties: [
+                    "dump_id": prop("string", "Dump identifier to delete (from dumps_list or dump_create_from_app).")
+                ],
+                required: ["dump_id"]
             )
         ),
 
@@ -910,9 +984,13 @@ enum LCAgentToolRegistry {
         case "grep_files":
             return executeGrepFiles(args: args, activeProjectId: activeProjectId)
 
-        // LiveContainer Apps & Multitask
+        // LiveContainer Apps, Forensic Inspection & Multitask
         case "list_installed_apps":
             return await executeListInstalledApps(args: args)
+        case "app_list_files":
+            return await executeAppListFiles(args: args)
+        case "app_read_file":
+            return await executeAppReadFile(args: args)
         case "open_app_debug_studio":
             return await executeOpenAppDebugStudio(args: args)
         case "launch_app_multitask":
@@ -935,6 +1013,8 @@ enum LCAgentToolRegistry {
             return await executeDebugReadTests()
 
         // Binary Dump Manager
+        case "dump_create_from_app":
+            return await executeDumpCreateFromApp(args: args)
         case "dumps_list":
             return await executeDumpsList(args: args)
         case "dump_summary":
@@ -947,6 +1027,8 @@ enum LCAgentToolRegistry {
             return await executeDumpDiff(args: args)
         case "dump_write_note":
             return await executeDumpWriteNote(args: args)
+        case "dump_delete":
+            return await executeDumpDelete(args: args)
 
         // Docs, Memory & Human-in-the-loop
         case "apple_docs_lookup":
@@ -1436,9 +1518,24 @@ enum LCAgentToolRegistry {
 
         let lines: [String] = await MainActor.run {
             let model = DataManager.shared.model
-            var allApps = model.apps
+            var seen = Set<ObjectIdentifier>()
+            var allApps: [LCAppModel] = []
+            for app in model.apps {
+                if seen.insert(ObjectIdentifier(app)).inserted {
+                    allApps.append(app)
+                }
+            }
+            for app in model.arm32EmuApps {
+                if seen.insert(ObjectIdentifier(app)).inserted {
+                    allApps.append(app)
+                }
+            }
             if includeHidden && model.isHiddenAppUnlocked {
-                allApps.append(contentsOf: model.hiddenApps)
+                for app in model.hiddenApps {
+                    if seen.insert(ObjectIdentifier(app)).inserted {
+                        allApps.append(app)
+                    }
+                }
             }
 
             let filtered = allApps.filter { app in
@@ -1496,7 +1593,11 @@ enum LCAgentToolRegistry {
             }
             model.activeDebugApp = app
             return LCAgentToolExecutionOutcome(
-                content: "Opening '\(app.displayName)' (\(app.bundleIdentifier)) in Debug Studio. Wait a moment for LCDebugAgent to connect, then call debug_status."
+                content: """
+                Opening '\(app.displayName)' (\(app.bundleIdentifier)) in LCDebugStudioView.
+                Wait a moment for LCDebugAgent to connect, then call `debug_status` (or `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_view_hierarchy`, `debug_drive_ui` for live runtime inspection).
+                Reminder: Static Mach-O reverse-engineering and bundle/container inspection do NOT require Debug Studio — `dump_create_from_app`, `app_list_files`, and `app_read_file` run completely offline even if the app detects debuggers, refuses to attach, or crashes on launch.
+                """
             )
         }
     }
@@ -1546,9 +1647,24 @@ enum LCAgentToolRegistry {
         bundleId: String,
         name: String
     ) -> LCAppModel? {
-        var candidates = model.apps
+        var seen = Set<ObjectIdentifier>()
+        var candidates: [LCAppModel] = []
+        for app in model.apps {
+            if seen.insert(ObjectIdentifier(app)).inserted {
+                candidates.append(app)
+            }
+        }
+        for app in model.arm32EmuApps {
+            if seen.insert(ObjectIdentifier(app)).inserted {
+                candidates.append(app)
+            }
+        }
         if model.isHiddenAppUnlocked {
-            candidates.append(contentsOf: model.hiddenApps)
+            for app in model.hiddenApps {
+                if seen.insert(ObjectIdentifier(app)).inserted {
+                    candidates.append(app)
+                }
+            }
         }
 
         if !bundleId.isEmpty {
@@ -1560,6 +1676,19 @@ enum LCAgentToolRegistry {
             }) {
                 return pathMatch
             }
+            let normalizedQuery = bundleId.hasSuffix(".app") ? String(bundleId.dropLast(4)) : bundleId
+            if let folderMatch = candidates.first(where: { app in
+                guard let rel = app.appInfo.relativeBundlePath else { return false }
+                let stripped = rel.hasSuffix(".app") ? String(rel.dropLast(4)) : rel
+                return stripped.caseInsensitiveCompare(normalizedQuery) == .orderedSame
+            }) {
+                return folderMatch
+            }
+            if let partialBundle = candidates.first(where: {
+                $0.bundleIdentifier.localizedCaseInsensitiveContains(bundleId)
+            }) {
+                return partialBundle
+            }
         }
         if !name.isEmpty {
             if let exact = candidates.first(where: { $0.displayName.caseInsensitiveCompare(name) == .orderedSame }) {
@@ -1568,7 +1697,624 @@ enum LCAgentToolRegistry {
             if let partial = candidates.first(where: { $0.displayName.localizedCaseInsensitiveContains(name) }) {
                 return partial
             }
+            if let bundleMatch = candidates.first(where: {
+                $0.bundleIdentifier.caseInsensitiveCompare(name) == .orderedSame
+                    || $0.bundleIdentifier.localizedCaseInsensitiveContains(name)
+            }) {
+                return bundleMatch
+            }
         }
+        return nil
+    }
+
+    // MARK: - Installed App Forensic File Inspection Tools
+
+    private struct ResolvedAppInspectionRoot: Sendable {
+        let displayName: String
+        let bundleId: String
+        let scope: String
+        let scopeLabel: String
+        let rootURL: URL
+    }
+
+    private enum AppRootResolution: Sendable {
+        case resolved(ResolvedAppInspectionRoot)
+        case failure(LCAgentToolExecutionOutcome)
+    }
+
+    @MainActor
+    private static func resolveAppInspectionRoot(args: [String: LCJSONValue]) -> AppRootResolution {
+        let bundleId = args["bundle_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = args["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !bundleId.isEmpty || !name.isEmpty else {
+            return .failure(LCAgentToolExecutionOutcome(
+                content: "Provide either 'bundle_id' or 'name' to identify the installed LiveContainer app.",
+                isError: true
+            ))
+        }
+
+        let scope = (args["scope"]?.stringValue ?? "bundle")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard scope == "bundle" || scope == "data" else {
+            return .failure(LCAgentToolExecutionOutcome(
+                content: "Invalid scope '\(scope)'. Allowed values: 'bundle' or 'data'.",
+                isError: true
+            ))
+        }
+
+        let model = DataManager.shared.model
+        guard let app = findInstalledApp(in: model, bundleId: bundleId, name: name) else {
+            let sample = model.apps.prefix(10).map { "\($0.displayName) (\($0.bundleIdentifier))" }.joined(separator: ", ")
+            return .failure(LCAgentToolExecutionOutcome(
+                content: "Could not find installed app matching bundle_id='\(bundleId)' name='\(name)'. Available apps: \(sample)",
+                isError: true
+            ))
+        }
+
+        let displayName = app.appInfo.displayName() ?? app.displayName
+        let resolvedBundleId = app.bundleIdentifier
+
+        if scope == "bundle" {
+            guard let bundlePath = app.appInfo.bundlePath(), !bundlePath.isEmpty else {
+                return .failure(LCAgentToolExecutionOutcome(
+                    content: "Installed app '\(displayName)' (\(resolvedBundleId)) has no valid .app bundle path on disk.",
+                    isError: true
+                ))
+            }
+            let url = URL(fileURLWithPath: bundlePath, isDirectory: true)
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+                return .failure(LCAgentToolExecutionOutcome(
+                    content: "App bundle directory does not exist on disk for '\(displayName)' (\(resolvedBundleId)).",
+                    isError: true
+                ))
+            }
+            return .resolved(ResolvedAppInspectionRoot(
+                displayName: displayName,
+                bundleId: resolvedBundleId,
+                scope: "bundle",
+                scopeLabel: ".app bundle",
+                rootURL: url
+            ))
+        }
+
+        // scope == "data": resolve the app's active LiveContainer data container.
+        if let container = app.uiSelectedContainer ?? app.uiContainers.first {
+            let containerURL = container.containerURL
+            var isDir: ObjCBool = false
+            let accessed = containerURL.startAccessingSecurityScopedResource()
+            let exists = FileManager.default.fileExists(atPath: containerURL.path, isDirectory: &isDir)
+            if accessed {
+                containerURL.stopAccessingSecurityScopedResource()
+            }
+            guard exists && isDir.boolValue else {
+                return .failure(LCAgentToolExecutionOutcome(
+                    content: "Data container '\(container.name)' [\(container.folderName)] for '\(displayName)' does not exist on disk yet. Launch the app once first.",
+                    isError: true
+                ))
+            }
+            return .resolved(ResolvedAppInspectionRoot(
+                displayName: displayName,
+                bundleId: resolvedBundleId,
+                scope: "data",
+                scopeLabel: "data container '\(container.name)' [\(container.folderName)]",
+                rootURL: containerURL
+            ))
+        }
+
+        if let folderName = (app.uiDefaultDataFolder ?? app.appInfo.dataUUID)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !folderName.isEmpty,
+           !folderName.contains("/"),
+           !folderName.contains("\\"),
+           !folderName.contains("\0"),
+           folderName != ".",
+           folderName != ".." {
+            let primaryBase = app.uiIsShared ? LCPath.lcGroupDataPath : LCPath.dataPath
+            let fallbackBase = app.uiIsShared ? LCPath.dataPath : LCPath.lcGroupDataPath
+            for base in [primaryBase, fallbackBase] {
+                let candidate = base.appendingPathComponent(folderName, isDirectory: true)
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
+                    return .resolved(ResolvedAppInspectionRoot(
+                        displayName: displayName,
+                        bundleId: resolvedBundleId,
+                        scope: "data",
+                        scopeLabel: "data container [\(folderName)]",
+                        rootURL: candidate
+                    ))
+                }
+            }
+        }
+
+        return .failure(LCAgentToolExecutionOutcome(
+            content: "Installed app '\(displayName)' (\(resolvedBundleId)) has no active LiveContainer data container on disk yet.",
+            isError: true
+        ))
+    }
+
+    /// Resolves `relativePath` strictly inside `rootURL`, blocking traversal, absolute paths,
+    /// backslashes, NUL bytes, and any symlink component escaping or traversing inside the container.
+    private static func resolveSafeAppContainerPath(
+        rootURL: URL,
+        relativePath: String,
+        allowEmpty: Bool
+    ) throws -> URL {
+        let fm = FileManager.default
+        var rootIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: rootURL.path, isDirectory: &rootIsDir), rootIsDir.boolValue else {
+            throw LCStudioProjectStoreError.fileNotFound(relativePath)
+        }
+
+        let canonicalRootURL = rootURL.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalRootPath = canonicalRootURL.path
+        let rootPrefix = canonicalRootPath.hasSuffix("/") ? canonicalRootPath : canonicalRootPath + "/"
+
+        var trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if allowEmpty && (trimmed.isEmpty || trimmed == ".") {
+            return canonicalRootURL
+        }
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("/"),
+              !trimmed.hasPrefix("~"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else {
+            throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+        }
+
+        if allowEmpty {
+            while trimmed.hasSuffix("/") {
+                trimmed.removeLast()
+            }
+            if trimmed.isEmpty {
+                return canonicalRootURL
+            }
+        }
+
+        let rawComponents = trimmed.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !rawComponents.isEmpty else {
+            throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+        }
+        for comp in rawComponents {
+            if comp.isEmpty || comp == "." || comp == ".." {
+                throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+            }
+        }
+
+        var cursorURL = canonicalRootURL
+        for comp in rawComponents {
+            cursorURL.appendPathComponent(comp)
+            if let values = try? cursorURL.resourceValues(forKeys: [.isSymbolicLinkKey]),
+               values.isSymbolicLink == true {
+                throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+            }
+            if fm.fileExists(atPath: cursorURL.path) {
+                let resolvedStep = cursorURL.resolvingSymlinksInPath().standardizedFileURL.path
+                guard resolvedStep.hasPrefix(rootPrefix) else {
+                    throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+                }
+            }
+        }
+
+        let finalResolved = cursorURL.resolvingSymlinksInPath().standardizedFileURL
+        guard finalResolved.path.hasPrefix(rootPrefix) else {
+            throw LCStudioProjectStoreError.unsafeRelativePath(relativePath)
+        }
+        return finalResolved
+    }
+
+    private static func executeAppListFiles(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let resolved: ResolvedAppInspectionRoot
+        switch await resolveAppInspectionRoot(args: args) {
+        case .resolved(let root):
+            resolved = root
+        case .failure(let err):
+            return err
+        }
+
+        let subPath = args["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let maxResults = min(max(1, args["max_results"]?.intValue ?? 120), 300)
+
+        return await Task.detached(priority: .userInitiated) {
+            let accessed = resolved.rootURL.startAccessingSecurityScopedResource()
+            defer {
+                if accessed {
+                    resolved.rootURL.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            do {
+                let targetDir = try Self.resolveSafeAppContainerPath(
+                    rootURL: resolved.rootURL,
+                    relativePath: subPath,
+                    allowEmpty: true
+                )
+                let fm = FileManager.default
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: targetDir.path, isDirectory: &isDir) else {
+                    return LCAgentToolExecutionOutcome(
+                        content: "Directory not found in \(resolved.scopeLabel): '\(subPath)'.",
+                        isError: true
+                    )
+                }
+                guard isDir.boolValue else {
+                    return LCAgentToolExecutionOutcome(
+                        content: "'\(subPath)' is a file, not a directory. Use app_read_file instead.",
+                        isError: true
+                    )
+                }
+
+                let canonicalRoot = resolved.rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+                let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+
+                // Breadth-first traversal sorted alphabetically per directory so top-level files
+                // (Info.plist, executable, Frameworks/, PlugIns/, Documents/, Library/Preferences/)
+                // always appear first even in large bundles.
+                var queue: [URL] = [targetDir]
+                var queueIndex = 0
+                var entries: [String] = []
+                entries.reserveCapacity(maxResults)
+                var hasMore = false
+
+                while queueIndex < queue.count && entries.count < maxResults {
+                    let currentDir = queue[queueIndex]
+                    queueIndex += 1
+
+                    guard let children = try? fm.contentsOfDirectory(
+                        at: currentDir,
+                        includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+                        options: []
+                    ) else {
+                        continue
+                    }
+
+                    let sortedChildren = children.sorted {
+                        $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending
+                    }
+
+                    for child in sortedChildren {
+                        guard let vals = try? child.resourceValues(
+                            forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+                        ) else {
+                            continue
+                        }
+                        if vals.isSymbolicLink == true {
+                            continue
+                        }
+                        let canonicalChild = child.resolvingSymlinksInPath().standardizedFileURL.path
+                        guard canonicalChild.hasPrefix(rootPrefix) else {
+                            continue
+                        }
+                        let relPath = String(canonicalChild.dropFirst(rootPrefix.count))
+                        guard !relPath.isEmpty else { continue }
+
+                        if entries.count >= maxResults {
+                            hasMore = true
+                            break
+                        }
+
+                        if vals.isDirectory == true {
+                            entries.append("[DIR] \(relPath)/")
+                            queue.append(child)
+                        } else {
+                            let sizeBytes = Int64(vals.fileSize ?? 0)
+                            let sizeText = ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
+                            entries.append("\(relPath) (\(sizeText))")
+                        }
+                    }
+                }
+
+                if queueIndex < queue.count {
+                    hasMore = true
+                }
+
+                let scopeHeader = subPath.isEmpty ? resolved.scopeLabel : "\(resolved.scopeLabel) under '\(subPath)'"
+                if entries.isEmpty {
+                    return LCAgentToolExecutionOutcome(
+                        content: "No files found in '\(resolved.displayName)' (\(resolved.bundleId)) \(scopeHeader)."
+                    )
+                }
+
+                var lines: [String] = [
+                    "Files in '\(resolved.displayName)' (\(resolved.bundleId)) [\(scopeHeader)] (\(entries.count) shown\(hasMore ? ", more available" : "")):"
+                ]
+                lines.append(contentsOf: entries)
+                if hasMore {
+                    lines.append("… (capped at \(maxResults) entries; pass a narrower 'path' subdirectory or raise 'max_results' up to 300)")
+                }
+                return LCAgentToolExecutionOutcome(content: Self.truncateOutput(lines.joined(separator: "\n")))
+            } catch {
+                return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+            }
+        }.value
+    }
+
+    private static func executeAppReadFile(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let resolved: ResolvedAppInspectionRoot
+        switch await resolveAppInspectionRoot(args: args) {
+        case .resolved(let root):
+            resolved = root
+        case .failure(let err):
+            return err
+        }
+
+        guard let relPath = args["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !relPath.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'path'.", isError: true)
+        }
+
+        let startLine = max(1, args["start_line"]?.intValue ?? 1)
+        let lineCount = min(max(1, args["line_count"]?.intValue ?? args["max_lines"]?.intValue ?? 150), 300)
+
+        return await Task.detached(priority: .userInitiated) {
+            let accessed = resolved.rootURL.startAccessingSecurityScopedResource()
+            defer {
+                if accessed {
+                    resolved.rootURL.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            do {
+                let fileURL = try Self.resolveSafeAppContainerPath(
+                    rootURL: resolved.rootURL,
+                    relativePath: relPath,
+                    allowEmpty: false
+                )
+                let fm = FileManager.default
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: fileURL.path, isDirectory: &isDir) else {
+                    return LCAgentToolExecutionOutcome(
+                        content: "File not found in \(resolved.scopeLabel): '\(relPath)'.",
+                        isError: true
+                    )
+                }
+                guard !isDir.boolValue else {
+                    return LCAgentToolExecutionOutcome(
+                        content: "'\(relPath)' is a directory, not a file. Use app_list_files with path='\(relPath)' instead.",
+                        isError: true
+                    )
+                }
+
+                let attrs = try fm.attributesOfItem(atPath: fileURL.path)
+                let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                let sizeText = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+
+                // Sniff the first 64 bytes before loading full file contents into memory.
+                let headerBytes: Data
+                if fileSize > 0 {
+                    let handle = try FileHandle(forReadingFrom: fileURL)
+                    defer { try? handle.close() }
+                    headerBytes = (try? handle.read(upToCount: 64)) ?? Data()
+                } else {
+                    headerBytes = Data()
+                }
+
+                if let machODesc = Self.describeMachOHeader(headerBytes) {
+                    return LCAgentToolExecutionOutcome(
+                        content: """
+                        Binary file '\(relPath)' in '\(resolved.displayName)' (\(resolved.bundleId)) [\(resolved.scope)]:
+                        - format: \(machODesc)
+                        - size: \(sizeText) (\(fileSize) bytes)
+                        - next step: Run `dump_create_from_app` with bundle_id="\(resolved.bundleId)" (set include_embedded_frameworks=true if inspecting an embedded .framework/.dylib) for full static Mach-O extraction (ObjC headers with // IMP, Swift types, LC_FUNCTION_STARTS, symbols, entitlements, dylibs, categorized strings, and FTS5 search).
+                        """
+                    )
+                }
+
+                let maxInspectBytes: Int64 = 4 * 1024 * 1024
+                if fileSize > maxInspectBytes {
+                    let formatHint = Self.describeCommonBinaryHeader(headerBytes) ?? "large file"
+                    return LCAgentToolExecutionOutcome(
+                        content: """
+                        File '\(relPath)' is \(sizeText) (\(fileSize) bytes, \(formatHint)), exceeding the 4 MB direct read limit.
+                        For binary/executable analysis, run `dump_create_from_app` with bundle_id="\(resolved.bundleId)".
+                        """
+                    )
+                }
+
+                let data = try Data(contentsOf: fileURL)
+                let fileExt = fileURL.pathExtension.lowercased()
+
+                var decodedText: String? = nil
+                var formatNote = ""
+
+                // 1. Smart Binary Plist & .mobileprovision decoding
+                if let plistDecoded = Self.decodePlistToXMLText(data: data, fileExtension: fileExt) {
+                    decodedText = plistDecoded.text
+                    formatNote = plistDecoded.note
+                } else if let utf8 = String(data: data, encoding: .utf8), !utf8.contains("\0") {
+                    decodedText = utf8
+                } else if (fileExt == "strings" || data.starts(with: Data([0xFF, 0xFE])) || data.starts(with: Data([0xFE, 0xFF]))),
+                          let utf16 = String(data: data, encoding: .utf16),
+                          !utf16.contains("\0") {
+                    decodedText = utf16
+                    formatNote = " [UTF-16 text]"
+                }
+
+                guard let rawText = decodedText else {
+                    let hint = Self.describeCommonBinaryHeader(headerBytes) ?? "binary data"
+                    return LCAgentToolExecutionOutcome(
+                        content: """
+                        Binary file '\(relPath)' in '\(resolved.displayName)' (\(resolved.bundleId)) [\(resolved.scope)]:
+                        - format: \(hint)
+                        - size: \(sizeText) (\(fileSize) bytes)
+                        - hint: Cannot display raw binary bytes as UTF-8 text. For Mach-O / reverse-engineering inspection (ObjC, Swift, functions, strings, entitlements), run `dump_create_from_app` with bundle_id="\(resolved.bundleId)".
+                        """
+                    )
+                }
+
+                let scrubbed = LCAgentKeychain.scrubSecrets(from: rawText)
+                let allLines = scrubbed
+                    .replacingOccurrences(of: "\r\n", with: "\n")
+                    .split(separator: "\n", omittingEmptySubsequences: false)
+                    .map(String.init)
+                let totalLines = allLines.count
+
+                if startLine > totalLines {
+                    return LCAgentToolExecutionOutcome(
+                        content: "File '\(relPath)' has only \(totalLines) line(s); start_line \(startLine) is past EOF."
+                    )
+                }
+
+                let endLine = min(totalLines, startLine + lineCount - 1)
+                var rendered: [String] = [
+                    "App '\(resolved.displayName)' (\(resolved.bundleId)) [\(resolved.scope)] \(relPath)\(formatNote) (lines \(startLine)-\(endLine) of \(totalLines), \(sizeText)):"
+                ]
+                rendered.reserveCapacity(endLine - startLine + 3)
+                for lineNo in startLine...endLine {
+                    rendered.append(String(format: "%4d | %@", lineNo, allLines[lineNo - 1]))
+                }
+                if endLine < totalLines {
+                    rendered.append("… (\(totalLines - endLine) more line(s) remaining; call app_read_file with start_line=\(endLine + 1))")
+                }
+
+                let maxAppReadBytes = 16 * 1024
+                return LCAgentToolExecutionOutcome(
+                    content: Self.truncateUTF8Bytes(rendered.joined(separator: "\n"), maxBytes: maxAppReadBytes, label: "16 KB")
+                )
+            } catch {
+                return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+            }
+        }.value
+    }
+
+    private static func decodePlistToXMLText(data: Data, fileExtension: String) -> (text: String, note: String)? {
+        let ext = fileExtension.lowercased()
+        let isBinaryPlistHeader = data.count >= 6 && data.starts(with: Data("bplist".utf8))
+
+        if ext == "mobileprovision" {
+            let startMarkers = [Data("<?xml".utf8), Data("<plist".utf8)]
+            let endMarker = Data("</plist>".utf8)
+            for marker in startMarkers {
+                if let startRange = data.range(of: marker),
+                   let endRange = data.range(of: endMarker, in: startRange.lowerBound..<data.endIndex) {
+                    let xmlSlice = Data(data[startRange.lowerBound..<endRange.upperBound])
+                    var format = PropertyListSerialization.PropertyListFormat.xml
+                    if let obj = try? PropertyListSerialization.propertyList(
+                        from: xmlSlice,
+                        options: [],
+                        format: &format
+                    ),
+                       let prettyData = try? PropertyListSerialization.data(
+                        fromPropertyList: obj,
+                        format: .xml,
+                        options: 0
+                       ),
+                       let prettyText = String(data: prettyData, encoding: .utf8) {
+                        return (prettyText, " [decoded .mobileprovision plist]")
+                    }
+                    if let rawXML = String(data: xmlSlice, encoding: .utf8) {
+                        return (rawXML, " [extracted .mobileprovision XML]")
+                    }
+                }
+            }
+            return nil
+        }
+
+        guard isBinaryPlistHeader || ext == "plist" || ext == "strings" else {
+            return nil
+        }
+
+        var format = PropertyListSerialization.PropertyListFormat.xml
+        guard let plistObj = try? PropertyListSerialization.propertyList(
+            from: data,
+            options: [],
+            format: &format
+        ) else {
+            return nil
+        }
+
+        if format == .binary || isBinaryPlistHeader {
+            if let xmlData = try? PropertyListSerialization.data(
+                fromPropertyList: plistObj,
+                format: .xml,
+                options: 0
+            ),
+               let xmlText = String(data: xmlData, encoding: .utf8) {
+                return (xmlText, " [decoded from binary plist]")
+            }
+        }
+        return nil
+    }
+
+    private static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32? {
+        guard offset >= 0, data.count >= offset + 4 else { return nil }
+        let base = data.startIndex + offset
+        return (UInt32(data[base]) << 24)
+            | (UInt32(data[base + 1]) << 16)
+            | (UInt32(data[base + 2]) << 8)
+            | UInt32(data[base + 3])
+    }
+
+    private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32? {
+        guard offset >= 0, data.count >= offset + 4 else { return nil }
+        let base = data.startIndex + offset
+        return UInt32(data[base])
+            | (UInt32(data[base + 1]) << 8)
+            | (UInt32(data[base + 2]) << 16)
+            | (UInt32(data[base + 3]) << 24)
+    }
+
+    private static func machOCPUName(cpuType: UInt32, cpuSubtype: UInt32) -> String {
+        switch cpuType {
+        case 0x0100_000C:
+            return (cpuSubtype & 0x00FF_FFFF) == 2 ? "arm64e" : "arm64"
+        case 0x0200_000C:
+            return "arm64_32"
+        case 0x0000_000C:
+            return "arm (32-bit)"
+        case 0x0100_0007:
+            return "x86_64"
+        case 0x0000_0007:
+            return "i386"
+        default:
+            return String(format: "cpuType=0x%X", cpuType)
+        }
+    }
+
+    private static func describeMachOHeader(_ header: Data) -> String? {
+        guard let magicBE = readUInt32BE(header, at: 0) else { return nil }
+        switch magicBE {
+        case 0xCFFA_EDFE:
+            let cpu = readUInt32LE(header, at: 4) ?? 0
+            let sub = readUInt32LE(header, at: 8) ?? 0
+            return "Mach-O 64-bit little-endian (\(machOCPUName(cpuType: cpu, cpuSubtype: sub)), magic=0xFEEDFACF)"
+        case 0xFEED_FACF:
+            let cpu = readUInt32BE(header, at: 4) ?? 0
+            let sub = readUInt32BE(header, at: 8) ?? 0
+            return "Mach-O 64-bit big-endian (\(machOCPUName(cpuType: cpu, cpuSubtype: sub)), magic=0xFEEDFACF)"
+        case 0xCEFA_EDFE:
+            let cpu = readUInt32LE(header, at: 4) ?? 0
+            let sub = readUInt32LE(header, at: 8) ?? 0
+            return "Mach-O 32-bit little-endian (\(machOCPUName(cpuType: cpu, cpuSubtype: sub)), magic=0xFEEDFACE)"
+        case 0xFEED_FACE:
+            let cpu = readUInt32BE(header, at: 4) ?? 0
+            let sub = readUInt32BE(header, at: 8) ?? 0
+            return "Mach-O 32-bit big-endian (\(machOCPUName(cpuType: cpu, cpuSubtype: sub)), magic=0xFEEDFACE)"
+        case 0xCAFE_BABE:
+            if let nfat = readUInt32BE(header, at: 4), (1...20).contains(nfat) {
+                return "Universal/Fat Mach-O (\(nfat) slice(s), magic=0xCAFEBABE)"
+            }
+            return nil
+        case 0xBEBA_FECA:
+            if let nfat = readUInt32LE(header, at: 4), (1...20).contains(nfat) {
+                return "Universal/Fat Mach-O (\(nfat) slice(s), magic=0xBEBAFECA)"
+            }
+            return nil
+        case 0xCAFE_BABF, 0xBFBA_FECA:
+            return "Universal/Fat Mach-O 64-bit"
+        default:
+            return nil
+        }
+    }
+
+    private static func describeCommonBinaryHeader(_ header: Data) -> String? {
+        if header.starts(with: Data([0x89, 0x50, 0x4E, 0x47])) { return "PNG image" }
+        if header.starts(with: Data([0xFF, 0xD8, 0xFF])) { return "JPEG image" }
+        if header.starts(with: Data("SQLite format 3\0".utf8)) { return "SQLite 3 database" }
+        if header.starts(with: Data("PK\u{03}\u{04}".utf8)) { return "ZIP archive" }
+        if header.starts(with: Data("%PDF-".utf8)) { return "PDF document" }
+        if header.starts(with: Data("BOMStore".utf8)) { return "Apple Compiled Asset Catalog (Assets.car / BOMStore)" }
+        if header.starts(with: Data("bplist".utf8)) { return "Binary Property List" }
         return nil
     }
 
@@ -1948,6 +2694,183 @@ enum LCAgentToolRegistry {
     }
 
     // MARK: - Organized Binary Dump Manager Tool Implementations
+
+    @MainActor
+    private static func executeDumpCreateFromApp(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let bundleId = args["bundle_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = args["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let includeEmbedded = args["include_embedded_frameworks"]?.boolValue ?? false
+
+        guard !bundleId.isEmpty || !name.isEmpty else {
+            return LCAgentToolExecutionOutcome(
+                content: "Provide either 'bundle_id' or 'name' to create an Organized Binary Dump from an installed app.",
+                isError: true
+            )
+        }
+
+        let model = DataManager.shared.model
+        guard let app = findInstalledApp(in: model, bundleId: bundleId, name: name) else {
+            let sample = model.apps.prefix(10).map { "\($0.displayName) (\($0.bundleIdentifier))" }.joined(separator: ", ")
+            return LCAgentToolExecutionOutcome(
+                content: "Could not find installed app matching bundle_id='\(bundleId)' name='\(name)'. Available apps: \(sample)",
+                isError: true
+            )
+        }
+
+        guard let bundlePath = app.appInfo.bundlePath(), !bundlePath.isEmpty else {
+            return LCAgentToolExecutionOutcome(
+                content: "Installed app '\(app.displayName)' (\(app.bundleIdentifier)) has no valid .app bundle path on disk.",
+                isError: true
+            )
+        }
+
+        let sourceURL = URL(fileURLWithPath: bundlePath, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: sourceURL.path) else {
+            return LCAgentToolExecutionOutcome(
+                content: "App bundle directory does not exist on disk at '\(bundlePath)'.",
+                isError: true
+            )
+        }
+
+        let displayName = app.appInfo.displayName() ?? app.displayName
+        let rawBundleId = app.appInfo.bundleIdentifier()?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBundleId = (rawBundleId?.isEmpty == false) ? rawBundleId : nil
+        let profile: LCDumpProfile = includeEmbedded ? .fullBundle : .standard
+
+        do {
+            let store = LCDumpStore.shared
+            let manifest = try await store.createDump(
+                sourceURL: sourceURL,
+                displayName: displayName,
+                bundleIdentifier: resolvedBundleId,
+                profile: profile,
+                rootURL: nil,
+                needsSecurityScope: false,
+                preservingNotesFrom: nil
+            )
+
+            let dumpDir = store.dumpDirectoryURL(for: manifest.dumpId)
+            let sizeText = ByteCountFormatter.string(fromByteCount: manifest.storage.totalBytes, countStyle: .file)
+            let totalFunctionStarts = manifest.targets.reduce(0) { $0 + $1.counts.functionStarts }
+            let totalSwiftConformances = manifest.targets.reduce(0) { $0 + $1.counts.swiftConformances }
+            let totalExports = manifest.targets.reduce(0) { $0 + $1.counts.exports }
+            let totalSymtab = manifest.targets.reduce(0) { $0 + $1.counts.symtab }
+            let hasObjCHeaders = manifest.targets.contains(where: \.hasObjCHeaders)
+
+            // Inspect entitlements status from manifest highlights and extracted artifacts on disk.
+            let fm = FileManager.default
+            var entitlementFiles: [String] = []
+            for target in manifest.targets {
+                let xmlRel = "targets/\(target.slug)/macho/entitlements.plist"
+                let derRel = "targets/\(target.slug)/macho/der_entitlements.xml"
+                if fm.fileExists(atPath: dumpDir.appendingPathComponent(xmlRel).path) {
+                    entitlementFiles.append(xmlRel)
+                } else if fm.fileExists(atPath: dumpDir.appendingPathComponent(derRel).path) {
+                    entitlementFiles.append(derRel)
+                }
+            }
+
+            let entitlementsStatus: String
+            if !manifest.highlightEntitlements.isEmpty {
+                let preview = manifest.highlightEntitlements.prefix(12).joined(separator: ", ")
+                let suffix = manifest.highlightEntitlements.count > 12 ? " (+\(manifest.highlightEntitlements.count - 12) more)" : ""
+                let fileHint = entitlementFiles.first.map { " | file=\($0)" } ?? ""
+                entitlementsStatus = "present (\(manifest.highlightEntitlements.count) highlighted: \(preview)\(suffix))\(fileHint)"
+            } else if let firstEnt = entitlementFiles.first {
+                entitlementsStatus = "extracted (\(entitlementFiles.count) target file(s), e.g. \(firstEnt))"
+            } else {
+                entitlementsStatus = "none extracted (unsigned / ad-hoc or empty entitlements blob)"
+            }
+
+            let mainSlug = manifest.targets.first?.slug ?? "main"
+            var lines: [String] = [
+                "Created Organized Static Binary Dump:",
+                "- dump_id: \(manifest.dumpId)",
+                "- folder: Dumps/\(dumpDir.lastPathComponent)/ (\(manifest.storage.fileCount) file(s), \(sizeText))",
+                "- app: \(manifest.displayName) (\(manifest.bundleIdentifier) v\(manifest.version) build \(manifest.build))",
+                "- profile: \(manifest.profile.displayName) (include_embedded_frameworks=\(includeEmbedded))",
+                "- targets: \(manifest.targetCount) (encrypted=\(manifest.encryptedTargets), compat_issues=\(manifest.compatibilityIssues), warnings=\(manifest.compatibilityWarnings))",
+                "- objc: \(manifest.totalObjCClasses) classes, \(manifest.totalObjCProtocols) protocols, \(manifest.totalObjCCategories) categories\(hasObjCHeaders ? " (full method headers with // IMP generated)" : "")",
+                "- swift: \(manifest.totalSwiftTypes) nominal types, \(totalSwiftConformances) conformances",
+                "- functions: \(totalFunctionStarts) LC_FUNCTION_STARTS entries",
+                "- symbols: \(manifest.totalSymbols) total (exports=\(totalExports), symtab=\(totalSymtab))",
+                "- entitlements: \(entitlementsStatus)",
+                "- strings: \(manifest.totalStrings) extracted & indexed"
+            ]
+
+            if !manifest.targets.isEmpty {
+                lines.append("- target breakdown:")
+                for target in manifest.targets.prefix(30) {
+                    let encTag = target.isEncrypted ? ", ENCRYPTED" : ""
+                    lines.append(
+                        "  - slug=\(target.slug) | \(target.displayName) (\(target.kind), \(target.architecture)\(encTag)) | objc=\(target.counts.objcClasses), swift=\(target.counts.swiftTypes), funcs=\(target.counts.functionStarts), strings=\(target.counts.strings)"
+                    )
+                }
+                if manifest.targets.count > 30 {
+                    lines.append("  … (\(manifest.targets.count - 30) more target(s) omitted; call dump_summary for full list)")
+                }
+            }
+
+            lines.append("""
+
+            Recommended next steps:
+            1. `dump_summary(dump_id: "\(manifest.dumpId)")` — read SUMMARY.md overview and full target list.
+            2. `dump_search(dump_id: "\(manifest.dumpId)", query: "<term>", scope: "all|objc|swift|symbols|strings|entitlements|dylibs")` — fast SQLite FTS5 search across classes, methods, Swift types, URLs, and symbols.
+            3. `dump_read_file(dump_id: "\(manifest.dumpId)", relative_path: "targets/\(mainSlug)/objc/Umbrella.h")` (or paths returned by `dump_search`) — inspect generated ObjC/Swift headers, entitlements, and strings.
+            4. `dump_write_note(dump_id: "\(manifest.dumpId)", content: "...")` — save reverse-engineering findings into persistent `notes/findings.md`.
+            """)
+
+            return LCAgentToolExecutionOutcome(content: truncateOutput(lines.joined(separator: "\n"), limit: 24_000))
+        } catch {
+            return LCAgentToolExecutionOutcome(
+                content: "Failed to create static dump for '\(displayName)': \(error.localizedDescription)",
+                isError: true
+            )
+        }
+    }
+
+    @MainActor
+    private static func executeDumpDelete(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        guard let dumpId = args["dump_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !dumpId.isEmpty else {
+            return LCAgentToolExecutionOutcome(content: "Missing required parameter 'dump_id'.", isError: true)
+        }
+        guard !dumpId.contains("/"),
+              !dumpId.contains("\\"),
+              !dumpId.contains("\0"),
+              dumpId != ".",
+              dumpId != "..",
+              !dumpId.contains("..") else {
+            return LCAgentToolExecutionOutcome(content: "Invalid dump identifier: '\(dumpId)'.", isError: true)
+        }
+
+        let store = LCDumpStore.shared
+        if store.entries.isEmpty {
+            await store.reloadIndex()
+        }
+        let existingEntry = store.entries.first(where: { $0.dumpId == dumpId })
+        let dumpDir = store.dumpDirectoryURL(for: dumpId)
+        guard existingEntry != nil || FileManager.default.fileExists(atPath: dumpDir.path) else {
+            return LCAgentToolExecutionOutcome(
+                content: "Binary dump '\(dumpId)' was not found. Call dumps_list to view available dump IDs.",
+                isError: true
+            )
+        }
+
+        do {
+            try await store.deleteDump(dumpId: dumpId)
+            if let entry = existingEntry {
+                return LCAgentToolExecutionOutcome(
+                    content: "Deleted binary dump '\(dumpId)' (\(entry.displayName), \(entry.bundleIdentifier) v\(entry.version))."
+                )
+            }
+            return LCAgentToolExecutionOutcome(
+                content: "Deleted binary dump '\(dumpId)'."
+            )
+        } catch {
+            return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
+        }
+    }
 
     @MainActor
     private static func executeDumpsList(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
@@ -2633,10 +3556,11 @@ enum LCAgentToolRegistry {
         return "\(kept)\n… [truncated \(text.count - limit) chars]"
     }
 
-    private static func truncateUTF8Bytes(_ text: String, maxBytes: Int) -> String {
+    private static func truncateUTF8Bytes(_ text: String, maxBytes: Int, label: String? = nil) -> String {
         let utf8 = text.utf8
         guard utf8.count > maxBytes else { return text }
-        let suffix = "\n… [truncated to 8 KB]"
+        let resolvedLabel = label ?? "\(max(1, maxBytes / 1024)) KB"
+        let suffix = "\n… [truncated to \(resolvedLabel)]"
         let targetBudget = max(0, maxBytes - suffix.utf8.count)
         var currentIndex = text.startIndex
         var byteCount = 0

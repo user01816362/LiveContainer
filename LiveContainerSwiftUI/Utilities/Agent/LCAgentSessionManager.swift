@@ -76,6 +76,9 @@ final class LCAgentSessionManager {
     // MARK: - Internal Engine State (Non-Observed)
 
     @ObservationIgnored private var activeRunTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var activeRunProjectId: String? = nil
+    @ObservationIgnored private var activeReviewTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var reviewThreadID: UUID? = nil
     @ObservationIgnored private var pendingQuestionToolCall: LCAgentToolCall? = nil
     @ObservationIgnored private var pendingPartialToolResults: [LCAgentContentBlock] = []
     @ObservationIgnored private var pendingRemainingToolCalls: [LCAgentToolCall] = []
@@ -486,6 +489,7 @@ final class LCAgentSessionManager {
         if isRunning {
             cancelRun()
         }
+        cancelActiveReview()
         clearPendingQuestionsState()
         reviewFindings = []
         queuedSteers = []
@@ -514,6 +518,7 @@ final class LCAgentSessionManager {
         if isRunning {
             cancelRun()
         }
+        cancelActiveReview()
         clearPendingQuestionsState()
         reviewFindings = []
         queuedSteers = []
@@ -543,6 +548,9 @@ final class LCAgentSessionManager {
     func deleteSession(id: UUID) {
         if id == currentThread.id && isRunning {
             cancelRun()
+        }
+        if id == currentThread.id || id == reviewThreadID {
+            cancelActiveReview()
         }
 
         let fm = FileManager.default
@@ -627,9 +635,11 @@ final class LCAgentSessionManager {
 
     func selectProject(id: String?) {
         activeProjectId = id
-        currentThread.projectId = id
-        if !currentThread.messages.isEmpty {
-            persistCurrentThread(saveEvenIfEmpty: false)
+        if !isRunning {
+            currentThread.projectId = id
+            if !currentThread.messages.isEmpty {
+                persistCurrentThread(saveEvenIfEmpty: false)
+            }
         }
         refreshStatusSummary()
     }
@@ -651,6 +661,11 @@ final class LCAgentSessionManager {
     }
 
     func deleteProject(id: String) throws {
+        if isRunning && activeRunProjectId == id {
+            throw LCStudioProjectStoreError.ioFailed(
+                "Cannot delete project '\(id)' while an Agent run is actively using it. Stop the Agent first."
+            )
+        }
         try LCStudioProjectStore.deleteProject(id: id)
         projects = LCStudioProjectStore.listProjects()
         if activeProjectId == id {
@@ -698,21 +713,36 @@ final class LCAgentSessionManager {
             ? nil
             : cleanedAttachments.map { Self.extractContextLabel(from: $0) }
 
-        // Mid-run steering: queue user messages to be injected before the next turn.
+        // Mid-run steering: queue user messages (including attached images) to be injected before the next turn.
         if isRunning {
-            queuedSteers.append(LCAgentQueuedSteer(text: composedText))
+            queuedSteers.append(
+                LCAgentQueuedSteer(
+                    text: composedText,
+                    imageAttachments: validImages
+                )
+            )
             detailText = "\(queuedSteers.count) queued update\(queuedSteers.count == 1 ? "" : "s")"
             refreshStatusSummary()
             return
         }
 
         // If the user sends a normal prompt while questions are pending, close out
-        // the pending ask_user tool call with their free-text reply so the thread stays valid.
+        // the pending ask_user tool call with their free-text reply (and preserve any attached images).
         if !pendingQuestions.isEmpty, let questionCall = pendingQuestionToolCall {
+            let answerText: String
+            if validImages.isEmpty {
+                answerText = composedText
+            } else {
+                answerText = "\(composedText)\n[\(validImages.count) image attachment\(validImages.count == 1 ? "" : "s") provided in follow-up user message]"
+            }
             let fallbackAnswers: [String: String] = Dictionary(
-                uniqueKeysWithValues: pendingQuestions.map { ($0.id, composedText) }
+                uniqueKeysWithValues: pendingQuestions.map { ($0.id, answerText) }
             )
-            submitQuestionAnswers(fallbackAnswers, questionCallOverride: questionCall)
+            submitQuestionAnswers(
+                fallbackAnswers,
+                questionCallOverride: questionCall,
+                attachedImages: validImages
+            )
             return
         }
 
@@ -791,7 +821,8 @@ final class LCAgentSessionManager {
 
     private func submitQuestionAnswers(
         _ answers: [String: String],
-        questionCallOverride questionCall: LCAgentToolCall
+        questionCallOverride questionCall: LCAgentToolCall,
+        attachedImages: [LCAgentImageAttachment] = []
     ) {
         let questionsSnapshot = pendingQuestions
         let priorResults = pendingPartialToolResults
@@ -819,20 +850,28 @@ final class LCAgentSessionManager {
 
         startAgentLoop(
             initialToolResults: collectedResults,
-            pendingCallsToFinish: remainingCalls
+            pendingCallsToFinish: remainingCalls,
+            followUpImages: attachedImages
         )
     }
 
     func cancelRun() {
         activeRunTask?.cancel()
         activeRunTask = nil
+        activeRunProjectId = nil
+        queuedSteers = []
 
         let hadPendingQuestion = pendingQuestionToolCall != nil
+        let partialResults = pendingPartialToolResults
         clearPendingQuestionsState()
 
-        // Ensure every unanswered tool_use receives a synthetic tool_result so the
-        // thread remains strictly valid for Anthropic / OpenAI / Gemini APIs.
-        repairUnansweredToolCallsIfNeeded(reason: "Stopped by user.")
+        // Flush any already-completed tool results from the interrupted batch alongside
+        // synthetic cancellation results for remaining unanswered tool calls so completed
+        // work is preserved and the thread stays strictly valid for all providers.
+        flushPartialAndRepairUnansweredToolCalls(
+            partialResults: partialResults,
+            reason: "Stopped by user."
+        )
 
         isRunning = false
         runStartedAt = nil
@@ -868,9 +907,53 @@ final class LCAgentSessionManager {
     func retryLastFailedTurn() {
         guard !isRunning else { return }
         guard !currentThread.messages.isEmpty else { return }
+
+        let partialResults = pendingPartialToolResults
+        clearPendingQuestionsState()
         currentThread.lastError = nil
+        currentThread.wasInterrupted = false
         lastErrorKind = nil
-        repairUnansweredToolCallsIfNeeded(reason: "Previous attempt failed before tool execution completed.")
+
+        flushPartialAndRepairUnansweredToolCalls(
+            partialResults: partialResults,
+            reason: "Previous attempt failed before tool execution completed."
+        )
+
+        // Ensure Anthropic / Bedrock / Gemini never receive an invalid trailing .assistant message.
+        if let lastMessage = currentThread.messages.last, lastMessage.role == .assistant {
+            let hasCompletedText = !lastMessage.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasToolUse = lastMessage.blocks.contains {
+                if case .toolUse = $0 { return true }
+                return false
+            }
+            if hasCompletedText && !hasToolUse {
+                currentThread.messages.append(
+                    LCAgentMessage(
+                        role: .user,
+                        blocks: [.text("The previous attempt encountered an error before finishing. Please continue from where you left off.")]
+                    )
+                )
+            } else {
+                currentThread.messages.removeLast()
+                recalculateThreadTokenTotals()
+                if currentThread.messages.last?.role == .assistant {
+                    currentThread.messages.append(
+                        LCAgentMessage(
+                            role: .user,
+                            blocks: [.text("Please continue from where you left off.")]
+                        )
+                    )
+                }
+            }
+        }
+
+        guard !currentThread.messages.isEmpty else {
+            persistCurrentThread(saveEvenIfEmpty: false)
+            refreshStatusSummary()
+            return
+        }
+
+        currentThread.updatedAt = Date()
         persistCurrentThread(saveEvenIfEmpty: false)
         startAgentLoop()
     }
@@ -916,6 +999,11 @@ final class LCAgentSessionManager {
             currentThread.messages.removeSubrange(trailingStart...)
         }
 
+        repairUnansweredToolCallsIfNeeded(
+            reason: "Previous attempt ended before tool execution completed."
+        )
+        recalculateThreadTokenTotals()
+
         currentThread.lastError = nil
         currentThread.wasInterrupted = false
         lastErrorKind = nil
@@ -956,6 +1044,10 @@ final class LCAgentSessionManager {
 
         currentThread.messages.removeSubrange(idx...)
 
+        repairUnansweredToolCallsIfNeeded(
+            reason: "Previous attempt ended before tool execution completed."
+        )
+
         if idx == 0 && (currentThread.title == "New Session" || currentThread.title == Self.deriveSessionTitle(from: original.displayText)) {
             currentThread.title = Self.deriveSessionTitle(from: trimmed)
         }
@@ -971,6 +1063,7 @@ final class LCAgentSessionManager {
                 attachedContextLabels: preservedLabels
             )
         )
+        recalculateThreadTokenTotals()
         persistCurrentThread(saveEvenIfEmpty: true)
         startAgentLoop()
     }
@@ -996,10 +1089,49 @@ final class LCAgentSessionManager {
             break
         }
 
+        let deletedSlice = currentThread.messages[idx..<endIdx]
+        let deletedContainsPendingQuestion: Bool = {
+            guard let pendingCallId = pendingQuestionToolCall?.id else { return false }
+            return deletedSlice.contains { message in
+                message.blocks.contains { block in
+                    if case .toolUse(let call) = block {
+                        return call.id == pendingCallId
+                    }
+                    return false
+                }
+            }
+        }()
+
         currentThread.messages.removeSubrange(idx..<endIdx)
 
-        if endIdx == originalCount {
+        if endIdx == originalCount || deletedContainsPendingQuestion || currentThread.messages.isEmpty {
             clearPendingQuestionsState()
+        }
+
+        recalculateThreadTokenTotals()
+
+        if currentThread.messages.isEmpty {
+            cancelActiveReview()
+            reviewFindings = []
+            currentThread.fileChanges = []
+            currentThread.lastError = nil
+            currentThread.wasInterrupted = false
+            lastErrorKind = nil
+            phaseText = "Ready"
+            detailText = ""
+            currentThread.updatedAt = Date()
+
+            let threadID = currentThread.id
+            let threadURL = Self.threadFileURL(for: threadID)
+            if FileManager.default.fileExists(atPath: threadURL.path) {
+                try? FileManager.default.removeItem(at: threadURL)
+            }
+            if sessions.contains(where: { $0.id == threadID }) {
+                sessions.removeAll { $0.id == threadID }
+                Self.saveSessionSummariesToDisk(sessions)
+            }
+            refreshStatusSummary()
+            return
         }
 
         if !Self.hasUnansweredToolCalls(in: currentThread.messages) {
@@ -1027,14 +1159,17 @@ final class LCAgentSessionManager {
 
     func runFreshEyesReview() async {
         guard !isReviewing else { return }
+        let targetThreadID = currentThread.id
+        let targetProjectId = activeProjectId ?? currentThread.projectId
         let changes = currentThread.fileChanges
         guard !changes.isEmpty else {
             reviewFindings = []
             return
         }
 
+        activeReviewTask?.cancel()
+        reviewThreadID = targetThreadID
         isReviewing = true
-        defer { isReviewing = false }
 
         // Deduplicate changed file paths while keeping latest diff context per file.
         var orderedPaths: [String] = []
@@ -1055,7 +1190,7 @@ final class LCAgentSessionManager {
             if let summary = latestDiffByPath[path], !summary.diffPreview.isEmpty {
                 section += "Recent diff (+\(summary.addedLines)/-\(summary.removedLines)):\n```diff\n\(summary.diffPreview)\n```\n"
             }
-            if let projectId = activeProjectId,
+            if let projectId = targetProjectId,
                let url = try? LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: path),
                let data = try? Data(contentsOf: url),
                data.count <= 256 * 1024,
@@ -1094,44 +1229,78 @@ final class LCAgentSessionManager {
 
         var reviewConfig = self.config
         reviewConfig.enableThinking = false
+        let fallbackFile = orderedPaths.first ?? ""
 
-        var responseText = ""
-        do {
-            let stream = LCAgentLLMClient.streamTurn(
-                config: reviewConfig,
-                systemPrompt: reviewSystemPrompt,
-                messages: [reviewMessage],
-                tools: []
-            )
-            for try await event in stream {
-                switch event {
-                case .textDelta(let delta):
-                    responseText += delta
-                case .completedTurn(let blocks, _, _):
-                    let finalPlain = blocks.compactMap { block -> String? in
-                        if case .text(let t) = block { return t }
-                        return nil
-                    }.joined(separator: "\n")
-                    if !finalPlain.isEmpty {
-                        responseText = finalPlain
-                    }
-                case .thinkingDelta, .toolInputDelta, .retryStatus:
-                    break
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.reviewThreadID == targetThreadID {
+                    self.isReviewing = false
+                    self.reviewThreadID = nil
+                    self.activeReviewTask = nil
                 }
             }
-            self.reviewFindings = Self.parseReviewFindings(from: responseText)
-        } catch {
-            let scrubbed = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
-            self.reviewFindings = [
-                LCAgentReviewFinding(
-                    severity: "low",
-                    file: orderedPaths.first ?? "",
-                    line: nil,
-                    title: "Code Review Could Not Complete",
-                    detail: scrubbed,
-                    isSelected: false
+
+            var responseText = ""
+            do {
+                let stream = LCAgentLLMClient.streamTurn(
+                    config: reviewConfig,
+                    systemPrompt: reviewSystemPrompt,
+                    messages: [reviewMessage],
+                    tools: []
                 )
-            ]
+                for try await event in stream {
+                    try Task.checkCancellation()
+                    switch event {
+                    case .textDelta(let delta):
+                        responseText += delta
+                    case .completedTurn(let blocks, _, _):
+                        let finalPlain = blocks.compactMap { block -> String? in
+                            if case .text(let t) = block { return t }
+                            return nil
+                        }.joined(separator: "\n")
+                        if !finalPlain.isEmpty {
+                            responseText = finalPlain
+                        }
+                    case .thinkingDelta, .toolInputDelta, .retryStatus:
+                        break
+                    }
+                }
+                guard !Task.isCancelled,
+                      self.reviewThreadID == targetThreadID,
+                      self.currentThread.id == targetThreadID else {
+                    return
+                }
+                self.reviewFindings = Self.parseReviewFindings(from: responseText)
+            } catch is CancellationError {
+                return
+            } catch LCAgentError.cancelled {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      self.reviewThreadID == targetThreadID,
+                      self.currentThread.id == targetThreadID else {
+                    return
+                }
+                let scrubbed = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
+                self.reviewFindings = [
+                    LCAgentReviewFinding(
+                        severity: "low",
+                        file: fallbackFile,
+                        line: nil,
+                        title: "Code Review Could Not Complete",
+                        detail: scrubbed,
+                        isSelected: false
+                    )
+                ]
+            }
+        }
+
+        activeReviewTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
         }
     }
 
@@ -1416,11 +1585,13 @@ final class LCAgentSessionManager {
 
     private func startAgentLoop(
         initialToolResults: [LCAgentContentBlock] = [],
-        pendingCallsToFinish: [LCAgentToolCall] = []
+        pendingCallsToFinish: [LCAgentToolCall] = [],
+        followUpImages: [LCAgentImageAttachment] = []
     ) {
         guard !isRunning else { return }
 
         isRunning = true
+        activeRunProjectId = activeProjectId
         runStartedAt = Date()
         currentTurnIndex = 0
         didAutoCheckpointThisRun = false
@@ -1441,14 +1612,16 @@ final class LCAgentSessionManager {
             guard let self else { return }
             await self.runAgentLoop(
                 initialToolResults: initialToolResults,
-                pendingCallsToFinish: pendingCallsToFinish
+                pendingCallsToFinish: pendingCallsToFinish,
+                followUpImages: followUpImages
             )
         }
     }
 
     private func runAgentLoop(
         initialToolResults: [LCAgentContentBlock],
-        pendingCallsToFinish: [LCAgentToolCall]
+        pendingCallsToFinish: [LCAgentToolCall],
+        followUpImages: [LCAgentImageAttachment] = []
     ) async {
         await beginContinuedProcessingTaskIfPermitted()
 
@@ -1457,6 +1630,7 @@ final class LCAgentSessionManager {
             // finish executing those tool calls and commit the combined .tool message first.
             if !initialToolResults.isEmpty || !pendingCallsToFinish.isEmpty {
                 var results = initialToolResults
+                pendingPartialToolResults = results
                 if let paused = await executeToolCallBatch(
                     pendingCallsToFinish,
                     priorResults: &results
@@ -1467,6 +1641,24 @@ final class LCAgentSessionManager {
                     currentThread.messages.append(
                         LCAgentMessage(role: .tool, blocks: results)
                     )
+                    pendingPartialToolResults = []
+                    if !followUpImages.isEmpty {
+                        var imageBlocks: [LCAgentContentBlock] = [
+                            .text("Attached image\(followUpImages.count == 1 ? "" : "s") accompanying the user's answer above:")
+                        ]
+                        for image in followUpImages {
+                            imageBlocks.append(
+                                .image(
+                                    dataBase64: image.dataBase64,
+                                    mimeType: image.mimeType,
+                                    caption: image.caption
+                                )
+                            )
+                        }
+                        currentThread.messages.append(
+                            LCAgentMessage(role: .user, blocks: imageBlocks)
+                        )
+                    }
                     currentThread.updatedAt = Date()
                     persistCurrentThread(saveEvenIfEmpty: true)
                 }
@@ -1478,15 +1670,27 @@ final class LCAgentSessionManager {
                 try Task.checkCancellation()
                 currentTurnIndex = turnIndex
 
-                // Inject any user mid-run steering messages before the next turn.
+                // Inject any user mid-run steering messages (including preserved image attachments) before the next turn.
                 if !queuedSteers.isEmpty {
                     let steers = queuedSteers
                     queuedSteers.removeAll()
                     let steerText = steers.count == 1
                         ? "[User steering update]\n\(steers[0].text)"
                         : "[User steering updates]\n" + steers.enumerated().map { "\($0.offset + 1). \($0.element.text)" }.joined(separator: "\n")
+                    var steerBlocks: [LCAgentContentBlock] = [.text(steerText)]
+                    for steer in steers {
+                        for image in steer.imageAttachments {
+                            steerBlocks.append(
+                                .image(
+                                    dataBase64: image.dataBase64,
+                                    mimeType: image.mimeType,
+                                    caption: image.caption
+                                )
+                            )
+                        }
+                    }
                     currentThread.messages.append(
-                        LCAgentMessage(role: .user, blocks: [.text(steerText)])
+                        LCAgentMessage(role: .user, blocks: steerBlocks)
                     )
                     currentThread.updatedAt = Date()
                     persistCurrentThread(saveEvenIfEmpty: true)
@@ -1608,6 +1812,7 @@ final class LCAgentSessionManager {
 
                 var turnToolResults: [LCAgentContentBlock] = []
                 turnToolResults.reserveCapacity(toolCalls.count)
+                pendingPartialToolResults = []
 
                 if let pausedForQuestions = await executeToolCallBatch(
                     toolCalls,
@@ -1621,12 +1826,15 @@ final class LCAgentSessionManager {
                 currentThread.messages.append(
                     LCAgentMessage(role: .tool, blocks: turnToolResults)
                 )
+                pendingPartialToolResults = []
                 currentThread.updatedAt = Date()
                 persistCurrentThread(saveEvenIfEmpty: true)
             }
 
             // Completed cleanly.
             isRunning = false
+            activeRunProjectId = nil
+            pendingPartialToolResults = []
             runStartedAt = nil
             currentTurnIndex = 0
             activeRunTask = nil
@@ -1649,6 +1857,9 @@ final class LCAgentSessionManager {
             // Cancellation is finalized by cancelRun(); just ensure cleanup if cancelled externally.
             if isRunning {
                 isRunning = false
+                activeRunProjectId = nil
+                pendingPartialToolResults = []
+                queuedSteers = []
                 runStartedAt = nil
                 currentTurnIndex = 0
                 activeRunTask = nil
@@ -1663,6 +1874,9 @@ final class LCAgentSessionManager {
         } catch LCAgentError.cancelled {
             if isRunning {
                 isRunning = false
+                activeRunProjectId = nil
+                pendingPartialToolResults = []
+                queuedSteers = []
                 runStartedAt = nil
                 currentTurnIndex = 0
                 activeRunTask = nil
@@ -1677,6 +1891,8 @@ final class LCAgentSessionManager {
         } catch {
             let scrubbed = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
             isRunning = false
+            activeRunProjectId = nil
+            pendingPartialToolResults = []
             runStartedAt = nil
             currentTurnIndex = 0
             activeRunTask = nil
@@ -1717,7 +1933,7 @@ final class LCAgentSessionManager {
 
             // Take a lazy automatic APFS snapshot right before the first mutating project edit in this run.
             if config.autoCheckpoint && !didAutoCheckpointThisRun && Self.isMutatingProjectTool(call.name) {
-                let targetProjectId = call.decodedArguments()?["project_id"]?.stringValue ?? activeProjectId
+                let targetProjectId = call.decodedArguments()?["project_id"]?.stringValue ?? activeRunProjectId
                 if let targetProjectId, !targetProjectId.isEmpty {
                     let projectDir = LCStudioProjectStore.projectDirectory(id: targetProjectId)
                     if FileManager.default.fileExists(atPath: projectDir.path) {
@@ -1731,11 +1947,11 @@ final class LCAgentSessionManager {
                 }
             }
 
-            let currentProjectId = activeProjectId
+            let pinnedProjectId = activeRunProjectId
             let bridge = buildBridge
             let outcome = await LCAgentToolRegistry.execute(
                 call: call,
-                activeProjectId: currentProjectId,
+                activeProjectId: pinnedProjectId,
                 buildBridge: bridge
             )
 
@@ -1747,6 +1963,7 @@ final class LCAgentSessionManager {
                 let beforeIds = Set(projects.map(\.id))
                 projects = LCStudioProjectStore.listProjects()
                 if let newest = projects.first(where: { !beforeIds.contains($0.id) }) {
+                    activeRunProjectId = newest.id
                     activeProjectId = newest.id
                     currentThread.projectId = newest.id
                 }
@@ -1764,6 +1981,7 @@ final class LCAgentSessionManager {
                 pendingRemainingToolCalls = Array(toolCalls.dropFirst(idx + 1))
 
                 isRunning = false
+                activeRunProjectId = nil
                 runStartedAt = nil
                 currentTurnIndex = 0
                 activeRunTask = nil
@@ -1793,6 +2011,7 @@ final class LCAgentSessionManager {
                 imageBase64: outcome.imageBase64
             )
             priorResults.append(.toolResult(payload))
+            pendingPartialToolResults = priorResults
         }
 
         return false
@@ -1807,12 +2026,13 @@ final class LCAgentSessionManager {
 
             Core capabilities via tools:
             1. Studio SwiftUI Projects (`list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `build_project`).
-            2. LiveContainer Apps & Multitask (`list_installed_apps`, `open_app_debug_studio`, `launch_app_multitask`).
+            2. LiveContainer Apps, Forensic Inspection & Multitask (`list_installed_apps`, `app_list_files`, `app_read_file`, `open_app_debug_studio`, `launch_app_multitask`).
             3. Live Debug Studio QA & Runtime Inspection (`debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`).
-            4. Binary Inspector Dump Store (`dumps_list`, `dump_summary`, `dump_search`, `dump_read_file`, `dump_diff`, `dump_write_note`).
+            4. Binary Inspector Dump Store (`dump_create_from_app`, `dumps_list`, `dump_summary`, `dump_search`, `dump_read_file`, `dump_diff`, `dump_write_note`, `dump_delete`).
             5. Apple Documentation & Human-in-the-loop (`apple_docs_lookup`, `ask_user`).
 
             Guidelines:
+            - When asked to inspect, reverse-engineer, security-audit, or dump any installed app, ALWAYS call `dump_create_from_app` FIRST (creates a permanent Organized Dump statically on disk with ObjC headers, Swift types, entitlements, functions, strings, and SQLite FTS5 index — no runtime execution or Debug Studio needed!). You also have `app_list_files` and `app_read_file` (with automatic binary plist decoding) to inspect installed `.app` bundles and data containers directly. Only use `open_app_debug_studio` when you specifically need live runtime console logs, network capture, screenshots, or UI interaction.
             - Always inspect existing files with `read_file` or `list_files` before editing.
             - Prefer exact surgical `edit_file` changes over rewriting entire files.
             - Target Swift 6.0 strict concurrency and modern iOS 27 SwiftUI APIs (`@Observable`, `@MainActor`, `NavigationStack`).
@@ -1821,7 +2041,8 @@ final class LCAgentSessionManager {
             """
         ]
 
-        if let projectId = activeProjectId,
+        let promptProjectId = isRunning ? activeRunProjectId : activeProjectId
+        if let projectId = promptProjectId,
            let project = projects.first(where: { $0.id == projectId }) ?? LCStudioProjectStore.loadProject(id: projectId) {
             let files = LCStudioProjectStore.listRelativeFiles(projectId: project.id)
             let filePreview = files.prefix(40).joined(separator: ", ")
@@ -1851,7 +2072,7 @@ final class LCAgentSessionManager {
                 "Debug Studio: Open for '\(appName)' (connected=\(debugManager.isConnected), pid=\(debugManager.telemetryStore.pid))."
             )
         } else {
-            sections.append("Debug Studio: Not currently open (call open_app_debug_studio to inspect an installed app).")
+            sections.append("Debug Studio: Not currently open (for static app inspection/dumping use dump_create_from_app, app_list_files, and app_read_file; only call open_app_debug_studio when live runtime logs, network capture, screenshots, or UI interaction are needed).")
         }
 
         return sections.joined(separator: "\n\n")
@@ -1874,6 +2095,28 @@ final class LCAgentSessionManager {
         }
     }
 
+    private func cancelActiveReview() {
+        activeReviewTask?.cancel()
+        activeReviewTask = nil
+        reviewThreadID = nil
+        if isReviewing {
+            isReviewing = false
+        }
+    }
+
+    private func recalculateThreadTokenTotals() {
+        var totalInput = 0
+        var totalOutput = 0
+        for message in currentThread.messages {
+            if let usage = message.usage {
+                totalInput += max(0, usage.inputTokens)
+                totalOutput += max(0, usage.outputTokens)
+            }
+        }
+        currentThread.totalInputTokens = totalInput
+        currentThread.totalOutputTokens = totalOutput
+    }
+
     private func clearPendingQuestionsState() {
         pendingQuestions = []
         pendingQuestionToolCall = nil
@@ -1882,21 +2125,46 @@ final class LCAgentSessionManager {
     }
 
     @discardableResult
-    private func repairUnansweredToolCallsIfNeeded(reason: String) -> Bool {
-        let missing = Self.unansweredToolCalls(in: currentThread.messages)
-        guard !missing.isEmpty else { return false }
-        let syntheticBlocks: [LCAgentContentBlock] = missing.map { call in
-            .toolResult(LCAgentToolResultPayload(
-                toolUseId: call.id,
-                name: call.name,
-                content: reason,
-                isError: true
-            ))
+    private func flushPartialAndRepairUnansweredToolCalls(
+        partialResults: [LCAgentContentBlock],
+        reason: String
+    ) -> Bool {
+        let unanswered = Self.unansweredToolCalls(in: currentThread.messages)
+        guard !unanswered.isEmpty else { return false }
+
+        let unansweredIds = Set(unanswered.map(\.id))
+        var partialById: [String: LCAgentContentBlock] = [:]
+        for block in partialResults {
+            if case .toolResult(let payload) = block,
+               unansweredIds.contains(payload.toolUseId) {
+                partialById[payload.toolUseId] = block
+            }
         }
+
+        var combinedBlocks: [LCAgentContentBlock] = []
+        combinedBlocks.reserveCapacity(unanswered.count)
+        for call in unanswered {
+            if let completed = partialById[call.id] {
+                combinedBlocks.append(completed)
+            } else {
+                combinedBlocks.append(.toolResult(LCAgentToolResultPayload(
+                    toolUseId: call.id,
+                    name: call.name,
+                    content: reason,
+                    isError: true
+                )))
+            }
+        }
+
         currentThread.messages.append(
-            LCAgentMessage(role: .tool, blocks: syntheticBlocks)
+            LCAgentMessage(role: .tool, blocks: combinedBlocks)
         )
         return true
+    }
+
+    @discardableResult
+    private func repairUnansweredToolCallsIfNeeded(reason: String) -> Bool {
+        flushPartialAndRepairUnansweredToolCalls(partialResults: [], reason: reason)
     }
 
     private static func unansweredToolCalls(in messages: [LCAgentMessage]) -> [LCAgentToolCall] {

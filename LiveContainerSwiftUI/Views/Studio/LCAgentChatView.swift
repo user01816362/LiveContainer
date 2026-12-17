@@ -11,6 +11,7 @@
 //  and a floating Liquid Glass composer hosted via safeAreaInset.
 //
 
+import ImageIO
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -48,6 +49,8 @@ struct LCAgentChatView: View {
     private let manager = LCAgentSessionManager.shared
     private let dumpStore = LCDumpStore.shared
 
+    private static let maxImageAttachments = 6
+
     @State private var composerText = ""
     @State private var attachments: [LCAgentComposerAttachment] = []
     @State private var imageAttachments: [LCAgentImageAttachment] = []
@@ -73,7 +76,56 @@ struct LCAgentChatView: View {
         let activeModelName = manager.activeModelOption?.displayName ?? manager.config.selectedModelID
         let supportsVision = manager.activeModelOption?.supportsVision ?? true
 
-        VStack(spacing: 0) {
+        LCAgentTranscriptScrollView(
+            messages: thread?.messages ?? [],
+            fileChanges: thread?.fileChanges ?? [],
+            isRunning: manager.isRunning,
+            pendingQuestions: manager.pendingQuestions,
+            wasInterrupted: thread?.wasInterrupted ?? false,
+            lastError: thread?.lastError,
+            lastErrorKind: manager.lastErrorKind,
+            needsConfiguration: needsConfiguration,
+            activeProject: activeProject,
+            activeDebugAppName: sharedModel.activeDebugApp?.displayName,
+            latestDumpName: dumpStore.entries.first?.displayName,
+            onSelectStarterPrompt: { prompt in
+                composerText = prompt
+                isComposerFocused = true
+            },
+            onOpenSettings: { showSettingsSheet = true },
+            onOpenModelSwitcher: { showModelSwitcherSheet = true },
+            onNewSession: {
+                manager.createNewSession(projectId: manager.activeProjectId)
+            },
+            onOpenFileInIDE: onOpenFileInIDE,
+            onPreviewImage: { image, caption in
+                previewImageItem = LCAgentImagePreviewItem(image: image, caption: caption)
+            },
+            onEditMessage: { messageID, existingText in
+                editingMessageDraft = LCAgentEditMessageDraft(id: messageID, originalText: existingText)
+            },
+            onRegenerateLast: {
+                manager.regenerateLastAssistantTurn()
+            },
+            onDeleteTurn: { messageID in
+                manager.deleteTurn(startingAt: messageID)
+            },
+            onSubmitQuestionAnswers: { answers in
+                manager.submitQuestionAnswers(answers)
+            },
+            onCancelQuestion: {
+                manager.cancelRun()
+            },
+            onResumeInterrupted: {
+                manager.resumeInterruptedRun()
+            },
+            onRetryLastTurn: {
+                manager.retryLastFailedTurn()
+            },
+            onDismissError: {
+                manager.dismissLastError()
+            }
+        ) {
             LCAgentChatHeaderBar(
                 providerName: manager.config.activeProvider.displayName,
                 modelDisplayName: activeModelName,
@@ -94,97 +146,55 @@ struct LCAgentChatView: View {
                     manager.createNewSession(projectId: manager.activeProjectId)
                 }
             )
-
-            LCAgentTranscriptScrollView(
-                messages: thread?.messages ?? [],
-                fileChanges: thread?.fileChanges ?? [],
+        } composerContent: {
+            LCAgentComposerBar(
+                text: $composerText,
+                isFocused: $isComposerFocused,
+                attachments: attachments,
+                imageAttachments: imageAttachments,
+                queuedSteers: manager.queuedSteers,
                 isRunning: manager.isRunning,
-                pendingQuestions: manager.pendingQuestions,
-                wasInterrupted: thread?.wasInterrupted ?? false,
-                lastError: thread?.lastError,
-                lastErrorKind: manager.lastErrorKind,
-                needsConfiguration: needsConfiguration,
-                activeProject: activeProject,
+                isCapturingScreenshot: isCapturingScreenshot,
+                supportsVision: supportsVision,
+                composerNotice: composerNotice,
+                hasActiveDebugApp: (DataManager.shared.model.activeDebugManager ?? sharedModel.activeDebugManager) != nil,
                 activeDebugAppName: sharedModel.activeDebugApp?.displayName,
-                latestDumpName: dumpStore.entries.first?.displayName,
-                onSelectStarterPrompt: { prompt in
-                    composerText = prompt
-                    isComposerFocused = true
+                activeProject: activeProject,
+                onCaptureDebugScreenshot: {
+                    Task { await captureDebugAppScreenshot() }
                 },
-                onOpenSettings: { showSettingsSheet = true },
-                onOpenModelSwitcher: { showModelSwitcherSheet = true },
-                onNewSession: {
-                    manager.createNewSession(projectId: manager.activeProjectId)
+                onPickPhotos: {
+                    if imageAttachments.count >= Self.maxImageAttachments {
+                        composerNotice = "You can attach up to \(Self.maxImageAttachments) images per message."
+                    } else {
+                        showPhotosPicker = true
+                    }
                 },
-                onOpenFileInIDE: onOpenFileInIDE,
+                onPasteClipboardImage: {
+                    Task { await pasteClipboardImage() }
+                },
+                onToggleDebugContext: toggleDebugAppAttachment,
+                onPickDump: { showDumpPickerSheet = true },
+                onToggleProjectContext: toggleActiveProjectAttachment,
+                onRemoveAttachment: removeAttachment,
+                onRemoveImageAttachment: removeImageAttachment,
                 onPreviewImage: { image, caption in
                     previewImageItem = LCAgentImagePreviewItem(image: image, caption: caption)
                 },
-                onEditMessage: { messageID, existingText in
-                    editingMessageDraft = LCAgentEditMessageDraft(id: messageID, originalText: existingText)
+                onRemoveQueuedSteer: { steerID in
+                    manager.removeQueuedSteer(id: steerID)
                 },
-                onRegenerateLast: {
-                    manager.regenerateLastAssistantTurn()
-                },
-                onDeleteTurn: { messageID in
-                    manager.deleteTurn(startingAt: messageID)
-                },
-                onSubmitQuestionAnswers: { answers in
-                    manager.submitQuestionAnswers(answers)
-                },
-                onResumeInterrupted: {
-                    manager.resumeInterruptedRun()
-                },
-                onRetryLastTurn: {
-                    manager.retryLastFailedTurn()
-                },
-                onDismissError: {
-                    manager.dismissLastError()
+                onDismissNotice: { composerNotice = nil },
+                onSend: sendOrSteerPrompt,
+                onCancel: {
+                    manager.cancelRun()
                 }
-            ) {
-                LCAgentComposerBar(
-                    text: $composerText,
-                    isFocused: $isComposerFocused,
-                    attachments: attachments,
-                    imageAttachments: imageAttachments,
-                    queuedSteers: manager.queuedSteers,
-                    isRunning: manager.isRunning,
-                    isCapturingScreenshot: isCapturingScreenshot,
-                    supportsVision: supportsVision,
-                    composerNotice: composerNotice,
-                    hasActiveDebugApp: (DataManager.shared.model.activeDebugManager ?? sharedModel.activeDebugManager) != nil,
-                    activeDebugAppName: sharedModel.activeDebugApp?.displayName,
-                    activeProject: activeProject,
-                    onCaptureDebugScreenshot: {
-                        Task { await captureDebugAppScreenshot() }
-                    },
-                    onPickPhotos: { showPhotosPicker = true },
-                    onPasteClipboardImage: {
-                        Task { await pasteClipboardImage() }
-                    },
-                    onToggleDebugContext: toggleDebugAppAttachment,
-                    onPickDump: { showDumpPickerSheet = true },
-                    onToggleProjectContext: toggleActiveProjectAttachment,
-                    onRemoveAttachment: removeAttachment,
-                    onRemoveImageAttachment: removeImageAttachment,
-                    onPreviewImage: { image, caption in
-                        previewImageItem = LCAgentImagePreviewItem(image: image, caption: caption)
-                    },
-                    onRemoveQueuedSteer: { steerID in
-                        manager.removeQueuedSteer(id: steerID)
-                    },
-                    onDismissNotice: { composerNotice = nil },
-                    onSend: sendOrSteerPrompt,
-                    onCancel: {
-                        manager.cancelRun()
-                    }
-                )
-            }
+            )
         }
         .photosPicker(
             isPresented: $showPhotosPicker,
             selection: $selectedPhotoItems,
-            maxSelectionCount: 4,
+            maxSelectionCount: max(1, Self.maxImageAttachments - imageAttachments.count),
             matching: .images
         )
         .onChange(of: selectedPhotoItems) { _, newItems in
@@ -263,6 +273,10 @@ struct LCAgentChatView: View {
     }
 
     private func captureDebugAppScreenshot() async {
+        guard imageAttachments.count < Self.maxImageAttachments else {
+            composerNotice = "You can attach up to \(Self.maxImageAttachments) images per message."
+            return
+        }
         guard let debugManager = DataManager.shared.model.activeDebugManager ?? sharedModel.activeDebugManager else {
             composerNotice = "No active Debug Studio app is running. Launch an app in Debug Mode to capture a screenshot."
             return
@@ -273,15 +287,28 @@ struct LCAgentChatView: View {
 
         do {
             let result = try await debugManager.captureScreenshot(includeTree: false, maxWidth: 1080)
-            guard !result.pngBase64.isEmpty else {
+            guard !result.pngBase64.isEmpty,
+                  let rawData = Data(base64Encoded: result.pngBase64, options: .ignoreUnknownCharacters) else {
                 composerNotice = "Debug app returned an empty screenshot."
+                return
+            }
+            guard let jpegBase64 = await LCAgentImageProcessor.encodeDownscaledJPEG(
+                from: rawData,
+                maxDimension: 1280,
+                quality: 0.78
+            ) else {
+                composerNotice = "Could not compress captured debug screenshot."
+                return
+            }
+            guard imageAttachments.count < Self.maxImageAttachments else {
+                composerNotice = "You can attach up to \(Self.maxImageAttachments) images per message."
                 return
             }
             let appLabel = sharedModel.activeDebugApp?.displayName ?? "Debug App"
             imageAttachments.append(
                 LCAgentImageAttachment(
-                    dataBase64: result.pngBase64,
-                    mimeType: "image/png",
+                    dataBase64: jpegBase64,
+                    mimeType: "image/jpeg",
                     caption: "\(appLabel) (\(result.width)×\(result.height))"
                 )
             )
@@ -291,30 +318,65 @@ struct LCAgentChatView: View {
     }
 
     private func loadPickedPhotos(_ items: [PhotosPickerItem]) async {
+        var failedCount = 0
+        var lastErrorDescription: String?
+        var skippedForLimit = false
+
         for item in items {
-            do {
-                if let rawData = try await item.loadTransferable(type: Data.self),
-                   let base64 = await LCAgentImageProcessor.encodeDownscaledJPEG(from: rawData) {
-                    imageAttachments.append(
-                        LCAgentImageAttachment(
-                            dataBase64: base64,
-                            mimeType: "image/jpeg",
-                            caption: nil
-                        )
-                    )
-                }
-            } catch {
-                composerNotice = "Could not load selected photo: \(error.localizedDescription)"
+            if imageAttachments.count >= Self.maxImageAttachments {
+                skippedForLimit = true
+                break
             }
+            do {
+                guard let rawData = try await item.loadTransferable(type: Data.self),
+                      let base64 = await LCAgentImageProcessor.encodeDownscaledJPEG(from: rawData) else {
+                    failedCount += 1
+                    continue
+                }
+                if imageAttachments.count >= Self.maxImageAttachments {
+                    skippedForLimit = true
+                    break
+                }
+                imageAttachments.append(
+                    LCAgentImageAttachment(
+                        dataBase64: base64,
+                        mimeType: "image/jpeg",
+                        caption: nil
+                    )
+                )
+            } catch {
+                failedCount += 1
+                lastErrorDescription = error.localizedDescription
+            }
+        }
+
+        if failedCount > 0 {
+            if failedCount == 1, let lastErrorDescription {
+                composerNotice = "Could not load selected photo: \(lastErrorDescription)"
+            } else if failedCount == 1 {
+                composerNotice = "Could not load or decode the selected photo."
+            } else {
+                composerNotice = "Could not load \(failedCount) selected photos."
+            }
+        } else if skippedForLimit {
+            composerNotice = "You can attach up to \(Self.maxImageAttachments) images per message."
         }
     }
 
     private func pasteClipboardImage() async {
+        guard imageAttachments.count < Self.maxImageAttachments else {
+            composerNotice = "You can attach up to \(Self.maxImageAttachments) images per message."
+            return
+        }
         guard let image = UIPasteboard.general.image else {
             composerNotice = "No image found on the clipboard."
             return
         }
         if let base64 = await LCAgentImageProcessor.encodeDownscaledJPEG(from: image) {
+            guard imageAttachments.count < Self.maxImageAttachments else {
+                composerNotice = "You can attach up to \(Self.maxImageAttachments) images per message."
+                return
+            }
             imageAttachments.append(
                 LCAgentImageAttachment(
                     dataBase64: base64,
@@ -414,8 +476,7 @@ private enum LCAgentImageProcessor {
         quality: CGFloat = 0.8
     ) async -> String? {
         await Task.detached(priority: .userInitiated) {
-            guard let image = UIImage(data: rawData) else { return nil }
-            return downscaleAndEncode(image, maxDimension: maxDimension, quality: quality)
+            downscaleAndEncode(data: rawData, maxDimension: maxDimension, quality: quality)
         }.value
     }
 
@@ -427,6 +488,34 @@ private enum LCAgentImageProcessor {
         await Task.detached(priority: .userInitiated) {
             downscaleAndEncode(image, maxDimension: maxDimension, quality: quality)
         }.value
+    }
+
+    private nonisolated static func downscaleAndEncode(
+        data rawData: Data,
+        maxDimension: CGFloat,
+        quality: CGFloat
+    ) -> String? {
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false
+        ]
+        guard let source = CGImageSourceCreateWithData(rawData as CFData, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let maxPixels = max(1, Int(maxDimension.rounded()))
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixels
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbnailImage = UIImage(cgImage: cgImage)
+        guard let jpegData = thumbnailImage.jpegData(compressionQuality: quality) else {
+            return nil
+        }
+        return jpegData.base64EncodedString()
     }
 
     private nonisolated static func downscaleAndEncode(
@@ -464,6 +553,7 @@ private enum LCAgentImageProcessor {
 
 private struct LCAgentChatHeaderBar: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let providerName: String
     let modelDisplayName: String
@@ -508,104 +598,117 @@ private struct LCAgentChatHeaderBar: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
-            // Tappable Quick Model & Provider Switcher Pill
-            Button(action: onOpenModelSwitcher) {
-                HStack(spacing: 6) {
-                    Image(systemName: needsConfiguration ? "key.fill" : "sparkles")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(needsConfiguration ? AnyShapeStyle(.orange) : AnyShapeStyle(.tint))
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                // Tappable Quick Model & Provider Switcher Pill
+                Button(action: onOpenModelSwitcher) {
+                    HStack(spacing: 6) {
+                        Image(systemName: needsConfiguration ? "key.fill" : "sparkles")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(needsConfiguration ? AnyShapeStyle(.orange) : AnyShapeStyle(.tint))
+                            .accessibilityHidden(true)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(modelDisplayName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                            HStack(spacing: 4) {
+                                Text(providerName)
+                                    .layoutPriority(1)
+                                    .lineLimit(1)
+                                if !dynamicTypeSize.isAccessibilitySize,
+                                   let activeProjectName,
+                                   !activeProjectName.isEmpty {
+                                    Text("·")
+                                        .accessibilityHidden(true)
+                                    Text(activeProjectName)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .layoutPriority(1)
+                .accessibilityLabel("Active model \(modelDisplayName) on \(providerName)")
+                .accessibilityHint("Opens quick model and provider switcher.")
+                .accessibilityShowsLargeContentViewer {
+                    Label(modelDisplayName, systemImage: needsConfiguration ? "key.fill" : "sparkles")
+                }
+
+                Spacer(minLength: 2)
+
+                // Context Usage Pill & Popover
+                Button {
+                    showContextPopover = true
+                } label: {
+                    HStack(spacing: 5) {
+                        ZStack {
+                            Circle()
+                                .stroke(Color.primary.opacity(0.14), lineWidth: 2.2)
+                            Circle()
+                                .trim(from: 0, to: max(usageRatio, totalTokens > 0 ? 0.04 : 0))
+                                .stroke(usageTint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                        }
+                        .frame(width: 14, height: 14)
                         .accessibilityHidden(true)
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(modelDisplayName)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-
-                        HStack(spacing: 4) {
-                            Text(providerName)
-                            if let activeProjectName, !activeProjectName.isEmpty {
-                                Text("·")
-                                Text(activeProjectName)
-                            }
-                        }
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        Text(
+                            totalTokens > 0
+                                ? LCAgentDisplayHelpers.formatTokenCount(totalTokens, includeUnit: false)
+                                : LCAgentDisplayHelpers.formatContextWindow(contextWindow)
+                        )
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(usageRatio >= 0.75 ? usageTint : Color.primary)
                         .lineLimit(1)
                     }
-
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .contentShape(Capsule())
                 }
-                .padding(.horizontal, 12)
-                .frame(minHeight: 44)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .layoutPriority(1)
-            .accessibilityLabel("Active model \(modelDisplayName) on \(providerName)")
-            .accessibilityHint("Opens quick model and provider switcher.")
-
-            Spacer(minLength: 2)
-
-            // Context Usage Pill & Popover
-            Button {
-                showContextPopover = true
-            } label: {
-                HStack(spacing: 5) {
-                    ZStack {
-                        Circle()
-                            .stroke(Color.primary.opacity(0.14), lineWidth: 2.2)
-                        Circle()
-                            .trim(from: 0, to: max(usageRatio, totalTokens > 0 ? 0.04 : 0))
-                            .stroke(usageTint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                            .rotationEffect(.degrees(-90))
-                    }
-                    .frame(width: 14, height: 14)
-                    .accessibilityHidden(true)
-
-                    Text(
-                        totalTokens > 0
-                            ? LCAgentDisplayHelpers.formatTokenCount(totalTokens, includeUnit: false)
-                            : LCAgentDisplayHelpers.formatContextWindow(contextWindow)
+                .buttonStyle(.plain)
+                .fixedSize()
+                .accessibilityLabel("Context usage \(usagePercent) percent, \(totalTokens) of \(contextWindow) tokens")
+                .accessibilityHint("Shows detailed token breakdown and session reset options.")
+                .accessibilityShowsLargeContentViewer {
+                    Label("Context \(usagePercent)%", systemImage: "gauge.with.dots.needle.67percent")
+                }
+                .popover(isPresented: $showContextPopover, arrowEdge: .top) {
+                    LCAgentContextUsagePopover(
+                        modelDisplayName: modelDisplayName,
+                        inputTokens: inputTokens,
+                        outputTokens: outputTokens,
+                        cacheReadTokens: cacheReadTokens,
+                        estimatedCostUSD: estimatedCostUSD,
+                        contextWindow: contextWindow,
+                        usageRatio: usageRatio,
+                        usageTint: usageTint,
+                        onStartFreshSession: {
+                            showContextPopover = false
+                            onNewSession()
+                        }
                     )
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(usageRatio >= 0.75 ? usageTint : Color.primary)
-                    .lineLimit(1)
+                    .presentationCompactAdaptation(.popover)
                 }
-                .padding(.horizontal, 10)
-                .frame(minWidth: 44, minHeight: 44)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Context usage \(usagePercent) percent, \(totalTokens) of \(contextWindow) tokens")
-            .accessibilityHint("Shows detailed token breakdown and session reset options.")
-            .popover(isPresented: $showContextPopover, arrowEdge: .top) {
-                LCAgentContextUsagePopover(
-                    modelDisplayName: modelDisplayName,
-                    inputTokens: inputTokens,
-                    outputTokens: outputTokens,
-                    cacheReadTokens: cacheReadTokens,
-                    estimatedCostUSD: estimatedCostUSD,
-                    contextWindow: contextWindow,
-                    usageRatio: usageRatio,
-                    usageTint: usageTint,
-                    onStartFreshSession: {
-                        showContextPopover = false
-                        onNewSession()
-                    }
-                )
-                .presentationCompactAdaptation(.popover)
-            }
 
-            // Right Action Cluster (44x44 touch targets)
-            GlassEffectContainer(spacing: 6) {
+                // Right Action Cluster (44x44 touch targets)
                 HStack(spacing: 0) {
                     if horizontalSizeClass == .regular {
                         Button(action: onOpenSessions) {
@@ -615,6 +718,9 @@ private struct LCAgentChatHeaderBar: View {
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Session History")
+                        .accessibilityShowsLargeContentViewer {
+                            Label("Session History", systemImage: "clock")
+                        }
 
                         Button(action: onOpenCheckpoints) {
                             Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
@@ -623,6 +729,9 @@ private struct LCAgentChatHeaderBar: View {
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Workspace Checkpoints")
+                        .accessibilityShowsLargeContentViewer {
+                            Label("Checkpoints", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                        }
 
                         Button(action: onOpenReview) {
                             ZStack(alignment: .topTrailing) {
@@ -639,6 +748,20 @@ private struct LCAgentChatHeaderBar: View {
                             .contentShape(Rectangle())
                         }
                         .accessibilityLabel(reviewFindingsCount > 0 ? "Fresh-Eyes Review, \(reviewFindingsCount) findings" : "Fresh-Eyes Review")
+                        .accessibilityShowsLargeContentViewer {
+                            Label("Fresh-Eyes Review", systemImage: "checkmark.shield")
+                        }
+
+                        Button(action: onOpenSettings) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.subheadline)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Provider & Auth Settings")
+                        .accessibilityShowsLargeContentViewer {
+                            Label("Settings", systemImage: "slider.horizontal.3")
+                        }
 
                         Button(action: onNewSession) {
                             Image(systemName: "square.and.pencil")
@@ -647,6 +770,9 @@ private struct LCAgentChatHeaderBar: View {
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("New Agent Session")
+                        .accessibilityShowsLargeContentViewer {
+                            Label("New Session", systemImage: "square.and.pencil")
+                        }
                     } else {
                         Button(action: onNewSession) {
                             Image(systemName: "square.and.pencil")
@@ -655,6 +781,9 @@ private struct LCAgentChatHeaderBar: View {
                                 .contentShape(Rectangle())
                         }
                         .accessibilityLabel("New Agent Session")
+                        .accessibilityShowsLargeContentViewer {
+                            Label("New Session", systemImage: "square.and.pencil")
+                        }
 
                         Menu {
                             Button("Session History", systemImage: "clock", action: onOpenSessions)
@@ -681,10 +810,14 @@ private struct LCAgentChatHeaderBar: View {
                             .contentShape(Rectangle())
                         }
                         .accessibilityLabel(reviewFindingsCount > 0 ? "Agent tools menu, \(reviewFindingsCount) review findings" : "Agent tools menu")
+                        .accessibilityShowsLargeContentViewer {
+                            Label("Agent Tools", systemImage: "ellipsis")
+                        }
                     }
                 }
                 .foregroundStyle(.primary)
-                .glassEffect(.regular, in: .capsule)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .fixedSize()
             }
         }
         .padding(.horizontal, 12)
@@ -752,21 +885,23 @@ private struct LCAgentContextUsagePopover: View {
                 Button(action: onStartFreshSession) {
                     Label("Start Fresh Session", systemImage: "square.and.pencil")
                         .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 36)
                 }
                 .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .buttonSizing(.flexible)
                 .tint(usageTint)
             } else {
                 Button(action: onStartFreshSession) {
                     Label("Start Fresh Session", systemImage: "square.and.pencil")
                         .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity, minHeight: 36)
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .buttonSizing(.flexible)
             }
         }
         .padding(16)
-        .frame(width: 270)
+        .frame(minWidth: 240, idealWidth: 270, maxWidth: 340)
     }
 
     private func popoverRow(label: String, value: String, valueTint: Color = .primary) -> some View {
@@ -793,18 +928,66 @@ private struct LCAgentQuickModelSwitcherSheet: View {
 
     let onOpenFullSettings: () -> Void
 
+    private struct ProviderCatalogState: Equatable {
+        let models: [LCAgentModelOption]
+        let isFallback: Bool
+        let errorMessage: String?
+        let fetchedAt: Date?
+        let isLoading: Bool
+    }
+
+    private struct FetchTrigger: Equatable {
+        let provider: LCAgentProviderKind
+        let refreshNonce: Int
+    }
+
     @State private var selectedProvider: LCAgentProviderKind = LCAgentSessionManager.shared.config.activeProvider
     @State private var searchText = ""
+    @State private var catalogByProvider: [LCAgentProviderKind: ProviderCatalogState] = [:]
+    @State private var refreshNonce = 0
+    @State private var forceRefreshPending = false
 
-    private var previewConfig: LCAgentProviderConfig {
+    private func previewConfig(for provider: LCAgentProviderKind) -> LCAgentProviderConfig {
         var cfg = manager.config
-        cfg.activeProvider = selectedProvider
+        cfg.activeProvider = provider
         return cfg
     }
 
+    private var activeCatalogState: ProviderCatalogState {
+        if let local = catalogByProvider[selectedProvider] {
+            return local
+        }
+        if selectedProvider == manager.config.activeProvider {
+            let matching = manager.availableModels.filter { $0.provider == selectedProvider }
+            if !matching.isEmpty && !manager.isUsingFallbackModels {
+                return ProviderCatalogState(
+                    models: matching,
+                    isFallback: false,
+                    errorMessage: manager.modelFetchError,
+                    fetchedAt: manager.lastModelsFetchedAt,
+                    isLoading: manager.isLoadingModels
+                )
+            }
+            return ProviderCatalogState(
+                models: matching.isEmpty ? selectedProvider.fallbackModels : matching,
+                isFallback: true,
+                errorMessage: manager.modelFetchError,
+                fetchedAt: nil,
+                isLoading: manager.isLoadingModels
+            )
+        }
+        return ProviderCatalogState(
+            models: selectedProvider.fallbackModels,
+            isFallback: true,
+            errorMessage: nil,
+            fetchedAt: nil,
+            isLoading: true
+        )
+    }
+
     private var providerModels: [LCAgentModelOption] {
-        let fetched = manager.availableModels.filter { $0.provider == selectedProvider }
-        return fetched.isEmpty ? selectedProvider.fallbackModels : fetched
+        let models = activeCatalogState.models
+        return models.isEmpty ? selectedProvider.fallbackModels : models
     }
 
     private var trimmedSearch: String {
@@ -830,10 +1013,12 @@ private struct LCAgentQuickModelSwitcherSheet: View {
         if selectedProvider == manager.config.activeProvider {
             return manager.config.selectedModelID
         }
-        return previewConfig.selectedModelID
+        return previewConfig(for: selectedProvider).selectedModelID
     }
 
     var body: some View {
+        let state = activeCatalogState
+
         NavigationStack {
             VStack(spacing: 0) {
                 // Horizontal provider chips with cached credential status dots
@@ -899,9 +1084,9 @@ private struct LCAgentQuickModelSwitcherSheet: View {
                 }
 
                 List {
-                    // Live / Fallback status header
+                    // Live / Fallback status header (strictly scoped to selectedProvider)
                     Section {
-                        if manager.isLoadingModels {
+                        if state.isLoading {
                             HStack(spacing: 10) {
                                 ProgressView()
                                     .controlSize(.small)
@@ -909,37 +1094,58 @@ private struct LCAgentQuickModelSwitcherSheet: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
-                        } else if manager.isUsingFallbackModels {
-                            HStack(spacing: 10) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Showing Built-in Defaults")
-                                        .font(.caption.weight(.semibold))
-                                    Text(manager.modelFetchError ?? "Configure credentials or retry to load live models.")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                }
-                                Spacer(minLength: 6)
-                                Button("Retry") {
-                                    Task {
-                                        await manager.refreshModels(configOverride: previewConfig, force: true)
+                        } else if state.isFallback {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .center, spacing: 10) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Showing Built-in Defaults")
+                                            .font(.caption.weight(.semibold))
+                                        Text(state.errorMessage ?? "Configure credentials or retry to load live models.")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
+                                    Spacer(minLength: 6)
+                                    Button("Retry") {
+                                        triggerForceRefresh()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(alignment: .top, spacing: 10) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .foregroundStyle(.orange)
+                                            .accessibilityHidden(true)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Showing Built-in Defaults")
+                                                .font(.caption.weight(.semibold))
+                                            Text(state.errorMessage ?? "Configure credentials or retry to load live models.")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
+                                    Button("Retry") {
+                                        triggerForceRefresh()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .buttonSizing(.flexible)
+                                }
                             }
                         } else {
                             HStack(spacing: 8) {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(.green)
                                     .accessibilityHidden(true)
-                                Text("\(providerModels.count) live models")
+                                Text("^[\(providerModels.count) live model](inflect: true)")
                                     .font(.caption.weight(.semibold))
                                 Spacer()
-                                if let fetchedAt = manager.lastModelsFetchedAt {
+                                if let fetchedAt = state.fetchedAt {
                                     Text(LCAgentDisplayHelpers.formatTimeOnly(fetchedAt))
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
@@ -972,7 +1178,7 @@ private struct LCAgentQuickModelSwitcherSheet: View {
                     }
 
                     Section {
-                        if filteredModels.isEmpty && !manager.isLoadingModels {
+                        if filteredModels.isEmpty && !state.isLoading {
                             ContentUnavailableView.search(text: searchText)
                                 .listRowBackground(Color.clear)
                         } else {
@@ -1023,33 +1229,126 @@ private struct LCAgentQuickModelSwitcherSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        Task {
-                            await manager.refreshModels(configOverride: previewConfig, force: true)
-                        }
+                        triggerForceRefresh()
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
-                    .disabled(manager.isLoadingModels)
+                    .disabled(state.isLoading)
                     .accessibilityLabel("Refresh Models")
                 }
             }
-            .task(id: selectedProvider) {
-                await manager.refreshModels(configOverride: previewConfig, force: false)
+            .task(id: FetchTrigger(provider: selectedProvider, refreshNonce: refreshNonce)) {
+                let shouldForce = forceRefreshPending
+                forceRefreshPending = false
+                await loadCatalog(for: selectedProvider, force: shouldForce)
             }
-            .onDisappear {
-                if selectedProvider != manager.config.activeProvider {
-                    Task {
-                        await manager.refreshModels(force: false)
-                    }
-                }
+        }
+    }
+
+    private func triggerForceRefresh() {
+        forceRefreshPending = true
+        refreshNonce &+= 1
+    }
+
+    private func loadCatalog(for provider: LCAgentProviderKind, force: Bool) async {
+        // Reuse fresh local live catalog unless force-refreshed
+        if !force,
+           let existing = catalogByProvider[provider],
+           !existing.isFallback,
+           !existing.models.isEmpty,
+           let fetchedAt = existing.fetchedAt,
+           Date().timeIntervalSince(fetchedAt) < 300 {
+            return
+        }
+
+        // Seed from manager's active catalog cache without clobbering manager state
+        if !force,
+           provider == manager.config.activeProvider,
+           !manager.isUsingFallbackModels,
+           let fetchedAt = manager.lastModelsFetchedAt,
+           Date().timeIntervalSince(fetchedAt) < 300 {
+            let matching = manager.availableModels.filter { $0.provider == provider }
+            if !matching.isEmpty {
+                catalogByProvider[provider] = ProviderCatalogState(
+                    models: matching,
+                    isFallback: false,
+                    errorMessage: nil,
+                    fetchedAt: fetchedAt,
+                    isLoading: false
+                )
+                return
             }
+        }
+
+        let prior = catalogByProvider[provider]
+        let targetConfig = previewConfig(for: provider)
+        catalogByProvider[provider] = ProviderCatalogState(
+            models: prior?.models ?? provider.fallbackModels,
+            isFallback: prior?.isFallback ?? true,
+            errorMessage: nil,
+            fetchedAt: prior?.fetchedAt,
+            isLoading: true
+        )
+
+        do {
+            let result = try await LCAgentLLMClient.fetchModelCatalog(config: targetConfig)
+            guard !Task.isCancelled else { return }
+
+            if !result.isFallback && !result.models.isEmpty {
+                catalogByProvider[provider] = ProviderCatalogState(
+                    models: result.models,
+                    isFallback: false,
+                    errorMessage: nil,
+                    fetchedAt: result.fetchedAt,
+                    isLoading: false
+                )
+                // Persists to disk cache and only updates manager.availableModels when matching active provider
+                manager.applyFetchedModels(result.models, for: targetConfig)
+            } else {
+                catalogByProvider[provider] = ProviderCatalogState(
+                    models: result.models.isEmpty ? provider.fallbackModels : result.models,
+                    isFallback: true,
+                    errorMessage: result.fetchError,
+                    fetchedAt: nil,
+                    isLoading: false
+                )
+            }
+        } catch is CancellationError {
+            if let current = catalogByProvider[provider], current.isLoading {
+                catalogByProvider[provider] = ProviderCatalogState(
+                    models: current.models,
+                    isFallback: current.isFallback,
+                    errorMessage: current.errorMessage,
+                    fetchedAt: current.fetchedAt,
+                    isLoading: false
+                )
+            }
+        } catch LCAgentError.cancelled {
+            if let current = catalogByProvider[provider], current.isLoading {
+                catalogByProvider[provider] = ProviderCatalogState(
+                    models: current.models,
+                    isFallback: current.isFallback,
+                    errorMessage: current.errorMessage,
+                    fetchedAt: current.fetchedAt,
+                    isLoading: false
+                )
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            catalogByProvider[provider] = ProviderCatalogState(
+                models: provider.fallbackModels,
+                isFallback: true,
+                errorMessage: error.localizedDescription,
+                fetchedAt: nil,
+                isLoading: false
+            )
         }
     }
 }
 
 // MARK: - Smart Auto-Follow Transcript Scroll Area
 
-private struct LCAgentTranscriptScrollView<ComposerContent: View>: View {
+private struct LCAgentTranscriptScrollView<HeaderContent: View, ComposerContent: View>: View {
     let messages: [LCAgentMessage]
     let fileChanges: [LCAgentFileChangeSummary]
     let isRunning: Bool
@@ -1072,9 +1371,11 @@ private struct LCAgentTranscriptScrollView<ComposerContent: View>: View {
     let onRegenerateLast: () -> Void
     let onDeleteTurn: (UUID) -> Void
     let onSubmitQuestionAnswers: ([String: String]) -> Void
+    let onCancelQuestion: () -> Void
     let onResumeInterrupted: () -> Void
     let onRetryLastTurn: () -> Void
     let onDismissError: () -> Void
+    @ViewBuilder let headerContent: () -> HeaderContent
     @ViewBuilder let composerContent: () -> ComposerContent
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1121,7 +1422,8 @@ private struct LCAgentTranscriptScrollView<ComposerContent: View>: View {
                     if !pendingQuestions.isEmpty {
                         LCAgentQuestionCard(
                             questions: pendingQuestions,
-                            onSubmit: onSubmitQuestionAnswers
+                            onSubmit: onSubmitQuestionAnswers,
+                            onCancel: onCancelQuestion
                         )
                     }
 
@@ -1148,7 +1450,7 @@ private struct LCAgentTranscriptScrollView<ComposerContent: View>: View {
                 .padding(.top, 6)
             }
             .defaultScrollAnchor(.bottom)
-            .scrollEdgeEffectStyle(.hard, for: .top)
+            .scrollEdgeEffectStyle(.soft, for: .top)
             .scrollDismissesKeyboard(.interactively)
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 let distanceFromBottom = geometry.contentSize.height - (geometry.contentOffset.y + geometry.containerSize.height)
@@ -1202,6 +1504,9 @@ private struct LCAgentTranscriptScrollView<ComposerContent: View>: View {
                 }
             }
             .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: isFollowingBottom)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                headerContent()
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 composerContent()
             }
@@ -1441,7 +1746,7 @@ private struct LCAgentWelcomeEmptyState: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Configure Provider / API Key")
                                 .font(.headline)
-                            Text("Add credentials for Anthropic, OpenAI, Gemini, AWS Bedrock, Azure OpenAI, xAI, Groq, Mistral, DeepSeek, or OpenRouter—or connect a local Ollama / LM Studio endpoint.")
+                            Text("Add credentials for Anthropic, OpenAI, Gemini, AWS Bedrock, Azure OpenAI, xAI, Groq, Mistral, DeepSeek, or OpenRouter—connect a local Ollama / LM Studio endpoint, or switch to Apple On-Device (no API key needed).")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1451,9 +1756,10 @@ private struct LCAgentWelcomeEmptyState: View {
                     Button(action: onOpenSettings) {
                         Label("Open Provider Settings", systemImage: "slider.horizontal.3")
                             .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 40)
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .buttonSizing(.flexible)
                 }
                 .padding(14)
                 .background {
@@ -1641,6 +1947,7 @@ private struct LCAgentMessageRow: View {
                     attachedContextLabels: message.attachedContextLabels ?? [],
                     imageBlocks: indexedImages(from: message.imageBlocks),
                     createdAt: message.createdAt,
+                    isRunning: isRunning,
                     onPreviewImage: onPreviewImage,
                     onEdit: {
                         onEditMessage(message.id, message.displayText)
@@ -1710,6 +2017,7 @@ private struct LCAgentUserBubble: View {
     let attachedContextLabels: [String]
     let imageBlocks: [LCAgentImageBlockItem]
     let createdAt: Date
+    let isRunning: Bool
     let onPreviewImage: (UIImage, String?) -> Void
     let onEdit: () -> Void
     let onDelete: () -> Void
@@ -1724,7 +2032,6 @@ private struct LCAgentUserBubble: View {
                         }
                     }
                 }
-                .frame(maxWidth: 320, alignment: .trailing)
             }
 
             if !imageBlocks.isEmpty {
@@ -1745,7 +2052,6 @@ private struct LCAgentUserBubble: View {
                         }
                     }
                 }
-                .frame(maxWidth: 320, alignment: .trailing)
             }
 
             if !displayText.isEmpty {
@@ -1759,12 +2065,11 @@ private struct LCAgentUserBubble: View {
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
                             .fill(Color.accentColor)
                     }
-                    .frame(maxWidth: 320, alignment: .trailing)
             }
 
             Text(LCAgentDisplayHelpers.formatTimeOnly(createdAt))
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .padding(.trailing, 4)
         }
         .contextMenu {
@@ -1772,9 +2077,16 @@ private struct LCAgentUserBubble: View {
                 Button("Copy", systemImage: "doc.on.doc") {
                     UIPasteboard.general.string = displayText
                 }
-                Button("Edit & Resend", systemImage: "pencil", action: onEdit)
+                if !isRunning {
+                    Button("Edit & Resend", systemImage: "pencil", action: onEdit)
+                }
             }
-            Button("Delete Turn", systemImage: "trash", role: .destructive, action: onDelete)
+            if !isRunning {
+                Button("Delete Turn", systemImage: "trash", role: .destructive, action: onDelete)
+            }
+        }
+        .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in
+            min(width * 0.82, 480)
         }
     }
 }
@@ -1894,7 +2206,7 @@ private struct LCAgentAssistantMessageBody: View {
                     }
                 }
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .padding(.leading, 4)
 
                 Spacer(minLength: 4)
@@ -1908,7 +2220,7 @@ private struct LCAgentAssistantMessageBody: View {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .font(.caption)
                             .foregroundStyle(copied ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
-                            .frame(minWidth: 44, minHeight: 36)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1921,7 +2233,7 @@ private struct LCAgentAssistantMessageBody: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .frame(minWidth: 44, minHeight: 36)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1940,7 +2252,9 @@ private struct LCAgentAssistantMessageBody: View {
             if isLatestAssistant && !isRunning {
                 Button("Regenerate Response", systemImage: "arrow.clockwise", action: onRegenerateLast)
             }
-            Button("Delete Turn", systemImage: "trash", role: .destructive, action: onDelete)
+            if !isRunning {
+                Button("Delete Turn", systemImage: "trash", role: .destructive, action: onDelete)
+            }
         }
         .task(id: copyTick) {
             guard copyTick > 0 else { return }
@@ -2119,295 +2433,302 @@ private struct LCAgentComposerBar: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let composerNotice {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .accessibilityHidden(true)
-                    Text(composerNotice)
-                        .font(.caption)
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                    Spacer(minLength: 4)
-                    Button(action: onDismissNotice) {
-                        Image(systemName: "xmark")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 32, minHeight: 32)
-                            .contentShape(Rectangle())
+        GlassEffectContainer(spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let composerNotice {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                        Text(composerNotice)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button(action: onDismissNotice) {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss notice")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss notice")
+                    .padding(.leading, 12)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 2)
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(.horizontal, 12)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .padding(.horizontal, 12)
-            }
 
-            if !queuedSteers.isEmpty {
+                if !queuedSteers.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(queuedSteers) { steer in
+                                LCAgentQueuedSteerChip(
+                                    text: steer.text.isEmpty ? "Queued attachment" : steer.text
+                                ) {
+                                    onRemoveQueuedSteer(steer.id)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                    }
+                }
+
+                if !imageAttachments.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(imageAttachments, id: \.id) { attachment in
+                                    ZStack(alignment: .topTrailing) {
+                                        LCAgentCachedBase64ImageView(
+                                            base64: attachment.dataBase64,
+                                            caption: attachment.caption,
+                                            contentMode: .fill,
+                                            maxHeight: 58,
+                                            cornerRadius: 12,
+                                            onTap: { uiImage in
+                                                onPreviewImage(uiImage, attachment.caption)
+                                            }
+                                        )
+                                        .frame(width: 58, height: 58)
+                                        .clipped()
+
+                                        Button {
+                                            onRemoveImageAttachment(attachment.id)
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.subheadline)
+                                                .symbolRenderingMode(.palette)
+                                                .foregroundStyle(.white, .black.opacity(0.75))
+                                                .frame(minWidth: 44, minHeight: 44)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .offset(x: 12, y: -12)
+                                        .accessibilityLabel("Remove attached image")
+                                    }
+                                    .padding(.top, 10)
+                                    .padding(.trailing, 8)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                        }
+
+                        if !supportsVision {
+                            Label(
+                                "Current model may not support vision inputs. Switch to a Vision model for best results.",
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 16)
+                        }
+                    }
+                }
+
+                let dumpAttachments = attachments.filter { $0.id.hasPrefix("context.dump.") }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(queuedSteers) { steer in
-                            LCAgentQueuedSteerChip(text: steer.text) {
-                                onRemoveQueuedSteer(steer.id)
+                        if hasActiveDebugApp {
+                            let isAttached = attachments.contains { $0.id == "context.debug.active" }
+                            LCAgentQuickContextPill(
+                                title: activeDebugAppName ?? "Active Debug App",
+                                systemImage: "ladybug.fill",
+                                isSelected: isAttached,
+                                action: onToggleDebugContext
+                            )
+                        }
+
+                        LCAgentQuickContextPill(
+                            title: "Pick Dump",
+                            systemImage: "cpu.fill",
+                            isSelected: !dumpAttachments.isEmpty,
+                            action: onPickDump
+                        )
+
+                        if let activeProject {
+                            let isAttached = attachments.contains { $0.id == "context.project.\(activeProject.id)" }
+                            LCAgentQuickContextPill(
+                                title: activeProject.name,
+                                systemImage: "folder.fill",
+                                isSelected: isAttached,
+                                action: onToggleProjectContext
+                            )
+                        }
+
+                        ForEach(dumpAttachments) { attachment in
+                            HStack(spacing: 2) {
+                                Image(systemName: attachment.systemImage)
+                                    .font(.caption2)
+                                    .accessibilityHidden(true)
+                                Text(attachment.label)
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                                Button {
+                                    onRemoveAttachment(attachment.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Remove \(attachment.label) context")
+                            }
+                            .foregroundStyle(.tint)
+                            .padding(.leading, 10)
+                            .background {
+                                Capsule()
+                                    .fill(Color.accentColor.opacity(0.14))
+                                    .padding(.vertical, 6)
                             }
                         }
                     }
                     .padding(.horizontal, 14)
                 }
-            }
 
-            if !imageAttachments.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(imageAttachments, id: \.id) { attachment in
-                                ZStack(alignment: .topTrailing) {
-                                    LCAgentCachedBase64ImageView(
-                                        base64: attachment.dataBase64,
-                                        caption: attachment.caption,
-                                        contentMode: .fill,
-                                        maxHeight: 58,
-                                        cornerRadius: 12,
-                                        onTap: { uiImage in
-                                            onPreviewImage(uiImage, attachment.caption)
-                                        }
-                                    )
-                                    .frame(width: 58, height: 58)
-                                    .clipped()
-
-                                    Button {
-                                        onRemoveImageAttachment(attachment.id)
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.subheadline)
-                                            .symbolRenderingMode(.palette)
-                                            .foregroundStyle(.white, .black.opacity(0.75))
-                                            .frame(minWidth: 32, minHeight: 32)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .offset(x: 8, y: -8)
-                                    .accessibilityLabel("Remove attached image")
-                                }
-                                .padding(.top, 6)
-                                .padding(.trailing, 4)
-                            }
+                // Floating Liquid Glass Input Capsule
+                HStack(alignment: .bottom, spacing: 6) {
+                    // Leading + Multimodal & Context Attachment Menu (44x44 target)
+                    Menu {
+                        Button {
+                            onCaptureDebugScreenshot()
+                        } label: {
+                            Label("Capture Debug App Screenshot", systemImage: "camera.viewfinder")
                         }
-                        .padding(.horizontal, 14)
-                    }
 
-                    if !supportsVision {
-                        Label(
-                            "Current model may not support vision inputs. Switch to a Vision model for best results.",
-                            systemImage: "exclamationmark.triangle.fill"
-                        )
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 16)
-                    }
-                }
-            }
-
-            let dumpAttachments = attachments.filter { $0.id.hasPrefix("context.dump.") }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    if hasActiveDebugApp {
-                        let isAttached = attachments.contains { $0.id == "context.debug.active" }
-                        LCAgentQuickContextPill(
-                            title: activeDebugAppName ?? "Active Debug App",
-                            systemImage: "ladybug.fill",
-                            isSelected: isAttached,
-                            action: onToggleDebugContext
-                        )
-                    }
-
-                    LCAgentQuickContextPill(
-                        title: "Pick Dump",
-                        systemImage: "cpu.fill",
-                        isSelected: !dumpAttachments.isEmpty,
-                        action: onPickDump
-                    )
-
-                    if let activeProject {
-                        let isAttached = attachments.contains { $0.id == "context.project.\(activeProject.id)" }
-                        LCAgentQuickContextPill(
-                            title: activeProject.name,
-                            systemImage: "folder.fill",
-                            isSelected: isAttached,
-                            action: onToggleProjectContext
-                        )
-                    }
-
-                    ForEach(dumpAttachments) { attachment in
-                        HStack(spacing: 4) {
-                            Image(systemName: attachment.systemImage)
-                                .font(.caption2)
-                                .accessibilityHidden(true)
-                            Text(attachment.label)
-                                .font(.caption2.weight(.semibold))
-                                .lineLimit(1)
-                            Button {
-                                onRemoveAttachment(attachment.id)
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.caption)
-                                    .frame(minWidth: 28, minHeight: 28)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Remove \(attachment.label) context")
+                        Button {
+                            onPickPhotos()
+                        } label: {
+                            Label("Photo Library", systemImage: "photo.on.rectangle")
                         }
-                        .foregroundStyle(.tint)
-                        .padding(.leading, 10)
-                        .padding(.trailing, 4)
-                        .frame(minHeight: 32)
-                        .background {
-                            Capsule()
-                                .fill(Color.accentColor.opacity(0.14))
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-            }
 
-            // Floating Liquid Glass Input Capsule
-            HStack(alignment: .bottom, spacing: 6) {
-                // Leading + Multimodal & Context Attachment Menu (44x44 target)
-                Menu {
-                    Button {
-                        onCaptureDebugScreenshot()
-                    } label: {
-                        Label("Capture Debug App Screenshot", systemImage: "camera.viewfinder")
-                    }
-
-                    Button {
-                        onPickPhotos()
-                    } label: {
-                        Label("Photo Library", systemImage: "photo.on.rectangle")
-                    }
-
-                    if UIPasteboard.general.hasImages {
                         Button {
                             onPasteClipboardImage()
                         } label: {
                             Label("Paste Image from Clipboard", systemImage: "doc.on.clipboard")
                         }
-                    }
 
-                    Divider()
+                        Divider()
 
-                    if hasActiveDebugApp {
-                        let isAttached = attachments.contains { $0.id == "context.debug.active" }
-                        Button {
-                            onToggleDebugContext()
-                        } label: {
-                            Label(
-                                isAttached ? "Detach Debug Session" : "Attach Debug Session",
-                                systemImage: "ladybug.fill"
-                            )
-                        }
-                    }
-
-                    if let activeProject {
-                        let isAttached = attachments.contains { $0.id == "context.project.\(activeProject.id)" }
-                        Button {
-                            onToggleProjectContext()
-                        } label: {
-                            Label(
-                                isAttached ? "Detach \(activeProject.name)" : "Attach \(activeProject.name)",
-                                systemImage: "folder.fill"
-                            )
-                        }
-                    }
-
-                    Button {
-                        onPickDump()
-                    } label: {
-                        Label("Attach Binary Dump…", systemImage: "cpu.fill")
-                    }
-                } label: {
-                    Group {
-                        if isCapturingScreenshot {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "plus")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(.primary)
-                        }
-                    }
-                    .frame(width: 44, height: 44)
-                    .contentShape(Circle())
-                }
-                .disabled(isCapturingScreenshot)
-                .accessibilityLabel("Attach image or workspace context")
-
-                TextField(
-                    isRunning ? "Queue steering note for active run…" : "Ask Studio Agent…",
-                    text: $text,
-                    axis: .vertical
-                )
-                .textFieldStyle(.plain)
-                .font(.body)
-                .lineLimit(1...5)
-                .focused(isFocused)
-                .submitLabel(.send)
-                .onSubmit {
-                    if canSend {
-                        onSend()
-                    }
-                }
-                .padding(.vertical, 10)
-
-                if isRunning {
-                    if canSend {
-                        Button(action: onSend) {
-                            Image(systemName: "arrow.turn.down.right")
-                                .font(.subheadline.weight(.bold))
-                                .frame(width: 36, height: 36)
-                        }
-                        .buttonStyle(.glassProminent)
-                        .clipShape(Circle())
-                        .frame(minWidth: 44, minHeight: 44)
-                        .accessibilityLabel("Queue Steering Message")
-                    }
-
-                    Button(action: onCancel) {
-                        Image(systemName: "stop.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background {
-                                Circle()
-                                    .fill(Color.red)
+                        if hasActiveDebugApp {
+                            let isAttached = attachments.contains { $0.id == "context.debug.active" }
+                            Button {
+                                onToggleDebugContext()
+                            } label: {
+                                Label(
+                                    isAttached ? "Detach Debug Session" : "Attach Debug Session",
+                                    systemImage: "ladybug.fill"
+                                )
                             }
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Circle())
+                        }
+
+                        if let activeProject {
+                            let isAttached = attachments.contains { $0.id == "context.project.\(activeProject.id)" }
+                            Button {
+                                onToggleProjectContext()
+                            } label: {
+                                Label(
+                                    isAttached ? "Detach \(activeProject.name)" : "Attach \(activeProject.name)",
+                                    systemImage: "folder.fill"
+                                )
+                            }
+                        }
+
+                        Button {
+                            onPickDump()
+                        } label: {
+                            Label("Attach Binary Dump…", systemImage: "cpu.fill")
+                        }
+                    } label: {
+                        Group {
+                            if isCapturingScreenshot {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "plus")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Stop Agent Run")
-                } else {
-                    Button(action: onSend) {
-                        Image(systemName: "arrow.up")
-                            .font(.subheadline.weight(.bold))
-                            .frame(width: 36, height: 36)
+                    .disabled(isCapturingScreenshot)
+                    .accessibilityLabel("Attach image or workspace context")
+
+                    TextField(
+                        isRunning ? "Queue steering note for active run…" : "Ask Studio Agent…",
+                        text: $text,
+                        axis: .vertical
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.body)
+                    .lineLimit(1...5)
+                    .focused(isFocused)
+                    .submitLabel(.return)
+                    .padding(.vertical, 10)
+
+                    if isRunning {
+                        if canSend {
+                            Button(action: onSend) {
+                                Image(systemName: "arrow.turn.down.right")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 36, height: 36)
+                                    .background {
+                                        Circle()
+                                            .fill(Color.accentColor)
+                                    }
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Queue Steering Message")
+                        }
+
+                        Button(action: onCancel) {
+                            Image(systemName: "stop.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                                .background {
+                                    Circle()
+                                        .fill(Color.red)
+                                }
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Stop Agent Run")
+                    } else {
+                        Button(action: onSend) {
+                            Image(systemName: "arrow.up")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(canSend ? Color.white : Color.secondary)
+                                .frame(width: 36, height: 36)
+                                .background {
+                                    Circle()
+                                        .fill(canSend ? Color.accentColor : Color.primary.opacity(0.12))
+                                }
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canSend)
+                        .accessibilityLabel("Send Message")
                     }
-                    .buttonStyle(.glassProminent)
-                    .clipShape(Circle())
-                    .frame(minWidth: 44, minHeight: 44)
-                    .disabled(!canSend)
-                    .accessibilityLabel("Send Message")
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8)
         }
         .padding(.top, 6)
     }
@@ -2431,7 +2752,7 @@ private struct LCAgentQuickContextPill: View {
             }
             .foregroundStyle(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
             .padding(.horizontal, 10)
-            .frame(minHeight: 32)
+            .padding(.vertical, 7)
             .background {
                 Capsule()
                     .fill(isSelected ? Color.accentColor.opacity(0.16) : Color(.secondarySystemGroupedBackground))
@@ -2443,7 +2764,8 @@ private struct LCAgentQuickContextPill: View {
                         lineWidth: 0.75
                     )
             }
-            .contentShape(Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(title) context")

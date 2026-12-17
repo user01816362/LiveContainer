@@ -13,6 +13,37 @@ import CryptoKit
 import Foundation
 import Observation
 
+/// Bounded text page returned by ``LCDumpStore/readRelativeTextPage(dumpId:relativePath:maxLines:startLine:)``
+/// with exact pagination state across both line-count and byte-size limits.
+struct LCDumpTextPage: Sendable {
+    let text: String
+    let lineCount: Int
+    let nextStartLine: Int
+    let hasMore: Bool
+    let hitByteLimit: Bool
+}
+
+/// Serializes all `_index.json` disk mutations and tracks active staging directories
+/// so concurrent deletes, notes saves, cache prunes, diffs, and dumps never clobber
+/// `_index.json` or delete an in-flight `.staging-*` workspace.
+private actor LCDumpIndexCoordinator {
+    private var activeStagingNames: Set<String> = []
+
+    func registerStaging(_ name: String) {
+        activeStagingNames.insert(name)
+    }
+
+    func unregisterStaging(_ name: String) {
+        activeStagingNames.remove(name)
+    }
+
+    func runSerialized<T: Sendable>(
+        _ operation: @Sendable (Set<String>) throws -> T
+    ) throws -> T {
+        try operation(activeStagingNames)
+    }
+}
+
 @MainActor
 @Observable
 final class LCDumpStore {
@@ -23,14 +54,28 @@ final class LCDumpStore {
     private(set) var isDumping = false
     var lastError: String?
 
+    private let indexCoordinator = LCDumpIndexCoordinator()
+    private var activeDumpTask: Task<(LCDumpManifest, [LCDumpIndexEntry]), Error>?
+
     init() {}
+
+    func cancelActiveDump() {
+        activeDumpTask?.cancel()
+    }
 
     // MARK: - Index & Directory Access
 
     func reloadIndex() async {
         let baseDir = LCPath.dumpsPath
+        let shouldSweepStaging = !isDumping
+        let coordinator = indexCoordinator
         let loaded = await Task.detached(priority: .utility) {
-            Self.loadOrRebuildIndex(baseDir: baseDir)
+            (try? await coordinator.runSerialized { activeStaging in
+                if shouldSweepStaging {
+                    _ = Self.sweepOrphanedStagingDirectories(in: baseDir, excluding: activeStaging)
+                }
+                return Self.loadOrRebuildIndex(baseDir: baseDir)
+            }) ?? []
         }.value
         self.entries = loaded
     }
@@ -86,6 +131,7 @@ final class LCDumpStore {
         )
 
         defer {
+            activeDumpTask = nil
             isDumping = false
             activeProgress = nil
         }
@@ -93,15 +139,19 @@ final class LCDumpStore {
         let baseDir = LCPath.dumpsPath
         let docRoot = LCPath.docPath
         let groupDocRoot = LCPath.lcGroupDocPath
+        let tweakRoot = LCPath.tweakPath
+        let groupTweakRoot = LCPath.lcGroupTweakPath
+        let coordinator = indexCoordinator
         let progressCallback: @Sendable (LCDumpProgress) -> Void = { [weak self] progress in
             Task { @MainActor [weak self] in
-                self?.activeProgress = progress
+                guard let self, self.isDumping else { return }
+                self.activeProgress = progress
             }
         }
 
         do {
-            let (manifest, updatedEntries) = try await Task.detached(priority: .userInitiated) {
-                try Self.performCreateDump(
+            let task = Task.detached(priority: .userInitiated) {
+                try await Self.performCreateDump(
                     sourceURL: sourceURL,
                     displayName: displayName,
                     bundleIdentifier: bundleIdentifier,
@@ -112,9 +162,19 @@ final class LCDumpStore {
                     baseDir: baseDir,
                     docRoot: docRoot,
                     groupDocRoot: groupDocRoot,
+                    tweakRoot: tweakRoot,
+                    groupTweakRoot: groupTweakRoot,
+                    indexCoordinator: coordinator,
                     onProgress: progressCallback
                 )
-            }.value
+            }
+            activeDumpTask = task
+
+            let (manifest, updatedEntries) = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
 
             self.entries = updatedEntries
             return manifest
@@ -130,21 +190,33 @@ final class LCDumpStore {
 
     func deleteDump(dumpId: String) async throws {
         let baseDir = LCPath.dumpsPath
+        let coordinator = indexCoordinator
         let updatedEntries = try await Task.detached(priority: .utility) {
-            let dumpDir = try Self.validatedDumpDirectory(for: dumpId, baseDir: baseDir, mustExist: false)
-            let fm = FileManager.default
-            if fm.fileExists(atPath: dumpDir.path) {
-                try fm.removeItem(at: dumpDir)
+            try await coordinator.runSerialized { _ in
+                let dumpDir = try Self.validatedDumpDirectory(for: dumpId, baseDir: baseDir, mustExist: false)
+                let fm = FileManager.default
+                if fm.fileExists(atPath: dumpDir.path) {
+                    try fm.removeItem(at: dumpDir)
+                }
+                return Self.rebuildAndSaveIndex(baseDir: baseDir)
             }
-            return Self.rebuildAndSaveIndex(baseDir: baseDir)
         }.value
         self.entries = updatedEntries
     }
 
     func pruneCaches() async throws -> Int64 {
         let baseDir = LCPath.dumpsPath
+        let shouldSweepStaging = !isDumping
+        let coordinator = indexCoordinator
         let (freedBytes, updatedEntries) = try await Task.detached(priority: .utility) {
-            try Self.performPruneCaches(baseDir: baseDir)
+            try await coordinator.runSerialized { activeStaging in
+                var stagingFreed: Int64 = 0
+                if shouldSweepStaging {
+                    stagingFreed = Self.sweepOrphanedStagingDirectories(in: baseDir, excluding: activeStaging)
+                }
+                let (cacheFreed, entries) = try Self.performPruneCaches(baseDir: baseDir)
+                return (stagingFreed + cacheFreed, entries)
+            }
         }.value
         self.entries = updatedEntries
         return freedBytes
@@ -152,37 +224,40 @@ final class LCDumpStore {
 
     func keepOnlyLatestPerBundle() async throws -> Int {
         let baseDir = LCPath.dumpsPath
+        let coordinator = indexCoordinator
         let (deletedCount, updatedEntries) = try await Task.detached(priority: .utility) {
-            let all = Self.loadOrRebuildIndex(baseDir: baseDir)
-            var grouped: [String: [LCDumpIndexEntry]] = [:]
-            for entry in all {
-                let key = entry.bundleIdentifier.isEmpty
-                    ? entry.displayName.lowercased()
-                    : entry.bundleIdentifier.lowercased()
-                grouped[key, default: []].append(entry)
-            }
-
-            let fm = FileManager.default
-            var deleted = 0
-            for groupEntries in grouped.values {
-                let sorted = groupEntries.sorted {
-                    if $0.createdAt != $1.createdAt {
-                        return $0.createdAt > $1.createdAt
-                    }
-                    return $0.dumpId > $1.dumpId
+            try await coordinator.runSerialized { _ in
+                let all = Self.loadOrRebuildIndex(baseDir: baseDir)
+                var grouped: [String: [LCDumpIndexEntry]] = [:]
+                for entry in all {
+                    let key = entry.bundleIdentifier.isEmpty
+                        ? entry.displayName.lowercased()
+                        : entry.bundleIdentifier.lowercased()
+                    grouped[key, default: []].append(entry)
                 }
-                guard sorted.count > 1 else { continue }
-                for stale in sorted.dropFirst() {
-                    try Task.checkCancellation()
-                    if let dir = try? Self.validatedDumpDirectory(for: stale.dumpId, baseDir: baseDir, mustExist: true) {
-                        try fm.removeItem(at: dir)
-                        deleted += 1
+
+                let fm = FileManager.default
+                var deleted = 0
+                for groupEntries in grouped.values {
+                    let sorted = groupEntries.sorted {
+                        if $0.createdAt != $1.createdAt {
+                            return $0.createdAt > $1.createdAt
+                        }
+                        return $0.dumpId > $1.dumpId
+                    }
+                    guard sorted.count > 1 else { continue }
+                    for stale in sorted.dropFirst() {
+                        try Task.checkCancellation()
+                        if let dir = try? Self.validatedDumpDirectory(for: stale.dumpId, baseDir: baseDir, mustExist: true) {
+                            try fm.removeItem(at: dir)
+                            deleted += 1
+                        }
                     }
                 }
-            }
 
-            let refreshed = Self.rebuildAndSaveIndex(baseDir: baseDir)
-            return (deleted, refreshed)
+                let refreshed = Self.rebuildAndSaveIndex(baseDir: baseDir)
+                return (deleted, refreshed)
+            }
         }.value
 
         self.entries = updatedEntries
@@ -192,19 +267,22 @@ final class LCDumpStore {
     func deleteDumpsOlderThan(days: Int) async throws -> Int {
         let baseDir = LCPath.dumpsPath
         let cutoff = Date().addingTimeInterval(-Double(max(0, days)) * 86_400)
+        let coordinator = indexCoordinator
         let (deletedCount, updatedEntries) = try await Task.detached(priority: .utility) {
-            let all = Self.loadOrRebuildIndex(baseDir: baseDir)
-            let fm = FileManager.default
-            var deleted = 0
-            for entry in all where entry.createdAt < cutoff {
-                try Task.checkCancellation()
-                if let dir = try? Self.validatedDumpDirectory(for: entry.dumpId, baseDir: baseDir, mustExist: true) {
-                    try fm.removeItem(at: dir)
-                    deleted += 1
+            try await coordinator.runSerialized { _ in
+                let all = Self.loadOrRebuildIndex(baseDir: baseDir)
+                let fm = FileManager.default
+                var deleted = 0
+                for entry in all where entry.createdAt < cutoff {
+                    try Task.checkCancellation()
+                    if let dir = try? Self.validatedDumpDirectory(for: entry.dumpId, baseDir: baseDir, mustExist: true) {
+                        try fm.removeItem(at: dir)
+                        deleted += 1
+                    }
                 }
+                let refreshed = Self.rebuildAndSaveIndex(baseDir: baseDir)
+                return (deleted, refreshed)
             }
-            let refreshed = Self.rebuildAndSaveIndex(baseDir: baseDir)
-            return (deleted, refreshed)
         }.value
 
         self.entries = updatedEntries
@@ -322,15 +400,49 @@ final class LCDumpStore {
         maxLines: Int = 400,
         startLine: Int = 1
     ) async throws -> String {
+        let page = try await readRelativeTextPage(
+            dumpId: dumpId,
+            relativePath: relativePath,
+            maxLines: maxLines,
+            startLine: startLine
+        )
+        return page.text
+    }
+
+    func readRelativeTextPage(
+        dumpId: String,
+        relativePath: String,
+        maxLines: Int = 400,
+        startLine: Int = 1
+    ) async throws -> LCDumpTextPage {
         let baseDir = LCPath.dumpsPath
         return try await Task.detached(priority: .userInitiated) {
             let dumpDir = try Self.validatedDumpDirectory(for: dumpId, baseDir: baseDir, mustExist: true)
             let fileURL = try Self.resolveSafeRelativeFileURL(relativePath: relativePath, inside: dumpDir)
-            return try Self.readTextLineRange(
+            return try Self.readTextPage(
                 at: fileURL,
                 startLine: max(1, startLine),
                 maxLines: max(1, maxLines)
             )
+        }.value
+    }
+
+    func copyRelativeFileForSharing(
+        dumpId: String,
+        relativePath: String,
+        suggestedName: String
+    ) async throws -> URL {
+        let baseDir = LCPath.dumpsPath
+        return try await Task.detached(priority: .userInitiated) {
+            let dumpDir = try Self.validatedDumpDirectory(for: dumpId, baseDir: baseDir, mustExist: true)
+            let safeSourceURL = try Self.resolveSafeRelativeFileURL(relativePath: relativePath, inside: dumpDir)
+            let safeDest = try lcExportArtifactFileURL(fileName: suggestedName)
+            let fm = FileManager.default
+            if fm.fileExists(atPath: safeDest.path) {
+                try? fm.removeItem(at: safeDest)
+            }
+            try fm.copyItem(at: safeSourceURL, to: safeDest)
+            return safeDest
         }.value
     }
 
@@ -357,55 +469,58 @@ final class LCDumpStore {
         append: Bool = false
     ) async throws {
         let baseDir = LCPath.dumpsPath
+        let coordinator = indexCoordinator
         let updatedEntries = try await Task.detached(priority: .utility) {
-            let dumpDir = try Self.validatedDumpDirectory(for: dumpId, baseDir: baseDir, mustExist: true)
-            try Self.validateSingleComponent(fileName)
+            try await coordinator.runSerialized { _ in
+                let dumpDir = try Self.validatedDumpDirectory(for: dumpId, baseDir: baseDir, mustExist: true)
+                try Self.validateSingleComponent(fileName)
 
-            let fm = FileManager.default
-            let notesDir = dumpDir.appendingPathComponent("notes", isDirectory: true)
-            try fm.createDirectory(at: notesDir, withIntermediateDirectories: true)
+                let fm = FileManager.default
+                let notesDir = dumpDir.appendingPathComponent("notes", isDirectory: true)
+                try fm.createDirectory(at: notesDir, withIntermediateDirectories: true)
 
-            let noteURL = notesDir.appendingPathComponent(fileName)
-            // Verify parent stays strictly inside dumpDir (guards against symlinked `notes/`)
-            let canonicalRoot = dumpDir.resolvingSymlinksInPath().standardizedFileURL.path
-            let canonicalNotesDir = notesDir.resolvingSymlinksInPath().standardizedFileURL.path
-            let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
-            guard canonicalNotesDir.hasPrefix(rootPrefix) else {
-                throw LCDumpStoreError.invalidRelativePath("notes/\(fileName)")
-            }
-
-            if fm.fileExists(atPath: noteURL.path) {
-                let values = try noteURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
-                guard values.isSymbolicLink != true, values.isRegularFile == true else {
+                let noteURL = notesDir.appendingPathComponent(fileName)
+                // Verify parent stays strictly inside dumpDir (guards against symlinked `notes/`)
+                let canonicalRoot = dumpDir.resolvingSymlinksInPath().standardizedFileURL.path
+                let canonicalNotesDir = notesDir.resolvingSymlinksInPath().standardizedFileURL.path
+                let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+                guard canonicalNotesDir.hasPrefix(rootPrefix) else {
                     throw LCDumpStoreError.invalidRelativePath("notes/\(fileName)")
                 }
+
+                if fm.fileExists(atPath: noteURL.path) {
+                    let values = try noteURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+                    guard values.isSymbolicLink != true, values.isRegularFile == true else {
+                        throw LCDumpStoreError.invalidRelativePath("notes/\(fileName)")
+                    }
+                }
+
+                let finalContent: String
+                if append, fm.fileExists(atPath: noteURL.path),
+                   let existing = try? String(contentsOf: noteURL, encoding: .utf8),
+                   !existing.isEmpty {
+                    let separator = existing.hasSuffix("\n") ? "\n" : "\n\n"
+                    finalContent = existing + separator + content
+                } else {
+                    finalContent = content
+                }
+
+                try finalContent.write(to: noteURL, atomically: true, encoding: .utf8)
+
+                // Refresh manifest notes list & storage stats
+                if let manifest = try? Self.readManifestSync(at: dumpDir) {
+                    let noteFiles = Self.listNoteFileNames(in: notesDir)
+                    let stats = Self.calculateDirectoryStats(at: dumpDir)
+                    let updatedManifest = manifest.updating(
+                        updatedAt: LCDumpJSON.now(),
+                        storage: stats,
+                        notes: noteFiles
+                    )
+                    try Self.writeJSON(updatedManifest, to: dumpDir.appendingPathComponent("manifest.json"))
+                }
+
+                return Self.rebuildAndSaveIndex(baseDir: baseDir)
             }
-
-            let finalContent: String
-            if append, fm.fileExists(atPath: noteURL.path),
-               let existing = try? String(contentsOf: noteURL, encoding: .utf8),
-               !existing.isEmpty {
-                let separator = existing.hasSuffix("\n") ? "\n" : "\n\n"
-                finalContent = existing + separator + content
-            } else {
-                finalContent = content
-            }
-
-            try finalContent.write(to: noteURL, atomically: true, encoding: .utf8)
-
-            // Refresh manifest notes list & storage stats
-            if let manifest = try? Self.readManifestSync(at: dumpDir) {
-                let noteFiles = Self.listNoteFileNames(in: notesDir)
-                let stats = Self.calculateDirectoryStats(at: dumpDir)
-                let updatedManifest = manifest.updating(
-                    updatedAt: LCDumpJSON.now(),
-                    storage: stats,
-                    notes: noteFiles
-                )
-                try Self.writeJSON(updatedManifest, to: dumpDir.appendingPathComponent("manifest.json"))
-            }
-
-            return Self.rebuildAndSaveIndex(baseDir: baseDir)
         }.value
 
         self.entries = updatedEntries
@@ -414,9 +529,18 @@ final class LCDumpStore {
     // MARK: - Structural Diff
 
     func diffDumps(oldDumpId: String, newDumpId: String) async throws -> LCDumpDiffSummary {
+        guard oldDumpId != newDumpId else {
+            throw LCDumpStoreError.ioFailed("Cannot compare a dump with itself. Select two different snapshots.")
+        }
         let baseDir = LCPath.dumpsPath
+        let coordinator = indexCoordinator
         let (summary, updatedEntries) = try await Task.detached(priority: .userInitiated) {
-            try Self.performDiffDumps(oldDumpId: oldDumpId, newDumpId: newDumpId, baseDir: baseDir)
+            try await Self.performDiffDumps(
+                oldDumpId: oldDumpId,
+                newDumpId: newDumpId,
+                baseDir: baseDir,
+                indexCoordinator: coordinator
+            )
         }.value
         self.entries = updatedEntries
         return summary
@@ -460,12 +584,19 @@ extension LCDumpStore {
         baseDir: URL,
         docRoot: URL,
         groupDocRoot: URL,
+        tweakRoot: URL,
+        groupTweakRoot: URL,
+        indexCoordinator: LCDumpIndexCoordinator,
         onProgress: @Sendable (LCDumpProgress) -> Void
-    ) throws -> (LCDumpManifest, [LCDumpIndexEntry]) {
+    ) async throws -> (LCDumpManifest, [LCDumpIndexEntry]) {
         let fm = FileManager.default
         try fm.createDirectory(at: baseDir, withIntermediateDirectories: true)
 
         try Task.checkCancellation()
+
+        // Always fall back to `sourceURL` for security-scoped access when `rootURL == nil`
+        // so embedded Mach-O targets inside a security-scoped `.app` bundle inherit access.
+        let effectiveScopeRoot = rootURL ?? sourceURL
 
         // 1. Inspect source bundle / binary and discover targets
         let resolved = try inspectSource(
@@ -473,7 +604,7 @@ extension LCDumpStore {
             displayName: displayName,
             bundleIdentifier: bundleIdentifier,
             profile: profile,
-            rootURL: rootURL,
+            rootURL: effectiveScopeRoot,
             needsSecurityScope: needsSecurityScope
         )
 
@@ -491,11 +622,16 @@ extension LCDumpStore {
         )
 
         // Stage inside baseDir so final moveItem is an atomic O(1) APFS rename on the same volume
-        let stagingDir = baseDir.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
+        let stagingName = ".staging-\(UUID().uuidString)"
+        let stagingDir = baseDir.appendingPathComponent(stagingName, isDirectory: true)
+        await indexCoordinator.registerStaging(stagingName)
         var committed = false
         defer {
             if !committed {
                 try? fm.removeItem(at: stagingDir)
+            }
+            Task {
+                await indexCoordinator.unregisterStaging(stagingName)
             }
         }
 
@@ -508,7 +644,10 @@ extension LCDumpStore {
         let sourceRelativePath = computeSourceRelativePath(
             sourceURL: sourceURL,
             docRoot: docRoot,
-            groupDocRoot: groupDocRoot
+            groupDocRoot: groupDocRoot,
+            tweakRoot: tweakRoot,
+            groupTweakRoot: groupTweakRoot,
+            extraRoot: rootURL
         )
 
         if let infoPlistXMLData = resolved.infoPlistXMLData {
@@ -576,7 +715,7 @@ extension LCDumpStore {
                         isPrimaryTarget: isPrimaryTarget,
                         sourceBundleURL: resolved.isBundleDirectory ? sourceURL : nil,
                         profile: profile,
-                        rootURL: rootURL,
+                        rootURL: effectiveScopeRoot,
                         needsSecurityScope: needsSecurityScope,
                         targetsRootDir: targetsRootDir,
                         ftsWriter: ftsWriter,
@@ -689,16 +828,16 @@ extension LCDumpStore {
         let finalManifest = prelimManifest.updating(storage: finalStats)
         try writeJSON(finalManifest, to: manifestURL)
 
-        // 10. Atomically swap staging directory into LCPath.dumpsPath/<dumpId>
+        // 10. Atomically swap staging directory into LCPath.dumpsPath/<dumpId> & rebuild _index.json serially
         let destinationDir = baseDir.appendingPathComponent(dumpId, isDirectory: true)
-        if fm.fileExists(atPath: destinationDir.path) {
-            throw LCDumpStoreError.ioFailed("Dump destination '\(dumpId)' already exists.")
+        let updatedEntries = try await indexCoordinator.runSerialized { _ in
+            if FileManager.default.fileExists(atPath: destinationDir.path) {
+                throw LCDumpStoreError.ioFailed("Dump destination '\(dumpId)' already exists.")
+            }
+            try FileManager.default.moveItem(at: stagingDir, to: destinationDir)
+            return Self.rebuildAndSaveIndex(baseDir: baseDir)
         }
-        try fm.moveItem(at: stagingDir, to: destinationDir)
         committed = true
-
-        // 11. Rebuild & persist _index.json
-        let updatedEntries = rebuildAndSaveIndex(baseDir: baseDir)
 
         onProgress(LCDumpProgress(
             phase: "Completed",
@@ -835,7 +974,7 @@ extension LCDumpStore {
             // Discover Mach-O targets inside bundle
             let discovered = LCMachOParser.listBundleTargets(
                 bundleURL: sourceURL,
-                rootURL: rootURL,
+                rootURL: scopeRoot,
                 needsSecurityScope: false // already inside security scope
             )
 
@@ -992,8 +1131,16 @@ extension LCDumpStore {
         var mergedEntitlements: [LCDumpStoredEntitlement] = cs.entitlementsSummary.map {
             LCDumpStoredEntitlement(key: $0.key, value: $0.value)
         }
-        if mergedEntitlements.isEmpty, let derXML = cs.derEntitlementsXML {
-            mergedEntitlements = parseEntitlementSummary(fromXML: derXML)
+        if let derXML = cs.derEntitlementsXML {
+            let derParsed = parseEntitlementSummary(fromXML: derXML)
+            if mergedEntitlements.isEmpty {
+                mergedEntitlements = derParsed
+            } else if !derParsed.isEmpty {
+                var existingKeys = Set(mergedEntitlements.map(\.key))
+                for item in derParsed where existingKeys.insert(item.key).inserted {
+                    mergedEntitlements.append(item)
+                }
+            }
         }
 
         if let xmlEnt = cs.entitlementsXML, !xmlEnt.isEmpty {
@@ -1081,7 +1228,7 @@ extension LCDumpStore {
                 )
                 functionStartsCount = starts.count
                 if !starts.isEmpty {
-                    let writer = try LCJSONLineWriter(url: machoDir.appendingPathComponent("function_starts.jsonl"))
+                    let writer = LCJSONLineWriter(url: machoDir.appendingPathComponent("function_starts.jsonl"))
                     for fn in starts {
                         try Task.checkCancellation()
                         let row = LCDumpStoredFunctionStartLine(
@@ -1441,7 +1588,7 @@ extension LCDumpStore {
 
                 // Stream conformances.jsonl & associated_types.jsonl
                 if !swiftResult.conformances.isEmpty {
-                    let confWriter = try LCJSONLineWriter(url: swiftDir.appendingPathComponent("conformances.jsonl"))
+                    let confWriter = LCJSONLineWriter(url: swiftDir.appendingPathComponent("conformances.jsonl"))
                     for conf in swiftResult.conformances {
                         try Task.checkCancellation()
                         try confWriter.write(LCDumpStoredSwiftConformanceLine(
@@ -1454,7 +1601,7 @@ extension LCDumpStore {
                 }
 
                 if !swiftResult.associatedTypes.isEmpty {
-                    let assocWriter = try LCJSONLineWriter(url: swiftDir.appendingPathComponent("associated_types.jsonl"))
+                    let assocWriter = LCJSONLineWriter(url: swiftDir.appendingPathComponent("associated_types.jsonl"))
                     for assoc in swiftResult.associatedTypes {
                         try Task.checkCancellation()
                         try assocWriter.write(LCDumpStoredSwiftAssociatedTypeLine(
@@ -1475,7 +1622,7 @@ extension LCDumpStore {
                     let typesDir = swiftDir.appendingPathComponent("types", isDirectory: true)
                     try fm.createDirectory(at: typesDir, withIntermediateDirectories: true)
 
-                    let summaryWriter = try LCTextLineWriter(url: swiftDir.appendingPathComponent("SwiftSummary.swift"))
+                    let summaryWriter = LCTextLineWriter(url: swiftDir.appendingPathComponent("SwiftSummary.swift"))
                     try summaryWriter.writeLine("//")
                     try summaryWriter.writeLine("//  SwiftSummary.swift")
                     try summaryWriter.writeLine("//  Generated by LiveContainer Binary Inspector for \(target.displayName)")
@@ -1620,10 +1767,8 @@ extension LCDumpStore {
                 targetDiagnostics.append(contentsOf: symbolsResult.diagnostics)
 
                 let symbolsDir = targetDir.appendingPathComponent("symbols", isDirectory: true)
-                try fm.createDirectory(at: symbolsDir, withIntermediateDirectories: true)
-
-                let exportsWriter = try LCJSONLineWriter(url: symbolsDir.appendingPathComponent("exports.jsonl"))
-                let symtabWriter = try LCJSONLineWriter(url: symbolsDir.appendingPathComponent("symtab.jsonl"))
+                let exportsWriter = LCJSONLineWriter(url: symbolsDir.appendingPathComponent("exports.jsonl"))
+                let symtabWriter = LCJSONLineWriter(url: symbolsDir.appendingPathComponent("symtab.jsonl"))
 
                 let exportsRel = "targets/\(slug)/symbols/exports.jsonl"
                 let symtabRel = "targets/\(slug)/symbols/symtab.jsonl"
@@ -1696,13 +1841,11 @@ extension LCDumpStore {
                 stringsCount = stringsResult.entries.count
 
                 let stringsDir = targetDir.appendingPathComponent("strings", isDirectory: true)
-                try fm.createDirectory(at: stringsDir, withIntermediateDirectories: true)
-
-                let urlsWriter = try LCTextLineWriter(url: stringsDir.appendingPathComponent("urls.txt"))
-                let schemesWriter = try LCTextLineWriter(url: stringsDir.appendingPathComponent("schemes.txt"))
-                let pathsWriter = try LCTextLineWriter(url: stringsDir.appendingPathComponent("paths.txt"))
-                let identifiersWriter = try LCTextLineWriter(url: stringsDir.appendingPathComponent("identifiers.txt"))
-                let allWriter = try LCJSONLineWriter(url: stringsDir.appendingPathComponent("all.jsonl"))
+                let urlsWriter = LCTextLineWriter(url: stringsDir.appendingPathComponent("urls.txt"))
+                let schemesWriter = LCTextLineWriter(url: stringsDir.appendingPathComponent("schemes.txt"))
+                let pathsWriter = LCTextLineWriter(url: stringsDir.appendingPathComponent("paths.txt"))
+                let identifiersWriter = LCTextLineWriter(url: stringsDir.appendingPathComponent("identifiers.txt"))
+                let allWriter = LCJSONLineWriter(url: stringsDir.appendingPathComponent("all.jsonl"))
 
                 let generalFTSLimit = isPrimaryTarget ? 50_000 : 5_000
                 var generalFTSIndexed = 0
@@ -1920,8 +2063,13 @@ extension LCDumpStore {
     nonisolated private static func performDiffDumps(
         oldDumpId: String,
         newDumpId: String,
-        baseDir: URL
-    ) throws -> (LCDumpDiffSummary, [LCDumpIndexEntry]) {
+        baseDir: URL,
+        indexCoordinator: LCDumpIndexCoordinator
+    ) async throws -> (LCDumpDiffSummary, [LCDumpIndexEntry]) {
+        guard oldDumpId != newDumpId else {
+            throw LCDumpStoreError.ioFailed("Cannot compare a dump with itself. Select two different snapshots.")
+        }
+
         let oldDir = try validatedDumpDirectory(for: oldDumpId, baseDir: baseDir, mustExist: true)
         let newDir = try validatedDumpDirectory(for: newDumpId, baseDir: baseDir, mustExist: true)
 
@@ -1973,25 +2121,30 @@ extension LCDumpStore {
             markdownReport: markdown
         )
 
-        // Save diffs/vs_<newDumpId>/diff_summary.json & diff.md inside old dump directory
         let safeNewComponent = sanitizedPathComponent(newDumpId, fallback: "new")
-        let diffFolder = oldDir
-            .appendingPathComponent("diffs", isDirectory: true)
-            .appendingPathComponent("vs_\(safeNewComponent)", isDirectory: true)
-        try FileManager.default.createDirectory(at: diffFolder, withIntermediateDirectories: true)
+        let updatedEntries = try await indexCoordinator.runSerialized { _ in
+            // Save diffs/vs_<newDumpId>/diff_summary.json & diff.md inside old dump directory if it still exists
+            if FileManager.default.fileExists(atPath: oldDir.path) {
+                let diffFolder = oldDir
+                    .appendingPathComponent("diffs", isDirectory: true)
+                    .appendingPathComponent("vs_\(safeNewComponent)", isDirectory: true)
+                try FileManager.default.createDirectory(at: diffFolder, withIntermediateDirectories: true)
 
-        try writeJSON(summary, to: diffFolder.appendingPathComponent("diff_summary.json"))
-        try markdown.write(
-            to: diffFolder.appendingPathComponent("diff.md"),
-            atomically: true,
-            encoding: .utf8
-        )
+                try Self.writeJSON(summary, to: diffFolder.appendingPathComponent("diff_summary.json"))
+                try markdown.write(
+                    to: diffFolder.appendingPathComponent("diff.md"),
+                    atomically: true,
+                    encoding: .utf8
+                )
 
-        // Update storage stats on oldDumpId manifest & index
-        let updatedStats = calculateDirectoryStats(at: oldDir)
-        let updatedOldManifest = oldManifest.updating(updatedAt: createdAt, storage: updatedStats)
-        try? writeJSON(updatedOldManifest, to: oldDir.appendingPathComponent("manifest.json"))
-        let updatedEntries = rebuildAndSaveIndex(baseDir: baseDir)
+                // Update storage stats on oldDumpId manifest & index
+                let updatedStats = Self.calculateDirectoryStats(at: oldDir)
+                let latestOldManifest = (try? Self.readManifestSync(at: oldDir)) ?? oldManifest
+                let updatedOldManifest = latestOldManifest.updating(updatedAt: createdAt, storage: updatedStats)
+                try? Self.writeJSON(updatedOldManifest, to: oldDir.appendingPathComponent("manifest.json"))
+            }
+            return Self.rebuildAndSaveIndex(baseDir: baseDir)
+        }
 
         return (summary, updatedEntries)
     }
@@ -2044,6 +2197,41 @@ extension LCDumpStore {
     }
 
     // MARK: - Index Persistence & Self-Healing
+
+    /// Removes orphaned `.staging-*` directories left behind by crashed or terminated dumps,
+    /// returning the approximate number of bytes reclaimed.
+    nonisolated private static func sweepOrphanedStagingDirectories(
+        in baseDir: URL,
+        excluding activeStagingNames: Set<String>
+    ) -> Int64 {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: baseDir.path),
+              let children = try? fm.contentsOfDirectory(
+                  at: baseDir,
+                  includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                  options: []
+              ) else {
+            return 0
+        }
+
+        var reclaimedBytes: Int64 = 0
+        for child in children {
+            let name = child.lastPathComponent
+            guard name.hasPrefix(".staging-"), !activeStagingNames.contains(name) else {
+                continue
+            }
+            let rv = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard rv?.isSymbolicLink != true, rv?.isDirectory == true else { continue }
+            let stats = calculateDirectoryStats(at: child)
+            do {
+                try fm.removeItem(at: child)
+                reclaimedBytes += stats.totalBytes
+            } catch {
+                // Best effort cleanup
+            }
+        }
+        return reclaimedBytes
+    }
 
     nonisolated private static func loadOrRebuildIndex(baseDir: URL) -> [LCDumpIndexEntry] {
         let fm = FileManager.default
@@ -2236,13 +2424,14 @@ extension LCDumpStore {
     }
 
     /// Streams lines `[startLine, startLine + maxLines)` using bounded 64 KiB reads so
-    /// multi-megabyte JSONL files never spike memory.
-    nonisolated private static func readTextLineRange(
+    /// multi-megabyte JSONL files never spike memory, and accurately reports `hasMore`
+    /// across both exact line-count and 2 MiB output-size boundaries.
+    nonisolated private static func readTextPage(
         at url: URL,
         startLine: Int,
         maxLines: Int,
         maxOutputBytes: Int = 2 * 1024 * 1024
-    ) throws -> String {
+    ) throws -> LCDumpTextPage {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
 
@@ -2257,10 +2446,10 @@ extension LCDumpStore {
         var pending = Data()
         pending.reserveCapacity(4_096)
 
-        func flushLine(_ bytes: Data) -> Bool {
+        func flushLine(_ bytes: Data) -> (shouldContinue: Bool, hitBytes: Bool) {
             defer { currentLineNumber += 1 }
             guard currentLineNumber >= startLine else {
-                return true
+                return (true, false)
             }
             var trimmedBytes = bytes
             if trimmedBytes.last == carriageReturn {
@@ -2269,7 +2458,9 @@ extension LCDumpStore {
             let line = String(decoding: trimmedBytes, as: UTF8.self)
             collectedLines.append(line)
             collectedBytes += trimmedBytes.count + 1
-            return currentLineNumber + 1 < endLineExclusive && collectedBytes < maxOutputBytes
+            let hitBytes = collectedBytes >= maxOutputBytes
+            let reachedLineCap = (currentLineNumber + 1 >= endLineExclusive)
+            return (!reachedLineCap && !hitBytes, hitBytes)
         }
 
         while true {
@@ -2285,12 +2476,27 @@ extension LCDumpStore {
                         let remainingAllowance = max(0, maxOutputBytes - pending.count)
                         pending.append(contentsOf: chunk[cursor..<nlIdx].prefix(remainingAllowance))
                     }
-                    let shouldContinue = flushLine(pending)
+                    let outcome = flushLine(pending)
                     pending.removeAll(keepingCapacity: true)
-                    if !shouldContinue {
-                        return collectedLines.joined(separator: "\n")
-                    }
                     cursor = chunk.index(after: nlIdx)
+                    if !outcome.shouldContinue {
+                        let hasUnreadInChunk = cursor < chunk.endIndex
+                        let hasMoreBytes: Bool
+                        if hasUnreadInChunk {
+                            hasMoreBytes = true
+                        } else if let peek = try handle.read(upToCount: 1), !peek.isEmpty {
+                            hasMoreBytes = true
+                        } else {
+                            hasMoreBytes = false
+                        }
+                        return LCDumpTextPage(
+                            text: collectedLines.joined(separator: "\n"),
+                            lineCount: collectedLines.count,
+                            nextStartLine: startLine + collectedLines.count,
+                            hasMore: hasMoreBytes,
+                            hitByteLimit: outcome.hitBytes
+                        )
+                    }
                 } else {
                     if currentLineNumber >= startLine {
                         let remainingAllowance = max(0, maxOutputBytes - pending.count)
@@ -2301,11 +2507,19 @@ extension LCDumpStore {
             }
         }
 
+        var hitBytes = false
         if !pending.isEmpty && currentLineNumber >= startLine && currentLineNumber < endLineExclusive {
-            _ = flushLine(pending)
+            let outcome = flushLine(pending)
+            hitBytes = outcome.hitBytes
         }
 
-        return collectedLines.joined(separator: "\n")
+        return LCDumpTextPage(
+            text: collectedLines.joined(separator: "\n"),
+            lineCount: collectedLines.count,
+            nextStartLine: startLine + collectedLines.count,
+            hasMore: false,
+            hitByteLimit: hitBytes
+        )
     }
 
     // MARK: - Notes Setup & Helpers
@@ -2750,13 +2964,20 @@ extension LCDumpStore {
     nonisolated private static func computeSourceRelativePath(
         sourceURL: URL,
         docRoot: URL,
-        groupDocRoot: URL
+        groupDocRoot: URL,
+        tweakRoot: URL,
+        groupTweakRoot: URL,
+        extraRoot: URL? = nil
     ) -> String {
         let candidates = [
             sourceURL.standardizedFileURL.path,
             sourceURL.resolvingSymlinksInPath().standardizedFileURL.path
         ]
-        for root in [docRoot, groupDocRoot] {
+        var roots: [URL] = [docRoot, groupDocRoot, tweakRoot, groupTweakRoot]
+        if let extraRoot {
+            roots.append(extraRoot)
+        }
+        for root in roots {
             let rootPaths = [
                 root.standardizedFileURL.path,
                 root.resolvingSymlinksInPath().standardizedFileURL.path
@@ -2765,12 +2986,16 @@ extension LCDumpStore {
                 for rootPath in rootPaths {
                     let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
                     if sourcePath.hasPrefix(prefix) {
-                        return String(sourcePath.dropFirst(prefix.count))
+                        let relative = String(sourcePath.dropFirst(prefix.count))
+                        if !relative.isEmpty {
+                            return relative
+                        }
                     }
                 }
             }
         }
-        return sourceURL.lastPathComponent
+        // Preserve full standardized path for sources outside known roots so "Re-dump Keeping Notes" can locate them.
+        return sourceURL.standardizedFileURL.path
     }
 
     nonisolated private static func generateUniqueDumpId(
@@ -2895,24 +3120,21 @@ extension LCDumpStore {
 
 // MARK: - Streaming Buffered FileHandle Writers
 
-/// Memory-bounded UTF-8 line writer backed by `FileHandle` (flushes every 64 KiB).
+/// Memory-bounded lazy UTF-8 line writer backed by `FileHandle` (flushes every 64 KiB).
+/// Delays creating the destination file until the first line is written so empty categories
+/// never leave behind 0-byte placeholder files.
 private final class LCTextLineWriter {
+    private let url: URL
     private var handle: FileHandle?
     private var buffer: Data
     private let flushThreshold: Int
 
-    init(url: URL, flushThreshold: Int = 65_536) throws {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: url.path) {
-            try fm.removeItem(at: url)
-        }
-        guard fm.createFile(atPath: url.path, contents: nil, attributes: nil) else {
-            throw LCDumpStoreError.ioFailed("Unable to create '\(url.lastPathComponent)'.")
-        }
-        self.handle = try FileHandle(forWritingTo: url)
+    init(url: URL, flushThreshold: Int = 65_536) {
+        self.url = url
+        self.handle = nil
         self.flushThreshold = flushThreshold
         self.buffer = Data()
-        self.buffer.reserveCapacity(flushThreshold)
+        self.buffer.reserveCapacity(min(flushThreshold, 8_192))
     }
 
     deinit {
@@ -2925,7 +3147,28 @@ private final class LCTextLineWriter {
         }
     }
 
+    private func ensureOpen() throws -> FileHandle {
+        if let handle {
+            return handle
+        }
+        let fm = FileManager.default
+        let parentDir = url.deletingLastPathComponent()
+        if !fm.fileExists(atPath: parentDir.path) {
+            try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        }
+        if fm.fileExists(atPath: url.path) {
+            try fm.removeItem(at: url)
+        }
+        guard fm.createFile(atPath: url.path, contents: nil, attributes: nil) else {
+            throw LCDumpStoreError.ioFailed("Unable to create '\(url.lastPathComponent)'.")
+        }
+        let opened = try FileHandle(forWritingTo: url)
+        self.handle = opened
+        return opened
+    }
+
     func writeLine(_ line: String) throws {
+        _ = try ensureOpen()
         buffer.append(contentsOf: line.utf8)
         buffer.append(0x0A)
         if buffer.count >= flushThreshold {
@@ -2934,6 +3177,7 @@ private final class LCTextLineWriter {
     }
 
     func writeLineData(_ utf8Line: Data) throws {
+        _ = try ensureOpen()
         buffer.append(utf8Line)
         buffer.append(0x0A)
         if buffer.count >= flushThreshold {
@@ -2962,8 +3206,8 @@ private final class LCJSONLineWriter {
     private let lineWriter: LCTextLineWriter
     private let encoder: JSONEncoder
 
-    init(url: URL) throws {
-        self.lineWriter = try LCTextLineWriter(url: url)
+    init(url: URL) {
+        self.lineWriter = LCTextLineWriter(url: url)
         self.encoder = LCDumpJSON.makeCompactEncoder()
     }
 
