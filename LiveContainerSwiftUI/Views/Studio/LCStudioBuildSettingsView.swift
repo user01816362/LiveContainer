@@ -762,7 +762,7 @@ private struct LCStudioBuildToolchainSection: View {
 
                     remoteTokenRows
 
-                case .bearer, .xAPIKey, .oauthPKCE:
+                case .bearer, .xAPIKey, .oauthPKCE, .awsSigV4:
                     remoteTokenRows
                 }
 

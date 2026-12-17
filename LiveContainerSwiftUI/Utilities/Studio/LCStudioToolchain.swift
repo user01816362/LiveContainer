@@ -732,7 +732,7 @@ struct LCRemoteBuilderAdapter: LCStudioCompilerAdapter {
         switch settings.remoteBuilderAuthMode {
         case .none:
             break
-        case .bearer, .oauthPKCE:
+        case .bearer, .oauthPKCE, .awsSigV4:
             if !cleanedToken.isEmpty {
                 request.setValue("Bearer \(cleanedToken)", forHTTPHeaderField: "Authorization")
             }
@@ -880,8 +880,9 @@ struct LCRemoteBuilderAdapter: LCStudioCompilerAdapter {
         let resolvedToken = LCAgentKeychain.loadRemoteBuilderToken(for: project.id)
             ?? settings.remoteBuilderToken
 
-        var sanitizedSettings = settings
-        sanitizedSettings.remoteBuilderToken = ""
+        var mutableSanitizedSettings = settings
+        mutableSanitizedSettings.remoteBuilderToken = ""
+        let sanitizedSettings = mutableSanitizedSettings
 
         let payloadData: Data = try await lcRunOffMain {
             let files = try Self.collectUploadFiles(in: projectDir)
