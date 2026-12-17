@@ -1221,9 +1221,13 @@ enum LCAgentBinaryPatchTools {
         at ipaURL: URL,
         progressHandler: (@MainActor @Sendable (String, String) -> Void)?
     ) async throws -> String {
-        let outcome = try await LCAppInstaller.installIPA(at: ipaURL) { _, stage in
-            progressHandler?("Installing", stage)
-        }
+        let outcome = try await LCAppInstaller.installIPA(
+            at: ipaURL,
+            chooseAppToReplace: nil,
+            progressHandler: { _, stage in
+                progressHandler?("Installing", stage)
+            }
+        )
         if let installed = outcome.installedApp {
             let warn = outcome.warningMessage.map { " (warning: \($0))" } ?? ""
             return "Installed '\(installed.displayName)' (\(installed.bundleIdentifier))\(warn)"

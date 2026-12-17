@@ -200,7 +200,7 @@ final class LCAgentSessionManager {
             return last.inputTokens + last.outputTokens
         }
         guard !currentThread.messages.isEmpty else { return 0 }
-        return estimateTokenCount(systemPrompt: "", messages: currentThread.messages)
+        return Self.estimateTokenCount(currentThread.messages)
     }
 
     var lastTurnCacheReadTokens: Int {
