@@ -27,7 +27,23 @@ enum LCAgentWebTools {
     private static let maxDownloadBytes: Int64 = 512 * 1024 * 1024
     private static let maxGitHubReadFileChars = 48_000
     private static let maxGitHubRawBytes = 512 * 1024
+    private static let maxHTMLParseChars = 512_000
     private static let agentUserAgent = "LiveContainer-Agent"
+
+    private static let sensitiveRedirectHeadersLowercased: Set<String> = [
+        "authorization",
+        "x-subscription-token",
+        "x-api-key",
+        "cookie"
+    ]
+
+    private static let sensitiveRedirectHeaderNames: [String] = [
+        "Authorization",
+        "X-Subscription-Token",
+        "x-api-key",
+        "X-API-KEY",
+        "Cookie"
+    ]
 
     private static let blockedFileNames: Set<String> = [
         "pass.txt",
@@ -396,6 +412,7 @@ enum LCAgentWebTools {
     }
 
     private static func parseDuckDuckGoHTMLResults(html: String, limit: Int) -> [WebSearchResultItem] {
+        let html = String(html.prefix(maxHTMLParseChars))
         // DuckDuckGo HTML renders <a rel="nofollow" class="result__a" href="...">Title</a>
         // followed by <a class="result__snippet" ...>Snippet</a> or <div class="result__snippet">Snippet</div>.
         let linkPattern = #"<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#
@@ -441,6 +458,7 @@ enum LCAgentWebTools {
     }
 
     private static func parseDuckDuckGoLiteResults(html: String, limit: Int) -> [WebSearchResultItem] {
+        let html = String(html.prefix(maxHTMLParseChars))
         let linkPattern = #"<a[^>]*class="[^"]*result-link[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#
         let snippetPattern = #"<td[^>]*class="[^"]*result-snippet[^"]*"[^>]*>([\s\S]*?)</td>"#
 
@@ -1252,6 +1270,7 @@ enum LCAgentWebTools {
             let size = (fileObj["size"] as? NSNumber)?.int64Value ?? 0
             let sha = fileObj["sha"] as? String ?? ""
             let dlURLString = fileObj["download_url"] as? String
+            let displayDLURL = dlURLString.map(stripQueryString(from:))
 
             var rawBytes: Data?
             if let encoding = fileObj["encoding"] as? String,
@@ -1279,7 +1298,7 @@ enum LCAgentWebTools {
                     """
                     GitHub File '\(owner)/\(repo)/\(path)' appears to be binary (\(formatBytes(size))).
                     - sha: \(sha)
-                    - download_url: \(dlURLString ?? "(none)")
+                    - download_url: \(displayDLURL ?? "(none)")
                     Use download_file to save binary files into the sandbox.
                     """
                 )
@@ -1291,15 +1310,15 @@ enum LCAgentWebTools {
                 "GitHub File: \(owner)/\(repo)/\(path)\(ref.isEmpty ? "" : " @ \(ref)")",
                 "- size: \(formatBytes(size)) (\(size) bytes) | sha: \(sha)"
             ]
-            if let dlURLString, !dlURLString.isEmpty {
-                lines.append("- download_url: \(dlURLString)")
+            if let displayDLURL, !displayDLURL.isEmpty {
+                lines.append("- download_url: \(displayDLURL)")
             }
             lines.append("")
             lines.append(clipped)
             if wasTruncated {
                 lines.append("\n… [truncated to \(maxGitHubReadFileChars) chars of \(scrubbed.count) chars]")
             }
-            return LCAgentToolExecutionOutcome(content: lines.joined(separator: "\n"))
+            return scrubbedOutcome(lines.joined(separator: "\n"))
         } catch {
             return errorOutcome("github_search(read_file) failed: \(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))")
         }
@@ -1505,6 +1524,45 @@ enum LCAgentWebTools {
         return false
     }
 
+    private static func isSameOrigin(_ lhs: URL?, _ rhs: URL?) -> Bool {
+        guard let lhs, let rhs,
+              let lhsScheme = lhs.scheme?.lowercased(),
+              let rhsScheme = rhs.scheme?.lowercased(),
+              let lhsHost = lhs.host?.lowercased(),
+              let rhsHost = rhs.host?.lowercased() else {
+            return false
+        }
+        guard lhsScheme == rhsScheme, lhsHost == rhsHost else { return false }
+        let lhsPort = lhs.port ?? (lhsScheme == "https" ? 443 : (lhsScheme == "http" ? 80 : nil))
+        let rhsPort = rhs.port ?? (rhsScheme == "https" ? 443 : (rhsScheme == "http" ? 80 : nil))
+        return lhsPort == rhsPort
+    }
+
+    private static func stripSensitiveHeaders(from request: inout URLRequest) {
+        if let existing = request.allHTTPHeaderFields {
+            for key in existing.keys where sensitiveRedirectHeadersLowercased.contains(key.lowercased()) {
+                request.setValue(nil, forHTTPHeaderField: key)
+            }
+        }
+        for header in sensitiveRedirectHeaderNames {
+            request.setValue(nil, forHTTPHeaderField: header)
+        }
+    }
+
+    private static func stripQueryString(from rawURL: String) -> String {
+        if var comps = URLComponents(string: rawURL) {
+            comps.query = nil
+            comps.fragment = nil
+            if let cleaned = comps.string, !cleaned.isEmpty {
+                return cleaned
+            }
+        }
+        if let qIdx = rawURL.firstIndex(of: "?") {
+            return String(rawURL[..<qIdx])
+        }
+        return rawURL
+    }
+
     private struct CappedFetchResult: Sendable {
         let data: Data
         let httpResponse: HTTPURLResponse
@@ -1558,7 +1616,9 @@ enum LCAgentWebTools {
         ) {
             guard let targetURL = request.url else {
                 lock.lock()
-                customError = LCAgentError.invalidEndpointURL("Redirect target URL is missing.")
+                if customError == nil {
+                    customError = LCAgentError.invalidEndpointURL("Redirect target URL is missing.")
+                }
                 lock.unlock()
                 completionHandler(nil)
                 return
@@ -1566,13 +1626,15 @@ enum LCAgentWebTools {
             do {
                 _ = try LCAgentWebTools.validateSafeExternalURL(targetURL.absoluteString)
                 var sanitizedRequest = request
-                if targetURL.host?.lowercased() != response.url?.host?.lowercased() {
-                    sanitizedRequest.setValue(nil, forHTTPHeaderField: "Authorization")
+                if !LCAgentWebTools.isSameOrigin(response.url, targetURL) {
+                    LCAgentWebTools.stripSensitiveHeaders(from: &sanitizedRequest)
                 }
                 completionHandler(sanitizedRequest)
             } catch {
                 lock.lock()
-                customError = error
+                if customError == nil {
+                    customError = error
+                }
                 lock.unlock()
                 completionHandler(nil)
             }
@@ -1584,14 +1646,18 @@ enum LCAgentWebTools {
             didReceive response: URLResponse,
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
+            lock.lock()
+            if customError != nil {
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
             guard let http = response as? HTTPURLResponse else {
-                lock.lock()
                 customError = LCAgentError.invalidEndpointURL("Received non-HTTP response.")
                 lock.unlock()
                 completionHandler(.cancel)
                 return
             }
-            lock.lock()
             httpResponse = http
             lock.unlock()
             completionHandler(.allow)
@@ -1751,7 +1817,9 @@ enum LCAgentWebTools {
         ) {
             guard let targetURL = request.url else {
                 lock.lock()
-                customError = LCAgentError.invalidEndpointURL("Redirect target URL is missing.")
+                if customError == nil {
+                    customError = LCAgentError.invalidEndpointURL("Redirect target URL is missing.")
+                }
                 lock.unlock()
                 completionHandler(nil)
                 return
@@ -1759,13 +1827,15 @@ enum LCAgentWebTools {
             do {
                 _ = try LCAgentWebTools.validateSafeExternalURL(targetURL.absoluteString)
                 var sanitizedRequest = request
-                if targetURL.host?.lowercased() != response.url?.host?.lowercased() {
-                    sanitizedRequest.setValue(nil, forHTTPHeaderField: "Authorization")
+                if !LCAgentWebTools.isSameOrigin(response.url, targetURL) {
+                    LCAgentWebTools.stripSensitiveHeaders(from: &sanitizedRequest)
                 }
                 completionHandler(sanitizedRequest)
             } catch {
                 lock.lock()
-                customError = error
+                if customError == nil {
+                    customError = error
+                }
                 lock.unlock()
                 completionHandler(nil)
             }
@@ -1777,25 +1847,39 @@ enum LCAgentWebTools {
             didReceive response: URLResponse,
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
+            lock.lock()
+            if customError != nil {
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            lock.unlock()
+
             guard let http = response as? HTTPURLResponse else {
                 lock.lock()
-                customError = LCAgentError.invalidEndpointURL("Received non-HTTP response.")
+                if customError == nil {
+                    customError = LCAgentError.invalidEndpointURL("Received non-HTTP response.")
+                }
                 lock.unlock()
                 completionHandler(.cancel)
                 return
             }
             guard (200...299).contains(http.statusCode) else {
                 lock.lock()
-                customError = LCAgentError.invalidEndpointURL("Download failed with HTTP \(http.statusCode).")
+                if customError == nil {
+                    customError = LCAgentError.invalidEndpointURL("Download failed with HTTP \(http.statusCode).")
+                }
                 lock.unlock()
                 completionHandler(.cancel)
                 return
             }
             if http.expectedContentLength > maxBytes {
                 lock.lock()
-                customError = LCAgentError.invalidEndpointURL(
-                    "Remote file size (\(LCAgentWebTools.formatBytes(http.expectedContentLength))) exceeds the 512 MB download limit."
-                )
+                if customError == nil {
+                    customError = LCAgentError.invalidEndpointURL(
+                        "Remote file size (\(LCAgentWebTools.formatBytes(http.expectedContentLength))) exceeds the 512 MB download limit."
+                    )
+                }
                 lock.unlock()
                 completionHandler(.cancel)
                 return
@@ -1809,6 +1893,12 @@ enum LCAgentWebTools {
                 fm.createFile(atPath: stagingURL.path, contents: nil)
                 let handle = try FileHandle(forWritingTo: stagingURL)
                 lock.lock()
+                if customError != nil {
+                    lock.unlock()
+                    try? handle.close()
+                    completionHandler(.cancel)
+                    return
+                }
                 fileHandle = handle
                 httpResponse = http
                 expectedBytes = http.expectedContentLength
@@ -1816,7 +1906,9 @@ enum LCAgentWebTools {
                 completionHandler(.allow)
             } catch {
                 lock.lock()
-                customError = error
+                if customError == nil {
+                    customError = error
+                }
                 lock.unlock()
                 completionHandler(.cancel)
             }
@@ -2103,7 +2195,7 @@ enum LCAgentWebTools {
     }
 
     private static func stripHTMLToPlainText(_ html: String) -> String {
-        var working = html
+        var working = String(html.prefix(maxHTMLParseChars))
 
         // Extract <title> if present so page context isn't lost when stripping <head>.
         var titlePrefix = ""
@@ -2169,44 +2261,68 @@ enum LCAgentWebTools {
     }
 
     private static func decodeHTMLEntities(_ text: String) -> String {
-        var s = text
-        let named: [(String, String)] = [
-            ("&nbsp;", " "),
-            ("&lt;", "<"),
-            ("&gt;", ">"),
-            ("&quot;", "\""),
-            ("&#39;", "'"),
-            ("&apos;", "'"),
-            ("&mdash;", "—"),
-            ("&ndash;", "–"),
-            ("&hellip;", "…"),
-            ("&copy;", "©"),
-            ("&reg;", "®"),
-            ("&amp;", "&")
-        ]
-        for (entity, replacement) in named {
-            s = s.replacingOccurrences(of: entity, with: replacement)
-        }
+        guard text.contains("&") else { return text }
 
-        // Decode numeric decimal and hex HTML entities (e.g. &#8217; / &#x2019;).
-        if let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#) {
-            let matches = regex.matches(in: s, range: NSRange(s.startIndex..., in: s))
-            for match in matches.reversed() {
-                guard let fullRange = Range(match.range, in: s),
-                      let codeRange = Range(match.range(at: 1), in: s) else { continue }
-                let token = String(s[codeRange])
-                let scalarVal: UInt32?
-                if token.hasPrefix("x") || token.hasPrefix("X") {
-                    scalarVal = UInt32(token.dropFirst(), radix: 16)
-                } else {
-                    scalarVal = UInt32(token, radix: 10)
-                }
-                if let val = scalarVal, let scalar = UnicodeScalar(val) {
-                    s.replaceSubrange(fullRange, with: String(scalar))
+        let namedEntities: [Substring: String] = [
+            "nbsp": " ",
+            "lt": "<",
+            "gt": ">",
+            "quot": "\"",
+            "apos": "'",
+            "mdash": "—",
+            "ndash": "–",
+            "hellip": "…",
+            "copy": "©",
+            "reg": "®",
+            "amp": "&"
+        ]
+
+        var result = String()
+        result.reserveCapacity(text.count)
+
+        var idx = text.startIndex
+        let end = text.endIndex
+
+        while idx < end {
+            guard let ampIdx = text[idx..<end].firstIndex(of: "&") else {
+                result.append(contentsOf: text[idx..<end])
+                break
+            }
+
+            if ampIdx > idx {
+                result.append(contentsOf: text[idx..<ampIdx])
+            }
+
+            let afterAmp = text.index(after: ampIdx)
+            let searchLimit = text.index(afterAmp, offsetBy: 14, limitedBy: end) ?? end
+            if let semiIdx = text[afterAmp..<searchLimit].firstIndex(of: ";") {
+                let token = text[afterAmp..<semiIdx]
+                if token.hasPrefix("#") {
+                    let digits = token.dropFirst()
+                    let scalarVal: UInt32?
+                    if digits.hasPrefix("x") || digits.hasPrefix("X") {
+                        let hex = digits.dropFirst()
+                        scalarVal = (!hex.isEmpty && hex.count <= 8) ? UInt32(hex, radix: 16) : nil
+                    } else {
+                        scalarVal = (!digits.isEmpty && digits.count <= 10) ? UInt32(digits, radix: 10) : nil
+                    }
+                    if let val = scalarVal, let scalar = UnicodeScalar(val) {
+                        result.unicodeScalars.append(scalar)
+                        idx = text.index(after: semiIdx)
+                        continue
+                    }
+                } else if let replacement = namedEntities[token] {
+                    result.append(replacement)
+                    idx = text.index(after: semiIdx)
+                    continue
                 }
             }
+
+            result.append("&")
+            idx = afterAmp
         }
-        return s
+
+        return result
     }
 
     private static func looksBinary(_ data: Data) -> Bool {

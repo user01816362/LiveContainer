@@ -186,12 +186,36 @@ enum LCLinuxProjectRunner {
         // 4. Launch live streaming Linux Terminal session
         let launchStart = Date()
         let sessionTitle = "Dev · \(project.name)"
-        let existingSessions = manager.sessions.filter { $0.title == sessionTitle }
+        let sessionTag = "dev:\(project.id)"
+        let existingSessions = manager.sessions.filter { $0.tag == sessionTag }
         if !existingSessions.isEmpty {
+            for oldSession in existingSessions {
+                oldSession.sendInput(Data([0x03]))
+            }
+            try? await Task.sleep(for: .milliseconds(120))
             for oldSession in existingSessions {
                 manager.closeSession(id: oldSession.id)
             }
-            try? await Task.sleep(for: .milliseconds(250))
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+
+        if !manager.isRunning || manager.activeContainerId != container.id {
+            do {
+                try await manager.startOS(containerId: container.id)
+            } catch {
+                return makeFailure(
+                    backend: backendLabel,
+                    distroLabel: distroLabel,
+                    message: "Linux container '\(container.name)' stopped before launching dev session: \(error.localizedDescription)"
+                )
+            }
+        }
+        guard manager.activeContainerId == container.id else {
+            return makeFailure(
+                backend: backendLabel,
+                distroLabel: distroLabel,
+                message: "Active Linux container changed before launching dev session for '\(project.name)'."
+            )
         }
 
         onProgress?(0.85, "Launching in Linux terminal…")
@@ -202,7 +226,8 @@ enum LCLinuxProjectRunner {
             _ = try await manager.createSession(
                 title: sessionTitle,
                 workingDirectory: guestProjectDir,
-                initialCommand: launchPlan.command
+                initialCommand: launchPlan.command,
+                tag: sessionTag
             )
         } catch {
             return makeFailure(

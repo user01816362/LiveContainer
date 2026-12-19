@@ -40,6 +40,25 @@ nonisolated struct LCAgentParsedUnifiedDiff: Equatable, Sendable {
     let deletions: Int
     let rows: [LCAgentRichDiffRow]
     let maxLineNumber: Int
+    let omittedLineCount: Int
+
+    init(
+        resolvedFilePath: String?,
+        inferredLanguage: String?,
+        additions: Int,
+        deletions: Int,
+        rows: [LCAgentRichDiffRow],
+        maxLineNumber: Int,
+        omittedLineCount: Int = 0
+    ) {
+        self.resolvedFilePath = resolvedFilePath
+        self.inferredLanguage = inferredLanguage
+        self.additions = additions
+        self.deletions = deletions
+        self.rows = rows
+        self.maxLineNumber = maxLineNumber
+        self.omittedLineCount = omittedLineCount
+    }
 
     var isEmpty: Bool {
         rows.isEmpty
@@ -47,6 +66,22 @@ nonisolated struct LCAgentParsedUnifiedDiff: Equatable, Sendable {
 }
 
 nonisolated enum LCAgentUnifiedDiffParser {
+    static let maxRows = 1_200
+    static let maxLineDisplayChars = 2_000
+    static let maxHighlightLineChars = 1_000
+
+    private nonisolated static let hunkHeaderRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"@@\s*-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s*@@"#
+    )
+
+    private nonisolated static func clampDisplayLine(_ sub: Substring) -> String {
+        let probe = sub.prefix(maxLineDisplayChars + 1)
+        if probe.count <= maxLineDisplayChars {
+            return String(probe)
+        }
+        return String(probe.prefix(maxLineDisplayChars)) + "…"
+    }
+
     nonisolated static func parse(
         _ unifiedDiff: String,
         explicitFilePath: String? = nil
@@ -61,7 +96,7 @@ nonisolated enum LCAgentUnifiedDiffParser {
         var inferredGitPath: String? = nil
 
         for raw in rawLines.prefix(24) {
-            let line = String(raw)
+            let line = String(raw.prefix(1_024))
             if line.hasPrefix("+++ ") {
                 let candidate = cleanDiffPath(String(line.dropFirst(4)))
                 if let candidate { inferredPlusPath = candidate }
@@ -84,21 +119,28 @@ nonisolated enum LCAgentUnifiedDiffParser {
         let inferredLang = resolvedPath.flatMap { inferLanguage(fromFilePath: $0) }
 
         var rows: [LCAgentRichDiffRow] = []
-        rows.reserveCapacity(rawLines.count)
+        rows.reserveCapacity(min(rawLines.count, maxRows))
 
         var oldLine: Int? = nil
         var newLine: Int? = nil
         var additions = 0
         var deletions = 0
         var maxLineNum = 0
+        var omittedLineCount = 0
 
-        let hasExplicitHunks = rawLines.contains { $0.hasPrefix("@@") }
+        let hasExplicitHunks = rawLines.prefix(maxRows).contains { $0.hasPrefix("@@") }
 
         for (idx, rawSub) in rawLines.enumerated() {
-            let line = String(rawSub)
+            if rows.count >= maxRows {
+                let remaining = rawLines.count - idx
+                let trailingEmpty = (rawLines.last?.isEmpty == true) ? 1 : 0
+                omittedLineCount = max(0, remaining - trailingEmpty)
+                break
+            }
 
-            if line.hasPrefix("@@") {
-                if let starts = parseHunkStarts(line) {
+            if rawSub.hasPrefix("@@") {
+                let clamped = clampDisplayLine(rawSub)
+                if let starts = parseHunkStarts(String(rawSub.prefix(256))) {
                     oldLine = starts.oldStart
                     newLine = starts.newStart
                 }
@@ -108,34 +150,36 @@ nonisolated enum LCAgentUnifiedDiffParser {
                     oldLineNumber: nil,
                     newLineNumber: nil,
                     prefix: "",
-                    content: line,
-                    rawLine: line
+                    content: clamped,
+                    rawLine: clamped
                 ))
                 continue
             }
 
-            if line.hasPrefix("diff ") || line.hasPrefix("index ") || line.hasPrefix("--- ") || line.hasPrefix("+++ ") || line.hasPrefix("new file mode") || line.hasPrefix("deleted file mode") {
+            if rawSub.hasPrefix("diff ") || rawSub.hasPrefix("index ") || rawSub.hasPrefix("--- ") || rawSub.hasPrefix("+++ ") || rawSub.hasPrefix("new file mode") || rawSub.hasPrefix("deleted file mode") {
+                let clamped = clampDisplayLine(rawSub)
                 rows.append(LCAgentRichDiffRow(
                     id: idx,
                     kind: .fileHeader,
                     oldLineNumber: nil,
                     newLineNumber: nil,
                     prefix: "",
-                    content: line,
-                    rawLine: line
+                    content: clamped,
+                    rawLine: clamped
                 ))
                 continue
             }
 
-            if line.hasPrefix("\\ No newline") {
+            if rawSub.hasPrefix("\\ No newline") {
+                let clamped = clampDisplayLine(rawSub)
                 rows.append(LCAgentRichDiffRow(
                     id: idx,
                     kind: .meta,
                     oldLineNumber: nil,
                     newLineNumber: nil,
                     prefix: "",
-                    content: line,
-                    rawLine: line
+                    content: clamped,
+                    rawLine: clamped
                 ))
                 continue
             }
@@ -146,7 +190,7 @@ nonisolated enum LCAgentUnifiedDiffParser {
                 newLine = 1
             }
 
-            if line.hasPrefix("+") {
+            if rawSub.hasPrefix("+") {
                 let currentNew = newLine
                 if let n = currentNew {
                     maxLineNum = max(maxLineNum, n)
@@ -159,10 +203,10 @@ nonisolated enum LCAgentUnifiedDiffParser {
                     oldLineNumber: nil,
                     newLineNumber: currentNew,
                     prefix: "+",
-                    content: String(line.dropFirst()),
-                    rawLine: line
+                    content: clampDisplayLine(rawSub.dropFirst()),
+                    rawLine: clampDisplayLine(rawSub)
                 ))
-            } else if line.hasPrefix("-") {
+            } else if rawSub.hasPrefix("-") {
                 let currentOld = oldLine
                 if let o = currentOld {
                     maxLineNum = max(maxLineNum, o)
@@ -175,12 +219,12 @@ nonisolated enum LCAgentUnifiedDiffParser {
                     oldLineNumber: currentOld,
                     newLineNumber: nil,
                     prefix: "-",
-                    content: String(line.dropFirst()),
-                    rawLine: line
+                    content: clampDisplayLine(rawSub.dropFirst()),
+                    rawLine: clampDisplayLine(rawSub)
                 ))
             } else {
                 // Skip trailing empty line after final newline
-                if idx == rawLines.count - 1 && line.isEmpty {
+                if idx == rawLines.count - 1 && rawSub.isEmpty {
                     continue
                 }
                 let currentOld = oldLine
@@ -193,15 +237,15 @@ nonisolated enum LCAgentUnifiedDiffParser {
                     maxLineNum = max(maxLineNum, n)
                     newLine = n + 1
                 }
-                let content = line.hasPrefix(" ") ? String(line.dropFirst()) : line
+                let bodySub = rawSub.hasPrefix(" ") ? rawSub.dropFirst() : rawSub
                 rows.append(LCAgentRichDiffRow(
                     id: idx,
                     kind: .context,
                     oldLineNumber: currentOld,
                     newLineNumber: currentNew,
                     prefix: " ",
-                    content: content,
-                    rawLine: line
+                    content: clampDisplayLine(bodySub),
+                    rawLine: clampDisplayLine(rawSub)
                 ))
             }
         }
@@ -212,14 +256,14 @@ nonisolated enum LCAgentUnifiedDiffParser {
             additions: additions,
             deletions: deletions,
             rows: rows,
-            maxLineNumber: maxLineNum
+            maxLineNumber: maxLineNum,
+            omittedLineCount: omittedLineCount
         )
     }
 
     /// Parses `@@ -oldStart[,oldCount] +newStart[,newCount] @@`.
     nonisolated static func parseHunkStarts(_ header: String) -> (oldStart: Int, newStart: Int)? {
-        let pattern = #"@@\s*-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s*@@"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        guard let regex = Self.hunkHeaderRegex else { return nil }
         let nsHeader = header as NSString
         guard let match = regex.firstMatch(in: header, range: NSRange(location: 0, length: nsHeader.length)),
               match.numberOfRanges >= 3,
@@ -376,7 +420,8 @@ struct LCAgentRichDiffChangeMeter: View {
             return (segments, 0, 0)
         }
         let ratio = Double(posAdd) / Double(posAdd + posDel)
-        let rawGreen = Int((ratio * Double(segments)).rounded())
+        let rounded = (ratio * Double(segments)).rounded()
+        let rawGreen = rounded.isFinite ? Int(max(0, min(Double(segments), rounded))) : 1
         let green = min(segments - 1, max(1, rawGreen))
         let red = max(1, segments - green)
         let neutral = max(0, segments - green - red)
@@ -404,8 +449,40 @@ struct LCAgentRichDiffView: View {
     @State private var highlightedLines: [Int: AttributedString] = [:]
     @State private var highlightedKey: String = ""
 
+    private static func stableContentFingerprint(_ text: String) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        let utf8 = text.utf8
+        let count = utf8.count
+        hash ^= UInt64(bitPattern: Int64(count))
+        hash &*= 1_099_511_628_211
+
+        if count <= 65_536 {
+            for byte in utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1_099_511_628_211
+            }
+        } else {
+            for byte in utf8.prefix(4_096) {
+                hash ^= UInt64(byte)
+                hash &*= 1_099_511_628_211
+            }
+            let midOffset = count / 2
+            let midStart = utf8.index(utf8.startIndex, offsetBy: midOffset)
+            let midEnd = utf8.index(midStart, offsetBy: min(4_096, count - midOffset))
+            for byte in utf8[midStart..<midEnd] {
+                hash ^= UInt64(byte)
+                hash &*= 1_099_511_628_211
+            }
+            for byte in utf8.suffix(4_096) {
+                hash ^= UInt64(byte)
+                hash &*= 1_099_511_628_211
+            }
+        }
+        return hash
+    }
+
     private var highlightTaskKey: String {
-        "\(filePath ?? "")|\(unifiedDiff.count)|\(isClosed)|\(showAllLines)"
+        "\(filePath ?? "")|\(unifiedDiff.utf8.count)|\(Self.stableContentFingerprint(unifiedDiff))|\(isClosed)|\(showAllLines)"
     }
 
     var body: some View {
@@ -474,6 +551,20 @@ struct LCAgentRichDiffView: View {
                 }
                 .buttonStyle(.plain)
             }
+            if parsed.omittedLineCount > 0 {
+                Divider()
+                HStack(spacing: 6) {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.caption2.weight(.semibold))
+                    Text("\(parsed.omittedLineCount.formatted()) additional diff \(parsed.omittedLineCount == 1 ? "line" : "lines") omitted (display capped at \(LCAgentUnifiedDiffParser.maxRows.formatted()) lines)")
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.primary.opacity(0.035))
+            }
         }
         .clipShape(RoundedRectangle(cornerRadius: showsHeader ? 14 : 10, style: .continuous))
         .background {
@@ -510,7 +601,7 @@ struct LCAgentRichDiffView: View {
                 for row in rowsToColor {
                     switch row.kind {
                     case .addition, .deletion, .context:
-                        if !row.content.isEmpty {
+                        if !row.content.isEmpty && row.content.count <= LCAgentUnifiedDiffParser.maxHighlightLineChars {
                             map[row.id] = LCAgentCodeSyntaxHighlighter.highlight(row.content, language: reparsed.inferredLanguage)
                         }
                     default:

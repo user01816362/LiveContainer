@@ -1692,7 +1692,7 @@ enum LCAgentLLMClient {
         let endpoint = resolveAnthropicMessagesURL(baseURL: baseURL)
 
         let modelID = config.selectedModelID
-        let thinkingConfig = claudeThinkingConfiguration(for: modelID, config: config)
+        let thinkingConfig = claudeThinkingConfiguration(for: modelID, config: config, messages: messages)
         let enablePromptCaching = config.enableAnthropicPromptCaching
         let useAnthropicToolSearch = LCAgentToolsetRouter.supportsAnthropicToolSearch(config: config)
             && tools.contains(where: { $0.deferLoading })
@@ -2027,40 +2027,166 @@ enum LCAgentLLMClient {
         }
     }
 
+    /// Returns true for Claude models supporting adaptive thinking (4.6, 4.7, 4.8, 4.9, 5.x+).
+    /// These models use `thinking: {type: "adaptive"}` and must never receive deprecated `budget_tokens`.
+    static func isAnthropicAdaptiveThinkingModel(_ modelID: String) -> Bool {
+        let lower = modelID.lowercased()
+        guard lower.contains("claude") else { return false }
+        let markers = [
+            "4-6", "4.6",
+            "4-7", "4.7",
+            "4-8", "4.8",
+            "4-9", "4.9",
+            "claude-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5",
+            "claude-6"
+        ]
+        return markers.contains(where: { lower.contains($0) })
+    }
+
+    /// Detects image-generation models across Gemini, OpenRouter, OpenAI, and xAI.
+    static func isImageGenerationModelID(_ modelID: String) -> Bool {
+        let lower = modelID.lowercased()
+        return lower.contains("-image")
+            || lower.contains("image-preview")
+            || lower.contains("nano-banana")
+            || lower.contains("gpt-image")
+            || lower.contains("dall-e")
+            || lower.contains("imagen")
+            || lower.contains("grok-2-image")
+            || lower.contains("flux")
+            || lower.contains("ideogram")
+            || lower.contains("recraft")
+            || lower.contains("seedream")
+            || lower.contains("stable-diffusion")
+            || lower.contains("sdxl")
+    }
+
+    /// Resolves the concrete reasoning effort for providers/models that lack native dynamic thinking.
+    /// Respects explicit user overrides, disables when `enableThinking == false` or `.off`,
+    /// and applies a fast complexity heuristic when `reasoningEffort == .auto`.
+    static func effectiveReasoningEffort(
+        config: LCAgentProviderConfig,
+        messages: [LCAgentMessage]
+    ) -> LCAgentReasoningEffort {
+        guard config.enableThinking && !config.reasoningEffort.isDisabled else {
+            return .off
+        }
+        guard config.reasoningEffort == .auto else {
+            return config.reasoningEffort
+        }
+
+        // Determine if we are inside an active tool loop (assistant tool calls / tool results after last genuine user prompt).
+        let lastGenuineUserIndex = messages.lastIndex { msg in
+            guard msg.role == .user else { return false }
+            return !msg.blocks.contains { block in
+                if case .toolResult = block { return true }
+                return false
+            }
+        }
+
+        let isInToolLoop: Bool
+        if let idx = lastGenuineUserIndex {
+            isInToolLoop = messages[(idx + 1)...].contains { msg in
+                msg.role == .tool || msg.blocks.contains { block in
+                    switch block {
+                    case .toolResult, .toolUse: return true
+                    default: return false
+                    }
+                }
+            }
+        } else {
+            isInToolLoop = false
+        }
+
+        let latestUserMessage = lastGenuineUserIndex.map { messages[$0] }
+        let latestUserText = (latestUserMessage?.displayText ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = latestUserText.lowercased()
+        let hasCodeFence = latestUserText.contains("```")
+        let hasImages = !(latestUserMessage?.imageBlocks.isEmpty ?? true)
+
+        let complexSignals = [
+            "crash", "stack trace", "stacktrace", "backtrace", "exception",
+            "sigsegv", "sigabrt", "exc_bad_access", "thread 0 crashed",
+            "dyld", "mach-o", "arm64", "disassembl", "reverse engineer", "decompile",
+            "binary patch", "swizzle", "architect", "redesign", "refactor", "migrate",
+            "multi-file", "across all", "security audit", "race condition", "deadlock",
+            "memory leak", "jetsam", "root cause", "diagnos", "debug",
+            "deep dive", "comprehensive", "step by step", "why does", "why is"
+        ]
+        let hasErrorPattern = lower.contains("fatal error")
+            || lower.contains("assertion failed")
+            || lower.contains("error:")
+            || lower.contains("0x0000")
+            || lower.contains("exc_")
+        let isComplex = complexSignals.contains(where: { lower.contains($0) })
+            || hasErrorPattern
+            || latestUserText.count > 900
+            || (hasCodeFence && latestUserText.count > 350)
+
+        if isComplex {
+            return .high
+        }
+
+        let actionSignals = [
+            "implement", "create", "build", "compile", "fix", "write", "edit",
+            "modify", "update", "inspect", "analyze", "search", "find", "list",
+            "install", "run", "execute", "dump", "sign", "compare", "patch",
+            "generate", "convert", "parse", "test", "review", "audit", "explain how"
+        ]
+        let hasActionSignal = actionSignals.contains(where: { lower.contains($0) })
+
+        if !isInToolLoop
+            && !hasCodeFence
+            && !hasImages
+            && !hasActionSignal
+            && latestUserText.count < 140 {
+            let bare = bareModelName(config.selectedModelID)
+            let supportsMinimal = bare == "gpt-5"
+                || bare.hasPrefix("gpt-5-")
+                || bare.hasPrefix("gpt-5.")
+                || bare.hasPrefix("codex-")
+            return supportsMinimal ? .minimal : .low
+        }
+
+        return .medium
+    }
+
     private static func claudeThinkingConfiguration(
         for modelID: String,
-        config: LCAgentProviderConfig
+        config: LCAgentProviderConfig,
+        messages: [LCAgentMessage]
     ) -> ClaudeThinkingConfiguration? {
-        guard config.enableThinking else { return nil }
+        guard config.enableThinking && !config.reasoningEffort.isDisabled else { return nil }
         let lower = modelID.lowercased()
 
-        // Claude 4.6+ uses adaptive thinking + output_config.effort.
-        if lower.contains("claude-opus-4-6")
-            || lower.contains("claude-sonnet-4-6")
-            || lower.contains("claude-opus-4.6")
-            || lower.contains("claude-sonnet-4.6")
-            || lower.contains("claude-4-6")
-            || lower.contains("claude-4.6") {
+        // Claude 4.6 / 4.7 / 4.8 / 5.x+: native adaptive thinking.
+        // In .auto mode, omit output_config.effort so Claude dynamically minimizes thinking tokens.
+        if isAnthropicAdaptiveThinkingModel(modelID) {
+            let effortString = config.reasoningEffort.anthropicAdaptiveEffort(forModel: modelID)
+            let outputConfig: [String: Any]? = effortString.map { ["effort": $0] }
             let maxTokens = max(16_384, min(64_000, config.reasoningEffort.anthropicBudgetTokens + 8_192))
             return ClaudeThinkingConfiguration(
                 thinkingPayload: ["type": "adaptive"],
-                outputConfig: ["effort": config.reasoningEffort.rawValue],
+                outputConfig: outputConfig,
                 maxTokens: maxTokens,
                 betaHeaders: []
             )
         }
 
-        // Claude 3.7 / 4 / 4.5 (excluding 4.6) use budgeted extended thinking + interleaved-thinking beta.
+        // Legacy Claude 3.7 / 4.0 / 4.1 / 4.5: budgeted extended thinking + interleaved-thinking beta.
         if lower.contains("claude-3-7")
             || lower.contains("claude-3.7")
             || lower.contains("claude-sonnet-4")
             || lower.contains("claude-opus-4")
             || lower.contains("claude-haiku-4")
             || lower.contains("claude-4") {
+            let resolvedEffort = effectiveReasoningEffort(config: config, messages: messages)
+            guard !resolvedEffort.isDisabled else { return nil }
             let modelMaxCap = (lower.contains("opus-4") && !lower.contains("4-5") && !lower.contains("4.5"))
                 ? 32_000
                 : 64_000
-            let requestedBudget = max(1_024, config.reasoningEffort.anthropicBudgetTokens)
+            let requestedBudget = max(1_024, resolvedEffort.anthropicBudgetTokens)
             let budget = min(requestedBudget, modelMaxCap - 4_096)
             let maxTokens = min(modelMaxCap, max(16_384, budget + 8_192))
             return ClaudeThinkingConfiguration(
@@ -2312,6 +2438,75 @@ enum LCAgentLLMClient {
             || lower.contains("thinking")
     }
 
+    private static func supportsXAIOrGroqReasoningEffort(_ modelID: String, provider: LCAgentProviderKind) -> Bool {
+        let bare = bareModelName(modelID)
+        switch provider {
+        case .xAI:
+            return bare.contains("grok-3-mini")
+        case .groq:
+            return bare.contains("gpt-oss")
+        default:
+            return false
+        }
+    }
+
+    private static func parseBase64DataURL(_ raw: String) -> (dataBase64: String, mimeType: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("data:image/"), let commaIdx = trimmed.firstIndex(of: ",") {
+            let header = String(trimmed[..<commaIdx])
+            let payload = String(trimmed[trimmed.index(after: commaIdx)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !payload.isEmpty else { return nil }
+            let mimePart = header
+                .dropFirst("data:".count)
+                .split(separator: ";")
+                .first
+                .map(String.init)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedMime = (mimePart?.isEmpty == false) ? mimePart! : sniffBase64ImageMIMEType(payload)
+            return (dataBase64: payload, mimeType: resolvedMime)
+        }
+        return nil
+    }
+
+    private static func extractBase64Image(from rawItem: Any) -> (dataBase64: String, mimeType: String, caption: String?)? {
+        if let str = rawItem as? String {
+            if let parsed = parseBase64DataURL(str) {
+                return (parsed.dataBase64, parsed.mimeType, nil)
+            }
+            return nil
+        }
+        guard let dict = rawItem as? [String: Any] else { return nil }
+        let caption = (dict["revised_prompt"] as? String ?? dict["caption"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCaption = (caption?.isEmpty == false) ? caption : nil
+
+        if let imageURLDict = dict["image_url"] as? [String: Any],
+           let urlString = imageURLDict["url"] as? String,
+           let parsed = parseBase64DataURL(urlString) {
+            return (parsed.dataBase64, parsed.mimeType, resolvedCaption)
+        }
+        if let imageURLString = dict["image_url"] as? String,
+           let parsed = parseBase64DataURL(imageURLString) {
+            return (parsed.dataBase64, parsed.mimeType, resolvedCaption)
+        }
+        if let urlString = dict["url"] as? String,
+           let parsed = parseBase64DataURL(urlString) {
+            return (parsed.dataBase64, parsed.mimeType, resolvedCaption)
+        }
+        if let b64 = (dict["b64_json"] as? String) ?? (dict["data"] as? String) {
+            let cleaned = b64.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                let explicitMime = (dict["mime_type"] as? String) ?? (dict["mimeType"] as? String)
+                let mime = (explicitMime?.isEmpty == false) ? explicitMime! : sniffBase64ImageMIMEType(cleaned)
+                return (cleaned, mime, resolvedCaption)
+            }
+        }
+        return nil
+    }
+
     private static func isLegacyAzureDeploymentURL(_ url: URL) -> Bool {
         url.path.lowercased().contains("/openai/deployments/")
     }
@@ -2351,14 +2546,40 @@ enum LCAgentLLMClient {
         // If a strict custom gateway rejects `stream_options` with 400/422, we automatically retry once without it below.
         body["stream_options"] = ["include_usage": true]
 
-        // Send reasoning_effort ONLY on OpenAI/Azure reasoning models (never on gpt-4.1 or grok-4-1-fast).
-        // Temperature and top_p are intentionally omitted on reasoning models.
-        if config.enableThinking && supportsOpenAIReasoningEffort(modelID, provider: config.activeProvider) {
-            body["reasoning_effort"] = config.reasoningEffort.openAIValue
-        } else if config.activeProvider == .openRouter
-                    && config.enableThinking
-                    && isOpenRouterReasoningCandidate(modelID) {
-            body["reasoning"] = ["effort": config.reasoningEffort.openAIValue]
+        // Multi-provider reasoning effort configuration (temperature & top_p intentionally omitted on reasoning models).
+        let resolvedEffort = effectiveReasoningEffort(config: config, messages: messages)
+        if supportsOpenAIReasoningEffort(modelID, provider: config.activeProvider) {
+            if let wireEffort = resolvedEffort.openAIWireValue(forModel: modelID, isResponsesAPI: false) {
+                body["reasoning_effort"] = wireEffort
+            }
+        } else if config.activeProvider == .openRouter && isOpenRouterReasoningCandidate(modelID) {
+            if !config.enableThinking || config.reasoningEffort.isDisabled {
+                body["reasoning"] = ["enabled": false]
+            } else if config.reasoningEffort == .auto {
+                body["reasoning"] = ["enabled": true]
+            } else if let wireEffort = config.reasoningEffort.openRouterWireEffort() {
+                body["reasoning"] = ["effort": wireEffort]
+            }
+        } else if supportsXAIOrGroqReasoningEffort(modelID, provider: config.activeProvider) {
+            if !resolvedEffort.isDisabled {
+                let clamped: String
+                switch resolvedEffort {
+                case .minimal, .low:
+                    clamped = "low"
+                case .auto, .medium:
+                    clamped = "medium"
+                case .high, .xhigh, .max:
+                    clamped = "high"
+                case .off:
+                    clamped = "low"
+                }
+                body["reasoning_effort"] = clamped
+            }
+        }
+
+        // OpenRouter native inline image generation models require modalities: ["image", "text"].
+        if config.activeProvider == .openRouter && isImageGenerationModelID(modelID) {
+            body["modalities"] = ["image", "text"]
         }
 
         if !tools.isEmpty {
@@ -2420,10 +2641,24 @@ enum LCAgentLLMClient {
             var textBuffer = ""
             var thinkingBuffer = ""
             var openRouterReasoningDetails: [[String: Any]] = []
+            var generatedImages: [(dataBase64: String, mimeType: String, caption: String?)] = []
+            var seenImageFingerprints: Set<String> = []
             var toolCallsByIndex: [Int: PendingOpenAIToolCall] = [:]
             var usage = LCAgentTokenUsage()
             var stopReason = "stop"
             var didEmitCompleted = false
+
+            func appendGeneratedImages(from rawImages: [Any]) {
+                for raw in rawImages {
+                    if let extracted = extractBase64Image(from: raw) {
+                        let fingerprint = "\(extracted.dataBase64.count):\(extracted.dataBase64.prefix(64)):\(extracted.dataBase64.suffix(32))"
+                        if seenImageFingerprints.insert(fingerprint).inserted {
+                            generatedImages.append(extracted)
+                            deltaTracker.markVisibleDelta()
+                        }
+                    }
+                }
+            }
 
             func finalizeTurn() {
                 guard !didEmitCompleted else { return }
@@ -2453,6 +2688,15 @@ enum LCAgentLLMClient {
                 }
                 if !textBuffer.isEmpty {
                     blocks.append(.text(textBuffer))
+                }
+                for image in generatedImages {
+                    blocks.append(
+                        .image(
+                            dataBase64: image.dataBase64,
+                            mimeType: image.mimeType,
+                            caption: image.caption
+                        )
+                    )
                 }
                 for index in toolCallsByIndex.keys.sorted() {
                     if let call = toolCallsByIndex[index] {
@@ -2505,7 +2749,17 @@ enum LCAgentLLMClient {
                     stopReason = finishReason
                 }
 
+                // Some OpenRouter/OpenAI-compatible gateways return images on `choice["message"]["images"]`.
+                if let messageDict = choice["message"] as? [String: Any],
+                   let messageImages = messageDict["images"] as? [Any], !messageImages.isEmpty {
+                    appendGeneratedImages(from: messageImages)
+                }
+
                 guard let delta = choice["delta"] as? [String: Any] else { return }
+
+                if let deltaImages = delta["images"] as? [Any], !deltaImages.isEmpty {
+                    appendGeneratedImages(from: deltaImages)
+                }
 
                 var emittedReasoningThisChunk = false
                 if let reasoning = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String),
@@ -2970,11 +3224,20 @@ enum LCAgentLLMClient {
             body["instructions"] = splitSystemPrompt(systemPrompt).joinedPlain
         }
 
-        if config.enableThinking && isReasoningCapableOpenAIModel(modelID) {
-            body["reasoning"] = [
-                "effort": config.reasoningEffort.openAIValue,
-                "summary": "auto"
-            ]
+        let resolvedEffort = effectiveReasoningEffort(config: config, messages: messages)
+        if isReasoningCapableOpenAIModel(modelID) {
+            if resolvedEffort.isDisabled {
+                if let wireEffort = resolvedEffort.openAIWireValue(forModel: modelID, isResponsesAPI: true) {
+                    body["reasoning"] = [
+                        "effort": wireEffort
+                    ]
+                }
+            } else if let wireEffort = resolvedEffort.openAIWireValue(forModel: modelID, isResponsesAPI: true) {
+                body["reasoning"] = [
+                    "effort": wireEffort,
+                    "summary": "auto"
+                ]
+            }
         }
 
         if !tools.isEmpty {
@@ -3013,6 +3276,7 @@ enum LCAgentLLMClient {
                 case reasoning(summaryText: String, rawItemJSON: String?)
                 case messageText(String)
                 case functionCall(PendingResponsesFunctionCall)
+                case image(dataBase64: String, mimeType: String, caption: String?)
             }
 
             var slotsByOutputIndex: [Int: ResponsesOutputSlot] = [:]
@@ -3117,6 +3381,10 @@ enum LCAgentLLMClient {
                                 )
                             )
                         )
+                    case .image(let dataBase64, let mimeType, let caption):
+                        if !dataBase64.isEmpty {
+                            blocks.append(.image(dataBase64: dataBase64, mimeType: mimeType, caption: caption))
+                        }
                     }
                 }
                 if sawFunctionCall && stopReason == "completed" {
@@ -3177,6 +3445,20 @@ enum LCAgentLLMClient {
                             continuation.yield(.toolInputDelta(id: callID, name: name, partialJSON: args))
                         }
                         slotsByOutputIndex[outputIndex] = .functionCall(pending)
+                    case "image_generation_call":
+                        if let rawResult = (item["result"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !rawResult.isEmpty {
+                            let parsed = parseBase64DataURL(rawResult)
+                            let b64 = parsed?.dataBase64 ?? rawResult
+                            let mime = parsed?.mimeType ?? sniffBase64ImageMIMEType(b64)
+                            let revised = (item["revised_prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            slotsByOutputIndex[outputIndex] = .image(
+                                dataBase64: b64,
+                                mimeType: mime,
+                                caption: (revised?.isEmpty == false) ? revised : nil
+                            )
+                            deltaTracker.markVisibleDelta()
+                        }
                     default:
                         break
                     }
@@ -3334,6 +3616,20 @@ enum LCAgentLLMClient {
                             }
                             slotsByOutputIndex[outputIndex] = .functionCall(pending)
                         }
+                    case "image_generation_call":
+                        if let rawResult = (item["result"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !rawResult.isEmpty {
+                            let parsed = parseBase64DataURL(rawResult)
+                            let b64 = parsed?.dataBase64 ?? rawResult
+                            let mime = parsed?.mimeType ?? "image/png"
+                            let revised = (item["revised_prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            slotsByOutputIndex[outputIndex] = .image(
+                                dataBase64: b64,
+                                mimeType: mime,
+                                caption: (revised?.isEmpty == false) ? revised : nil
+                            )
+                            deltaTracker.markVisibleDelta()
+                        }
                     default:
                         break
                     }
@@ -3380,6 +3676,20 @@ enum LCAgentLLMClient {
                                     if !name.isEmpty {
                                         deltaTracker.markVisibleDelta()
                                         continuation.yield(.toolInputDelta(id: callID, name: name, partialJSON: args))
+                                    }
+                                case "image_generation_call":
+                                    if let rawResult = (item["result"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                       !rawResult.isEmpty {
+                                        let parsed = parseBase64DataURL(rawResult)
+                                        let b64 = parsed?.dataBase64 ?? rawResult
+                                        let mime = parsed?.mimeType ?? "image/png"
+                                        let revised = (item["revised_prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        slotsByOutputIndex[idx] = .image(
+                                            dataBase64: b64,
+                                            mimeType: mime,
+                                            caption: (revised?.isEmpty == false) ? revised : nil
+                                        )
+                                        deltaTracker.markVisibleDelta()
                                     }
                                 default:
                                     break
@@ -3578,34 +3888,42 @@ enum LCAgentLLMClient {
         config: LCAgentProviderConfig
     ) -> [String: Any]? {
         let lower = modelID.lowercased()
-        // Gemini 3.x / 4.x use thinkingLevel (NEVER thinkingBudget — mutually exclusive!).
+        let thinkingDisabled = !config.enableThinking || config.reasoningEffort.isDisabled
+
+        // Gemini 3.x / 4.x use ONLY thinkingLevel (NEVER thinkingBudget — mutually exclusive!).
+        // Omitting thinkingLevel in .auto activates Gemini 3 native dynamic thinking.
         if isGemini3SeriesModel(modelID) {
-            if config.enableThinking {
-                return [
-                    "includeThoughts": true,
-                    "thinkingLevel": config.reasoningEffort.geminiLevel
-                ]
-            } else {
+            if thinkingDisabled {
                 return [
                     "thinkingLevel": "MINIMAL"
                 ]
             }
+            var payload: [String: Any] = ["includeThoughts": true]
+            if let level = config.reasoningEffort.gemini3Level() {
+                payload["thinkingLevel"] = level
+            }
+            return payload
         }
-        // Gemini 2.5 uses thinkingBudget (NEVER thinkingLevel — mutually exclusive!).
+
+        // Gemini 2.5 uses ONLY thinkingBudget (NEVER thinkingLevel — mutually exclusive!).
+        // Skip thinkingConfig on dedicated Gemini 2.5 image-generation models (e.g. gemini-2.5-flash-image).
         if lower.contains("gemini-2.5") {
-            if config.enableThinking {
+            if isImageGenerationModelID(modelID) {
+                return nil
+            }
+            let isFlash = lower.contains("flash")
+            if thinkingDisabled {
                 return [
-                    "includeThoughts": true,
-                    "thinkingBudget": -1
-                ]
-            } else if lower.contains("flash") {
-                return [
-                    "thinkingBudget": 0
+                    "thinkingBudget": isFlash ? 0 : 1024
                 ]
             }
-            return nil
+            return [
+                "includeThoughts": true,
+                "thinkingBudget": config.reasoningEffort.gemini25Budget(isFlash: isFlash)
+            ]
         }
-        if config.enableThinking && lower.contains("thinking") {
+
+        if !thinkingDisabled && lower.contains("thinking") {
             return ["includeThoughts": true]
         }
         return nil
@@ -3666,10 +3984,16 @@ enum LCAgentLLMClient {
             ]
         }
 
+        var generationConfig: [String: Any] = [:]
         if let thinkingConfig = geminiThinkingConfig(for: modelID, config: config) {
-            body["generationConfig"] = [
-                "thinkingConfig": thinkingConfig
-            ]
+            generationConfig["thinkingConfig"] = thinkingConfig
+        }
+        let lowerModel = modelID.lowercased()
+        if lowerModel.contains("-image") || lowerModel.contains("image-preview") || lowerModel.contains("nano-banana") {
+            generationConfig["responseModalities"] = ["TEXT", "IMAGE"]
+        }
+        if !generationConfig.isEmpty {
+            body["generationConfig"] = generationConfig
         }
 
         request.httpBody = try serializeJSON(body)
@@ -3688,6 +4012,8 @@ enum LCAgentLLMClient {
             var textBuffer = ""
             var thinkingBuffer = ""
             var thoughtSignatureBuffer: String? = nil
+            var generatedImages: [(dataBase64: String, mimeType: String)] = []
+            var seenImageFingerprints: Set<String> = []
             var toolCalls: [LCAgentToolCall] = []
             var usage = LCAgentTokenUsage()
             var stopReason = "STOP"
@@ -3770,6 +4096,18 @@ enum LCAgentLLMClient {
                         continuation.yield(.textDelta(text))
                     }
 
+                    if let inline = (part["inlineData"] as? [String: Any]) ?? (part["inline_data"] as? [String: Any]),
+                       let rawData = (inline["data"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !rawData.isEmpty {
+                        let explicitMime = (inline["mimeType"] as? String) ?? (inline["mime_type"] as? String)
+                        let mime = (explicitMime?.isEmpty == false) ? explicitMime! : sniffBase64ImageMIMEType(rawData)
+                        let fingerprint = "\(rawData.count):\(rawData.prefix(64)):\(rawData.suffix(32))"
+                        if seenImageFingerprints.insert(fingerprint).inserted {
+                            generatedImages.append((dataBase64: rawData, mimeType: mime))
+                            deltaTracker.markVisibleDelta()
+                        }
+                    }
+
                     if let functionCall = part["functionCall"] as? [String: Any],
                        let name = functionCall["name"] as? String, !name.isEmpty {
                         let rawID = (functionCall["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3804,6 +4142,15 @@ enum LCAgentLLMClient {
             }
             if !textBuffer.isEmpty {
                 blocks.append(.text(textBuffer))
+            }
+            for image in generatedImages {
+                blocks.append(
+                    .image(
+                        dataBase64: image.dataBase64,
+                        mimeType: image.mimeType,
+                        caption: nil
+                    )
+                )
             }
             for call in toolCalls {
                 blocks.append(.toolUse(call))
@@ -4253,7 +4600,14 @@ enum LCAgentLLMClient {
                                     provider: existing.provider,
                                     contextWindow: showContext,
                                     supportsThinking: existing.supportsThinking,
-                                    supportsVision: existing.supportsVision
+                                    supportsVision: existing.supportsVision,
+                                    supportsText: existing.supportsText,
+                                    supportsAudio: existing.supportsAudio,
+                                    supportsVideo: existing.supportsVideo,
+                                    supportsDocuments: existing.supportsDocuments,
+                                    supportsImageGeneration: existing.supportsImageGeneration,
+                                    supportsTools: existing.supportsTools,
+                                    maxOutputTokens: existing.maxOutputTokens
                                 )
                             }
                         }
@@ -4338,7 +4692,13 @@ enum LCAgentLLMClient {
                 provider: provider,
                 contextWindow: maxContext,
                 supportsThinking: heuristicSupportsThinking(for: id),
-                supportsVision: supportsVision
+                supportsVision: supportsVision,
+                supportsText: true,
+                supportsAudio: heuristicSupportsAudio(for: id),
+                supportsVideo: heuristicSupportsVideo(for: id),
+                supportsDocuments: heuristicSupportsDocuments(for: id),
+                supportsImageGeneration: heuristicSupportsImageGeneration(for: id),
+                supportsTools: heuristicSupportsTools(for: id, provider: provider)
             )
         }
     }
@@ -4356,7 +4716,14 @@ enum LCAgentLLMClient {
                 provider: model.provider,
                 contextWindow: enriched.contextWindow,
                 supportsThinking: model.supportsThinking || enriched.supportsThinking,
-                supportsVision: model.supportsVision || enriched.supportsVision
+                supportsVision: model.supportsVision || enriched.supportsVision,
+                supportsText: model.supportsText || enriched.supportsText,
+                supportsAudio: model.supportsAudio || enriched.supportsAudio,
+                supportsVideo: model.supportsVideo || enriched.supportsVideo,
+                supportsDocuments: model.supportsDocuments || enriched.supportsDocuments,
+                supportsImageGeneration: model.supportsImageGeneration || enriched.supportsImageGeneration,
+                supportsTools: model.supportsTools || enriched.supportsTools,
+                maxOutputTokens: enriched.maxOutputTokens ?? model.maxOutputTokens
             )
         }
     }
@@ -4443,27 +4810,49 @@ enum LCAgentLLMClient {
                 let lower = cleanID.lowercased()
                 let displayName = (item["displayName"] as? String) ?? fallbackLookup[cleanID]?.displayName ?? cleanID
                 let inputLimit = intValue(item["inputTokenLimit"]) ?? fallbackLookup[cleanID]?.contextWindow ?? 1_048_576
+                let outputLimit = intValue(item["outputTokenLimit"]) ?? fallbackLookup[cleanID]?.maxOutputTokens
+                let supportsImageGen = lower.contains("-image")
+                    || lower.contains("image-preview")
+                    || lower.contains("nano-banana")
+                let isModernGeminiMultimodal = lower.contains("gemini-1.5")
+                    || lower.contains("gemini-2.0")
+                    || lower.contains("gemini-2.5")
+                    || lower.contains("gemini-3")
+                    || lower.contains("gemini-4")
                 let jsonThinking = (item["thinking"] as? Bool) == true
-                let supportsThinking = jsonThinking
-                    || lower.contains("2.5")
-                    || lower.contains("thinking")
-                    || lower.contains("pro")
-                    || lower.contains("gemini-3")
-                    || lower.contains("gemini-4")
-                let supportsVision = lower.contains("1.5")
-                    || lower.contains("2.0")
-                    || lower.contains("2.5")
-                    || lower.contains("gemini-3")
-                    || lower.contains("gemini-4")
+                let supportsThinking: Bool
+                if supportsImageGen && !lower.contains("gemini-3") {
+                    supportsThinking = jsonThinking
+                } else {
+                    supportsThinking = jsonThinking
+                        || lower.contains("2.5")
+                        || lower.contains("thinking")
+                        || lower.contains("gemini-3")
+                        || lower.contains("gemini-4")
+                        || (lower.contains("pro") && !lower.contains("1.0"))
+                }
+                let supportsVision = isModernGeminiMultimodal
+                    || supportsImageGen
                     || lower.contains("vision")
                     || (fallbackLookup[cleanID]?.supportsVision ?? false)
+                let supportsAudio = isModernGeminiMultimodal && !supportsImageGen
+                let supportsVideo = isModernGeminiMultimodal && !supportsImageGen
+                let supportsDocuments = isModernGeminiMultimodal && !supportsImageGen
+                let supportsTools = !supportsImageGen && !lower.contains("gemma")
                 return LCAgentModelOption(
                     id: cleanID,
                     displayName: displayName,
                     provider: provider,
                     contextWindow: inputLimit,
                     supportsThinking: supportsThinking,
-                    supportsVision: supportsVision
+                    supportsVision: supportsVision,
+                    supportsText: true,
+                    supportsAudio: supportsAudio,
+                    supportsVideo: supportsVideo,
+                    supportsDocuments: supportsDocuments,
+                    supportsImageGeneration: supportsImageGen,
+                    supportsTools: supportsTools,
+                    maxOutputTokens: outputLimit
                 )
             }
             return deduplicateModels(mapped)
@@ -4521,16 +4910,44 @@ enum LCAgentLLMClient {
                     ?? intValue(item["context_length"])
                     ?? fallbackLookup[id]?.contextWindow
                     ?? defaultContextWindow(for: id, provider: provider)
+                let maxOutputTokens = intValue(topProvider?["max_completion_tokens"])
+                    ?? intValue(item["max_completion_tokens"])
+                    ?? fallbackLookup[id]?.maxOutputTokens
                 let architecture = item["architecture"] as? [String: Any]
                 let inputModalities = (architecture?["input_modalities"] as? [String])?.map { $0.lowercased() } ?? []
+                let outputModalities = (architecture?["output_modalities"] as? [String])?.map { $0.lowercased() } ?? []
                 let modalityString = (architecture?["modality"] as? String)?.lowercased() ?? ""
-                let supportsVision = inputModalities.contains("image")
-                    || modalityString.contains("image")
-                    || heuristicSupportsVision(for: id)
+                let modalityParts = modalityString.components(separatedBy: "->")
+                let inputModalityStr = modalityParts.first ?? modalityString
+                let outputModalityStr = modalityParts.count > 1 ? modalityParts[1] : ""
+
+                let hasExplicitInputModalities = !inputModalities.isEmpty
+                let supportsText = hasExplicitInputModalities
+                    ? inputModalities.contains("text")
+                    : true
+                let supportsVision = hasExplicitInputModalities
+                    ? inputModalities.contains("image")
+                    : (inputModalityStr.contains("image") || heuristicSupportsVision(for: id))
+                let supportsAudio = hasExplicitInputModalities
+                    ? inputModalities.contains("audio")
+                    : (inputModalityStr.contains("audio") || heuristicSupportsAudio(for: id))
+                let supportsVideo = hasExplicitInputModalities
+                    ? inputModalities.contains("video")
+                    : (inputModalityStr.contains("video") || heuristicSupportsVideo(for: id))
+                let supportsDocuments = hasExplicitInputModalities
+                    ? (inputModalities.contains("file") || inputModalities.contains("document"))
+                    : heuristicSupportsDocuments(for: id)
+                let supportsImageGen = !outputModalities.isEmpty
+                    ? outputModalities.contains("image")
+                    : (outputModalityStr.contains("image") || heuristicSupportsImageGeneration(for: id))
+
                 let supportedParams = (item["supported_parameters"] as? [String])?.map { $0.lowercased() } ?? []
                 let supportsThinking = supportedParams.contains("reasoning")
                     || supportedParams.contains("include_reasoning")
                     || heuristicSupportsThinking(for: id)
+                let supportsTools = !supportedParams.isEmpty
+                    ? (supportedParams.contains("tools") || supportedParams.contains("tool_choice"))
+                    : heuristicSupportsTools(for: id, provider: provider)
 
                 return ParsedEntry(
                     option: LCAgentModelOption(
@@ -4539,7 +4956,14 @@ enum LCAgentLLMClient {
                         provider: provider,
                         contextWindow: contextWindow,
                         supportsThinking: supportsThinking,
-                        supportsVision: supportsVision
+                        supportsVision: supportsVision,
+                        supportsText: supportsText,
+                        supportsAudio: supportsAudio,
+                        supportsVideo: supportsVideo,
+                        supportsDocuments: supportsDocuments,
+                        supportsImageGeneration: supportsImageGen,
+                        supportsTools: supportsTools,
+                        maxOutputTokens: maxOutputTokens
                     ),
                     created: created
                 )
@@ -4552,8 +4976,20 @@ enum LCAgentLLMClient {
                 ?? intValue(item["max_context_length"])
                 ?? intValue(item["inputTokenLimit"])
                 ?? intValue(topProvider?["context_length"])
+            let parsedMaxOutput = intValue(item["max_output_tokens"])
+                ?? intValue(item["max_completion_tokens"])
+                ?? intValue(item["outputTokenLimit"])
+                ?? intValue(topProvider?["max_completion_tokens"])
 
-            if let known = fallbackLookup[id], parsedContext == nil {
+            let capabilities = item["capabilities"] as? [String: Any]
+            let explicitVision = capabilities?["vision"] as? Bool
+            let explicitAudio = capabilities?["audio"] as? Bool
+            let explicitFunctionCalling = capabilities?["function_calling"] as? Bool
+
+            if let known = fallbackLookup[id],
+               parsedContext == nil,
+               explicitVision == nil,
+               explicitFunctionCalling == nil {
                 return ParsedEntry(option: known, created: created)
             }
 
@@ -4563,12 +4999,33 @@ enum LCAgentLLMClient {
                 ?? fallbackLookup[id]?.displayName
                 ?? id
 
-            let option = makeHeuristicModelOption(
+            let baseOption = makeHeuristicModelOption(
                 id: id,
                 displayName: displayName,
                 provider: provider,
-                contextWindow: parsedContext ?? fallbackLookup[id]?.contextWindow
+                contextWindow: parsedContext ?? fallbackLookup[id]?.contextWindow,
+                maxOutputTokens: parsedMaxOutput ?? fallbackLookup[id]?.maxOutputTokens
             )
+            let option: LCAgentModelOption
+            if explicitVision != nil || explicitAudio != nil || explicitFunctionCalling != nil {
+                option = LCAgentModelOption(
+                    id: baseOption.id,
+                    displayName: baseOption.displayName,
+                    provider: baseOption.provider,
+                    contextWindow: baseOption.contextWindow,
+                    supportsThinking: baseOption.supportsThinking,
+                    supportsVision: explicitVision ?? baseOption.supportsVision,
+                    supportsText: baseOption.supportsText,
+                    supportsAudio: explicitAudio ?? baseOption.supportsAudio,
+                    supportsVideo: baseOption.supportsVideo,
+                    supportsDocuments: baseOption.supportsDocuments,
+                    supportsImageGeneration: baseOption.supportsImageGeneration,
+                    supportsTools: explicitFunctionCalling ?? baseOption.supportsTools,
+                    maxOutputTokens: baseOption.maxOutputTokens
+                )
+            } else {
+                option = baseOption
+            }
             return ParsedEntry(option: option, created: created)
         }
 
@@ -4671,7 +5128,8 @@ enum LCAgentLLMClient {
         id: String,
         displayName: String,
         provider: LCAgentProviderKind,
-        contextWindow: Int?
+        contextWindow: Int?,
+        maxOutputTokens: Int? = nil
     ) -> LCAgentModelOption {
         LCAgentModelOption(
             id: id,
@@ -4679,12 +5137,22 @@ enum LCAgentLLMClient {
             provider: provider,
             contextWindow: contextWindow ?? defaultContextWindow(for: id, provider: provider),
             supportsThinking: heuristicSupportsThinking(for: id),
-            supportsVision: heuristicSupportsVision(for: id)
+            supportsVision: heuristicSupportsVision(for: id),
+            supportsText: true,
+            supportsAudio: heuristicSupportsAudio(for: id),
+            supportsVideo: heuristicSupportsVideo(for: id),
+            supportsDocuments: heuristicSupportsDocuments(for: id),
+            supportsImageGeneration: heuristicSupportsImageGeneration(for: id),
+            supportsTools: heuristicSupportsTools(for: id, provider: provider),
+            maxOutputTokens: maxOutputTokens
         )
     }
 
     private static func heuristicSupportsThinking(for id: String) -> Bool {
         let lower = id.lowercased()
+        if isImageGenerationModelID(id) && !lower.contains("gemini-3") {
+            return false
+        }
         if isOpenAIReasoningModel(id) {
             return true
         }
@@ -4694,6 +5162,7 @@ enum LCAgentLLMClient {
             || lower.contains("claude-opus-4")
             || lower.contains("claude-haiku-4")
             || lower.contains("claude-3-7")
+            || lower.contains("claude-5")
             || lower.contains("gemini-2.5")
             || lower.contains("gemini-3")
             || lower.contains("gemini-4")
@@ -4704,21 +5173,152 @@ enum LCAgentLLMClient {
 
     private static func heuristicSupportsVision(for id: String) -> Bool {
         let lower = id.lowercased()
+        let bare = bareModelName(id)
+
+        // Explicitly text-only models that would otherwise match broader family prefixes.
+        if bare == "o3-mini" || bare.hasPrefix("o3-mini-")
+            || bare == "o1-mini" || bare.hasPrefix("o1-mini-")
+            || bare == "o1-preview" || bare.hasPrefix("o1-preview-")
+            || bare.contains("deepseek-chat")
+            || bare.contains("deepseek-reasoner")
+            || bare.contains("deepseek-r1")
+            || bare.contains("deepseek-v3")
+            || bare.contains("qwen2.5-coder")
+            || bare.contains("qwen-2.5-coder")
+            || bare.contains("codestral")
+            || bare.contains("gpt-oss") {
+            return false
+        }
+
         return lower.contains("claude-3")
             || lower.contains("claude-sonnet-4")
             || lower.contains("claude-opus-4")
             || lower.contains("claude-haiku-4")
+            || lower.contains("claude-4")
+            || lower.contains("claude-5")
             || lower.contains("gpt-4")
             || lower.contains("gpt-5")
-            || lower.contains("o3")
-            || lower.contains("o4")
+            || bare == "o1" || bare.hasPrefix("o1-")
+            || bare == "o3" || bare.hasPrefix("o3-")
+            || bare == "o4" || bare.hasPrefix("o4-")
             || lower.contains("gemini")
             || lower.contains("grok-4")
+            || lower.contains("grok-2-vision")
             || lower.contains("pixtral")
-            || lower.contains("nova")
+            || lower.contains("nova-pro")
+            || lower.contains("nova-lite")
+            || lower.contains("nova-premier")
+            || lower.contains("nova-2")
+            || lower.contains("llama-3.2-11b")
+            || lower.contains("llama-3.2-90b")
+            || lower.contains("llama-4")
+            || lower.contains("llama4")
             || lower.contains("vision")
             || lower.contains("llava")
-            || lower.contains("vl")
+            || lower.contains("-vl")
+            || lower.contains("vl-")
+            || lower.contains("vl:")
+            || lower.contains("omni")
+    }
+
+    private static func heuristicSupportsAudio(for id: String) -> Bool {
+        let lower = id.lowercased()
+        if isImageGenerationModelID(id) {
+            return false
+        }
+        if lower.contains("gemini-1.5")
+            || lower.contains("gemini-2.0")
+            || lower.contains("gemini-2.5")
+            || lower.contains("gemini-3")
+            || lower.contains("gemini-4") {
+            return true
+        }
+        return lower.contains("gpt-4o-audio")
+            || lower.contains("gpt-audio")
+            || lower.contains("voxtral")
+            || lower.contains("qwen2.5-omni")
+            || lower.contains("qwen3-omni")
+            || lower.contains("audio")
+    }
+
+    private static func heuristicSupportsVideo(for id: String) -> Bool {
+        let lower = id.lowercased()
+        if isImageGenerationModelID(id) {
+            return false
+        }
+        if lower.contains("gemini-1.5")
+            || lower.contains("gemini-2.0")
+            || lower.contains("gemini-2.5")
+            || lower.contains("gemini-3")
+            || lower.contains("gemini-4") {
+            return true
+        }
+        return lower.contains("nova-pro")
+            || lower.contains("nova-lite")
+            || lower.contains("nova-premier")
+            || lower.contains("nova-2")
+            || lower.contains("qwen2.5-vl")
+            || lower.contains("qwen3-vl")
+            || lower.contains("qwen2.5-omni")
+            || lower.contains("qwen3-omni")
+    }
+
+    private static func heuristicSupportsDocuments(for id: String) -> Bool {
+        let lower = id.lowercased()
+        let bare = bareModelName(id)
+        if isImageGenerationModelID(id) {
+            return false
+        }
+        if bare == "o3-mini" || bare.hasPrefix("o3-mini-")
+            || bare == "o1-mini" || bare.hasPrefix("o1-mini-")
+            || bare == "o1-preview" {
+            return false
+        }
+        return lower.contains("claude-3-5")
+            || lower.contains("claude-3.5")
+            || lower.contains("claude-3-7")
+            || lower.contains("claude-3.7")
+            || lower.contains("claude-sonnet-4")
+            || lower.contains("claude-opus-4")
+            || lower.contains("claude-haiku-4")
+            || lower.contains("claude-4")
+            || lower.contains("claude-5")
+            || lower.contains("gemini-1.5")
+            || lower.contains("gemini-2.0")
+            || lower.contains("gemini-2.5")
+            || lower.contains("gemini-3")
+            || lower.contains("gemini-4")
+            || lower.contains("gpt-4o")
+            || lower.contains("gpt-4.1")
+            || lower.contains("gpt-5")
+            || bare == "o3" || bare.hasPrefix("o3-")
+            || bare == "o4" || bare.hasPrefix("o4-")
+            || lower.contains("nova-pro")
+            || lower.contains("nova-lite")
+            || lower.contains("nova-premier")
+            || lower.contains("nova-2")
+            || lower.contains("grok-4")
+    }
+
+    private static func heuristicSupportsImageGeneration(for id: String) -> Bool {
+        isImageGenerationModelID(id)
+    }
+
+    private static func heuristicSupportsTools(for id: String, provider: LCAgentProviderKind) -> Bool {
+        if provider == .appleFoundationModels {
+            return false
+        }
+        let bare = bareModelName(id)
+        if bare == "o1-mini" || bare == "o1-preview" {
+            return false
+        }
+        if isImageGenerationModelID(id) {
+            return false
+        }
+        if bare.hasPrefix("gemma") && !bare.contains("functiongemma") {
+            return false
+        }
+        return true
     }
 
     private static func intValue(_ raw: Any?) -> Int? {

@@ -300,7 +300,13 @@ struct LCAgentSettingsView: View {
             }
             .onAppear {
                 if !hasAppeared {
-                    draftConfig = manager.config
+                    var loaded = manager.config
+                    if !loaded.enableThinking && loaded.reasoningEffort != .off {
+                        loaded.reasoningEffort = .off
+                    } else if loaded.enableThinking && loaded.reasoningEffort.isDisabled {
+                        loaded.enableThinking = false
+                    }
+                    draftConfig = loaded
                     customModelIDDraft = draftConfig.selectedModelID
                     refreshKeychainIndicators()
                     hasAppeared = true
@@ -377,12 +383,21 @@ struct LCAgentSettingsView: View {
                 guard hasAppeared else { return }
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }
-            .onChange(of: draftConfig.enableThinking) { _, _ in
+            .onChange(of: draftConfig.enableThinking) { _, isEnabled in
                 guard hasAppeared else { return }
+                if !isEnabled && draftConfig.reasoningEffort != .off {
+                    draftConfig.reasoningEffort = .off
+                } else if isEnabled && draftConfig.reasoningEffort.isDisabled {
+                    draftConfig.reasoningEffort = .auto
+                }
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }
-            .onChange(of: draftConfig.reasoningEffort) { _, _ in
+            .onChange(of: draftConfig.reasoningEffort) { _, newEffort in
                 guard hasAppeared else { return }
+                let shouldEnable = !newEffort.isDisabled
+                if draftConfig.enableThinking != shouldEnable {
+                    draftConfig.enableThinking = shouldEnable
+                }
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }
             .onChange(of: draftConfig.autoCheckpoint) { _, _ in
@@ -2206,6 +2221,7 @@ private struct LCAgentModelPickerSheet: View {
     let onSelect: (String) -> Void
 
     @State private var searchText = ""
+    @State private var modalityFilter: LCAgentModelModalityFilter = .all
 
     private var providerModels: [LCAgentModelOption] {
         let fetched = manager.availableModels.filter { $0.provider == config.activeProvider }
@@ -2217,12 +2233,11 @@ private struct LCAgentModelPickerSheet: View {
     }
 
     private var filteredModels: [LCAgentModelOption] {
-        if trimmedSearch.isEmpty {
-            return providerModels
-        }
-        return providerModels.filter { model in
-            model.displayName.localizedCaseInsensitiveContains(trimmedSearch)
-            || model.id.localizedCaseInsensitiveContains(trimmedSearch)
+        providerModels.filter { model in
+            guard modalityFilter.matches(model) else { return false }
+            guard !trimmedSearch.isEmpty else { return true }
+            return model.displayName.localizedCaseInsensitiveContains(trimmedSearch)
+                || model.id.localizedCaseInsensitiveContains(trimmedSearch)
         }
     }
 
@@ -2233,7 +2248,15 @@ private struct LCAgentModelPickerSheet: View {
 
     var body: some View {
         NavigationStack {
-            List {
+            VStack(spacing: 0) {
+                LCAgentModelModalityFilterBar(
+                    selectedFilter: $modalityFilter,
+                    models: providerModels
+                )
+
+                Divider()
+
+                List {
                 // Status header
                 Section {
                     if manager.isLoadingModels {
@@ -2346,16 +2369,26 @@ private struct LCAgentModelPickerSheet: View {
 
                 Section {
                     if filteredModels.isEmpty && !manager.isLoadingModels {
-                        ContentUnavailableView.search(text: searchText)
+                        if modalityFilter != .all && trimmedSearch.isEmpty {
+                            ContentUnavailableView {
+                                Label("No \(modalityFilter.title) Models", systemImage: modalityFilter.systemImage ?? "sparkles")
+                            } description: {
+                                Text("No models from \(config.activeProvider.displayName) match the \(modalityFilter.title) filter.")
+                            } actions: {
+                                Button("Show All Models") {
+                                    modalityFilter = .all
+                                }
+                                .buttonStyle(.bordered)
+                            }
                             .listRowBackground(Color.clear)
+                        } else {
+                            ContentUnavailableView.search(text: searchText)
+                                .listRowBackground(Color.clear)
+                        }
                     } else {
                         ForEach(filteredModels) { model in
                             LCAgentModelPickerRow(
-                                displayName: model.displayName,
-                                modelID: model.id,
-                                contextWindow: model.contextWindow,
-                                supportsThinking: model.supportsThinking,
-                                supportsVision: model.supportsVision,
+                                model: model,
                                 isSelected: model.id == selectedModelID,
                                 onSelect: {
                                     onSelect(model.id)
@@ -2367,6 +2400,7 @@ private struct LCAgentModelPickerSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
+            }
             .navigationTitle("\(config.activeProvider.displayName) Models")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, prompt: "Filter or enter custom model ID")
@@ -2415,16 +2449,38 @@ private struct LCAgentBehaviorSettingsSection: View {
                 Label("Extended Thinking", systemImage: "brain.head.profile")
             }
 
-            if enableThinking {
-                Picker(selection: $reasoningEffort) {
-                    ForEach(LCAgentReasoningEffort.allCases, id: \.self) { effort in
-                        Text(effort.displayName).tag(effort)
+            Picker(selection: $reasoningEffort) {
+                ForEach(LCAgentReasoningEffort.allCases) { effort in
+                    if effort == .auto {
+                        Text("\(effort.displayName) (Recommended)")
+                            .tag(effort)
+                    } else {
+                        Text(effort.displayName)
+                            .tag(effort)
                     }
-                } label: {
-                    Label("Reasoning Effort", systemImage: "gauge.with.dots.needle.67percent")
                 }
+            } label: {
+                Label("Reasoning Effort", systemImage: "gauge.with.dots.needle.67percent")
             }
 
+            HStack(spacing: 8) {
+                if reasoningEffort == .auto {
+                    LCAgentBadgePill("Recommended", systemImage: "sparkles", tint: .purple)
+                } else if reasoningEffort.isDisabled {
+                    LCAgentBadgePill("Disabled", systemImage: "slash.circle", tint: .secondary)
+                }
+                Text(reasoningEffort.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } header: {
+            Text("Thinking & Reasoning")
+        } footer: {
+            Text("Auto (Recommended) saves tokens by using each provider's native dynamic thinking: Anthropic Adaptive Thinking, Gemini dynamic budget (-1 / thinkingLevel), OpenAI model-aware effort, and OpenRouter unified reasoning.")
+        }
+
+        Section {
             Toggle(isOn: $autoCheckpoint) {
                 Label("Auto-Checkpoint Before Edits", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
             }

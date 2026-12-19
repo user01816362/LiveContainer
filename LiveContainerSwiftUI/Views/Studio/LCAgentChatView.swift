@@ -83,6 +83,11 @@ struct LCAgentChatView: View {
     @State private var voiceBaseDraft = ""
     @State private var attachments: [LCAgentComposerAttachment] = []
     @State private var imageAttachments: [LCAgentImageAttachment] = []
+    @State private var attachedMentions: [LCAgentContextMention] = []
+    @State private var activeInvokedSkill: LCAgentSkillMetadata?
+    @State private var slashSuggestions: [LCAgentSlashSuggestion] = []
+    @State private var mentionSuggestions: [LCAgentContextMention] = []
+    @State private var dismissedPaletteInput: String?
     @State private var showPhotosPicker = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var isCapturingScreenshot = false
@@ -94,9 +99,17 @@ struct LCAgentChatView: View {
     @State private var showReviewSheet = false
     @State private var showSettingsSheet = false
     @State private var showDumpPickerSheet = false
+    @State private var showContextPopover = false
+    @State private var skillsMemorySheetTab: LCAgentSkillsAndMemoryTab?
     @State private var previewImageItem: LCAgentImagePreviewItem?
     @State private var editingMessageDraft: LCAgentEditMessageDraft?
+    @State private var isTransitioningToFloating = false
     @FocusState private var isComposerFocused: Bool
+
+    private var activeProjectRoot: URL? {
+        guard let projectId = manager.activeProjectId, !projectId.isEmpty else { return nil }
+        return LCStudioProjectStore.projectDirectory(id: projectId)
+    }
 
     var body: some View {
         let thread = LCAgentDisplayHelpers.unwrapThread(manager.currentThread)
@@ -157,92 +170,168 @@ struct LCAgentChatView: View {
                 manager.dismissLastError()
             }
         ) {
-            if presentationMode == .fullSheet {
-                LCAgentChatHeaderBar(
-                    sessionTitle: sessionTitle,
-                    activeProjectName: activeProject?.name,
-                    reviewFindingsCount: manager.reviewFindings.count,
-                    onOpenSessions: { showSessionsSheet = true },
-                    onOpenCheckpoints: { showCheckpointsSheet = true },
-                    onOpenReview: { showReviewSheet = true },
-                    onOpenSettings: { showSettingsSheet = true },
+            VStack(spacing: 6) {
+                if presentationMode == .fullSheet {
+                    LCAgentChatHeaderBar(
+                        sessionTitle: sessionTitle,
+                        activeProjectName: activeProject?.name,
+                        reviewFindingsCount: manager.reviewFindings.count,
+                        isIncognito: manager.isIncognito,
+                        onToggleIncognito: {
+                            manager.toggleIncognitoMode()
+                        },
+                        onOpenSessions: { showSessionsSheet = true },
+                        onOpenSkillsAndMemory: { skillsMemorySheetTab = .skills },
+                        onOpenCheckpoints: { showCheckpointsSheet = true },
+                        onOpenReview: { showReviewSheet = true },
+                        onOpenSettings: { showSettingsSheet = true },
+                        onNewSession: {
+                            manager.createNewSession(projectId: manager.activeProjectId)
+                        },
+                        onCompactSession: {
+                            Task { await runCompactCommand() }
+                        },
+                        onEnterFloatingMode: {
+                            isTransitioningToFloating = true
+                            DataManager.shared.model.isStudioPresented = false
+                            LCAgentOverlayManager.shared.enterUniversalFloatingMode(startExpanded: false)
+                        }
+                    )
+                }
+
+                if manager.isIncognito {
+                    LCAgentIncognitoBannerView {
+                        manager.exitIncognitoMode(restorePrevious: true)
+                    }
+                    .padding(.top, presentationMode == .floatingOverlay ? 6 : 0)
+                    .padding(.bottom, 2)
+                }
+            }
+        } composerContent: {
+            let showSlashPalette = !slashSuggestions.isEmpty && dismissedPaletteInput != composerText
+            let showMentionPalette = !showSlashPalette && !mentionSuggestions.isEmpty && dismissedPaletteInput != composerText
+
+            VStack(spacing: 6) {
+                if showSlashPalette {
+                    LCAgentSlashPaletteView(
+                        suggestions: slashSuggestions,
+                        onSelect: { suggestion in
+                            handleSlashSuggestionSelection(suggestion)
+                        },
+                        onDismiss: {
+                            dismissedPaletteInput = composerText
+                        }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if showMentionPalette {
+                    LCAgentMentionPaletteView(
+                        suggestions: mentionSuggestions,
+                        attachedIDs: Set(attachedMentions.map(\.id)),
+                        onSelect: { mention in
+                            handleMentionSelection(mention)
+                        },
+                        onDismiss: {
+                            dismissedPaletteInput = composerText
+                        }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                LCAgentMentionChipsStrip(
+                    activeSkill: activeInvokedSkill,
+                    mentions: attachedMentions,
+                    onRemoveSkill: {
+                        activeInvokedSkill = nil
+                    },
+                    onRemoveMention: { mentionID in
+                        attachedMentions.removeAll { $0.id == mentionID }
+                    }
+                )
+
+                LCAgentComposerBar(
+                    text: $composerText,
+                    isFocused: $isComposerFocused,
+                    showContextPopover: $showContextPopover,
+                    providerName: manager.config.activeProvider.displayName,
+                    modelDisplayName: activeModelName,
+                    reasoningEffort: manager.config.enableThinking ? manager.config.reasoningEffort : .off,
+                    activeContextTokens: manager.activeContextTokens,
+                    isActiveContextEstimated: manager.isActiveContextEstimated,
+                    lastTurnCacheReadTokens: manager.lastTurnCacheReadTokens,
+                    lastTurnCacheHitPercent: manager.lastTurnCacheHitPercent,
+                    inputTokens: thread?.totalInputTokens ?? 0,
+                    outputTokens: thread?.totalOutputTokens ?? 0,
+                    cacheReadTokens: manager.currentThreadCacheReadTokens,
+                    cacheWriteTokens: manager.currentThreadCacheWriteTokens,
+                    reasoningTokens: manager.currentThreadReasoningTokens,
+                    estimatedCostUSD: manager.currentThreadCostUSD,
+                    contextWindow: manager.activeContextWindow,
+                    needsConfiguration: needsConfiguration,
+                    attachments: attachments,
+                    imageAttachments: imageAttachments,
+                    hasExtraSendableContext: activeInvokedSkill != nil,
+                    queuedSteers: manager.queuedSteers,
+                    isRunning: manager.isRunning,
+                    isCapturingScreenshot: isCapturingScreenshot,
+                    isRecordingVoice: voiceController.activeOwnerID == Self.chatVoiceOwnerID && voiceController.isActive,
+                    isStartingVoice: voiceController.activeOwnerID == Self.chatVoiceOwnerID && voiceController.isStarting,
+                    voiceBands: voiceController.activeOwnerID == Self.chatVoiceOwnerID ? voiceController.frequencyBands : [],
+                    voiceDominantHz: voiceController.activeOwnerID == Self.chatVoiceOwnerID ? voiceController.dominantFrequencyHz : 0,
+                    supportsVision: supportsVision,
+                    composerNotice: voiceController.errorMessage ?? composerNotice,
+                    hasActiveDebugApp: (DataManager.shared.model.activeDebugManager ?? sharedModel.activeDebugManager) != nil,
+                    activeDebugAppName: sharedModel.activeDebugApp?.displayName,
+                    activeProject: activeProject,
+                    onOpenModelSwitcher: { showModelSwitcherSheet = true },
+                    onSelectReasoningEffort: { effort in
+                        var updated = manager.config
+                        updated.reasoningEffort = effort
+                        updated.enableThinking = !effort.isDisabled
+                        manager.saveConfig(updated, refreshCatalogIfChanged: false)
+                    },
                     onNewSession: {
                         manager.createNewSession(projectId: manager.activeProjectId)
                     },
-                    onEnterFloatingMode: {
-                        DataManager.shared.model.isStudioPresented = false
-                        LCAgentOverlayManager.shared.enterUniversalFloatingMode(startExpanded: false)
+                    onOpenSkillsAndMemory: {
+                        skillsMemorySheetTab = .skills
+                    },
+                    onCaptureDebugScreenshot: {
+                        Task { await captureDebugAppScreenshot() }
+                    },
+                    onPickPhotos: {
+                        if imageAttachments.count >= Self.maxImageAttachments {
+                            composerNotice = "You can attach up to \(Self.maxImageAttachments) images per message."
+                        } else {
+                            showPhotosPicker = true
+                        }
+                    },
+                    onPasteClipboardImage: {
+                        Task { await pasteClipboardImage() }
+                    },
+                    onToggleDebugContext: toggleDebugAppAttachment,
+                    onPickDump: { showDumpPickerSheet = true },
+                    onToggleProjectContext: toggleActiveProjectAttachment,
+                    onRemoveAttachment: removeAttachment,
+                    onRemoveImageAttachment: removeImageAttachment,
+                    onPreviewImage: { image, caption in
+                        previewImageItem = LCAgentImagePreviewItem(image: image, caption: caption)
+                    },
+                    onRemoveQueuedSteer: { steerID in
+                        manager.removeQueuedSteer(id: steerID)
+                    },
+                    onDismissNotice: {
+                        voiceController.clearError()
+                        composerNotice = nil
+                    },
+                    onToggleVoiceInput: toggleVoiceInput,
+                    onSend: sendOrSteerPrompt,
+                    onCancel: {
+                        manager.cancelRun()
                     }
                 )
             }
-        } composerContent: {
-            LCAgentComposerBar(
-                text: $composerText,
-                isFocused: $isComposerFocused,
-                providerName: manager.config.activeProvider.displayName,
-                modelDisplayName: activeModelName,
-                activeContextTokens: manager.activeContextTokens,
-                isActiveContextEstimated: manager.isActiveContextEstimated,
-                lastTurnCacheReadTokens: manager.lastTurnCacheReadTokens,
-                lastTurnCacheHitPercent: manager.lastTurnCacheHitPercent,
-                inputTokens: thread?.totalInputTokens ?? 0,
-                outputTokens: thread?.totalOutputTokens ?? 0,
-                cacheReadTokens: manager.currentThreadCacheReadTokens,
-                cacheWriteTokens: manager.currentThreadCacheWriteTokens,
-                reasoningTokens: manager.currentThreadReasoningTokens,
-                estimatedCostUSD: manager.currentThreadCostUSD,
-                contextWindow: manager.activeContextWindow,
-                needsConfiguration: needsConfiguration,
-                attachments: attachments,
-                imageAttachments: imageAttachments,
-                queuedSteers: manager.queuedSteers,
-                isRunning: manager.isRunning,
-                isCapturingScreenshot: isCapturingScreenshot,
-                isRecordingVoice: voiceController.activeOwnerID == Self.chatVoiceOwnerID && voiceController.isActive,
-                isStartingVoice: voiceController.activeOwnerID == Self.chatVoiceOwnerID && voiceController.isStarting,
-                supportsVision: supportsVision,
-                composerNotice: voiceController.errorMessage ?? composerNotice,
-                hasActiveDebugApp: (DataManager.shared.model.activeDebugManager ?? sharedModel.activeDebugManager) != nil,
-                activeDebugAppName: sharedModel.activeDebugApp?.displayName,
-                activeProject: activeProject,
-                onOpenModelSwitcher: { showModelSwitcherSheet = true },
-                onNewSession: {
-                    manager.createNewSession(projectId: manager.activeProjectId)
-                },
-                onCaptureDebugScreenshot: {
-                    Task { await captureDebugAppScreenshot() }
-                },
-                onPickPhotos: {
-                    if imageAttachments.count >= Self.maxImageAttachments {
-                        composerNotice = "You can attach up to \(Self.maxImageAttachments) images per message."
-                    } else {
-                        showPhotosPicker = true
-                    }
-                },
-                onPasteClipboardImage: {
-                    Task { await pasteClipboardImage() }
-                },
-                onToggleDebugContext: toggleDebugAppAttachment,
-                onPickDump: { showDumpPickerSheet = true },
-                onToggleProjectContext: toggleActiveProjectAttachment,
-                onRemoveAttachment: removeAttachment,
-                onRemoveImageAttachment: removeImageAttachment,
-                onPreviewImage: { image, caption in
-                    previewImageItem = LCAgentImagePreviewItem(image: image, caption: caption)
-                },
-                onRemoveQueuedSteer: { steerID in
-                    manager.removeQueuedSteer(id: steerID)
-                },
-                onDismissNotice: {
-                    voiceController.clearError()
-                    composerNotice = nil
-                },
-                onToggleVoiceInput: toggleVoiceInput,
-                onSend: sendOrSteerPrompt,
-                onCancel: {
-                    manager.cancelRun()
-                }
-            )
+            .animation(.snappy(duration: 0.2), value: showSlashPalette)
+            .animation(.snappy(duration: 0.2), value: showMentionPalette)
         }
         .environment(\.lcAgentOpenFileInBuilder, onOpenFileInIDE)
         .photosPicker(
@@ -259,9 +348,23 @@ struct LCAgentChatView: View {
         }
         .task(id: composerNotice) {
             guard composerNotice != nil else { return }
-            try? await Task.sleep(for: .seconds(3.5))
+            try? await Task.sleep(for: .seconds(4.5))
             guard !Task.isCancelled else { return }
             composerNotice = nil
+        }
+        .onChange(of: composerText) { _, newValue in
+            if newValue != dismissedPaletteInput {
+                dismissedPaletteInput = nil
+            }
+            refreshSlashAndMentionSuggestions()
+        }
+        .onChange(of: manager.activeProjectId) { _, _ in
+            refreshSlashAndMentionSuggestions()
+        }
+        .onChange(of: skillsMemorySheetTab) { _, newTab in
+            if newTab == nil {
+                refreshSlashAndMentionSuggestions()
+            }
         }
         .task(id: voiceController.errorMessage) {
             guard voiceController.errorMessage != nil else { return }
@@ -299,6 +402,18 @@ struct LCAgentChatView: View {
                 addDumpAttachment(entry)
             }
         }
+        .sheet(item: $skillsMemorySheetTab) { tab in
+            LCAgentSkillsAndMemorySheet(
+                initialTab: tab,
+                projectRoot: activeProjectRoot,
+                activeProjectId: manager.activeProjectId,
+                isIncognito: manager.isIncognito,
+                onInvokeSkill: { skill in
+                    activeInvokedSkill = skill
+                    isComposerFocused = true
+                }
+            )
+        }
         .sheet(item: $previewImageItem) { item in
             LCAgentImagePreviewSheet(item: item)
         }
@@ -314,12 +429,27 @@ struct LCAgentChatView: View {
             consumeInitialPromptIfNeeded()
         }
         .onAppear {
+            isTransitioningToFloating = false
             manager.ensureLoaded()
             consumeInitialPromptIfNeeded()
             consumePendingOverlayDraftIfNeeded()
         }
         .onDisappear {
             voiceController.cancel(ownerID: Self.chatVoiceOwnerID)
+            if presentationMode == .fullSheet {
+                let movingToFloating = isTransitioningToFloating || overlayManager.isPresented
+                isTransitioningToFloating = false
+                if !movingToFloating && manager.isIncognito {
+                    Task { @MainActor in
+                        await Task.yield()
+                        let stillInStudio = DataManager.shared.model.isStudioPresented
+                        let inFloating = LCAgentOverlayManager.shared.isPresented
+                        if !stillInStudio && !inFloating && LCAgentSessionManager.shared.isIncognito {
+                            LCAgentSessionManager.shared.exitIncognitoMode(restorePrevious: true)
+                        }
+                    }
+                }
+            }
         }
         .onChange(of: sharedModel.studioInitialPrompt) { _, _ in
             consumeInitialPromptIfNeeded()
@@ -343,20 +473,290 @@ struct LCAgentChatView: View {
         }
     }
 
+    // MARK: - Slash Command & Mention Engine Helpers
+
+    private func refreshSlashAndMentionSuggestions() {
+        let input = composerText
+        let trimmedLeading = input.drop(while: { $0 == " " || $0 == "\t" })
+        if trimmedLeading.hasPrefix("/") && !input.contains("\n") && !input.contains("\r") {
+            let detectedSlash = LCAgentSlashMentionEngine.detectSlashSuggestions(
+                input: input,
+                projectRoot: activeProjectRoot
+            )
+            slashSuggestions = detectedSlash
+            if !detectedSlash.isEmpty {
+                mentionSuggestions = []
+                return
+            }
+        } else {
+            slashSuggestions = []
+        }
+
+        if input.contains("@") {
+            let activeProject = manager.projects.first { $0.id == manager.activeProjectId }
+            if let match = LCAgentSlashMentionEngine.detectMentionSuggestions(
+                input: input,
+                activeProject: activeProject,
+                dumps: dumpStore.entries
+            ), !match.suggestions.isEmpty {
+                mentionSuggestions = match.suggestions
+            } else {
+                mentionSuggestions = []
+            }
+        } else {
+            mentionSuggestions = []
+        }
+    }
+
+    private func handleMentionSelection(_ mention: LCAgentContextMention) {
+        let activeProject = manager.projects.first { $0.id == manager.activeProjectId }
+        if let match = LCAgentSlashMentionEngine.detectMentionSuggestions(
+            input: composerText,
+            activeProject: activeProject,
+            dumps: dumpStore.entries
+        ) {
+            var updated = composerText
+            updated.replaceSubrange(match.tokenRange, with: "")
+            while updated.hasSuffix("  ") {
+                updated.removeLast()
+            }
+            composerText = updated
+        }
+
+        if !attachedMentions.contains(where: { $0.id == mention.id }) {
+            attachedMentions.append(mention)
+        }
+        mentionSuggestions = []
+        dismissedPaletteInput = nil
+        isComposerFocused = true
+    }
+
+    private func handleSlashSuggestionSelection(_ suggestion: LCAgentSlashSuggestion) {
+        slashSuggestions = []
+        mentionSuggestions = []
+        dismissedPaletteInput = nil
+
+        switch suggestion.kind {
+        case .skill(let skill):
+            activeInvokedSkill = skill
+            composerText = ""
+            isComposerFocused = true
+        case .builtin(.search):
+            composerText = "/search "
+            isComposerFocused = true
+        case .builtin(let command):
+            composerText = ""
+            executeBuiltinSlashCommand(command, arguments: "")
+        }
+    }
+
+    private func executeBuiltinSlashCommand(
+        _ command: LCAgentBuiltinSlashCommand,
+        arguments: String
+    ) {
+        let trimmedArg = arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch command {
+        case .compact:
+            Task { await runCompactCommand() }
+
+        case .newChat:
+            manager.createNewSession(projectId: manager.activeProjectId)
+            attachments.removeAll()
+            imageAttachments.removeAll()
+            attachedMentions.removeAll()
+            activeInvokedSkill = nil
+            composerNotice = manager.isIncognito
+                ? "Started a fresh incognito chat."
+                : "Started a new chat session."
+
+        case .incognito:
+            manager.toggleIncognitoMode()
+            composerNotice = manager.isIncognito
+                ? "Incognito Mode enabled — chat disappears on exit."
+                : "Exited Incognito Mode."
+
+        case .memory:
+            skillsMemorySheetTab = .memory
+
+        case .skills:
+            skillsMemorySheetTab = .skills
+
+        case .model:
+            showModelSwitcherSheet = true
+
+        case .sessions:
+            showSessionsSheet = true
+
+        case .context:
+            showContextPopover = true
+
+        case .mcp:
+            Task { await runMCPCommand() }
+
+        case .effort:
+            if trimmedArg.isEmpty {
+                let cycleOrder: [LCAgentReasoningEffort] = [.auto, .low, .medium, .high, .xhigh, .max, .off]
+                let current = manager.config.enableThinking ? manager.config.reasoningEffort : .off
+                let nextIndex = ((cycleOrder.firstIndex(of: current) ?? 0) + 1) % cycleOrder.count
+                let nextEffort = cycleOrder[nextIndex]
+                var updated = manager.config
+                updated.reasoningEffort = nextEffort
+                updated.enableThinking = !nextEffort.isDisabled
+                manager.saveConfig(updated, refreshCatalogIfChanged: false)
+                composerNotice = "Reasoning effort set to \(nextEffort.displayName)."
+            } else if let parsed = parseReasoningEffortArgument(trimmedArg) {
+                var updated = manager.config
+                updated.reasoningEffort = parsed
+                updated.enableThinking = !parsed.isDisabled
+                manager.saveConfig(updated, refreshCatalogIfChanged: false)
+                composerNotice = "Reasoning effort set to \(parsed.displayName)."
+            } else {
+                composerNotice = "Unknown effort '\(trimmedArg)'. Use: auto, off, minimal, low, medium, high, xhigh, or max."
+            }
+
+        case .search:
+            guard !trimmedArg.isEmpty else {
+                composerText = "/search "
+                isComposerFocused = true
+                composerNotice = "Enter a query after /search (e.g. /search Swift 6 concurrency)."
+                return
+            }
+            let payloads = attachments.map(\.contextPayload)
+            let pendingImages = imageAttachments
+            let pendingMentions = attachedMentions
+            let pendingSkillName = activeInvokedSkill?.name
+            attachments.removeAll()
+            imageAttachments.removeAll()
+            attachedMentions.removeAll()
+            activeInvokedSkill = nil
+            isComposerFocused = false
+            manager.sendUserMessage(
+                "Use live web_search to research and answer with current sources: \(trimmedArg)",
+                contextAttachments: payloads,
+                imageAttachments: pendingImages,
+                attachedMentions: pendingMentions,
+                invokedSkillName: pendingSkillName
+            )
+
+        case .help:
+            composerNotice = "Commands: /compact, /new, /incognito, /skills, /memory, /model, /effort, /search, /context, /mcp, /sessions • Type @ to attach project files, apps, dumps, @memory, or @linux."
+        }
+    }
+
+    private func parseReasoningEffortArgument(_ raw: String) -> LCAgentReasoningEffort? {
+        switch raw.lowercased() {
+        case "auto": return .auto
+        case "off", "none", "disabled", "false", "0": return .off
+        case "minimal", "min": return .minimal
+        case "low": return .low
+        case "medium", "med": return .medium
+        case "high": return .high
+        case "xhigh", "x-high", "x_high", "extra_high", "extrahigh": return .xhigh
+        case "max": return .max
+        default: return nil
+        }
+    }
+
+    private func runCompactCommand() async {
+        composerNotice = "Compacting conversation context…"
+        let summary = await manager.compactCurrentSessionNow()
+        composerNotice = summary
+    }
+
+    private func runMCPCommand() async {
+        let mcpManager = LCMCPClientManager.shared
+        let enabledServers = mcpManager.servers.filter(\.isEnabled)
+        guard !enabledServers.isEmpty else {
+            composerNotice = "No enabled MCP servers configured. Opening Settings…"
+            showSettingsSheet = true
+            return
+        }
+        composerNotice = "Reconnecting \(enabledServers.count) enabled MCP server\(enabledServers.count == 1 ? "" : "s")…"
+        await mcpManager.refreshAllEnabled(forceReconnect: true)
+        let toolCount = enabledServers.reduce(0) { partial, server in
+            partial + (mcpManager.discoveredToolsByServer[server.id]?.count ?? 0)
+        }
+        composerNotice = "MCP refreshed: \(enabledServers.count) server\(enabledServers.count == 1 ? "" : "s") synced (\(toolCount) tool\(toolCount == 1 ? "" : "s"))."
+    }
+
     private func sendOrSteerPrompt() {
         voiceController.cancel(ownerID: Self.chatVoiceOwnerID)
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !imageAttachments.isEmpty else { return }
+        guard !trimmed.isEmpty || !imageAttachments.isEmpty || activeInvokedSkill != nil else { return }
+
+        if let parsedSlash = LCAgentSlashMentionEngine.parseSubmittedSlashCommand(
+            trimmed,
+            projectRoot: activeProjectRoot
+        ) {
+            switch parsedSlash.command {
+            case .builtin(let command):
+                composerText = ""
+                voiceBaseDraft = ""
+                slashSuggestions = []
+                mentionSuggestions = []
+                dismissedPaletteInput = nil
+                executeBuiltinSlashCommand(command, arguments: parsedSlash.arguments)
+                return
+
+            case .skill(let skill):
+                let payloads = attachments.map(\.contextPayload)
+                let pendingImages = imageAttachments
+                let pendingMentions = attachedMentions
+                composerText = ""
+                voiceBaseDraft = ""
+                attachments.removeAll()
+                imageAttachments.removeAll()
+                attachedMentions.removeAll()
+                activeInvokedSkill = nil
+                slashSuggestions = []
+                mentionSuggestions = []
+                dismissedPaletteInput = nil
+                isComposerFocused = false
+
+                let promptText = parsedSlash.arguments.isEmpty ? "Run /\(skill.name)" : parsedSlash.arguments
+                manager.sendUserMessage(
+                    promptText,
+                    contextAttachments: payloads,
+                    imageAttachments: pendingImages,
+                    attachedMentions: pendingMentions,
+                    invokedSkillName: skill.name
+                )
+                return
+            }
+        }
 
         let payloads = attachments.map(\.contextPayload)
         let pendingImages = imageAttachments
+        let pendingMentions = attachedMentions
+        let pendingSkillName = activeInvokedSkill?.name
         composerText = ""
         voiceBaseDraft = ""
         attachments.removeAll()
         imageAttachments.removeAll()
+        attachedMentions.removeAll()
+        activeInvokedSkill = nil
+        slashSuggestions = []
+        mentionSuggestions = []
+        dismissedPaletteInput = nil
         isComposerFocused = false
 
-        manager.sendPrompt(trimmed, contextAttachments: payloads, imageAttachments: pendingImages)
+        let effectivePrompt: String
+        if !trimmed.isEmpty {
+            effectivePrompt = trimmed
+        } else if let pendingSkillName {
+            effectivePrompt = "Run /\(pendingSkillName)"
+        } else {
+            effectivePrompt = ""
+        }
+
+        manager.sendUserMessage(
+            effectivePrompt,
+            contextAttachments: payloads,
+            imageAttachments: pendingImages,
+            attachedMentions: pendingMentions,
+            invokedSkillName: pendingSkillName
+        )
     }
 
     private func captureDebugAppScreenshot() async {
@@ -646,7 +1046,7 @@ private enum LCAgentImageProcessor {
     }
 }
 
-// MARK: - Chat Header Bar (Liquid Glass Floating Chrome)
+// MARK: - Chat Header Bar (Official iOS 27 HIG Liquid Glass Toolbar Chrome)
 
 private struct LCAgentChatHeaderBar: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -654,11 +1054,15 @@ private struct LCAgentChatHeaderBar: View {
     let sessionTitle: String
     let activeProjectName: String?
     let reviewFindingsCount: Int
+    let isIncognito: Bool
+    let onToggleIncognito: () -> Void
     let onOpenSessions: () -> Void
+    let onOpenSkillsAndMemory: () -> Void
     let onOpenCheckpoints: () -> Void
     let onOpenReview: () -> Void
     let onOpenSettings: () -> Void
     let onNewSession: () -> Void
+    let onCompactSession: () -> Void
     let onEnterFloatingMode: () -> Void
 
     var body: some View {
@@ -666,16 +1070,16 @@ private struct LCAgentChatHeaderBar: View {
 
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
-                // Spacious Session Title Pill
+                // Spacious Session Title Pill (44pt HIG minimum height)
                 Button(action: onOpenSessions) {
                     HStack(spacing: 8) {
                         Image(systemName: "bubble.left.and.bubble.right.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isIncognito ? Color.indigo : Color.accentColor)
                             .accessibilityHidden(true)
 
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(sessionTitle)
+                            Text(isIncognito ? "Incognito Chat" : sessionTitle)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
@@ -691,7 +1095,7 @@ private struct LCAgentChatHeaderBar: View {
                         }
 
                         Image(systemName: "chevron.down")
-                            .font(.caption2.weight(.semibold))
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                     }
@@ -701,32 +1105,71 @@ private struct LCAgentChatHeaderBar: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .layoutPriority(1)
+                .layoutPriority(0)
                 .accessibilityLabel(trimmedProjectName.map { "\(sessionTitle), Project \($0)" } ?? sessionTitle)
                 .accessibilityHint("Opens agent session history.")
                 .accessibilityShowsLargeContentViewer {
                     Label(sessionTitle, systemImage: "bubble.left.and.bubble.right.fill")
                 }
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 4)
 
-                // Right Action Cluster (44x44 touch targets)
+                // Dedicated Incognito Hat Toggle (44x44pt Apple HIG touch target)
+                Button(action: onToggleIncognito) {
+                    LCAgentIncognitoHatIcon(size: 19)
+                        .foregroundStyle(isIncognito ? Color.white : Color.primary)
+                        .frame(width: 44, height: 44)
+                        .glassEffect(
+                            isIncognito
+                                ? .regular.tint(.indigo).interactive()
+                                : .regular.interactive(),
+                            in: .circle
+                        )
+                        .overlay {
+                            if isIncognito {
+                                Circle()
+                                    .strokeBorder(Color.indigo.opacity(0.65), lineWidth: 1)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Incognito Mode")
+                .accessibilityValue(isIncognito ? "On" : "Off")
+                .accessibilityHint("Toggles an ephemeral chat that disappears when you exit.")
+                .accessibilityShowsLargeContentViewer {
+                    Label(isIncognito ? "Incognito On" : "Incognito Mode", systemImage: "eye.slash")
+                }
+
+                // Primary Liquid Glass Action Group (official 44x44pt touch targets, 17pt .body icons)
                 HStack(spacing: 0) {
                     Button(action: onEnterFloatingMode) {
                         Image(systemName: "pip.enter")
-                            .font(.subheadline)
+                            .font(.body.weight(.medium))
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("Switch to Floating Mode")
+                    .accessibilityLabel("Minimize to Floating Mode")
                     .accessibilityShowsLargeContentViewer {
                         Label("Floating Mode", systemImage: "pip.enter")
                     }
 
                     if horizontalSizeClass == .regular {
+                        Button(action: onOpenSkillsAndMemory) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.body.weight(.medium))
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Skills and Memory")
+                        .accessibilityShowsLargeContentViewer {
+                            Label("Skills & Memory", systemImage: "wand.and.stars")
+                        }
+
                         Button(action: onOpenSessions) {
                             Image(systemName: "clock")
-                                .font(.subheadline)
+                                .font(.body.weight(.medium))
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
@@ -737,7 +1180,7 @@ private struct LCAgentChatHeaderBar: View {
 
                         Button(action: onOpenCheckpoints) {
                             Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
-                                .font(.subheadline)
+                                .font(.body.weight(.medium))
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
@@ -749,7 +1192,7 @@ private struct LCAgentChatHeaderBar: View {
                         Button(action: onOpenReview) {
                             ZStack(alignment: .topTrailing) {
                                 Image(systemName: "checkmark.shield")
-                                    .font(.subheadline)
+                                    .font(.body.weight(.medium))
                                     .frame(minWidth: 44, minHeight: 44)
                                 if reviewFindingsCount > 0 {
                                     Circle()
@@ -766,19 +1209,19 @@ private struct LCAgentChatHeaderBar: View {
                         }
 
                         Button(action: onOpenSettings) {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.subheadline)
+                            Image(systemName: "gearshape")
+                                .font(.body.weight(.medium))
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
-                        .accessibilityLabel("Provider & Auth Settings")
+                        .accessibilityLabel("Agent Settings")
                         .accessibilityShowsLargeContentViewer {
-                            Label("Settings", systemImage: "slider.horizontal.3")
+                            Label("Settings", systemImage: "gearshape")
                         }
 
                         Button(action: onNewSession) {
                             Image(systemName: "square.and.pencil")
-                                .font(.subheadline)
+                                .font(.body.weight(.medium))
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
@@ -787,44 +1230,46 @@ private struct LCAgentChatHeaderBar: View {
                             Label("New Session", systemImage: "square.and.pencil")
                         }
                     } else {
-                        Button(action: onNewSession) {
-                            Image(systemName: "square.and.pencil")
-                                .font(.subheadline)
+                        Button(action: onOpenSettings) {
+                            Image(systemName: "gearshape")
+                                .font(.body.weight(.medium))
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
                         }
-                        .accessibilityLabel("New Agent Session")
+                        .accessibilityLabel("Agent Settings")
                         .accessibilityShowsLargeContentViewer {
-                            Label("New Session", systemImage: "square.and.pencil")
+                            Label("Settings", systemImage: "gearshape")
                         }
 
                         Menu {
+                            Button("New Chat", systemImage: "square.and.pencil", action: onNewSession)
                             Button("Session History", systemImage: "clock", action: onOpenSessions)
+                            Button("Skills & Memory", systemImage: "wand.and.stars", action: onOpenSkillsAndMemory)
+                            Divider()
+                            Button("Compact Context", systemImage: "arrow.down.right.and.arrow.up.left", action: onCompactSession)
                             Button("Workspace Checkpoints", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90", action: onOpenCheckpoints)
                             Button(
                                 reviewFindingsCount > 0 ? "Fresh-Eyes Review (\(reviewFindingsCount))" : "Fresh-Eyes Review",
                                 systemImage: "checkmark.shield",
                                 action: onOpenReview
                             )
-                            Divider()
-                            Button("Provider & Auth Settings", systemImage: "slider.horizontal.3", action: onOpenSettings)
                         } label: {
                             ZStack(alignment: .topTrailing) {
                                 Image(systemName: "ellipsis")
-                                    .font(.subheadline.weight(.semibold))
+                                    .font(.body.weight(.semibold))
                                     .frame(minWidth: 44, minHeight: 44)
                                 if reviewFindingsCount > 0 {
                                     Circle()
                                         .fill(Color.orange)
                                         .frame(width: 8, height: 8)
-                                        .offset(x: -9, y: 11)
+                                        .offset(x: -9, y: 10)
                                 }
                             }
                             .contentShape(Rectangle())
                         }
-                        .accessibilityLabel(reviewFindingsCount > 0 ? "Agent tools menu, \(reviewFindingsCount) review findings" : "Agent tools menu")
+                        .accessibilityLabel(reviewFindingsCount > 0 ? "More agent actions, \(reviewFindingsCount) review findings" : "More agent actions")
                         .accessibilityShowsLargeContentViewer {
-                            Label("Agent Tools", systemImage: "ellipsis")
+                            Label("More Actions", systemImage: "ellipsis")
                         }
                     }
                 }
@@ -983,6 +1428,7 @@ private struct LCAgentQuickModelSwitcherSheet: View {
 
     @State private var selectedProvider: LCAgentProviderKind = LCAgentSessionManager.shared.config.activeProvider
     @State private var searchText = ""
+    @State private var modalityFilter: LCAgentModelModalityFilter = .all
     @State private var catalogByProvider: [LCAgentProviderKind: ProviderCatalogState] = [:]
     @State private var refreshNonce = 0
     @State private var forceRefreshPending = false
@@ -1035,12 +1481,11 @@ private struct LCAgentQuickModelSwitcherSheet: View {
     }
 
     private var filteredModels: [LCAgentModelOption] {
-        if trimmedSearch.isEmpty {
-            return providerModels
-        }
-        return providerModels.filter { model in
-            model.displayName.localizedCaseInsensitiveContains(trimmedSearch)
-            || model.id.localizedCaseInsensitiveContains(trimmedSearch)
+        providerModels.filter { model in
+            guard modalityFilter.matches(model) else { return false }
+            guard !trimmedSearch.isEmpty else { return true }
+            return model.displayName.localizedCaseInsensitiveContains(trimmedSearch)
+                || model.id.localizedCaseInsensitiveContains(trimmedSearch)
         }
     }
 
@@ -1122,6 +1567,13 @@ private struct LCAgentQuickModelSwitcherSheet: View {
                         }
                     }
                 }
+
+                Divider()
+
+                LCAgentModelModalityFilterBar(
+                    selectedFilter: $modalityFilter,
+                    models: providerModels
+                )
 
                 List {
                     // Live / Fallback status header (strictly scoped to selectedProvider)
@@ -1219,16 +1671,26 @@ private struct LCAgentQuickModelSwitcherSheet: View {
 
                     Section {
                         if filteredModels.isEmpty && !state.isLoading {
-                            ContentUnavailableView.search(text: searchText)
+                            if modalityFilter != .all && trimmedSearch.isEmpty {
+                                ContentUnavailableView {
+                                    Label("No \(modalityFilter.title) Models", systemImage: modalityFilter.systemImage ?? "sparkles")
+                                } description: {
+                                    Text("No models from \(selectedProvider.displayName) match the \(modalityFilter.title) filter.")
+                                } actions: {
+                                    Button("Show All Models") {
+                                        modalityFilter = .all
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
                                 .listRowBackground(Color.clear)
+                            } else {
+                                ContentUnavailableView.search(text: searchText)
+                                    .listRowBackground(Color.clear)
+                            }
                         } else {
                             ForEach(filteredModels) { model in
                                 LCAgentModelPickerRow(
-                                    displayName: model.displayName,
-                                    modelID: model.id,
-                                    contextWindow: model.contextWindow,
-                                    supportsThinking: model.supportsThinking,
-                                    supportsVision: model.supportsVision,
+                                    model: model,
                                     isSelected: model.id == currentSelectedModelID && selectedProvider == manager.config.activeProvider,
                                     onSelect: {
                                         manager.selectProviderAndModel(provider: selectedProvider, modelID: model.id)
@@ -2057,6 +2519,20 @@ private struct LCAgentMessageRow: View {
                         durationSeconds: nil,
                         onOpenDump: onOpenDump
                     )
+                    if let base64 = payload.imageBase64, !base64.isEmpty {
+                        let caption = payload.name == "generate_image" ? "Generated Image" : "\(payload.name) output"
+                        LCAgentCachedBase64ImageView(
+                            base64: base64,
+                            caption: caption,
+                            contentMode: .fit,
+                            maxHeight: 240,
+                            cornerRadius: 14,
+                            showsExpandBadge: true,
+                            onTap: { uiImage in
+                                onPreviewImage(uiImage, caption)
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -2238,14 +2714,16 @@ private struct LCAgentAssistantMessageBody: View {
                         onOpenDump: onOpenDump
                     )
                     if let base64 = result?.imageBase64, !base64.isEmpty {
+                        let imageCaption = toolResultImageCaption(for: call)
                         LCAgentCachedBase64ImageView(
                             base64: base64,
-                            caption: "\(call.name) output",
+                            caption: imageCaption,
                             contentMode: .fit,
                             maxHeight: 240,
                             cornerRadius: 14,
+                            showsExpandBadge: true,
                             onTap: { uiImage in
-                                onPreviewImage(uiImage, "\(call.name) screenshot")
+                                onPreviewImage(uiImage, imageCaption)
                             }
                         )
                     }
@@ -2259,6 +2737,7 @@ private struct LCAgentAssistantMessageBody: View {
                             contentMode: .fit,
                             maxHeight: 240,
                             cornerRadius: 14,
+                            showsExpandBadge: true,
                             onTap: { uiImage in
                                 onPreviewImage(uiImage, caption)
                             }
@@ -2333,6 +2812,20 @@ private struct LCAgentAssistantMessageBody: View {
             try? await Task.sleep(for: .seconds(1.8))
             copied = false
         }
+    }
+
+    private func toolResultImageCaption(for call: LCAgentToolCall) -> String {
+        if call.name == "generate_image" {
+            if let prompt = call.decodedArguments()?["prompt"]?.stringValue,
+               let cleaned = LCAgentDisplayHelpers.nonEmpty(prompt) {
+                return cleaned
+            }
+            return "Generated Image"
+        }
+        if call.name.localizedCaseInsensitiveContains("screenshot") {
+            return "\(call.name) screenshot"
+        }
+        return "\(call.name) output"
     }
 
     private func toolCallSummary(
@@ -2485,8 +2978,10 @@ private struct LCAgentFileChangesSection: View {
 private struct LCAgentComposerBar: View {
     @Binding var text: String
     var isFocused: FocusState<Bool>.Binding
+    @Binding var showContextPopover: Bool
     let providerName: String
     let modelDisplayName: String
+    let reasoningEffort: LCAgentReasoningEffort
     let activeContextTokens: Int
     let isActiveContextEstimated: Bool
     let lastTurnCacheReadTokens: Int
@@ -2501,11 +2996,14 @@ private struct LCAgentComposerBar: View {
     let needsConfiguration: Bool
     let attachments: [LCAgentComposerAttachment]
     let imageAttachments: [LCAgentImageAttachment]
+    let hasExtraSendableContext: Bool
     let queuedSteers: [LCAgentQueuedSteer]
     let isRunning: Bool
     let isCapturingScreenshot: Bool
     let isRecordingVoice: Bool
     let isStartingVoice: Bool
+    let voiceBands: [Float]
+    let voiceDominantHz: Int
     let supportsVision: Bool
     let composerNotice: String?
     let hasActiveDebugApp: Bool
@@ -2513,7 +3011,9 @@ private struct LCAgentComposerBar: View {
     let activeProject: LCStudioProjectInfo?
 
     let onOpenModelSwitcher: () -> Void
+    let onSelectReasoningEffort: (LCAgentReasoningEffort) -> Void
     let onNewSession: () -> Void
+    let onOpenSkillsAndMemory: () -> Void
     let onCaptureDebugScreenshot: () -> Void
     let onPickPhotos: () -> Void
     let onPasteClipboardImage: () -> Void
@@ -2529,7 +3029,6 @@ private struct LCAgentComposerBar: View {
     let onSend: () -> Void
     let onCancel: () -> Void
 
-    @State private var showContextPopover = false
     @ScaledMetric(relativeTo: .caption) private var contextRingSize: CGFloat = 14
 
     private var hasText: Bool {
@@ -2537,7 +3036,7 @@ private struct LCAgentComposerBar: View {
     }
 
     private var canSend: Bool {
-        hasText || !imageAttachments.isEmpty
+        hasText || !imageAttachments.isEmpty || hasExtraSendableContext
     }
 
     private var usageRatio: Double {
@@ -2589,11 +3088,11 @@ private struct LCAgentComposerBar: View {
                         Text(composerNotice)
                             .font(.caption)
                             .foregroundStyle(.primary)
-                            .lineLimit(2)
+                            .lineLimit(4)
                         Spacer(minLength: 4)
                         Button(action: onDismissNotice) {
                             Image(systemName: "xmark")
-                                .font(.caption2.weight(.semibold))
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
@@ -2603,7 +3102,7 @@ private struct LCAgentComposerBar: View {
                     }
                     .padding(.leading, 12)
                     .padding(.trailing, 4)
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 4)
                     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .padding(.horizontal, 12)
                 }
@@ -2722,6 +3221,85 @@ private struct LCAgentComposerBar: View {
                         .accessibilityHint("Opens quick model and provider switcher.")
                         .accessibilityShowsLargeContentViewer {
                             Label(modelDisplayName, systemImage: needsConfiguration ? "key.fill" : "sparkles")
+                        }
+
+                        // 1b. Quick Reasoning Effort Pill (Menu)
+                        Menu {
+                            Section("Thinking & Reasoning Effort") {
+                                ForEach(LCAgentReasoningEffort.allCases) { effort in
+                                    Button {
+                                        onSelectReasoningEffort(effort)
+                                    } label: {
+                                        if effort == reasoningEffort {
+                                            Label {
+                                                Text(effort.displayName)
+                                                Text(effort.subtitle)
+                                            } icon: {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        } else {
+                                            Text(effort.displayName)
+                                            Text(effort.subtitle)
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            let isDisabled = reasoningEffort.isDisabled
+                            let isAuto = reasoningEffort == .auto
+                            HStack(spacing: 5) {
+                                ZStack {
+                                    Image(systemName: "brain")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(isDisabled ? Color.secondary.opacity(0.65) : Color.purple)
+                                    if isDisabled {
+                                        Rectangle()
+                                            .fill(Color.secondary)
+                                            .frame(width: 14, height: 1.3)
+                                            .rotationEffect(.degrees(-35))
+                                    }
+                                }
+                                .accessibilityHidden(true)
+
+                                Text(reasoningEffort.shortLabel)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(isDisabled ? Color.secondary : Color.primary)
+                                    .lineLimit(1)
+
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background {
+                                ZStack {
+                                    Capsule()
+                                        .fill(Color(.secondarySystemGroupedBackground))
+                                    if !isDisabled {
+                                        Capsule()
+                                            .fill(Color.purple.opacity(isAuto ? 0.11 : 0.08))
+                                    }
+                                }
+                            }
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(
+                                        isDisabled
+                                            ? Color.primary.opacity(0.08)
+                                            : Color.purple.opacity(isAuto ? 0.34 : 0.24),
+                                        lineWidth: 0.75
+                                    )
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityLabel("Thinking effort \(reasoningEffort.displayName), \(reasoningEffort.subtitle)")
+                        .accessibilityHint("Changes reasoning and thinking effort level.")
+                        .accessibilityShowsLargeContentViewer {
+                            Label("Thinking: \(reasoningEffort.displayName)", systemImage: "brain")
                         }
 
                         // 2. Context Window Pill & Upward Popover
@@ -2874,6 +3452,39 @@ private struct LCAgentComposerBar: View {
                     .padding(.horizontal, 14)
                 }
 
+                // Real-time Hz Voice Waveform strip while dictating
+                if isRecordingVoice && !isStartingVoice {
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 8, height: 8)
+                        Text("Listening")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                        LCAgentLiveVoiceWaveformView(
+                            bands: voiceBands,
+                            dominantHz: voiceDominantHz,
+                            tint: .red,
+                            barWidth: 3,
+                            barSpacing: 2.5,
+                            maxBarHeight: 18,
+                            minBarHeight: 4,
+                            showHzLabel: true
+                        )
+                        Spacer(minLength: 4)
+                        Button("Stop") {
+                            onToggleVoiceInput()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.red)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .glassEffect(.regular, in: .capsule)
+                    .padding(.horizontal, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
                 // Floating Liquid Glass Input Capsule
                 HStack(alignment: .bottom, spacing: 6) {
                     // Leading + Multimodal & Context Attachment Menu (44x44 target)
@@ -2927,6 +3538,14 @@ private struct LCAgentComposerBar: View {
                         } label: {
                             Label("Attach Binary Dump…", systemImage: "cpu.fill")
                         }
+
+                        Divider()
+
+                        Button {
+                            onOpenSkillsAndMemory()
+                        } label: {
+                            Label("Skills & Memory…", systemImage: "wand.and.stars")
+                        }
                     } label: {
                         Group {
                             if isCapturingScreenshot {
@@ -2949,7 +3568,7 @@ private struct LCAgentComposerBar: View {
                             ? "Starting voice input…"
                             : (isRecordingVoice
                                 ? "Listening…"
-                                : (isRunning ? "Queue steering note for active run…" : "Ask Studio Agent…")),
+                                : (isRunning ? "Queue steering note for active run…" : "Ask Studio Agent… (/ or @)")),
                         text: $text,
                         axis: .vertical
                     )
@@ -2965,7 +3584,7 @@ private struct LCAgentComposerBar: View {
                             Image(systemName: isRecordingVoice ? "stop.circle.fill" : "mic")
                                 .font(.body.weight(.semibold))
                                 .foregroundStyle(isRecordingVoice ? Color.red : Color.secondary)
-                                .frame(width: 36, height: 36)
+                                .frame(width: 38, height: 38)
                                 .background {
                                     Circle()
                                         .fill(isRecordingVoice ? Color.red.opacity(0.14) : Color.clear)
@@ -2980,9 +3599,9 @@ private struct LCAgentComposerBar: View {
                             if canSend {
                                 Button(action: onSend) {
                                     Image(systemName: "arrow.turn.down.right")
-                                        .font(.subheadline.weight(.bold))
+                                        .font(.body.weight(.bold))
                                         .foregroundStyle(.white)
-                                        .frame(width: 36, height: 36)
+                                        .frame(width: 38, height: 38)
                                         .background {
                                             Circle()
                                                 .fill(Color.accentColor)
@@ -2996,9 +3615,9 @@ private struct LCAgentComposerBar: View {
 
                             Button(action: onCancel) {
                                 Image(systemName: "stop.fill")
-                                    .font(.caption.weight(.bold))
+                                    .font(.subheadline.weight(.bold))
                                     .foregroundStyle(.white)
-                                    .frame(width: 36, height: 36)
+                                    .frame(width: 38, height: 38)
                                     .background {
                                         Circle()
                                             .fill(Color.red)
@@ -3011,9 +3630,9 @@ private struct LCAgentComposerBar: View {
                         } else {
                             Button(action: onSend) {
                                 Image(systemName: "arrow.up")
-                                    .font(.subheadline.weight(.bold))
+                                    .font(.body.weight(.bold))
                                     .foregroundStyle(canSend ? Color.white : Color.secondary)
-                                    .frame(width: 36, height: 36)
+                                    .frame(width: 38, height: 38)
                                     .background {
                                         Circle()
                                             .fill(canSend ? Color.accentColor : Color.primary.opacity(0.12))

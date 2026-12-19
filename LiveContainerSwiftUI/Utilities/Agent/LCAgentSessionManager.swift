@@ -153,6 +153,7 @@ final class LCAgentSessionManager {
     var config: LCAgentProviderConfig
     private(set) var sessions: [LCAgentSessionSummary] = []
     private(set) var currentThread: LCAgentSessionThread
+    private(set) var isIncognito: Bool = false
     private(set) var projects: [LCStudioProjectInfo] = []
     var activeProjectId: String?
 
@@ -191,6 +192,7 @@ final class LCAgentSessionManager {
 
     @ObservationIgnored private var activeRunTask: Task<Void, Never>? = nil
     @ObservationIgnored private var activeRunProjectId: String? = nil
+    @ObservationIgnored private var preIncognitoSessionId: UUID? = nil
     @ObservationIgnored private var activeReviewTask: Task<Void, Never>? = nil
     @ObservationIgnored private var reviewThreadID: UUID? = nil
     @ObservationIgnored private var pendingQuestionToolCall: LCAgentToolCall? = nil
@@ -307,7 +309,7 @@ final class LCAgentSessionManager {
             let stream = NotificationCenter.default.notifications(named: UIApplication.didEnterBackgroundNotification)
             for await _ in stream {
                 guard !Task.isCancelled else { break }
-                if let self, !self.currentThread.messages.isEmpty {
+                if let self, !self.isIncognito, !self.currentThread.messages.isEmpty {
                     self.persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
                 }
                 await persistence.flushNow()
@@ -364,7 +366,7 @@ final class LCAgentSessionManager {
 
         if !didMutateSessionBeforeLoad {
             self.sessions = snapshot.summaries
-            if !isRunning {
+            if !isRunning && !isIncognito {
                 if let loadedThread = snapshot.latestThread {
                     self.currentThread = loadedThread
                     self.lastErrorKind = loadedThread.lastError.map {
@@ -596,7 +598,7 @@ final class LCAgentSessionManager {
 
             self.sessions = reloaded.summaries
 
-            if !self.isRunning, let reloadedThread = reloaded.reloadedThread, reloadedThread.id == self.currentThread.id {
+            if !self.isRunning && !self.isIncognito, let reloadedThread = reloaded.reloadedThread, reloadedThread.id == self.currentThread.id {
                 self.currentThread = reloadedThread
                 self.lastErrorKind = reloadedThread.lastError.map {
                     LCAgentError.classifyErrorKind(fromMessage: $0)
@@ -851,7 +853,270 @@ final class LCAgentSessionManager {
         }
     }
 
-    // MARK: - Session Management
+    // MARK: - Session Management & Incognito Mode
+
+    private var activeProjectInfo: LCStudioProjectInfo? {
+        let targetId = isRunning ? (activeRunProjectId ?? activeProjectId) : activeProjectId
+        guard let targetId, !targetId.isEmpty else { return nil }
+        return projects.first(where: { $0.id == targetId }) ?? LCStudioProjectStore.loadProject(id: targetId)
+    }
+
+    private var activeProjectRootURL: URL? {
+        let targetId = isRunning ? (activeRunProjectId ?? activeProjectId) : activeProjectId
+        guard let targetId, !targetId.isEmpty else { return nil }
+        return LCStudioProjectStore.projectDirectory(id: targetId)
+    }
+
+    func toggleIncognitoMode() {
+        if isIncognito {
+            exitIncognitoMode(restorePrevious: true)
+            return
+        }
+
+        ensureLoaded()
+        didMutateSessionBeforeLoad = true
+        sessionSwitchGeneration &+= 1
+        if isRunning {
+            cancelRun()
+        }
+        cancelActiveReview()
+        clearPendingQuestionsState()
+
+        let previousThreadId = currentThread.id
+        if !currentThread.messages.isEmpty {
+            persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
+        }
+        preIncognitoSessionId = previousThreadId
+
+        reviewFindings = []
+        queuedSteers = []
+        backgroundExecutionNote = nil
+        runStartedAt = nil
+        currentTurnIndex = 0
+        lastErrorKind = nil
+        resetLiveStreamingBuffers()
+        liveText = ""
+        liveThinking = ""
+        liveWritePreview = nil
+        phaseText = "Ready"
+        detailText = ""
+
+        isIncognito = true
+        currentThread = LCAgentSessionThread(title: "Incognito Chat", projectId: activeProjectId)
+        refreshStatusSummary()
+    }
+
+    func exitIncognitoMode(restorePrevious: Bool = true) {
+        guard isIncognito else { return }
+
+        sessionSwitchGeneration &+= 1
+        let generation = sessionSwitchGeneration
+        if isRunning {
+            cancelRun()
+        }
+        cancelActiveReview()
+        clearPendingQuestionsState()
+
+        // Wipe ephemeral incognito messages from memory immediately.
+        currentThread.messages = []
+        currentThread.fileChanges = []
+        currentThread.lastError = nil
+
+        reviewFindings = []
+        queuedSteers = []
+        backgroundExecutionNote = nil
+        runStartedAt = nil
+        currentTurnIndex = 0
+        lastErrorKind = nil
+        resetLiveStreamingBuffers()
+        liveText = ""
+        liveThinking = ""
+        liveWritePreview = nil
+        phaseText = "Ready"
+        detailText = ""
+
+        isIncognito = false
+        let savedPreviousId = preIncognitoSessionId
+        preIncognitoSessionId = nil
+
+        guard restorePrevious else {
+            currentThread = LCAgentSessionThread(projectId: activeProjectId)
+            refreshStatusSummary()
+            return
+        }
+
+        let targetIdToRestore: UUID? = {
+            if let savedPreviousId, sessions.contains(where: { $0.id == savedPreviousId }) {
+                return savedPreviousId
+            }
+            return sessions.first?.id
+        }()
+
+        // Immediately replace the wiped incognito thread with a clean normal thread
+        // while the restored session loads asynchronously from disk.
+        currentThread = LCAgentSessionThread(projectId: activeProjectId)
+        refreshStatusSummary()
+
+        guard let targetId = targetIdToRestore else { return }
+        let persistence = persistenceActor
+        Task { @MainActor [weak self] in
+            let loaded = await persistence.loadThread(id: targetId)
+            guard let self,
+                  self.sessionSwitchGeneration == generation,
+                  !self.isRunning,
+                  !self.isIncognito else {
+                return
+            }
+            if var thread = loaded {
+                if Self.hasUnansweredToolCalls(in: thread.messages) {
+                    thread.wasInterrupted = true
+                }
+                self.currentThread = thread
+                self.lastErrorKind = thread.lastError.map { LCAgentError.classifyErrorKind(fromMessage: $0) }
+                if let pid = thread.projectId, self.projects.contains(where: { $0.id == pid }) {
+                    self.activeProjectId = pid
+                }
+                self.phaseText = thread.wasInterrupted ? "Interrupted" : "Ready"
+                self.detailText = thread.lastError ?? ""
+            } else {
+                self.currentThread = LCAgentSessionThread(projectId: self.activeProjectId)
+                self.lastErrorKind = nil
+                self.phaseText = "Ready"
+                self.detailText = ""
+            }
+            self.refreshStatusSummary()
+        }
+    }
+
+    func compactCurrentSessionNow() async -> String {
+        await waitUntilLoaded()
+        if isRunning {
+            return "Cannot compact while the agent is actively running. Stop the current run or wait for it to finish first."
+        }
+
+        let originalMessages = currentThread.messages
+        let beforeCount = originalMessages.count
+        if beforeCount < 4 {
+            return "Session is already short (\(beforeCount) messages) — nothing to compact."
+        }
+
+        let beforeTokens = Self.estimateTokenCount(originalMessages)
+        let compacted = await Task.detached(priority: .userInitiated) {
+            Self.forceCompactMessagesForManualCommand(originalMessages, initialTokens: beforeTokens)
+        }.value
+
+        guard !isRunning else {
+            return "Skipped compaction because an agent run started."
+        }
+
+        let afterCount = compacted.count
+        let afterTokens = Self.estimateTokenCount(compacted)
+        let freedTokens = max(0, beforeTokens - afterTokens)
+
+        if afterCount == beforeCount && freedTokens == 0 {
+            return "Session context is already compact (\(beforeCount) messages, ~\(Self.formatCompactNumber(beforeTokens)) tokens)."
+        }
+
+        currentThread.messages = compacted
+        currentThread.updatedAt = Date()
+        recalculateThreadTokenTotals()
+        if !isIncognito {
+            persistCurrentThread(saveEvenIfEmpty: true, immediate: true)
+        }
+        refreshStatusSummary()
+
+        return "Compacted context: \(beforeCount) → \(afterCount) messages (~\(Self.formatCompactNumber(freedTokens)) tokens freed)."
+    }
+
+    private nonisolated static func forceCompactMessagesForManualCommand(
+        _ messages: [LCAgentMessage],
+        initialTokens: Int
+    ) -> [LCAgentMessage] {
+        // First pass: invoke LCAgentContextCompactor with a tight budget (~30% of current tokens)
+        // so both Stage 1 tool-output pruning and Stage 2 <session_handoff> synthesis trigger cleanly.
+        let tightWindow = max(1_024, min(max(1_024, initialTokens / 3), 12_000))
+        let stageCompacted = LCAgentContextCompactor.compactMessagesForAPI(
+            messages,
+            contextWindow: tightWindow,
+            reservedOverheadTokens: 0
+        )
+        if stageCompacted.count < messages.count {
+            return stageCompacted
+        }
+
+        // Fallback for short-token conversations that still have >= 4 messages:
+        // preserve atomic assistant(toolUse) + toolResult pairs, keep the initial goal group +
+        // synthesized <session_handoff> + most recent turns.
+        let groups = groupAtomicTurnsForManualCompact(stageCompacted)
+        guard groups.count > 2 else {
+            return stageCompacted
+        }
+
+        let keepTailCount = groups.count >= 4 ? 2 : 1
+        let dropEndIndex = groups.count - keepTailCount
+        guard dropEndIndex > 1 else {
+            return stageCompacted
+        }
+
+        let firstGroup = groups[0]
+        let middleGroups = Array(groups[1..<dropEndIndex])
+        let tailGroups = Array(groups[dropEndIndex...])
+        let handoff = LCAgentContextCompactor.buildSessionHandoff(
+            from: middleGroups,
+            droppedGroupCount: middleGroups.count
+        )
+
+        var result = firstGroup
+        result.append(LCAgentMessage(role: .user, blocks: [.text(handoff)]))
+        for group in tailGroups {
+            result.append(contentsOf: group)
+        }
+        return result
+    }
+
+    private nonisolated static func groupAtomicTurnsForManualCompact(
+        _ messages: [LCAgentMessage]
+    ) -> [[LCAgentMessage]] {
+        var groups: [[LCAgentMessage]] = []
+        var idx = 0
+        while idx < messages.count {
+            let msg = messages[idx]
+            let hasToolUse = msg.blocks.contains {
+                if case .toolUse = $0 { return true }
+                return false
+            }
+            if msg.role == .assistant && hasToolUse {
+                var group: [LCAgentMessage] = [msg]
+                var nextIdx = idx + 1
+                while nextIdx < messages.count {
+                    let nextMsg = messages[nextIdx]
+                    let isToolTurn = nextMsg.role == .tool || (nextMsg.role == .user && nextMsg.blocks.contains {
+                        if case .toolResult = $0 { return true }
+                        return false
+                    })
+                    if isToolTurn {
+                        group.append(nextMsg)
+                        nextIdx += 1
+                    } else {
+                        break
+                    }
+                }
+                groups.append(group)
+                idx = nextIdx
+            } else {
+                groups.append([msg])
+                idx += 1
+            }
+        }
+        return groups
+    }
+
+    private nonisolated static func formatCompactNumber(_ value: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.groupingSeparator = ","
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
 
     func createNewSession(projectId: String? = nil) {
         ensureLoaded()
@@ -873,8 +1138,11 @@ final class LCAgentSessionManager {
         lastErrorKind = nil
 
         let targetProjectId = projectId ?? activeProjectId
-        let fresh = LCAgentSessionThread(projectId: targetProjectId)
-        currentThread = fresh
+        if isIncognito {
+            currentThread = LCAgentSessionThread(title: "Incognito Chat", projectId: targetProjectId)
+        } else {
+            currentThread = LCAgentSessionThread(projectId: targetProjectId)
+        }
         if let targetProjectId {
             activeProjectId = targetProjectId
         }
@@ -884,13 +1152,24 @@ final class LCAgentSessionManager {
         liveText = ""
         liveThinking = ""
         liveWritePreview = nil
-        persistCurrentThread(saveEvenIfEmpty: false)
+        if !isIncognito {
+            persistCurrentThread(saveEvenIfEmpty: false)
+        }
         refreshStatusSummary()
     }
 
     func switchSession(id: UUID) {
         ensureLoaded()
         didMutateSessionBeforeLoad = true
+        if isIncognito {
+            if isRunning {
+                cancelRun()
+            }
+            currentThread.messages = []
+            currentThread.fileChanges = []
+            isIncognito = false
+            preIncognitoSessionId = nil
+        }
         guard id != currentThread.id else { return }
         if isRunning {
             cancelRun()
@@ -1084,19 +1363,25 @@ final class LCAgentSessionManager {
     func sendUserMessage(
         _ rawPrompt: String,
         contextAttachments: [String] = [],
-        imageAttachments: [LCAgentImageAttachment] = []
+        imageAttachments: [LCAgentImageAttachment] = [],
+        attachedMentions: [LCAgentContextMention] = [],
+        invokedSkillName: String? = nil
     ) {
         sendPrompt(
             rawPrompt,
             contextAttachments: contextAttachments,
-            imageAttachments: imageAttachments
+            imageAttachments: imageAttachments,
+            attachedMentions: attachedMentions,
+            invokedSkillName: invokedSkillName
         )
     }
 
     func sendPrompt(
         _ rawPrompt: String,
         contextAttachments: [String] = [],
-        imageAttachments: [LCAgentImageAttachment] = []
+        imageAttachments: [LCAgentImageAttachment] = [],
+        attachedMentions: [LCAgentContextMention] = [],
+        invokedSkillName: String? = nil
     ) {
         if !hasCompletedInitialLoad {
             ensureLoaded()
@@ -1106,48 +1391,139 @@ final class LCAgentSessionManager {
                     self?.sendPrompt(
                         rawPrompt,
                         contextAttachments: contextAttachments,
-                        imageAttachments: imageAttachments
+                        imageAttachments: imageAttachments,
+                        attachedMentions: attachedMentions,
+                        invokedSkillName: invokedSkillName
                     )
                 }
                 return
             }
         }
 
+        if !attachedMentions.isEmpty {
+            let activeProject = activeProjectInfo
+            let expectedThreadID = currentThread.id
+            let expectedIncognito = isIncognito
+            Task { @MainActor [weak self] in
+                let resolvedBlock = await LCAgentSlashMentionEngine.resolveMentionsBlock(
+                    attachedMentions,
+                    activeProject: activeProject
+                )
+                guard let self,
+                      self.currentThread.id == expectedThreadID,
+                      self.isIncognito == expectedIncognito else {
+                    return
+                }
+                var seenMentionIds: Set<String> = []
+                let mentionChips = attachedMentions.compactMap { mention -> String? in
+                    guard seenMentionIds.insert(mention.id).inserted else { return nil }
+                    return mention.chipTitle
+                }
+                let preResolvedBlocks = resolvedBlock.map { [$0] } ?? []
+                self.submitResolvedPrompt(
+                    rawPrompt,
+                    contextAttachments: contextAttachments,
+                    imageAttachments: imageAttachments,
+                    preResolvedContextBlocks: preResolvedBlocks,
+                    preResolvedLabels: mentionChips,
+                    invokedSkillName: invokedSkillName
+                )
+            }
+            return
+        }
+
+        submitResolvedPrompt(
+            rawPrompt,
+            contextAttachments: contextAttachments,
+            imageAttachments: imageAttachments,
+            preResolvedContextBlocks: [],
+            preResolvedLabels: [],
+            invokedSkillName: invokedSkillName
+        )
+    }
+
+    private func submitResolvedPrompt(
+        _ rawPrompt: String,
+        contextAttachments: [String],
+        imageAttachments: [LCAgentImageAttachment],
+        preResolvedContextBlocks: [String],
+        preResolvedLabels: [String],
+        invokedSkillName: String?
+    ) {
         let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanedAttachments = contextAttachments
+        let cleanedManualAttachments = contextAttachments
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let validImages = imageAttachments.filter {
             !$0.dataBase64.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        guard !trimmed.isEmpty || !cleanedAttachments.isEmpty || !validImages.isEmpty else { return }
+
+        var allAttachmentBlocks = cleanedManualAttachments
+        var allLabels = cleanedManualAttachments.map { Self.extractContextLabel(from: $0) }
+
+        if !preResolvedContextBlocks.isEmpty {
+            allAttachmentBlocks.append(contentsOf: preResolvedContextBlocks)
+        }
+        if !preResolvedLabels.isEmpty {
+            allLabels.append(contentsOf: preResolvedLabels)
+        }
+
+        var activatedSkillDisplayName: String? = nil
+        if let rawSkill = invokedSkillName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawSkill.isEmpty {
+            let normalizedSkill = rawSkill.hasPrefix("/") ? String(rawSkill.dropFirst()) : rawSkill
+            if let loaded = try? LCAgentSkillManager.shared.loadSkillInstructions(
+                name: normalizedSkill,
+                projectRoot: activeProjectRootURL
+            ) {
+                var skillLines: [String] = [
+                    "<active_skill name=\"\(loaded.metadata.name)\" scope=\"\(loaded.metadata.scope.rawValue)\">"
+                ]
+                if !loaded.resourcePaths.isEmpty {
+                    let preview = loaded.resourcePaths.prefix(20).joined(separator: ", ")
+                    let moreSuffix = loaded.resourcePaths.count > 20 ? " (+\(loaded.resourcePaths.count - 20) more)" : ""
+                    skillLines.append("Resources (use skills_manage action='read_resource' if needed): \(preview)\(moreSuffix)")
+                }
+                if !loaded.body.isEmpty {
+                    skillLines.append(loaded.body)
+                }
+                skillLines.append("</active_skill>")
+                allAttachmentBlocks.append(skillLines.joined(separator: "\n"))
+                allLabels.append("/\(loaded.metadata.name)")
+                activatedSkillDisplayName = loaded.metadata.name
+            }
+        }
+
+        guard !trimmed.isEmpty || !allAttachmentBlocks.isEmpty || !validImages.isEmpty else { return }
 
         let effectiveUserText: String
         if !trimmed.isEmpty {
             effectiveUserText = trimmed
+        } else if let skillName = activatedSkillDisplayName {
+            effectiveUserText = "Apply /\(skillName)."
         } else if !validImages.isEmpty {
             effectiveUserText = "Inspect the attached screenshot."
+        } else if !preResolvedLabels.isEmpty {
+            effectiveUserText = "Inspect the attached context."
         } else {
             effectiveUserText = ""
         }
 
         let composedText: String
-        if cleanedAttachments.isEmpty {
+        if allAttachmentBlocks.isEmpty {
             composedText = effectiveUserText
         } else {
-            let attachmentSection = cleanedAttachments.joined(separator: "\n\n---\n\n")
+            let attachmentSection = allAttachmentBlocks.joined(separator: "\n\n---\n\n")
             composedText = effectiveUserText.isEmpty
                 ? "<attached_context>\n\(attachmentSection)\n</attached_context>"
                 : "\(effectiveUserText)\n\n<attached_context>\n\(attachmentSection)\n</attached_context>"
         }
 
-        let contextLabels: [String]? = cleanedAttachments.isEmpty
-            ? nil
-            : cleanedAttachments.map { Self.extractContextLabel(from: $0) }
+        let contextLabels: [String]? = allLabels.isEmpty ? nil : allLabels
 
         // Mid-run steering: queue user messages (including attached images) to be injected before the next turn.
         if isRunning {
-            if validImages.isEmpty, cleanedAttachments.isEmpty, LCAgentLocalCommand(utterance: trimmed) == .stop {
+            if validImages.isEmpty, allAttachmentBlocks.isEmpty, LCAgentLocalCommand(utterance: trimmed) == .stop {
                 cancelRun()
                 detailText = "Stopped."
                 refreshStatusSummary()
@@ -1189,7 +1565,7 @@ final class LCAgentSessionManager {
             reason: "Previous run ended before tool execution completed."
         )
 
-        if currentThread.messages.isEmpty || currentThread.title == "New Session" {
+        if !isIncognito && (currentThread.messages.isEmpty || currentThread.title == "New Session") {
             let titleSource = !effectiveUserText.isEmpty
                 ? effectiveUserText
                 : (contextLabels?.first ?? composedText)
@@ -1560,18 +1936,20 @@ final class LCAgentSessionManager {
             detailText = ""
             currentThread.updatedAt = Date()
 
-            let threadID = currentThread.id
-            let persistence = persistenceActor
-            if sessions.contains(where: { $0.id == threadID }) {
-                sessions.removeAll { $0.id == threadID }
-                let updatedSummaries = sessions
-                Task {
-                    await persistence.deleteThreadFile(id: threadID)
-                    await persistence.saveSummaries(updatedSummaries)
-                }
-            } else {
-                Task {
-                    await persistence.deleteThreadFile(id: threadID)
+            if !isIncognito {
+                let threadID = currentThread.id
+                let persistence = persistenceActor
+                if sessions.contains(where: { $0.id == threadID }) {
+                    sessions.removeAll { $0.id == threadID }
+                    let updatedSummaries = sessions
+                    Task {
+                        await persistence.deleteThreadFile(id: threadID)
+                        await persistence.saveSummaries(updatedSummaries)
+                    }
+                } else {
+                    Task {
+                        await persistence.deleteThreadFile(id: threadID)
+                    }
                 }
             }
             refreshStatusSummary()
@@ -2328,17 +2706,41 @@ final class LCAgentSessionManager {
                 updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: phaseText)
 
                 let pinnedProjectId = activeRunProjectId
+                let pinnedProjectRoot = pinnedProjectId.map { LCStudioProjectStore.projectDirectory(id: $0) }
+                let incognitoActive = isIncognito
+                let sessionsDir = Self.sessionsDirectoryURL
+                let activeSessionId = currentThread.id
                 let bridge = buildBridge
                 let mergedOutcomes = await LCAgentParallelExecutor.executeParallelRun(entries) { call in
                     if LCMCPClientManager.isMCPToolName(call.name) {
                         return await LCMCPClientManager.shared.executeToolCall(call)
                     }
-                    return await LCAgentToolRegistry.execute(
-                        call: call,
-                        activeProjectId: pinnedProjectId,
-                        buildBridge: bridge,
-                        progressHandler: nil
-                    )
+                    switch call.name {
+                    case "skills_manage":
+                        return await LCAgentSkillManager.shared.executeSkillsManage(
+                            args: call.decodedArguments() ?? [:],
+                            projectRoot: pinnedProjectRoot
+                        )
+                    case "agent_memory":
+                        return await LCAgentMemoryManager.shared.executeAgentMemory(
+                            args: call.decodedArguments() ?? [:],
+                            activeProjectId: pinnedProjectId,
+                            isIncognito: incognitoActive
+                        )
+                    case "agent_sessions":
+                        return await LCAgentMemoryManager.shared.executeAgentSessions(
+                            args: call.decodedArguments() ?? [:],
+                            sessionsDirectory: sessionsDir,
+                            activeSessionId: activeSessionId
+                        )
+                    default:
+                        return await LCAgentToolRegistry.execute(
+                            call: call,
+                            activeProjectId: pinnedProjectId,
+                            buildBridge: bridge,
+                            progressHandler: nil
+                        )
+                    }
                 }
 
                 if Task.isCancelled {
@@ -2376,6 +2778,24 @@ final class LCAgentSessionManager {
                     )
                 } else if LCMCPClientManager.isMCPToolName(call.name) {
                     outcome = await LCMCPClientManager.shared.executeToolCall(call)
+                } else if call.name == "skills_manage" {
+                    let projectRoot = activeRunProjectId.map { LCStudioProjectStore.projectDirectory(id: $0) }
+                    outcome = await LCAgentSkillManager.shared.executeSkillsManage(
+                        args: call.decodedArguments() ?? [:],
+                        projectRoot: projectRoot
+                    )
+                } else if call.name == "agent_memory" {
+                    outcome = await LCAgentMemoryManager.shared.executeAgentMemory(
+                        args: call.decodedArguments() ?? [:],
+                        activeProjectId: activeRunProjectId,
+                        isIncognito: isIncognito
+                    )
+                } else if call.name == "agent_sessions" {
+                    outcome = await LCAgentMemoryManager.shared.executeAgentSessions(
+                        args: call.decodedArguments() ?? [:],
+                        sessionsDirectory: Self.sessionsDirectoryURL,
+                        activeSessionId: currentThread.id
+                    )
                 } else {
                     // Take a lazy automatic APFS snapshot right before the first mutating project edit in this run.
                     if config.autoCheckpoint && !didAutoCheckpointThisRun && Self.isMutatingProjectTool(call.name) {
@@ -2611,6 +3031,9 @@ final class LCAgentSessionManager {
                 dynamicParts.append("Active Studio Project: \(project.name) (\(project.bundleIdentifier)).")
             }
             dynamicParts.append(buildLiveContainerStateLine())
+            if isIncognito {
+                dynamicParts.append("Incognito Mode is ACTIVE: this conversation is ephemeral (not saved to disk) and agent_memory writes are disabled.")
+            }
             return compactPrefix + LCAgentLLMClient.runtimeContextSplitMarker + dynamicParts.joined(separator: "\n")
         }
 
@@ -2635,12 +3058,12 @@ final class LCAgentSessionManager {
                - `dumps_manage`: dump headers, prune caches, retention `keep_latest`/`delete_older_than`, export zip, cancel. `package_inspect`: pre-flight staged IPA/bundle & exportable binary inspection.
                - `app_list_files` and `app_read_file` inspect `.app` bundles and data containers directly (auto-decoding binary plists and `.mobileprovision`).
             2. Installed Apps, Settings, Execution & Multitask Control (`list_installed_apps`, `app_get_details`, `app_update_settings`, `app_lifecycle_manage`, `run_app`, `list_running_apps`, `control_running_app`, `install_ipa`, `uninstall_app`, `resign_app`):
-               - Inspect full metadata/sizes/schemes/settings, mutate per-app settings, launch apps (prefer `run_app` with `mode: "multitask"` so Chat stays open live!), list/focus/minimize/terminate running Multitask apps, install local `.ipa`/`.tipa`/`.app` bundles with realtime progress, safely uninstall private apps, and force re-sign apps.
+               - Inspect full metadata/sizes/schemes/settings, mutate per-app settings (`app_update_settings` also supports `reset_autoclean_stats`, `jit_launch_script_path`/`jit_launch_script_raw_js`, and `read_app_preferences`/`app_preferences` for guest `Settings.bundle`), launch apps (prefer `run_app` with `mode: "multitask"` so Chat stays open live!), list/focus/minimize/terminate running Multitask apps, install local `.ipa`/`.tipa`/`.app` bundles with realtime progress, safely uninstall private apps, and force re-sign apps.
                - `app_lifecycle_manage`: metadata/Info.plist edit & reset, clone, export IPA/data/binaries, move private↔AppGroup, lock/hide, URL schemes/SideStore.
             3. Unified File Manager, Data Containers, Profiles, SQLite, Cleanup & Settings (`lc_file_manager`, `app_list_containers`, `app_manage_container`, `container_profile_manage`, `app_query_sqlite`, `app_clear_cache`, `app_write_data_file`, `app_delete_data_file`, `livecontainer_settings`, `livecontainer_diagnostics`):
                - `lc_file_manager`: Filza-style unified folder/file/archive manager across `documents`, `app_group`, `app_data`, `studio`, `modules`, and `tmp` scopes — supports `list`, `stat` (optional SHA-256), `search` (filename/content), `mkdir`, `write` (UTF-8 or base64 ≤4MB, optional `preserve_plist_format`), `edit` (with diff), `rename`, `move`, `copy`, `delete` (`confirm: true`), `zip`, and `unzip` with strict sandbox containment and protection of system roots, `Applications/`, signing credentials, and metadata files.
-               - Create/select/set-default/clear/delete containers, clean up orphan data folders, clear per-app or global caches/temp with exact MB freed, safely read/write/delete files inside data containers (`LCContainerInfo.plist` protected), and diagnose LiveContainer version, store, JIT-less/signing certificate health, multitask state, and full storage breakdown.
-               - `container_profile_manage`: privacy/spoof profiles, leak audit/autofix, telemetry, hardware catalog, presets, default policy. `app_query_sqlite`: read-only SQLite tables/rows/queries in app containers. `livecontainer_settings`: global/multitask settings, sort order, multi-LC priority & IPA build, notifications, symbol offsets, dangling/AppGroup folders, guest keychain wipe.
+               - Create/select/set-default/clear/delete containers, clean up orphan data folders, estimate or clear caches (`app_clear_cache` supports read-only `estimate` and opt-in `deep_clean` in addition to per-app/global cleanup with exact MB freed), safely read/write/delete files inside data containers (`LCContainerInfo.plist` protected), and diagnose LiveContainer version, store, JIT-less/signing certificate health, multitask state, and full storage breakdown.
+               - `container_profile_manage`: privacy/spoof profiles, leak audit/autofix, telemetry, hardware catalog, `apply_current_device`, presets, default policy. `app_query_sqlite`: read-only SQLite tables/rows/queries in app containers. `livecontainer_settings`: global/multitask settings (incl. `LCKeepMinimizedAppsActive`, `developer_mode`), sort order, signing cert import/remove (`import_certificate`, `import_builtin_sidestore_cert`, `remove_certificate`), `nuke_sidestore`, `export_dyld`/`export_main_bundle`, multi-LC priority & IPA build, notifications, symbol offsets, dangling/AppGroup folders, guest keychain wipe.
             4. Modules, AltStore/SideStore Sources & Download Queue (`modules_list`, `module_manage`, `sources_manage`, `downloads_manage`):
                - List/enable/disable/create/assign/sign/install/delete modules (protecting `ModuleLoader.dylib` and `ModuleInfo.plist`), browse/search/refresh/add/remove AltStore/SideStore sources, check app updates, and manage background IPA/module downloads.
             5. Native Mach-O Binary Patching, Dylib Injection, IPA Repacking & Signing (`binary_inspect_macho`, `binary_patch_macho`, `ipa_repack_and_sign`, `patched_ipas_list`):
@@ -2649,19 +3072,24 @@ final class LCAgentSessionManager {
                - Repack any installed app or local `.ipa`/`.app` into `Documents/PatchedIPAs/<name>.ipa` with composed binary patches, `.dylib`/`.framework`/`.deb` injection (auto ElleKit/Substrate & `@rpath` remapping), Mach-O load-command edits, component removal, Info.plist metadata edits, signing (`livecontainer_cert` / `unsigned` / `adhoc`), and optional direct install into LiveContainer.
             6. Builder IDE, On-Device Toolchain, Multi-Language Projects, Multi-SDK Build/Export, Live Web Search/GitHub & Live Debug Studio (`web_search`, `list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `studio_manage`, `sdk_manage`, `web_fetch`, `github_search`, `download_file`, `open_app_debug_studio`, `debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`, `debug_inspect`, `debug_script`, `apple_docs_lookup`, `ask_user`):
                - `web_search` (always available immediately in core tools!): searches the live internet via DuckDuckGo by default (zero API key required, with automatic Wikipedia/StackOverflow fallback) or Brave/Tavily/Exa/Serper/SearXNG if configured in Agent Settings. Pair with `web_fetch` to read full pages or docs.
-               - `create_project` & `studio_manage`: supports native iOS (`swiftui`, `tabbed`, `uikit`, `module_dylib`, `module_dylib_objc`, `module_dylib_c`, `framework`, `multi_target`) AND multi-language Linux-runtime projects (`python` target with automatic isolated `.venv` via `python_app` / `python_fastapi`; `web_app` target via `node_ts`, `react_vite`, `nextjs`, `webapp_static`). `studio_manage` handles project select/update/clone/delete, settings, `build` (with `build_only`/`install_only`/`install_and_stage`/`install_and_multitask`/`install_and_debug_studio`), `build_and_install_module`, `cancel_build`, `diagnostics`, `cache_manage`, `export_artifact`, `export_zip`/`import_zip`/`import_github`, `open_builder`, `remote_builder_script`, `test_remote_builder`, and full on-device toolchain lifecycle: `toolchain_status`, `toolchain_list_releases`, `toolchain_download`, `toolchain_import_local`, `toolchain_resign`, `toolchain_verify`, `toolchain_delete` (`confirm: true`).
+               - `create_project` & `studio_manage`: supports native iOS (`swiftui`, `tabbed`, `uikit`, `module_dylib`, `module_dylib_objc`, `module_dylib_c`, `framework`, `multi_target`) AND multi-language Linux-runtime projects (`python` target with automatic isolated `.venv` via `python_app` / `python_fastapi`; `web_app` target via `node_ts`, `react_vite`, `nextjs`, `webapp_static`). `studio_manage` handles project select/update/clone/delete, settings (incl. `live_lint_enabled`/`live_typecheck_enabled`/`live_linux_lint_enabled`, `reset_builder_prefs`), `build` (with `build_only`/`install_only`/`install_and_stage`/`install_and_multitask`/`install_and_debug_studio`), `build_and_install_module`, `cancel_build`, `diagnostics`, `cache_manage`, `export_artifact`, `export_zip`/`import_zip`/`import_github`, `open_builder`, `remote_builder_script`, `test_remote_builder`, and full on-device toolchain lifecycle: `toolchain_status`, `toolchain_list_releases`, `toolchain_download`, `toolchain_pause`, `toolchain_resume`, `toolchain_cancel`, `toolchain_import_local`, `toolchain_resign`, `toolchain_verify`, `toolchain_delete` (`confirm: true`).
                - `sdk_manage`: search online SDK catalogs (`search_online`), download (`download`), import local (`import_local`), verify (`verify`), repair (`repair`), export, set default, delete (`confirm: true`), and clear module caches (`confirm: true`).
                - `web_fetch`, `github_search`, `download_file`: fetch web pages/APIs (HTML stripped to clean text, JSON pretty-printed), search GitHub repos/releases/contents/files (`search_repos`, `list_releases`, `list_contents`, `read_file`), and stream-download files (≤512 MB, SHA-256 verified, sandbox-safe) into `tmp`, `documents`, or `studio_projects`.
                - `debug_inspect`: FLEX-style rich UI tree (`ui_tree_rich` with `obj_N` handles/constraints/gestures/targets), live object & KVC inspection (`object_inspect`, `object_kvc`), heap tools (`heap_choose`, `heap_snapshot`, `heap_refs`), notification observers & leak detector (`notifications_observers`), live sandbox SQLite & FS (`db_list`, `db_query`, `fs_list`, `fs_read`), network body/replay/HAR, export logs, events, dylibs, ObjC, JIT-less method trace, memory peek, runtime diagnostics, sandbox, Frida, overlays, memory warning, clear, network settings, Mac LAN, JIT attach, close.
                - `debug_script`: 100% JIT-less `JavaScriptCore` + ObjC runtime bridge inside the live guest app (`ObjC.choose`, `ObjC.inspect`, `ObjC.trace`, `UI.*`, `Memory.read`, `Modules.*`, `Net.*`, `Notifications.*`, `DB.*`, `Console.*`) with `eval`, `start`, `list`, and `stop` — no JIT needed.
                - `debug_capture_screenshot` / `debug_drive_ui`: supports `tap_xy`, `enter`, and `clear`, automatic screen-settling, `ScreenTrust` batch guard (stops on layout change), and requires `confirm_risky: true` for flagged risky UI actions (send/pay/buy/delete/confirm).
             7. Linux CLI Workspace, Headless Browser & Authenticated GitHub (`linux_os_manage`, `linux_exec`, `linux_fs`, `linux_browser`, `github_manage` in `linux_cli` toolset):
-               - `linux_os_manage`: browse optional distro catalog (Alpine & Debian recommended), create/install/start/stop/restart/delete Linux OS containers, import/export OS archives, toggle host mounts (`/mnt/projects`, `/mnt/shared`, `/mnt/dumps`, `/mnt/modules`), manage port forwards, and open the Linux CLI Workspace (`open_cli`).
+               - `linux_os_manage`: browse optional distro catalog (Alpine & Debian recommended), create/update (`update_container`)/install/start/stop/restart/delete Linux OS containers, import/export OS archives, toggle host mounts (`/mnt/projects`, `/mnt/shared`, `/mnt/dumps`, `/mnt/modules`), manage port forwards, configure terminal prefs/themes/shortcuts (`get_preferences`, `update_preferences`, `list_themes`, `manage_shortcuts`), and open the Linux CLI Workspace (`open_cli`).
                - `linux_exec` & `linux_fs`: run headless Linux shell commands (`git`, `gh`, `python3`, `node`, build/analysis scripts — auto-booting the container if stopped) with automatic secret scrubbing, and read/write/list/mkdir/rename/delete files directly inside the guest OS filesystem.
-               - `linux_browser`: drive and inspect live web pages/localhost dev servers inside the Linux Workspace browser (`list_tabs`, `snapshot`, `read_console`, `read_network`, navigation, clicks, JS eval, screenshots).
-               - `github_manage`: check GitHub auth/scopes/rate-limit & `gh`/`git` bridge status, list/create repos, list/create PRs & issues, list/dispatch Actions workflows, list releases, and perform read-only authenticated `api_get` queries (`github_search` also uses the saved GitHub token automatically for 5,000 req/hr and private repo access).
-            8. External MCP Servers (Streamable HTTP `2025-06-18` & Legacy SSE):
-               - Any enabled and connected MCP server configured in Agent Settings automatically exposes its tools directly in core tools (`mcp__<server>__<tool>`) along with `mcp_list_resources` / `mcp_read_resource` when resources are available.
+               - `linux_browser`: drive and inspect live web pages/localhost dev servers inside the Linux Workspace browser (`navigate`, `reload`, `stop`, `back`, `forward`, `set_user_agent`, `list_tabs`, `list_bookmarks`/`add_bookmark`/`remove_bookmark`, `list_history`/`clear_history`, `snapshot`, `read_console`, `read_network`, `eval_js`, `close_tab`).
+               - `github_manage`: manage GitHub auth (PAT `set_token`, `sign_out`, OAuth `set_oauth_client_id`, `status`), list/create repos, list/create PRs & issues, list/dispatch Actions workflows, list releases, and perform read-only authenticated `api_get` queries (`github_search` also uses the saved GitHub token automatically for 5,000 req/hr and private repo access).
+            8. External MCP Servers (Streamable HTTP `2025-06-18`) & Core Agent Tools (`mcp_manage`, `agent_settings`, `generate_image`, `skills_manage`, `agent_memory`, `agent_sessions`):
+               - `mcp_manage`: add/update/remove/enable/disable/test/restart/reconnect/disconnect/refresh_all/list_tools for Streamable HTTP (`2025-06-18`) MCP servers; newly connected tools hot-load on the next turn as `mcp__<server>__<tool>` alongside `mcp_list_resources` / `mcp_read_resource`.
+               - `agent_settings`: inspect/update AI provider, model, thinking, reasoning effort (`auto|off|minimal|low|medium|high|xhigh|max`), Live Web Search, and Keychain credentials (never echoed).
+               - `generate_image`: generate images natively via Gemini, OpenAI, OpenRouter, xAI, Azure OpenAI, or Custom endpoints; saved to `AgentData/GeneratedImages/` and returned inline with zoomable preview.
+               - `skills_manage`: `agentskills.io` `SKILL.md` standard — Tier-1 catalog is listed in `<available_skills>`; call `read` (Tier-2 instructions) and `read_resource` (Tier-3 scripts/references/assets) on demand, plus `create`/`update`/`write_resource`/`delete`.
+               - `agent_memory`: persistent `MEMORY.md` auto-memory across chats (`list`, `search`, `save`, `update`, `delete`, `clear`, `read_markdown`; read-only while Incognito Mode is active).
+               - `agent_sessions`: list, search, and read past non-incognito chat sessions on demand.
 
             **Rich Visual Rendering (Native Chat Blocks):**
             When presenting metrics, comparisons, structured summaries, diagrams, or code patches, prefer the chat UI's native visual fenced code blocks over plain ASCII art:
@@ -2674,7 +3102,7 @@ final class LCAgentSessionManager {
             - Static analysis first: when asked to inspect, reverse-engineer, security-audit, or dump any installed app, ALWAYS call `dump_create_from_app` (and/or `app_get_details`, `app_list_files`, `app_read_file`) FIRST — zero Debug Mode needed, runs in background with realtime progress into Organized Dumps. Only call `open_app_debug_studio` when live runtime console logs, network capture, screenshots, JIT-less runtime scripting, or automated UI driving are specifically needed.
             - Live full-screen runtime analysis without restart: use `open_app_debug_studio` or `run_app(mode: "stage", attach_debug: true)` for 100% full-screen live runtime analysis with the Floating Agent Overlay so the user can watch & steer live without process restart (only use `mode: "standalone"` with `allow_standalone_restart: true` when the user explicitly confirms a standalone restart).
             - JIT-less deep live inspection: use `debug_script` (`JavaScriptCore` + ObjC runtime bridge: `ObjC.choose`, `ObjC.inspect`, `ObjC.trace`, `UI.*`, `Memory.read`, `Modules.*`, `Net.*`, `DB.*`) and `debug_inspect` (`ui_tree_rich`, `heap_choose`, `object_inspect`, `notifications_observers`) for deep live runtime & UI/UX analysis without JIT.
-            - Safety rule for destructive actions: BEFORE calling `uninstall_app`, `dump_delete`, `app_manage_container` (`clear_data`, `delete`, or `cleanup_unused`), `app_delete_data_file`, `lc_file_manager` (`delete` or destructive `overwrite`), `download_file` (destructive `overwrite`), `studio_manage` (`delete_project`, `toolchain_delete`, `cache_manage` clean), `sdk_manage` (`delete`, `clear_cache`), `module_manage` (`delete`), `linux_os_manage` (`delete`), `linux_fs` (`delete`), or `github_manage` (`create_repo`, `create_pr`, `dispatch_workflow`), ALWAYS confirm with `ask_user` first (clearly stating what will be deleted or mutated) unless the user explicitly requested that exact action in their message — and then pass `confirm: true`.
+            - Safety rule for destructive actions: BEFORE calling `uninstall_app`, `dump_delete`, `app_manage_container` (`clear_data`, `delete`, or `cleanup_unused`), `app_delete_data_file`, `app_clear_cache` (`deep_clean` with WebKit or unused containers), `livecontainer_settings` (`remove_certificate`, `nuke_sidestore`, `wipe_guest_keychain`), `lc_file_manager` (`delete` or destructive `overwrite`), `download_file` (destructive `overwrite`), `studio_manage` (`delete_project`, `toolchain_delete`, `cache_manage` clean), `sdk_manage` (`delete`, `clear_cache`), `module_manage` (`delete`), `linux_os_manage` (`delete`), `linux_fs` (`delete`), `github_manage` (`create_repo`, `create_pr`, `dispatch_workflow`, `sign_out`), `mcp_manage` (`remove`), `agent_settings` (`delete_credential`), `skills_manage` (`delete`), or `agent_memory` (`clear`), ALWAYS confirm with `ask_user` first (clearly stating what will be deleted or mutated) unless the user explicitly requested that exact action in their message — and then pass `confirm: true`.
             - Studio IDE edits: always inspect existing files with `read_file` or `list_files` before editing; prefer surgical `edit_file` changes; target Swift 6.0 strict concurrency and modern iOS 27 SwiftUI APIs (`@Observable`, `@MainActor`, `NavigationStack`).
             - Use `ask_user` when key preferences are genuinely ambiguous or before destructive operations. Keep answers clear, concise, and grounded in actual tool outputs.
             """
@@ -2730,6 +3158,21 @@ final class LCAgentSessionManager {
 
         if let mcpSummary = LCMCPClientManager.shared.connectedSummaryForPrompt(), !mcpSummary.isEmpty {
             sections.append(mcpSummary)
+        }
+
+        let skillProjectRoot = promptProjectId.map { LCStudioProjectStore.projectDirectory(id: $0) }
+        if let skillsCatalog = LCAgentSkillManager.shared.tier1CatalogForPrompt(projectRoot: skillProjectRoot),
+           !skillsCatalog.isEmpty {
+            sections.append(skillsCatalog)
+        }
+
+        if let memoryIndex = LCAgentMemoryManager.shared.memoryIndexForPrompt(projectId: promptProjectId),
+           !memoryIndex.isEmpty {
+            sections.append(memoryIndex)
+        }
+
+        if isIncognito {
+            sections.append("Incognito Mode is ACTIVE: this conversation is ephemeral (not saved to disk) and agent_memory writes are disabled.")
         }
 
         if sections.count > 1 {
@@ -2921,29 +3364,51 @@ final class LCAgentSessionManager {
 
     private static func summarizeToolCallDetail(_ call: LCAgentToolCall) -> String {
         guard let args = call.decodedArguments() else { return call.name }
-        if let action = args["action"]?.stringValue, !action.isEmpty {
-            let target = args["bundle_id"]?.stringValue
-                ?? args["name"]?.stringValue
-                ?? args["app_name"]?.stringValue
-                ?? args["folder"]?.stringValue
-                ?? args["query"]?.stringValue
-                ?? args["url"]?.stringValue
+        func nonEmpty(_ key: String) -> String? {
+            guard let val = args[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !val.isEmpty else {
+                return nil
+            }
+            return val
+        }
+        if let action = nonEmpty("action") {
+            let target = nonEmpty("bundle_id")
+                ?? nonEmpty("server")
+                ?? nonEmpty("skill")
+                ?? nonEmpty("name")
+                ?? nonEmpty("title")
+                ?? nonEmpty("app_name")
+                ?? nonEmpty("provider")
+                ?? nonEmpty("active_provider")
+                ?? nonEmpty("key")
+                ?? nonEmpty("folder")
+                ?? nonEmpty("query")
+                ?? nonEmpty("scope")
+                ?? nonEmpty("url")
+                ?? nonEmpty("session_id")
                 ?? ""
             if !target.isEmpty {
                 return "\(action) · \(target)"
             }
             return action
         }
-        if let path = args["path"]?.stringValue, !path.isEmpty { return path }
-        if let relPath = args["relative_path"]?.stringValue, !relPath.isEmpty { return relPath }
-        if let query = args["query"]?.stringValue, !query.isEmpty { return query }
-        if let pattern = args["pattern"]?.stringValue, !pattern.isEmpty { return pattern }
-        if let bundleId = args["bundle_id"]?.stringValue, !bundleId.isEmpty { return bundleId }
-        if let name = args["name"]?.stringValue, !name.isEmpty { return name }
-        if let dumpId = args["dump_id"]?.stringValue, !dumpId.isEmpty { return dumpId }
-        if let scope = args["scope"]?.stringValue, !scope.isEmpty { return scope }
-        if let folder = args["folder"]?.stringValue, !folder.isEmpty { return folder }
-        if let dataUUID = args["data_uuid"]?.stringValue, !dataUUID.isEmpty { return dataUUID }
+        if let path = nonEmpty("path") { return path }
+        if let relPath = nonEmpty("relative_path") { return relPath }
+        if let server = nonEmpty("server") { return server }
+        if let skill = nonEmpty("skill") { return skill }
+        if let provider = nonEmpty("provider") { return provider }
+        if let key = nonEmpty("key") { return key }
+        if let query = nonEmpty("query") { return query }
+        if let prompt = nonEmpty("prompt") {
+            return prompt.count > 48 ? String(prompt.prefix(45)).trimmingCharacters(in: .whitespacesAndNewlines) + "…" : prompt
+        }
+        if let pattern = nonEmpty("pattern") { return pattern }
+        if let bundleId = nonEmpty("bundle_id") { return bundleId }
+        if let name = nonEmpty("name") { return name }
+        if let dumpId = nonEmpty("dump_id") { return dumpId }
+        if let scope = nonEmpty("scope") { return scope }
+        if let folder = nonEmpty("folder") { return folder }
+        if let dataUUID = nonEmpty("data_uuid") { return dataUUID }
         return call.name
     }
 
@@ -3256,6 +3721,7 @@ final class LCAgentSessionManager {
     // MARK: - Disk Persistence
 
     private func persistCurrentThread(saveEvenIfEmpty: Bool, immediate: Bool = false) {
+        guard !isIncognito else { return }
         guard saveEvenIfEmpty || !currentThread.messages.isEmpty else { return }
 
         let threadSnapshot = currentThread

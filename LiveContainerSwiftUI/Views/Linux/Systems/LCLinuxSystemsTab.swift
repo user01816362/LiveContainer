@@ -53,12 +53,25 @@ struct LCLinuxSystemsTab: View {
         return types
     }
 
+    private var isRuntimeBusy: Bool {
+        if linuxManager.isOperating { return true }
+        switch linuxManager.runtimeState {
+        case .booting, .stopping, .provisioning:
+            return true
+        case .stopped, .running, .failed:
+            return false
+        }
+    }
+
     private var liveProgressInfo: (message: String, progress: Double)? {
         if case .provisioning(let msg, let prog) = linuxManager.runtimeState {
             return (msg, prog)
         }
         if case .booting(let msg) = linuxManager.runtimeState {
             return (msg, 0)
+        }
+        if case .stopping = linuxManager.runtimeState {
+            return ("Stopping Linux OS…", 0)
         }
         if linuxManager.isOperating {
             return (linuxManager.statusMessage ?? "Working…", linuxManager.operationProgress)
@@ -121,7 +134,7 @@ struct LCLinuxSystemsTab: View {
                     } label: {
                         Image(systemName: "plus")
                     }
-                    .disabled(linuxManager.isOperating)
+                    .disabled(isRuntimeBusy)
                     .accessibilityLabel("Add Linux System")
                 }
             }
@@ -293,9 +306,10 @@ struct LCLinuxSystemsTab: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(linuxManager.isOperating)
+                    .disabled(isRuntimeBusy)
 
                     Button(role: .destructive) {
+                        guard !isRuntimeBusy else { return }
                         Task { await linuxManager.stopOS() }
                     } label: {
                         Label("Stop", systemImage: "stop.fill")
@@ -303,7 +317,7 @@ struct LCLinuxSystemsTab: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(linuxManager.isOperating)
+                    .disabled(isRuntimeBusy)
                 } else {
                     Button {
                         startContainer(container)
@@ -313,7 +327,7 @@ struct LCLinuxSystemsTab: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(linuxManager.isOperating)
+                    .disabled(isRuntimeBusy)
                 }
 
                 Spacer()
@@ -325,14 +339,17 @@ struct LCLinuxSystemsTab: View {
                     Button("Export .tar.gz", systemImage: "square.and.arrow.up") {
                         exportContainer(container)
                     }
+                    .disabled(isRuntimeBusy)
                     Divider()
                     Button("Delete OS", systemImage: "trash", role: .destructive) {
                         pendingDeleteContainer = container
                     }
+                    .disabled(isRuntimeBusy)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .font(.title3)
                 }
+                .disabled(isRuntimeBusy)
                 .accessibilityLabel("Options for \(container.name)")
             }
         }
@@ -411,7 +428,7 @@ struct LCLinuxSystemsTab: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(linuxManager.isOperating)
+            .disabled(isRuntimeBusy)
         }
         .padding(.vertical, 3)
     }
@@ -436,7 +453,7 @@ struct LCLinuxSystemsTab: View {
                         .foregroundStyle(Color.accentColor)
                 }
             }
-            .disabled(linuxManager.isOperating)
+            .disabled(isRuntimeBusy)
 
             Button {
                 showImportArchivePicker = true
@@ -454,13 +471,14 @@ struct LCLinuxSystemsTab: View {
                         .foregroundStyle(Color.accentColor)
                 }
             }
-            .disabled(linuxManager.isOperating)
+            .disabled(isRuntimeBusy)
         }
     }
 
     // MARK: - Actions
 
     private func startContainer(_ container: LCLinuxContainerRecord) {
+        guard !isRuntimeBusy else { return }
         Task {
             do {
                 try await linuxManager.startOS(containerId: container.id)
@@ -476,6 +494,7 @@ struct LCLinuxSystemsTab: View {
     }
 
     private func restartContainer() {
+        guard !isRuntimeBusy else { return }
         Task {
             do {
                 try await linuxManager.restartOS()
@@ -494,6 +513,7 @@ struct LCLinuxSystemsTab: View {
         memoryMB: Int,
         cpuCount: Int
     ) {
+        guard !isRuntimeBusy else { return }
         Task {
             do {
                 let record = try await linuxManager.createAndInstallOS(
@@ -513,6 +533,7 @@ struct LCLinuxSystemsTab: View {
     }
 
     private func importArchive(from url: URL, name: String) {
+        guard !isRuntimeBusy else { return }
         Task {
             let scoped = url.startAccessingSecurityScopedResource()
             defer {
@@ -533,6 +554,7 @@ struct LCLinuxSystemsTab: View {
     }
 
     private func exportContainer(_ container: LCLinuxContainerRecord) {
+        guard !isRuntimeBusy else { return }
         Task {
             do {
                 let archiveURL = try await linuxManager.exportOSArchive(containerId: container.id)
@@ -544,6 +566,7 @@ struct LCLinuxSystemsTab: View {
     }
 
     private func deleteContainer(_ container: LCLinuxContainerRecord) {
+        guard !isRuntimeBusy else { return }
         Task {
             do {
                 try await linuxManager.deleteOS(containerId: container.id)
@@ -660,10 +683,19 @@ private struct LCLinuxContainerConfigSheet: View {
     @State private var draft: LCLinuxContainerRecord
     @State private var newPortText = ""
     @State private var newPortProtocol: LinuxPort.TransportProtocol = .tcp
+    @State private var togglingMountIDs: Set<String> = []
     @State private var errorMessage: String?
 
     init(container: LCLinuxContainerRecord) {
         _draft = State(initialValue: container)
+    }
+
+    private var parsedForwardPort: UInt16? {
+        let trimmed = newPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Int(trimmed), (1...65535).contains(value) else {
+            return nil
+        }
+        return UInt16(value)
     }
 
     var body: some View {
@@ -689,16 +721,28 @@ private struct LCLinuxContainerConfigSheet: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach($draft.hostMounts) { $mount in
+                            let mountID = mount.id
                             Toggle(isOn: Binding(
                                 get: { mount.enabled },
                                 set: { enabled in
+                                    let previousValue = mount.enabled
+                                    guard previousValue != enabled, !togglingMountIDs.contains(mountID) else { return }
                                     mount.enabled = enabled
+                                    togglingMountIDs.insert(mountID)
                                     Task {
-                                        try? await linuxManager.toggleMount(
-                                            containerId: draft.id,
-                                            mountId: mount.id,
-                                            enabled: enabled
-                                        )
+                                        defer { togglingMountIDs.remove(mountID) }
+                                        do {
+                                            try await linuxManager.toggleMount(
+                                                containerId: draft.id,
+                                                mountId: mountID,
+                                                enabled: enabled
+                                            )
+                                        } catch {
+                                            if let idx = draft.hostMounts.firstIndex(where: { $0.id == mountID }) {
+                                                draft.hostMounts[idx].enabled = previousValue
+                                            }
+                                            errorMessage = error.localizedDescription
+                                        }
                                     }
                                 }
                             )) {
@@ -717,6 +761,7 @@ private struct LCLinuxContainerConfigSheet: View {
                                         .foregroundStyle(.secondary)
                                 }
                             }
+                            .disabled(togglingMountIDs.contains(mountID))
                         }
                     }
                 } header: {
@@ -740,7 +785,7 @@ private struct LCLinuxContainerConfigSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(UInt16(newPortText.trimmingCharacters(in: .whitespaces)) == nil)
+                        .disabled(parsedForwardPort == nil)
                     }
 
                     if !linuxManager.forwardedPorts.isEmpty {
@@ -820,7 +865,7 @@ private struct LCLinuxContainerConfigSheet: View {
     }
 
     private func addPortForward() {
-        guard let portNum = UInt16(newPortText.trimmingCharacters(in: .whitespaces)), portNum > 0 else { return }
+        guard let portNum = parsedForwardPort else { return }
         do {
             try linuxManager.setPortForwarding(port: portNum, proto: newPortProtocol, enabled: true)
             newPortText = ""

@@ -1774,7 +1774,7 @@ private struct LCSourceAppBanner: View {
 
     @ObservedObject private var sourcesVM = AltStoreSourcesViewModel.shared
     @EnvironmentObject private var downloadManager: LCDownloadManager
-    @AppStorage("dynamicColors") private var dynamicColors = true
+    @AppStorage("dynamicColors", store: LCUtils.appGroupUserDefault) private var dynamicColors = true
     @Environment(\.colorScheme) var colorScheme
 
     private var primaryColor: Color {

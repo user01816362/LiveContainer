@@ -54,7 +54,7 @@ enum LCAgentExtendedDevTools {
     private static var studioManageDefinition: LCAgentToolDefinition {
         LCAgentToolDefinition(
             name: "studio_manage",
-            description: "Full LiveContainer Builder & Studio control: select/update/clone/delete projects, inspect/update per-project & global build/memory settings (non-secret; remote builder tokens are set in UI), inspect/list/download/import/resign/verify/delete the on-device LCToolchain.framework, fetch the optional Mac LAN builder companion script, open the Builder UI, test remote builder, build/install/launch apps (build_only, install_only, install_and_stage, install_and_multitask, install_and_debug_studio), build+install+relaunch module_dylibs in one turn, cancel builds, read diagnostics & raw build logs, export artifacts (auto/ipa/dylib/framework/deb/project_zip), ZIP/GitHub import-export, and inspect/clean build & module caches. For iOS SDK management use sdk_manage. Destructive actions require confirm=true.",
+            description: "Full LiveContainer Builder & Studio control: select/update/clone/delete projects, inspect/update per-project & global build/memory/live-diagnostics settings (non-secret; remote builder tokens are set in UI) or reset global builder prefs, inspect/list/download/pause/resume/cancel/import/resign/verify/delete the on-device LCToolchain.framework, fetch the optional Mac LAN builder companion script, open the Builder UI, test remote builder, build/install/launch apps (build_only, install_only, install_and_stage, install_and_multitask, install_and_debug_studio), build+install+relaunch module_dylibs in one turn, cancel builds, read diagnostics & raw build logs, export artifacts (auto/ipa/dylib/framework/deb/project_zip), ZIP/GitHub import-export, and inspect/clean build & module caches. For iOS SDK management use sdk_manage. Destructive actions require confirm=true.",
             inputSchema: schema(
                 properties: [
                     "action": enumProp(
@@ -68,9 +68,13 @@ enum LCAgentExtendedDevTools {
                             "import_github",
                             "get_settings",
                             "update_settings",
+                            "reset_builder_prefs",
                             "toolchain_status",
                             "toolchain_list_releases",
                             "toolchain_download",
+                            "toolchain_pause",
+                            "toolchain_resume",
+                            "toolchain_cancel",
                             "toolchain_import_local",
                             "toolchain_resign",
                             "toolchain_verify",
@@ -227,7 +231,10 @@ enum LCAgentExtendedDevTools {
                             "default_module_folder": prop("string", "Global: default Modules/ subfolder for built modules ('' = global Modules/)."),
                             "auto_enable_built_modules": prop("boolean", "Global: auto-enable module loading for assigned app after build."),
                             "default_module_assign_bundle_id": prop("string", "Global: default target app bundle ID for built modules ('' = none)."),
-                            "custom_toolchain_url": prop("string", "Global: custom remote builder URL or local toolchain path for backend='custom' ('' clears).")
+                            "custom_toolchain_url": prop("string", "Global: custom remote builder URL or local toolchain path for backend='custom' ('' clears)."),
+                            "live_lint_enabled": prop("boolean", "Global: Tier 1 real-time structural & static lint diagnostics."),
+                            "live_typecheck_enabled": prop("boolean", "Global: Tier 2 background on-device Swift -typecheck & Clang -fsyntax-only diagnostics."),
+                            "live_linux_lint_enabled": prop("boolean", "Global: Tier 3 background Linux OS CLI linters (tsc, eslint, ruff, shellcheck).")
                         ])
                     ])
                 ],
@@ -437,12 +444,20 @@ enum LCAgentExtendedDevTools {
             return studioGetSettings(args: args, activeProjectId: activeProjectId)
         case "update_settings":
             return studioUpdateSettings(args: args, activeProjectId: activeProjectId)
+        case "reset_builder_prefs":
+            return studioResetBuilderPrefs()
         case "toolchain_status":
             return studioToolchainStatus(args: args, activeProjectId: activeProjectId)
         case "toolchain_list_releases":
             return await studioToolchainListReleases(args: args)
         case "toolchain_download":
             return await studioToolchainDownload(args: args, progressHandler: progressHandler)
+        case "toolchain_pause":
+            return studioToolchainPause()
+        case "toolchain_resume":
+            return studioToolchainResume()
+        case "toolchain_cancel":
+            return studioToolchainCancel()
         case "toolchain_import_local":
             return await studioToolchainImportLocal(args: args, progressHandler: progressHandler)
         case "toolchain_resign":
@@ -775,6 +790,9 @@ enum LCAgentExtendedDevTools {
         lines.append("- auto_enable_built_modules: \(prefs.autoEnableBuiltModules)")
         lines.append("- default_module_assign_bundle_id: \(prefs.defaultModuleAssignBundleID.isEmpty ? "(none)" : prefs.defaultModuleAssignBundleID)")
         lines.append("- custom_toolchain_url: \(scrubbedCustomToolchain)")
+        lines.append("- live_lint_enabled: \(prefs.liveLintEnabled)")
+        lines.append("- live_typecheck_enabled: \(prefs.liveTypecheckEnabled)")
+        lines.append("- live_linux_lint_enabled: \(prefs.liveLinuxLintEnabled)")
         lines.append("- os_proc_available_memory: \(formatMemoryMB(availMem)) (\(availMem) bytes)")
         lines.append("- phys_footprint: \(formatMemoryMB(footprint)) (\(footprint) bytes)")
         lines.append("- physical_memory: \(formatMemoryMB(physMem))")
@@ -799,7 +817,10 @@ enum LCAgentExtendedDevTools {
             "default_module_folder",
             "auto_enable_built_modules",
             "default_module_assign_bundle_id",
-            "custom_toolchain_url"
+            "custom_toolchain_url",
+            "live_lint_enabled",
+            "live_typecheck_enabled",
+            "live_linux_lint_enabled"
         ]
         let hasProjectKeys = patch.keys.contains { !globalKeys.contains($0) }
 
@@ -1299,6 +1320,33 @@ enum LCAgentExtendedDevTools {
                     }
                 }
 
+            case "live_lint_enabled":
+                guard let flag = value.boolValue else {
+                    errors.append("live_lint_enabled: expected boolean.")
+                    continue
+                }
+                let before = prefs.liveLintEnabled
+                globalUpdates.append { prefs.liveLintEnabled = flag }
+                changes.append("global.live_lint_enabled: \(before) -> \(flag)")
+
+            case "live_typecheck_enabled":
+                guard let flag = value.boolValue else {
+                    errors.append("live_typecheck_enabled: expected boolean.")
+                    continue
+                }
+                let before = prefs.liveTypecheckEnabled
+                globalUpdates.append { prefs.liveTypecheckEnabled = flag }
+                changes.append("global.live_typecheck_enabled: \(before) -> \(flag)")
+
+            case "live_linux_lint_enabled":
+                guard let flag = value.boolValue else {
+                    errors.append("live_linux_lint_enabled: expected boolean.")
+                    continue
+                }
+                let before = prefs.liveLinuxLintEnabled
+                globalUpdates.append { prefs.liveLinuxLintEnabled = flag }
+                changes.append("global.live_linux_lint_enabled: \(before) -> \(flag)")
+
             case "remote_builder_token":
                 errors.append("remote_builder_token: remote builder tokens must be entered directly in Builder → Settings → Toolchain UI (Keychain).")
 
@@ -1395,6 +1443,7 @@ enum LCAgentExtendedDevTools {
             }
         }
         lines.append("- is_building: \(buildManager.isBuilding)\(buildManager.buildStatus.isEmpty ? "" : " (\(buildManager.buildStatus))")")
+        lines.append("- is_downloading_toolchain: \(toolchainManager.isDownloading) (paused=\(toolchainManager.isDownloadPaused), progress=\(Int((toolchainManager.downloadProgress * 100).rounded()))%)")
         lines.append("- os_proc_available_memory: \(formatMemoryMB(availMem)) (\(availMem) bytes)")
         lines.append("- phys_footprint: \(formatMemoryMB(footprint)) (\(footprint) bytes)")
         lines.append("- physical_memory: \(formatMemoryMB(physMem))")
@@ -1615,6 +1664,70 @@ enum LCAgentExtendedDevTools {
                 inspection: inspection
             ),
             isError: !inspection.isReadyForOnDeviceBuild
+        )
+    }
+
+    @MainActor
+    private static func studioResetBuilderPrefs() -> LCAgentToolExecutionOutcome {
+        let prefs = LCBuilderGlobalPreferences.shared
+        prefs.resetToDefaults()
+        return LCAgentToolExecutionOutcome(
+            content: """
+            Reset global Builder preferences (LCBuilderGlobalPreferences) to defaults:
+            - memory_cap_mb: \(prefs.memoryCapMB) (Auto)
+            - max_parallel_jobs: \(prefs.maxParallelJobs) (Auto, effective_jobs=\(prefs.effectiveCompileJobs))
+            - global_low_memory_mode: \(prefs.lowMemoryMode)
+            - auto_install_built_modules: \(prefs.autoInstallBuiltModules)
+            - default_module_folder: (global Modules/)
+            - auto_enable_built_modules: \(prefs.autoEnableBuiltModules)
+            - default_module_assign_bundle_id: (none)
+            - custom_toolchain_url: (not configured)
+            - live_lint_enabled: \(prefs.liveLintEnabled)
+            - live_typecheck_enabled: \(prefs.liveTypecheckEnabled)
+            - live_linux_lint_enabled: \(prefs.liveLinuxLintEnabled)
+            """
+        )
+    }
+
+    @MainActor
+    private static func studioToolchainPause() -> LCAgentToolExecutionOutcome {
+        let manager = LCToolchainManager.shared
+        guard manager.isDownloading else {
+            return LCAgentToolExecutionOutcome(content: "No LCToolchain download is currently in progress.")
+        }
+        if manager.isDownloadPaused {
+            return LCAgentToolExecutionOutcome(content: "LCToolchain download is already paused (\(Int((manager.downloadProgress * 100).rounded()))%).")
+        }
+        manager.pauseDownload()
+        return LCAgentToolExecutionOutcome(
+            content: "Paused LCToolchain download at \(Int((manager.downloadProgress * 100).rounded()))% (\(manager.statusMessage))."
+        )
+    }
+
+    @MainActor
+    private static func studioToolchainResume() -> LCAgentToolExecutionOutcome {
+        let manager = LCToolchainManager.shared
+        guard manager.isDownloading else {
+            return LCAgentToolExecutionOutcome(content: "No LCToolchain download is currently in progress.")
+        }
+        if !manager.isDownloadPaused {
+            return LCAgentToolExecutionOutcome(content: "LCToolchain download is already running (\(Int((manager.downloadProgress * 100).rounded()))%).")
+        }
+        manager.resumeDownload()
+        return LCAgentToolExecutionOutcome(
+            content: "Resumed LCToolchain download from \(Int((manager.downloadProgress * 100).rounded()))% (\(manager.statusMessage))."
+        )
+    }
+
+    @MainActor
+    private static func studioToolchainCancel() -> LCAgentToolExecutionOutcome {
+        let manager = LCToolchainManager.shared
+        let wasDownloading = manager.isDownloading
+        manager.cancelDownload()
+        return LCAgentToolExecutionOutcome(
+            content: wasDownloading
+                ? "Cancelled active LCToolchain download."
+                : "Called toolchain cancel (no active LCToolchain download was running)."
         )
     }
 

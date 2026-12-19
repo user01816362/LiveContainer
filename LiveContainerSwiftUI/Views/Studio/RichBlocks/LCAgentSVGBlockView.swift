@@ -75,7 +75,7 @@ nonisolated struct LCAgentSVGStyle: Equatable, Sendable {
         if let strokeLineJoin { result.strokeLineJoin = strokeLineJoin }
         if let strokeDashArray { result.strokeDashArray = strokeDashArray }
         if let strokeOpacity { result.strokeOpacity = strokeOpacity }
-        result.opacity = opacity
+        result.opacity = opacity.isFinite ? max(0, min(1, opacity)) : 1.0
         if let fontSize { result.fontSize = fontSize }
         if let fontWeightBold { result.fontWeightBold = fontWeightBold }
         if let textAnchor { result.textAnchor = textAnchor }
@@ -93,8 +93,13 @@ nonisolated struct LCAgentSVGTransformMatrix: Equatable, Sendable {
 
     static let identity = LCAgentSVGTransformMatrix()
 
+    var isValid: Bool {
+        a.isFinite && b.isFinite && c.isFinite && d.isFinite && tx.isFinite && ty.isFinite
+    }
+
     var cgAffineTransform: CGAffineTransform {
-        CGAffineTransform(a: a, b: b, c: c, d: d, tx: tx, ty: ty)
+        guard isValid else { return .identity }
+        return CGAffineTransform(a: a, b: b, c: c, d: d, tx: tx, ty: ty)
     }
 
     init(a: CGFloat = 1, b: CGFloat = 0, c: CGFloat = 0, d: CGFloat = 1, tx: CGFloat = 0, ty: CGFloat = 0) {
@@ -142,14 +147,48 @@ nonisolated struct LCAgentSVGDocument: Equatable, Sendable {
     let nodes: [LCAgentSVGNode]
 
     var intrinsicSize: CGSize {
-        CGSize(width: max(1, viewBox.width), height: max(1, viewBox.height))
+        let w = viewBox.width.isFinite ? min(16_384, max(1, viewBox.width)) : 300
+        let h = viewBox.height.isFinite ? min(16_384, max(1, viewBox.height)) : 150
+        return CGSize(width: w, height: h)
     }
 }
 
 // MARK: - Pure-Swift SVG Parser (XMLParser + Path/Transform/Style Parsers)
 
 nonisolated enum LCAgentSVGParser {
+    static let maxSourceUTF8Bytes = 256_000
+    static let maxPathDataUTF8Bytes = 128_000
+    static let maxPathCommands = 4_000
+    static let maxGroupDepth = 32
+    static let maxTotalNodes = 1_500
+    static let maxTextChars = 4_000
+    static let maxDashArrayCount = 32
+    static let maxViewBoxDimension: CGFloat = 16_384
+
+    private nonisolated static let transformRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"([a-zA-Z]+)\s*\(([^)]*)\)"#
+    )
+
+    nonisolated static func isValidPoint(_ p: CGPoint) -> Bool {
+        p.x.isFinite && p.y.isFinite && abs(p.x) < 1e7 && abs(p.y) < 1e7
+    }
+
+    nonisolated static func isValidCoord(_ v: CGFloat) -> Bool {
+        v.isFinite && abs(v) < 1e7
+    }
+
+    nonisolated static func sanitizedViewBox(_ rect: CGRect) -> CGRect {
+        let safeX = rect.origin.x.isFinite ? max(-1e6, min(1e6, rect.origin.x)) : 0
+        let safeY = rect.origin.y.isFinite ? max(-1e6, min(1e6, rect.origin.y)) : 0
+        let safeW = rect.width.isFinite ? max(1, min(maxViewBoxDimension, rect.width)) : 300
+        let safeH = rect.height.isFinite ? max(1, min(maxViewBoxDimension, rect.height)) : 150
+        return CGRect(x: safeX, y: safeY, width: safeW, height: safeH)
+    }
+
     nonisolated static func parse(_ svgSource: String) -> LCAgentSVGDocument? {
+        guard svgSource.utf8.count <= maxSourceUTF8Bytes else {
+            return nil
+        }
         let trimmed = svgSource.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.contains("<svg"), trimmed.contains("</svg>"),
               let data = trimmed.data(using: .utf8) else {
@@ -164,7 +203,7 @@ nonisolated enum LCAgentSVGParser {
             return nil
         }
 
-        let viewBox = delegate.resolvedViewBox
+        let viewBox = sanitizedViewBox(delegate.resolvedViewBox)
         guard viewBox.width > 0, viewBox.height > 0, !delegate.rootChildren.isEmpty else {
             return nil
         }
@@ -203,7 +242,9 @@ nonisolated enum LCAgentSVGParser {
         if let rawFill = mergedAttrs["fill"] {
             style.fill = parsePaint(rawFill)
         }
-        if let rawFillOpacity = mergedAttrs["fill-opacity"], let v = Double(rawFillOpacity.trimmingCharacters(in: .whitespaces)) {
+        if let rawFillOpacity = mergedAttrs["fill-opacity"],
+           let v = Double(rawFillOpacity.trimmingCharacters(in: .whitespaces)),
+           v.isFinite {
             style.fillOpacity = max(0, min(1, v))
         }
         if let rawFillRule = mergedAttrs["fill-rule"]?.trimmingCharacters(in: .whitespaces).lowercased() {
@@ -212,8 +253,8 @@ nonisolated enum LCAgentSVGParser {
         if let rawStroke = mergedAttrs["stroke"] {
             style.stroke = parsePaint(rawStroke)
         }
-        if let rawStrokeWidth = mergedAttrs["stroke-width"], let v = parseLength(rawStrokeWidth) {
-            style.strokeWidth = max(0, Double(v))
+        if let rawStrokeWidth = mergedAttrs["stroke-width"], let v = parseLength(rawStrokeWidth), v.isFinite {
+            style.strokeWidth = max(0, min(500, Double(v)))
         }
         if let rawCap = mergedAttrs["stroke-linecap"]?.trimmingCharacters(in: .whitespaces).lowercased() {
             switch rawCap {
@@ -234,20 +275,24 @@ nonisolated enum LCAgentSVGParser {
             if trimmed == "none" {
                 style.strokeDashArray = []
             } else {
-                let nums = parseNumberList(trimmed).filter { $0 >= 0 }
-                if !nums.isEmpty {
+                let nums = Array(parseNumberList(trimmed).filter { $0.isFinite && $0 >= 0 && $0 <= 10_000 }.prefix(maxDashArrayCount))
+                if !nums.isEmpty && nums.contains(where: { $0 > 0 }) {
                     style.strokeDashArray = nums
                 }
             }
         }
-        if let rawStrokeOpacity = mergedAttrs["stroke-opacity"], let v = Double(rawStrokeOpacity.trimmingCharacters(in: .whitespaces)) {
+        if let rawStrokeOpacity = mergedAttrs["stroke-opacity"],
+           let v = Double(rawStrokeOpacity.trimmingCharacters(in: .whitespaces)),
+           v.isFinite {
             style.strokeOpacity = max(0, min(1, v))
         }
-        if let rawOpacity = mergedAttrs["opacity"], let v = Double(rawOpacity.trimmingCharacters(in: .whitespaces)) {
+        if let rawOpacity = mergedAttrs["opacity"],
+           let v = Double(rawOpacity.trimmingCharacters(in: .whitespaces)),
+           v.isFinite {
             style.opacity = max(0, min(1, v))
         }
-        if let rawFontSize = mergedAttrs["font-size"], let v = parseLength(rawFontSize), v > 0 {
-            style.fontSize = v
+        if let rawFontSize = mergedAttrs["font-size"], let v = parseLength(rawFontSize), v.isFinite, v > 0 {
+            style.fontSize = max(1, min(512, v))
         }
         if let rawFontWeight = mergedAttrs["font-weight"]?.trimmingCharacters(in: .whitespaces).lowercased() {
             if rawFontWeight == "bold" || rawFontWeight == "bolder" || (Int(rawFontWeight) ?? 400) >= 600 {
@@ -312,12 +357,17 @@ nonisolated enum LCAgentSVGParser {
     }
 
     nonisolated static func parsePoints(_ raw: String) -> [CGPoint] {
+        guard raw.utf8.count <= maxPathDataUTF8Bytes else { return [] }
         let nums = parseNumberList(raw)
         var points: [CGPoint] = []
-        points.reserveCapacity(nums.count / 2)
+        let maxPts = min(nums.count / 2, maxPathCommands)
+        points.reserveCapacity(maxPts)
         var i = 0
-        while i + 1 < nums.count {
-            points.append(CGPoint(x: nums[i], y: nums[i + 1]))
+        while i + 1 < nums.count && points.count < maxPathCommands {
+            let pt = CGPoint(x: nums[i], y: nums[i + 1])
+            if isValidPoint(pt) {
+                points.append(pt)
+            }
             i += 2
         }
         return points
@@ -325,22 +375,26 @@ nonisolated enum LCAgentSVGParser {
 
     // MARK: Transform Parser
 
-    nonisolated static func parseTransform(_ raw: String?) -> LCAgentSVGTransformMatrix {
-        guard let raw, !raw.isEmpty else { return .identity }
-        var combined = CGAffineTransform.identity
+    private nonisolated static func isValidTransform(_ t: CGAffineTransform) -> Bool {
+        t.a.isFinite && t.b.isFinite && t.c.isFinite && t.d.isFinite && t.tx.isFinite && t.ty.isFinite
+    }
 
-        let pattern = #"([a-zA-Z]+)\s*\(([^)]*)\)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+    nonisolated static func parseTransform(_ raw: String?) -> LCAgentSVGTransformMatrix {
+        guard let raw, !raw.isEmpty, raw.utf8.count <= 4_096 else { return .identity }
+        guard let regex = Self.transformRegex else {
             return .identity
         }
+        var combined = CGAffineTransform.identity
+
         let nsRaw = raw as NSString
         let matches = regex.matches(in: raw, range: NSRange(location: 0, length: nsRaw.length))
 
-        for match in matches {
+        for match in matches.prefix(32) {
             guard match.numberOfRanges >= 3 else { continue }
             let name = nsRaw.substring(with: match.range(at: 1)).lowercased()
             let argsStr = nsRaw.substring(with: match.range(at: 2))
             let args = parseNumberList(argsStr)
+            guard args.allSatisfy({ $0.isFinite }) else { return .identity }
 
             let step: CGAffineTransform
             switch name {
@@ -355,6 +409,7 @@ nonisolated enum LCAgentSVGParser {
             case "rotate":
                 let deg = args.count >= 1 ? args[0] : 0
                 let rad = deg * .pi / 180.0
+                guard rad.isFinite else { return .identity }
                 if args.count >= 3 {
                     let cx = args[1]
                     let cy = args[2]
@@ -367,11 +422,15 @@ nonisolated enum LCAgentSVGParser {
             case "skewx":
                 let deg = args.count >= 1 ? args[0] : 0
                 let rad = deg * .pi / 180.0
-                step = CGAffineTransform(a: 1, b: 0, c: tan(rad), d: 1, tx: 0, ty: 0)
+                let t = tan(rad)
+                guard rad.isFinite, t.isFinite, abs(t) <= 1e6 else { return .identity }
+                step = CGAffineTransform(a: 1, b: 0, c: t, d: 1, tx: 0, ty: 0)
             case "skewy":
                 let deg = args.count >= 1 ? args[0] : 0
                 let rad = deg * .pi / 180.0
-                step = CGAffineTransform(a: 1, b: tan(rad), c: 0, d: 1, tx: 0, ty: 0)
+                let t = tan(rad)
+                guard rad.isFinite, t.isFinite, abs(t) <= 1e6 else { return .identity }
+                step = CGAffineTransform(a: 1, b: t, c: 0, d: 1, tx: 0, ty: 0)
             case "matrix":
                 guard args.count >= 6 else { continue }
                 step = CGAffineTransform(a: args[0], b: args[1], c: args[2], d: args[3], tx: args[4], ty: args[5])
@@ -379,16 +438,20 @@ nonisolated enum LCAgentSVGParser {
                 continue
             }
 
+            guard isValidTransform(step) else { return .identity }
             // SVG applies transforms left-to-right on the coordinate system (right-to-left on points).
-            combined = step.concatenating(combined)
+            let next = step.concatenating(combined)
+            guard isValidTransform(next) else { return .identity }
+            combined = next
         }
 
-        return LCAgentSVGTransformMatrix(combined)
+        return isValidTransform(combined) ? LCAgentSVGTransformMatrix(combined) : .identity
     }
 
     // MARK: Complete SVG Path Parser (M/L/H/V/C/S/Q/T/A/Z)
 
     nonisolated static func parsePathData(_ d: String) -> [LCAgentSVGPathCommand] {
+        guard d.utf8.count <= maxPathDataUTF8Bytes else { return [] }
         var commands: [LCAgentSVGPathCommand] = []
         var scanner = SVGPathNumberScanner(d)
 
@@ -398,7 +461,7 @@ nonisolated enum LCAgentSVGParser {
         var lastQuadControl: CGPoint? = nil
         var activeCommand: Character? = nil
 
-        while true {
+        while commands.count < maxPathCommands {
             scanner.skipSeparators()
             guard let peek = scanner.peekChar() else { break }
 
@@ -417,6 +480,10 @@ nonisolated enum LCAgentSVGParser {
                     break
                 }
                 let target = (cmd == "m") ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                guard isValidPoint(target) else {
+                    activeCommand = nil
+                    break
+                }
                 commands.append(.moveTo(target))
                 current = target
                 subpathStart = target
@@ -431,6 +498,10 @@ nonisolated enum LCAgentSVGParser {
                     break
                 }
                 let target = (cmd == "l") ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                guard isValidPoint(target) else {
+                    activeCommand = nil
+                    break
+                }
                 commands.append(.lineTo(target))
                 current = target
                 lastCubicControl = nil
@@ -442,6 +513,10 @@ nonisolated enum LCAgentSVGParser {
                     break
                 }
                 let target = CGPoint(x: cmd == "h" ? current.x + x : x, y: current.y)
+                guard isValidPoint(target) else {
+                    activeCommand = nil
+                    break
+                }
                 commands.append(.lineTo(target))
                 current = target
                 lastCubicControl = nil
@@ -453,6 +528,10 @@ nonisolated enum LCAgentSVGParser {
                     break
                 }
                 let target = CGPoint(x: current.x, y: cmd == "v" ? current.y + y : y)
+                guard isValidPoint(target) else {
+                    activeCommand = nil
+                    break
+                }
                 commands.append(.lineTo(target))
                 current = target
                 lastCubicControl = nil
@@ -469,6 +548,10 @@ nonisolated enum LCAgentSVGParser {
                 let c1 = isRel ? CGPoint(x: current.x + x1, y: current.y + y1) : CGPoint(x: x1, y: y1)
                 let c2 = isRel ? CGPoint(x: current.x + x2, y: current.y + y2) : CGPoint(x: x2, y: y2)
                 let end = isRel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                guard isValidPoint(c1), isValidPoint(c2), isValidPoint(end) else {
+                    activeCommand = nil
+                    break
+                }
                 commands.append(.cubicTo(control1: c1, control2: c2, to: end))
                 current = end
                 lastCubicControl = c2
@@ -489,6 +572,10 @@ nonisolated enum LCAgentSVGParser {
                 }
                 let c2 = isRel ? CGPoint(x: current.x + x2, y: current.y + y2) : CGPoint(x: x2, y: y2)
                 let end = isRel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                guard isValidPoint(c1), isValidPoint(c2), isValidPoint(end) else {
+                    activeCommand = nil
+                    break
+                }
                 commands.append(.cubicTo(control1: c1, control2: c2, to: end))
                 current = end
                 lastCubicControl = c2
@@ -503,6 +590,10 @@ nonisolated enum LCAgentSVGParser {
                 let isRel = (cmd == "q")
                 let c1 = isRel ? CGPoint(x: current.x + x1, y: current.y + y1) : CGPoint(x: x1, y: y1)
                 let end = isRel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                guard isValidPoint(c1), isValidPoint(end) else {
+                    activeCommand = nil
+                    break
+                }
                 commands.append(.quadTo(control: c1, to: end))
                 current = end
                 lastQuadControl = c1
@@ -521,6 +612,10 @@ nonisolated enum LCAgentSVGParser {
                     c1 = current
                 }
                 let end = isRel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                guard isValidPoint(c1), isValidPoint(end) else {
+                    activeCommand = nil
+                    break
+                }
                 commands.append(.quadTo(control: c1, to: end))
                 current = end
                 lastQuadControl = c1
@@ -539,6 +634,10 @@ nonisolated enum LCAgentSVGParser {
                 }
                 let isRel = (cmd == "a")
                 let end = isRel ? CGPoint(x: current.x + x, y: current.y + y) : CGPoint(x: x, y: y)
+                guard isValidPoint(end) else {
+                    activeCommand = nil
+                    break
+                }
                 let arcCubics = approximateEllipticalArc(
                     from: current,
                     to: end,
@@ -548,7 +647,10 @@ nonisolated enum LCAgentSVGParser {
                     largeArc: largeArcFlag,
                     sweep: sweepFlag
                 )
-                commands.append(contentsOf: arcCubics)
+                let remaining = maxPathCommands - commands.count
+                if remaining > 0 {
+                    commands.append(contentsOf: arcCubics.prefix(remaining))
+                }
                 current = end
                 lastCubicControl = nil
                 lastQuadControl = nil
@@ -579,51 +681,78 @@ nonisolated enum LCAgentSVGParser {
         largeArc: Bool,
         sweep: Bool
     ) -> [LCAgentSVGPathCommand] {
+        guard isValidPoint(p1), isValidPoint(p2) else { return [] }
         guard p1 != p2 else { return [] }
-        guard rawRx > 1e-6, rawRy > 1e-6 else {
+        guard rawRx.isFinite, rawRy.isFinite, xAxisRotationDegrees.isFinite,
+              rawRx > 1e-6, rawRy > 1e-6 else {
             return [.lineTo(p2)]
         }
 
         let phi = Double(xAxisRotationDegrees) * .pi / 180.0
+        guard phi.isFinite else { return [.lineTo(p2)] }
         let cosPhi = cos(phi)
         let sinPhi = sin(phi)
 
         let dx2 = Double(p1.x - p2.x) / 2.0
         let dy2 = Double(p1.y - p2.y) / 2.0
+        guard dx2.isFinite, dy2.isFinite else { return [.lineTo(p2)] }
 
         let x1p = cosPhi * dx2 + sinPhi * dy2
         let y1p = -sinPhi * dx2 + cosPhi * dy2
+        guard x1p.isFinite, y1p.isFinite else { return [.lineTo(p2)] }
 
         var rx = Double(rawRx)
         var ry = Double(rawRy)
 
         let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+        guard lambda.isFinite else { return [.lineTo(p2)] }
         if lambda > 1.0 {
             let scale = sqrt(lambda)
+            guard scale.isFinite else { return [.lineTo(p2)] }
             rx *= scale
             ry *= scale
         }
+        guard rx.isFinite, ry.isFinite, rx > 1e-9, ry > 1e-9 else { return [.lineTo(p2)] }
 
         let rxSq = rx * rx
         let rySq = ry * ry
         let x1pSq = x1p * x1p
         let y1pSq = y1p * y1p
+        guard rxSq.isFinite, rySq.isFinite, x1pSq.isFinite, y1pSq.isFinite else {
+            return [.lineTo(p2)]
+        }
 
-        let numerator = max(0.0, rxSq * rySq - rxSq * y1pSq - rySq * x1pSq)
-        let denominator = max(1e-12, rxSq * y1pSq + rySq * x1pSq)
-        let coef = (largeArc == sweep ? -1.0 : 1.0) * sqrt(numerator / denominator)
+        let rxSqRySq = rxSq * rySq
+        let rxSqY1pSq = rxSq * y1pSq
+        let rySqX1pSq = rySq * x1pSq
+        guard rxSqRySq.isFinite, rxSqY1pSq.isFinite, rySqX1pSq.isFinite else {
+            return [.lineTo(p2)]
+        }
+
+        let numerator = max(0.0, rxSqRySq - rxSqY1pSq - rySqX1pSq)
+        let denominator = max(1e-12, rxSqY1pSq + rySqX1pSq)
+        let ratio = numerator / denominator
+        guard ratio.isFinite, ratio >= 0 else { return [.lineTo(p2)] }
+        let coef = (largeArc == sweep ? -1.0 : 1.0) * sqrt(ratio)
+        guard coef.isFinite else { return [.lineTo(p2)] }
 
         let cxp = coef * (rx * y1p / ry)
         let cyp = coef * -(ry * x1p / rx)
+        guard cxp.isFinite, cyp.isFinite else { return [.lineTo(p2)] }
 
         let cx = cosPhi * cxp - sinPhi * cyp + Double(p1.x + p2.x) / 2.0
         let cy = sinPhi * cxp + cosPhi * cyp + Double(p1.y + p2.y) / 2.0
+        guard cx.isFinite, cy.isFinite else { return [.lineTo(p2)] }
 
-        func vectorAngle(ux: Double, uy: Double, vx: Double, vy: Double) -> Double {
+        func vectorAngle(ux: Double, uy: Double, vx: Double, vy: Double) -> Double? {
             let dot = ux * vx + uy * vy
-            let mag = max(1e-12, sqrt(ux * ux + uy * uy) * sqrt(vx * vx + vy * vy))
+            let magSq1 = ux * ux + uy * uy
+            let magSq2 = vx * vx + vy * vy
+            let mag = sqrt(magSq1) * sqrt(magSq2)
+            guard dot.isFinite, mag.isFinite, mag > 1e-12 else { return nil }
             let clamped = max(-1.0, min(1.0, dot / mag))
             let angle = acos(clamped)
+            guard angle.isFinite else { return nil }
             return (ux * vy - uy * vx) < 0 ? -angle : angle
         }
 
@@ -631,26 +760,36 @@ nonisolated enum LCAgentSVGParser {
         let uy = (y1p - cyp) / ry
         let vx = (-x1p - cxp) / rx
         let vy = (-y1p - cyp) / ry
+        guard ux.isFinite, uy.isFinite, vx.isFinite, vy.isFinite else {
+            return [.lineTo(p2)]
+        }
 
-        let theta1 = vectorAngle(ux: 1, uy: 0, vx: ux, vy: uy)
-        var deltaTheta = vectorAngle(ux: ux, uy: uy, vx: vx, vy: vy)
+        guard let theta1 = vectorAngle(ux: 1, uy: 0, vx: ux, vy: uy),
+              var deltaTheta = vectorAngle(ux: ux, uy: uy, vx: vx, vy: vy) else {
+            return [.lineTo(p2)]
+        }
 
         if !sweep && deltaTheta > 0 {
             deltaTheta -= 2.0 * .pi
         } else if sweep && deltaTheta < 0 {
             deltaTheta += 2.0 * .pi
         }
+        guard deltaTheta.isFinite else { return [.lineTo(p2)] }
 
-        let segmentCount = max(1, Int(ceil(abs(deltaTheta) / (.pi / 2.0))))
+        let rawSegments = ceil(abs(deltaTheta) / (.pi / 2.0))
+        guard rawSegments.isFinite else { return [.lineTo(p2)] }
+        let segmentCount = Int(max(1.0, min(16.0, rawSegments)))
         let step = deltaTheta / Double(segmentCount)
         let alpha = (4.0 / 3.0) * tan(step / 4.0)
+        guard step.isFinite, alpha.isFinite else { return [.lineTo(p2)] }
 
-        func mapPoint(x: Double, y: Double) -> CGPoint {
+        func mapPoint(x: Double, y: Double) -> CGPoint? {
             let rxX = rx * x
             let ryY = ry * y
             let px = cosPhi * rxX - sinPhi * ryY + cx
             let py = sinPhi * rxX + cosPhi * ryY + cy
-            return CGPoint(x: px, y: py)
+            let pt = CGPoint(x: px, y: py)
+            return isValidPoint(pt) ? pt : nil
         }
 
         var result: [LCAgentSVGPathCommand] = []
@@ -665,9 +804,11 @@ nonisolated enum LCAgentSVGParser {
             let cosT2 = cos(t2)
             let sinT2 = sin(t2)
 
-            let c1 = mapPoint(x: cosT1 - alpha * sinT1, y: sinT1 + alpha * cosT1)
-            let c2 = mapPoint(x: cosT2 + alpha * sinT2, y: sinT2 - alpha * cosT2)
-            let end = (i == segmentCount - 1) ? p2 : mapPoint(x: cosT2, y: sinT2)
+            guard let c1 = mapPoint(x: cosT1 - alpha * sinT1, y: sinT1 + alpha * cosT1),
+                  let c2 = mapPoint(x: cosT2 + alpha * sinT2, y: sinT2 - alpha * cosT2),
+                  let end = (i == segmentCount - 1) ? Optional(p2) : mapPoint(x: cosT2, y: sinT2) else {
+                return [.lineTo(p2)]
+            }
 
             result.append(.cubicTo(control1: c1, control2: c2, to: end))
         }
@@ -806,6 +947,8 @@ nonisolated private final class LCAgentSVGXMLDelegate: NSObject, XMLParserDelega
     private var capturingTitle = false
     private var titleBuffer = ""
     private var ignoredDepth = 0
+    private var totalNodeCount = 0
+    private var totalTextChars = 0
 
     private static let ignoredContainers: Set<String> = [
         "defs", "clippath", "mask", "filter", "lineargradient", "radialgradient",
@@ -813,6 +956,8 @@ nonisolated private final class LCAgentSVGXMLDelegate: NSObject, XMLParserDelega
     ]
 
     private func appendNode(_ node: LCAgentSVGNode) {
+        guard totalNodeCount < LCAgentSVGParser.maxTotalNodes else { return }
+        totalNodeCount += 1
         if groupStack.isEmpty {
             rootChildren.append(node)
         } else {
@@ -854,26 +999,44 @@ nonisolated private final class LCAgentSVGXMLDelegate: NSObject, XMLParserDelega
 
             if let rawViewBox = attributeDict["viewBox"] ?? attributeDict["viewbox"] {
                 let nums = LCAgentSVGParser.parseNumberList(rawViewBox)
-                if nums.count >= 4, nums[2] > 0, nums[3] > 0 {
-                    resolvedViewBox = CGRect(x: nums[0], y: nums[1], width: nums[2], height: nums[3])
+                if nums.count >= 4,
+                   nums[0].isFinite, nums[1].isFinite,
+                   nums[2].isFinite, nums[3].isFinite,
+                   nums[2] > 0, nums[3] > 0 {
+                    resolvedViewBox = LCAgentSVGParser.sanitizedViewBox(
+                        CGRect(x: nums[0], y: nums[1], width: nums[2], height: nums[3])
+                    )
                     return
                 }
             }
             if width == nil && height != nil { width = height }
             if height == nil && width != nil { height = width }
-            resolvedViewBox = CGRect(x: 0, y: 0, width: max(1, width ?? 300), height: max(1, height ?? 150))
+            resolvedViewBox = LCAgentSVGParser.sanitizedViewBox(
+                CGRect(x: 0, y: 0, width: width ?? 300, height: height ?? 150)
+            )
             return
         }
 
         guard didFindSVG else { return }
 
+        if tag == "g" || tag == "svg" {
+            guard groupStack.count < LCAgentSVGParser.maxGroupDepth,
+                  totalNodeCount < LCAgentSVGParser.maxTotalNodes else {
+                ignoredDepth = 1
+                return
+            }
+            let style = LCAgentSVGParser.parseStyleAndAttributes(attributeDict)
+            let transform = LCAgentSVGParser.parseTransform(attributeDict["transform"])
+            groupStack.append(GroupFrame(style: style, transform: transform, children: []))
+            return
+        }
+
+        guard totalNodeCount < LCAgentSVGParser.maxTotalNodes else { return }
+
         let style = LCAgentSVGParser.parseStyleAndAttributes(attributeDict)
         let transform = LCAgentSVGParser.parseTransform(attributeDict["transform"])
 
         switch tag {
-        case "g", "svg":
-            groupStack.append(GroupFrame(style: style, transform: transform, children: []))
-
         case "path":
             if let d = attributeDict["d"], !d.isEmpty {
                 let cmds = LCAgentSVGParser.parsePathData(d)
@@ -891,7 +1054,9 @@ nonisolated private final class LCAgentSVGXMLDelegate: NSObject, XMLParserDelega
             let rawRy = LCAgentSVGParser.parseLength(attributeDict["ry"])
             let rx = min(w / 2, max(0, rawRx ?? rawRy ?? 0))
             let ry = min(h / 2, max(0, rawRy ?? rawRx ?? 0))
-            if w > 0 && h > 0 {
+            if LCAgentSVGParser.isValidPoint(CGPoint(x: x, y: y)),
+               LCAgentSVGParser.isValidCoord(w), LCAgentSVGParser.isValidCoord(h),
+               w > 0, h > 0, rx.isFinite, ry.isFinite, rx >= 0, ry >= 0 {
                 appendNode(.rect(x: x, y: y, width: w, height: h, rx: rx, ry: ry, style: style, transform: transform))
             }
 
@@ -899,7 +1064,8 @@ nonisolated private final class LCAgentSVGXMLDelegate: NSObject, XMLParserDelega
             let cx = LCAgentSVGParser.parseLength(attributeDict["cx"]) ?? 0
             let cy = LCAgentSVGParser.parseLength(attributeDict["cy"]) ?? 0
             let r = LCAgentSVGParser.parseLength(attributeDict["r"]) ?? 0
-            if r > 0 {
+            if LCAgentSVGParser.isValidPoint(CGPoint(x: cx, y: cy)),
+               LCAgentSVGParser.isValidCoord(r), r > 0 {
                 appendNode(.circle(cx: cx, cy: cy, r: r, style: style, transform: transform))
             }
 
@@ -908,7 +1074,9 @@ nonisolated private final class LCAgentSVGXMLDelegate: NSObject, XMLParserDelega
             let cy = LCAgentSVGParser.parseLength(attributeDict["cy"]) ?? 0
             let rx = LCAgentSVGParser.parseLength(attributeDict["rx"]) ?? 0
             let ry = LCAgentSVGParser.parseLength(attributeDict["ry"]) ?? 0
-            if rx > 0 && ry > 0 {
+            if LCAgentSVGParser.isValidPoint(CGPoint(x: cx, y: cy)),
+               LCAgentSVGParser.isValidCoord(rx), LCAgentSVGParser.isValidCoord(ry),
+               rx > 0, ry > 0 {
                 appendNode(.ellipse(cx: cx, cy: cy, rx: rx, ry: ry, style: style, transform: transform))
             }
 
@@ -917,7 +1085,10 @@ nonisolated private final class LCAgentSVGXMLDelegate: NSObject, XMLParserDelega
             let y1 = LCAgentSVGParser.parseLength(attributeDict["y1"]) ?? 0
             let x2 = LCAgentSVGParser.parseLength(attributeDict["x2"]) ?? 0
             let y2 = LCAgentSVGParser.parseLength(attributeDict["y2"]) ?? 0
-            appendNode(.line(x1: x1, y1: y1, x2: x2, y2: y2, style: style, transform: transform))
+            if LCAgentSVGParser.isValidPoint(CGPoint(x: x1, y: y1)),
+               LCAgentSVGParser.isValidPoint(CGPoint(x: x2, y: y2)) {
+                appendNode(.line(x1: x1, y: y1, x2: x2, y2: y2, style: style, transform: transform))
+            }
 
         case "polyline", "polygon":
             if let rawPoints = attributeDict["points"] {
@@ -930,7 +1101,9 @@ nonisolated private final class LCAgentSVGXMLDelegate: NSObject, XMLParserDelega
         case "text":
             let x = LCAgentSVGParser.parseLength(attributeDict["x"]) ?? 0
             let y = LCAgentSVGParser.parseLength(attributeDict["y"]) ?? 0
-            activeText = TextFrame(x: x, y: y, style: style, transform: transform, buffer: "")
+            if LCAgentSVGParser.isValidPoint(CGPoint(x: x, y: y)) {
+                activeText = TextFrame(x: x, y: y, style: style, transform: transform, buffer: "")
+            }
 
         default:
             break
@@ -940,9 +1113,17 @@ nonisolated private final class LCAgentSVGXMLDelegate: NSObject, XMLParserDelega
     nonisolated func parser(_ parser: XMLParser, foundCharacters string: String) {
         if ignoredDepth > 0 { return }
         if capturingTitle {
-            titleBuffer += string
+            let remainingTitle = 512 - titleBuffer.count
+            if remainingTitle > 0 {
+                titleBuffer += string.count <= remainingTitle ? string : String(string.prefix(remainingTitle))
+            }
         } else if activeText != nil {
-            activeText?.buffer += string
+            let remaining = LCAgentSVGParser.maxTextChars - totalTextChars
+            if remaining > 0 {
+                let chunk = string.count <= remaining ? string : String(string.prefix(remaining))
+                activeText?.buffer += chunk
+                totalTextChars += chunk.count
+            }
         }
     }
 
@@ -994,15 +1175,22 @@ private struct LCAgentSVGCanvasView: View {
 
     var body: some View {
         Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
-            guard size.width > 0, size.height > 0 else { return }
+            guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
             let vb = document.viewBox
+            guard vb.minX.isFinite, vb.minY.isFinite,
+                  vb.width.isFinite, vb.height.isFinite,
+                  vb.width > 1e-4, vb.height > 1e-4 else { return }
+
             let scaleX = size.width / vb.width
             let scaleY = size.height / vb.height
             let fitScale = min(scaleX, scaleY)
+            guard fitScale.isFinite, fitScale > 0 else { return }
+
             let drawnWidth = vb.width * fitScale
             let drawnHeight = vb.height * fitScale
             let offsetX = (size.width - drawnWidth) / 2.0
             let offsetY = (size.height - drawnHeight) / 2.0
+            guard offsetX.isFinite, offsetY.isFinite else { return }
 
             context.translateBy(x: offsetX, y: offsetY)
             context.scaleBy(x: fitScale, y: fitScale)
@@ -1015,7 +1203,7 @@ private struct LCAgentSVGCanvasView: View {
             let rootEffective = document.rootStyle.merged(with: baseStyle)
 
             for node in document.nodes {
-                drawNode(node, in: &context, inherited: rootEffective)
+                drawNode(node, in: &context, inherited: rootEffective, depth: 0)
             }
         }
     }
@@ -1023,32 +1211,42 @@ private struct LCAgentSVGCanvasView: View {
     private func drawNode(
         _ node: LCAgentSVGNode,
         in context: inout GraphicsContext,
-        inherited: LCAgentSVGStyle
+        inherited: LCAgentSVGStyle,
+        depth: Int
     ) {
+        guard depth < LCAgentSVGParser.maxGroupDepth else { return }
+
         switch node {
         case .group(let children, let style, let transform):
             let effective = style.merged(with: inherited)
+            let safeOpacity = effective.opacity.isFinite ? max(0, min(1, effective.opacity)) : 1.0
             context.drawLayer { layer in
-                layer.opacity = effective.opacity
-                layer.concatenate(transform.cgAffineTransform)
+                layer.opacity = safeOpacity
+                if transform.isValid {
+                    layer.concatenate(transform.cgAffineTransform)
+                }
                 var childInherited = effective
                 childInherited.opacity = 1.0
                 for child in children {
-                    drawNode(child, in: &layer, inherited: childInherited)
+                    drawNode(child, in: &layer, inherited: childInherited, depth: depth + 1)
                 }
             }
 
         case .path(let commands, let style, let transform):
             var cgPath = Path()
-            for cmd in commands {
+            for cmd in commands.prefix(LCAgentSVGParser.maxPathCommands) {
                 switch cmd {
                 case .moveTo(let pt):
+                    guard LCAgentSVGParser.isValidPoint(pt) else { continue }
                     cgPath.move(to: pt)
                 case .lineTo(let pt):
+                    guard LCAgentSVGParser.isValidPoint(pt) else { continue }
                     cgPath.addLine(to: pt)
                 case .quadTo(let ctrl, let to):
+                    guard LCAgentSVGParser.isValidPoint(ctrl), LCAgentSVGParser.isValidPoint(to) else { continue }
                     cgPath.addQuadCurve(to: to, control: ctrl)
                 case .cubicTo(let c1, let c2, let to):
+                    guard LCAgentSVGParser.isValidPoint(c1), LCAgentSVGParser.isValidPoint(c2), LCAgentSVGParser.isValidPoint(to) else { continue }
                     cgPath.addCurve(to: to, control1: c1, control2: c2)
                 case .close:
                     cgPath.closeSubpath()
@@ -1057,36 +1255,50 @@ private struct LCAgentSVGCanvasView: View {
             paintPath(cgPath, style: style.merged(with: inherited), transform: transform, in: &context)
 
         case .rect(let x, let y, let width, let height, let rx, let ry, let style, let transform):
+            guard LCAgentSVGParser.isValidPoint(CGPoint(x: x, y: y)),
+                  LCAgentSVGParser.isValidCoord(width), LCAgentSVGParser.isValidCoord(height),
+                  width > 0, height > 0 else { return }
+            let safeRx = rx.isFinite ? min(width / 2, max(0, rx)) : 0
+            let safeRy = ry.isFinite ? min(height / 2, max(0, ry)) : 0
             let rect = CGRect(x: x, y: y, width: width, height: height)
             let cgPath: Path
-            if rx > 0 || ry > 0 {
-                cgPath = Path(roundedRect: rect, cornerSize: CGSize(width: rx, height: ry))
+            if safeRx > 0 || safeRy > 0 {
+                cgPath = Path(roundedRect: rect, cornerSize: CGSize(width: safeRx, height: safeRy))
             } else {
                 cgPath = Path(rect)
             }
             paintPath(cgPath, style: style.merged(with: inherited), transform: transform, in: &context)
 
         case .circle(let cx, let cy, let r, let style, let transform):
+            guard LCAgentSVGParser.isValidPoint(CGPoint(x: cx, y: cy)),
+                  LCAgentSVGParser.isValidCoord(r), r > 0 else { return }
             let cgPath = Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
             paintPath(cgPath, style: style.merged(with: inherited), transform: transform, in: &context)
 
         case .ellipse(let cx, let cy, let rx, let ry, let style, let transform):
+            guard LCAgentSVGParser.isValidPoint(CGPoint(x: cx, y: cy)),
+                  LCAgentSVGParser.isValidCoord(rx), LCAgentSVGParser.isValidCoord(ry),
+                  rx > 0, ry > 0 else { return }
             let cgPath = Path(ellipseIn: CGRect(x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2))
             paintPath(cgPath, style: style.merged(with: inherited), transform: transform, in: &context)
 
         case .line(let x1, let y1, let x2, let y2, let style, let transform):
+            let p1 = CGPoint(x: x1, y: y1)
+            let p2 = CGPoint(x: x2, y: y2)
+            guard LCAgentSVGParser.isValidPoint(p1), LCAgentSVGParser.isValidPoint(p2) else { return }
             var cgPath = Path()
-            cgPath.move(to: CGPoint(x: x1, y: y1))
-            cgPath.addLine(to: CGPoint(x: x2, y: y2))
+            cgPath.move(to: p1)
+            cgPath.addLine(to: p2)
             var merged = style.merged(with: inherited)
             merged.fill = .none
             paintPath(cgPath, style: merged, transform: transform, in: &context)
 
         case .polyline(let points, let closed, let style, let transform):
-            guard let first = points.first else { return }
+            let validPoints = points.filter { LCAgentSVGParser.isValidPoint($0) }
+            guard let first = validPoints.first, validPoints.count >= 2 else { return }
             var cgPath = Path()
             cgPath.move(to: first)
-            for pt in points.dropFirst() {
+            for pt in validPoints.dropFirst() {
                 cgPath.addLine(to: pt)
             }
             if closed {
@@ -1095,10 +1307,12 @@ private struct LCAgentSVGCanvasView: View {
             paintPath(cgPath, style: style.merged(with: inherited), transform: transform, in: &context)
 
         case .text(let x, let y, let content, let style, let transform):
+            guard LCAgentSVGParser.isValidPoint(CGPoint(x: x, y: y)) else { return }
             let effective = style.merged(with: inherited)
             let fillColor = resolvePaint(effective.fill, opacity: (effective.fillOpacity ?? 1.0) * effective.opacity)
             guard let fillColor else { return }
-            let fontSize = effective.fontSize ?? 14
+            let rawFontSize = effective.fontSize ?? 14
+            let fontSize = rawFontSize.isFinite ? max(1, min(512, rawFontSize)) : 14
             let weight: Font.Weight = (effective.fontWeightBold ?? false) ? .bold : .regular
             let resolved = context.resolve(
                 Text(content)
@@ -1114,10 +1328,14 @@ private struct LCAgentSVGCanvasView: View {
             }
             // SVG text y is the baseline (~0.82 of line height from top).
             let topY = y - measured.height * 0.78
+            let drawOrigin = CGPoint(x: anchorX, y: topY)
+            guard LCAgentSVGParser.isValidPoint(drawOrigin) else { return }
 
             context.drawLayer { layer in
-                layer.concatenate(transform.cgAffineTransform)
-                layer.draw(resolved, at: CGPoint(x: anchorX, y: topY), anchor: .topLeading)
+                if transform.isValid {
+                    layer.concatenate(transform.cgAffineTransform)
+                }
+                layer.draw(resolved, at: drawOrigin, anchor: .topLeading)
             }
         }
     }
@@ -1133,19 +1351,29 @@ private struct LCAgentSVGCanvasView: View {
         guard fillColor != nil || strokeColor != nil else { return }
 
         context.drawLayer { layer in
-            layer.concatenate(transform.cgAffineTransform)
+            if transform.isValid {
+                layer.concatenate(transform.cgAffineTransform)
+            }
 
             if let fillColor {
                 let fillStyle = FillStyle(eoFill: style.fillRuleEvenOdd ?? false, antialiased: true)
                 layer.fill(path, with: .color(fillColor), style: fillStyle)
             }
 
-            if let strokeColor, let strokeWidth = style.strokeWidth, strokeWidth > 0 {
+            if let strokeColor, let rawStrokeWidth = style.strokeWidth, rawStrokeWidth.isFinite, rawStrokeWidth > 0 {
+                let clampedStrokeWidth = min(500, rawStrokeWidth)
+                let safeDash: [CGFloat]
+                if let rawDash = style.strokeDashArray {
+                    let filtered = Array(rawDash.filter { $0.isFinite && $0 >= 0 && $0 <= 10_000 }.prefix(LCAgentSVGParser.maxDashArrayCount))
+                    safeDash = filtered.contains(where: { $0 > 0 }) ? filtered : []
+                } else {
+                    safeDash = []
+                }
                 let strokeStyle = StrokeStyle(
-                    lineWidth: CGFloat(strokeWidth),
+                    lineWidth: CGFloat(clampedStrokeWidth),
                     lineCap: (style.strokeLineCap ?? .butt).cgLineCap,
                     lineJoin: (style.strokeLineJoin ?? .miter).cgLineJoin,
-                    dash: style.strokeDashArray ?? []
+                    dash: safeDash
                 )
                 layer.stroke(path, with: .color(strokeColor), style: strokeStyle)
             }
@@ -1153,7 +1381,7 @@ private struct LCAgentSVGCanvasView: View {
     }
 
     private func resolvePaint(_ paint: LCAgentSVGPaint?, opacity: Double) -> Color? {
-        guard let paint else { return nil }
+        guard let paint, opacity.isFinite else { return nil }
         let clampedAlpha = max(0, min(1, opacity))
         guard clampedAlpha > 0 else { return nil }
         switch paint {
@@ -1211,7 +1439,11 @@ private struct LCAgentSVGCheckerBackdropView: View {
             Color(red: 0.11, green: 0.12, blue: 0.14)
         case .checker:
             Canvas { context, size in
-                let tile: CGFloat = 12
+                guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
+                let maxGridDim: CGFloat = 120
+                let tile = max(12, ceil(max(size.width, size.height) / maxGridDim))
+                guard tile.isFinite, tile > 0 else { return }
+
                 let baseColor = colorScheme == .dark
                     ? Color(white: 0.16)
                     : Color(white: 0.96)
@@ -1221,8 +1453,11 @@ private struct LCAgentSVGCheckerBackdropView: View {
 
                 context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(baseColor))
 
-                let cols = Int(ceil(size.width / tile))
-                let rows = Int(ceil(size.height / tile))
+                let rawCols = ceil(size.width / tile)
+                let rawRows = ceil(size.height / tile)
+                guard rawCols.isFinite, rawRows.isFinite else { return }
+                let cols = Int(max(0, min(120, rawCols)))
+                let rows = Int(max(0, min(120, rawRows)))
                 for r in 0..<rows {
                     for c in 0..<cols where (r + c).isMultiple(of: 2) {
                         let rect = CGRect(x: CGFloat(c) * tile, y: CGFloat(r) * tile, width: tile, height: tile)
@@ -1249,38 +1484,74 @@ struct LCAgentSVGBlockView: View {
     @State private var shareItem: LCAgentPNGShareItem? = nil
 
     var body: some View {
-        let document = LCAgentSVGParser.parse(svgSource)
-
-        if let document {
-            if showSource {
-                VStack(alignment: .leading, spacing: 6) {
-                    svgHeaderBar(document: document)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 10)
-                    LCAgentCodeBlockView(language: "svg", code: svgSource, isClosed: isClosed)
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 8)
-                }
-                .background {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color(.tertiarySystemGroupedBackground))
-                }
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                }
-            } else {
-                svgCard(document: document)
-            }
-        } else if !isClosed {
-            LCAgentRichStreamingCard(
-                badge: "SVG",
-                systemImage: "scribble.variable",
-                statusText: "Drawing vector graphic…"
-            )
+        if svgSource.utf8.count > LCAgentSVGParser.maxSourceUTF8Bytes {
+            oversizedFallbackCard
         } else {
-            LCAgentCodeBlockView(language: "svg", code: svgSource, isClosed: isClosed)
+            let document = LCAgentSVGParser.parse(svgSource)
+
+            if let document {
+                if showSource {
+                    VStack(alignment: .leading, spacing: 6) {
+                        svgHeaderBar(document: document)
+                            .padding(.horizontal, 12)
+                            .padding(.top, 10)
+                        LCAgentCodeBlockView(language: "svg", code: svgSource, isClosed: isClosed)
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 8)
+                    }
+                    .background {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color(.tertiarySystemGroupedBackground))
+                    }
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                    }
+                } else {
+                    svgCard(document: document)
+                }
+            } else if !isClosed {
+                LCAgentRichStreamingCard(
+                    badge: "SVG",
+                    systemImage: "scribble.variable",
+                    statusText: "Drawing vector graphic…"
+                )
+            } else {
+                LCAgentCodeBlockView(language: "svg", code: svgSource, isClosed: isClosed)
+            }
+        }
+    }
+
+    private var oversizedFallbackCard: some View {
+        let sizeKB = max(1, (svgSource.utf8.count + 1_023) / 1_024)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                LCAgentBadgePill("SVG", systemImage: "scribble.variable", tint: .purple)
+                Spacer(minLength: 4)
+                Text("\(sizeKB) KB")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Text("SVG exceeds the 256 KB rendering limit and was skipped to protect memory.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .background {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(.tertiarySystemGroupedBackground))
+        }
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
         }
     }
 
@@ -1489,9 +1760,10 @@ private struct LCAgentSVGFullscreenSheet: View {
                     .accessibilityLabel(backdrop.accessibilityLabel)
 
                     Button {
+                        let clampedAspect = max(0.35, min(3.2, document.intrinsicSize.width / max(1, document.intrinsicSize.height)))
                         let exportBG: Color = backdrop == .dark ? Color(red: 0.11, green: 0.12, blue: 0.14) : Color.white
                         let snapshot = LCAgentSVGCanvasView(document: document, currentColor: currentColor)
-                            .aspectRatio(document.intrinsicSize, contentMode: .fit)
+                            .aspectRatio(clampedAspect, contentMode: .fit)
                             .padding(24)
                             .background(exportBG)
                         if LCAgentPNGExportHelper.copyPNG(snapshot, width: 420, colorScheme: colorScheme) {
@@ -1505,9 +1777,10 @@ private struct LCAgentSVGFullscreenSheet: View {
                     .accessibilityLabel(copiedPNG ? "Copied 3x PNG" : "Copy as 3x PNG")
 
                     Button {
+                        let clampedAspect = max(0.35, min(3.2, document.intrinsicSize.width / max(1, document.intrinsicSize.height)))
                         let exportBG: Color = backdrop == .dark ? Color(red: 0.11, green: 0.12, blue: 0.14) : Color.white
                         let snapshot = LCAgentSVGCanvasView(document: document, currentColor: currentColor)
-                            .aspectRatio(document.intrinsicSize, contentMode: .fit)
+                            .aspectRatio(clampedAspect, contentMode: .fit)
                             .padding(24)
                             .background(exportBG)
                         if let url = LCAgentPNGExportHelper.writeTempPNG(snapshot, filename: document.title ?? "vector-graphic", width: 420, colorScheme: colorScheme) {

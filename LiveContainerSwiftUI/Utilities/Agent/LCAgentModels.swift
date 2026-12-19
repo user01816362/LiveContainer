@@ -118,58 +118,292 @@ enum LCAgentAuthMode: String, CaseIterable, Identifiable, Codable, Hashable, Sen
 }
 
 enum LCAgentReasoningEffort: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
-    case low
-    case medium
-    case high
-    case max
+    case auto = "auto"
+    case off = "off"
+    case minimal = "minimal"
+    case low = "low"
+    case medium = "medium"
+    case high = "high"
+    case xhigh = "xhigh"
+    case max = "max"
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+
+        switch raw {
+        case "auto":
+            self = .auto
+        case "off", "none", "disabled", "false", "0":
+            self = .off
+        case "minimal", "min":
+            self = .minimal
+        case "low":
+            self = .low
+        case "medium", "med":
+            self = .medium
+        case "high":
+            self = .high
+        case "xhigh", "x-high", "x_high", "extra_high", "extrahigh":
+            self = .xhigh
+        case "max":
+            self = .max
+        default:
+            self = .auto
+        }
+    }
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
+        case .auto:
+            return "Auto"
+        case .off:
+            return "Off"
+        case .minimal:
+            return "Minimal"
         case .low:
             return "Low"
         case .medium:
             return "Medium"
         case .high:
             return "High"
+        case .xhigh:
+            return "X-High"
         case .max:
             return "Max"
         }
     }
 
+    var shortLabel: String {
+        switch self {
+        case .auto:
+            return "Auto"
+        case .off:
+            return "Off"
+        case .minimal:
+            return "Min"
+        case .low:
+            return "Low"
+        case .medium:
+            return "Med"
+        case .high:
+            return "High"
+        case .xhigh:
+            return "XHigh"
+        case .max:
+            return "Max"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .auto:
+            return "Dynamic native thinking — saves tokens"
+        case .off:
+            return "Disable thinking for fastest replies"
+        case .minimal:
+            return "Minimal reasoning — lowest latency"
+        case .low:
+            return "Light reasoning for quick tasks"
+        case .medium:
+            return "Balanced reasoning depth and speed"
+        case .high:
+            return "Deep reasoning for complex debugging"
+        case .xhigh:
+            return "Extended reasoning for hard problems"
+        case .max:
+            return "Maximum reasoning budget and depth"
+        }
+    }
+
+    var isDisabled: Bool {
+        self == .off
+    }
+
     var openAIValue: String {
         switch self {
+        case .off:
+            return "none"
+        case .minimal:
+            return "minimal"
         case .low:
             return "low"
-        case .medium:
+        case .auto, .medium:
             return "medium"
-        case .high, .max:
+        case .high, .xhigh, .max:
             return "high"
         }
     }
 
     var geminiLevel: String {
         switch self {
+        case .off, .minimal:
+            return "MINIMAL"
         case .low:
             return "LOW"
-        case .medium:
+        case .auto, .medium:
             return "MEDIUM"
-        case .high, .max:
+        case .high, .xhigh, .max:
             return "HIGH"
         }
     }
 
     var anthropicBudgetTokens: Int {
         switch self {
+        case .off:
+            return 0
+        case .minimal:
+            return 1024
+        case .low:
+            return 2048
+        case .auto, .medium:
+            return 8192
+        case .high:
+            return 16384
+        case .xhigh:
+            return 24576
+        case .max:
+            return 32768
+        }
+    }
+
+    func openAIWireValue(forModel modelID: String, isResponsesAPI: Bool) -> String? {
+        let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bare: String
+        if let slash = trimmed.lastIndex(of: "/") {
+            bare = String(trimmed[trimmed.index(after: slash)...])
+        } else {
+            bare = trimmed
+        }
+
+        let isOSeries = bare == "o1" || bare.hasPrefix("o1-")
+            || bare == "o3" || bare.hasPrefix("o3-")
+            || bare == "o4" || bare.hasPrefix("o4-")
+        let isGPT5OrCodex = bare == "gpt-5"
+            || bare.hasPrefix("gpt-5-")
+            || bare.hasPrefix("gpt-5.")
+            || bare.hasPrefix("gpt-6")
+            || bare.hasPrefix("codex-")
+            || bare.contains("-codex")
+        let supportsNoneEffort = bare.hasPrefix("gpt-5.1")
+            || bare.hasPrefix("gpt-5.2")
+            || bare.hasPrefix("gpt-5.3")
+            || bare.hasPrefix("gpt-5.4")
+            || bare.hasPrefix("gpt-5.5")
+            || bare.hasPrefix("gpt-5-1")
+            || bare.hasPrefix("gpt-5-2")
+            || bare.hasPrefix("gpt-5-3")
+            || bare.hasPrefix("gpt-5-4")
+            || bare.hasPrefix("gpt-6")
+
+        switch self {
+        case .auto:
+            return nil
+        case .off:
+            if supportsNoneEffort {
+                return "none"
+            }
+            return nil
+        case .minimal:
+            if isOSeries || !isGPT5OrCodex {
+                return "low"
+            }
+            return "minimal"
+        case .low:
+            return "low"
+        case .medium:
+            return "medium"
+        case .high:
+            return "high"
+        case .xhigh:
+            if isOSeries || !isGPT5OrCodex {
+                return "high"
+            }
+            return "xhigh"
+        case .max:
+            if isOSeries || !isGPT5OrCodex {
+                return "high"
+            }
+            if isResponsesAPI {
+                return "max"
+            }
+            return supportsNoneEffort ? "xhigh" : "high"
+        }
+    }
+
+    func anthropicAdaptiveEffort(forModel modelID: String) -> String? {
+        let lower = modelID.lowercased()
+        let supportsXHigh = lower.contains("4-7") || lower.contains("4.7")
+            || lower.contains("4-8") || lower.contains("4.8")
+            || lower.contains("4-9") || lower.contains("4.9")
+            || lower.contains("claude-5") || lower.contains("claude-opus-5")
+            || lower.contains("claude-sonnet-5") || lower.contains("claude-haiku-5")
+            || lower.contains("claude-6")
+
+        switch self {
+        case .auto, .off:
+            return nil
+        case .minimal, .low:
+            return "low"
+        case .medium:
+            return "medium"
+        case .high:
+            return "high"
+        case .xhigh:
+            return supportsXHigh ? "xhigh" : "high"
+        case .max:
+            return "max"
+        }
+    }
+
+    func gemini3Level() -> String? {
+        switch self {
+        case .auto:
+            return nil
+        case .off, .minimal:
+            return "MINIMAL"
+        case .low:
+            return "LOW"
+        case .medium:
+            return "MEDIUM"
+        case .high, .xhigh, .max:
+            return "HIGH"
+        }
+    }
+
+    func gemini25Budget(isFlash: Bool) -> Int {
+        switch self {
+        case .auto:
+            return -1
+        case .off:
+            return isFlash ? 0 : 1024
+        case .minimal:
+            return 1024
         case .low:
             return 2048
         case .medium:
             return 8192
         case .high:
             return 16384
+        case .xhigh:
+            return 20480
         case .max:
-            return 32768
+            return 24576
+        }
+    }
+
+    func openRouterWireEffort() -> String? {
+        switch self {
+        case .auto:
+            return nil
+        case .off:
+            return "none"
+        case .minimal, .low, .medium, .high, .xhigh, .max:
+            return rawValue
         }
     }
 }
@@ -511,7 +745,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .anthropic,
                     contextWindow: 200_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 64_000
                 ),
                 LCAgentModelOption(
                     id: "claude-opus-4-6",
@@ -519,7 +756,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .anthropic,
                     contextWindow: 200_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 64_000
                 ),
                 LCAgentModelOption(
                     id: "claude-haiku-4-5-20251001",
@@ -527,7 +767,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .anthropic,
                     contextWindow: 200_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 64_000
                 )
             ]
         case .openAI:
@@ -538,7 +781,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .openAI,
                     contextWindow: 1_000_000,
                     supportsThinking: false,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 32_768
                 ),
                 LCAgentModelOption(
                     id: "gpt-4.1-mini",
@@ -546,7 +792,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .openAI,
                     contextWindow: 1_000_000,
                     supportsThinking: false,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 32_768
                 ),
                 LCAgentModelOption(
                     id: "gpt-5",
@@ -554,7 +803,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .openAI,
                     contextWindow: 400_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 128_000
                 ),
                 LCAgentModelOption(
                     id: "gpt-5-mini",
@@ -562,7 +814,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .openAI,
                     contextWindow: 400_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 128_000
                 ),
                 LCAgentModelOption(
                     id: "o4-mini",
@@ -570,7 +825,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .openAI,
                     contextWindow: 200_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 100_000
                 ),
                 LCAgentModelOption(
                     id: "o3",
@@ -578,7 +836,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .openAI,
                     contextWindow: 200_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 100_000
                 )
             ]
         case .gemini:
@@ -589,7 +850,12 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .gemini,
                     contextWindow: 1_048_576,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsAudio: true,
+                    supportsVideo: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 65_536
                 ),
                 LCAgentModelOption(
                     id: "gemini-2.5-flash",
@@ -597,7 +863,23 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .gemini,
                     contextWindow: 1_048_576,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsAudio: true,
+                    supportsVideo: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 65_536
+                ),
+                LCAgentModelOption(
+                    id: "gemini-2.5-flash-image",
+                    displayName: "Gemini 2.5 Flash Image",
+                    provider: .gemini,
+                    contextWindow: 32_768,
+                    supportsThinking: false,
+                    supportsVision: true,
+                    supportsImageGeneration: true,
+                    supportsTools: false,
+                    maxOutputTokens: 8_192
                 )
             ]
         case .awsBedrock:
@@ -608,7 +890,9 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .awsBedrock,
                     contextWindow: 200_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true
                 ),
                 LCAgentModelOption(
                     id: "us.anthropic.claude-opus-4-6-v1:0",
@@ -616,7 +900,9 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .awsBedrock,
                     contextWindow: 200_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true
                 ),
                 LCAgentModelOption(
                     id: "us.amazon.nova-pro-v1:0",
@@ -624,7 +910,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .awsBedrock,
                     contextWindow: 300_000,
                     supportsThinking: false,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsVideo: true,
+                    supportsDocuments: true,
+                    supportsTools: true
                 ),
                 LCAgentModelOption(
                     id: "us.meta.llama3-3-70b-instruct-v1:0",
@@ -632,7 +921,8 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .awsBedrock,
                     contextWindow: 128_000,
                     supportsThinking: false,
-                    supportsVision: false
+                    supportsVision: false,
+                    supportsTools: true
                 )
             ]
         case .azureOpenAI:
@@ -643,7 +933,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .azureOpenAI,
                     contextWindow: 1_000_000,
                     supportsThinking: false,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 32_768
                 ),
                 LCAgentModelOption(
                     id: "gpt-5",
@@ -651,7 +944,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .azureOpenAI,
                     contextWindow: 400_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 128_000
                 ),
                 LCAgentModelOption(
                     id: "o4-mini",
@@ -659,7 +955,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .azureOpenAI,
                     contextWindow: 200_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 100_000
                 )
             ]
         case .xAI:
@@ -670,7 +969,9 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .xAI,
                     contextWindow: 256_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true
                 ),
                 LCAgentModelOption(
                     id: "grok-3",
@@ -678,7 +979,8 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .xAI,
                     contextWindow: 131_072,
                     supportsThinking: false,
-                    supportsVision: false
+                    supportsVision: false,
+                    supportsTools: true
                 )
             ]
         case .groq:
@@ -689,7 +991,8 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .groq,
                     contextWindow: 128_000,
                     supportsThinking: false,
-                    supportsVision: false
+                    supportsVision: false,
+                    supportsTools: true
                 ),
                 LCAgentModelOption(
                     id: "openai/gpt-oss-120b",
@@ -697,7 +1000,8 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .groq,
                     contextWindow: 128_000,
                     supportsThinking: true,
-                    supportsVision: false
+                    supportsVision: false,
+                    supportsTools: true
                 )
             ]
         case .mistral:
@@ -708,7 +1012,8 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .mistral,
                     contextWindow: 128_000,
                     supportsThinking: false,
-                    supportsVision: false
+                    supportsVision: false,
+                    supportsTools: true
                 ),
                 LCAgentModelOption(
                     id: "codestral-latest",
@@ -716,7 +1021,8 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .mistral,
                     contextWindow: 256_000,
                     supportsThinking: false,
-                    supportsVision: false
+                    supportsVision: false,
+                    supportsTools: true
                 )
             ]
         case .deepSeek:
@@ -727,7 +1033,8 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .deepSeek,
                     contextWindow: 128_000,
                     supportsThinking: false,
-                    supportsVision: false
+                    supportsVision: false,
+                    supportsTools: true
                 ),
                 LCAgentModelOption(
                     id: "deepseek-reasoner",
@@ -735,7 +1042,8 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .deepSeek,
                     contextWindow: 128_000,
                     supportsThinking: true,
-                    supportsVision: false
+                    supportsVision: false,
+                    supportsTools: true
                 )
             ]
         case .openRouter:
@@ -746,7 +1054,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .openRouter,
                     contextWindow: 200_000,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 64_000
                 ),
                 LCAgentModelOption(
                     id: "openai/gpt-4.1",
@@ -754,7 +1065,10 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .openRouter,
                     contextWindow: 1_000_000,
                     supportsThinking: false,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 32_768
                 ),
                 LCAgentModelOption(
                     id: "google/gemini-2.5-pro",
@@ -762,7 +1076,23 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .openRouter,
                     contextWindow: 1_048_576,
                     supportsThinking: true,
-                    supportsVision: true
+                    supportsVision: true,
+                    supportsAudio: true,
+                    supportsVideo: true,
+                    supportsDocuments: true,
+                    supportsTools: true,
+                    maxOutputTokens: 65_536
+                ),
+                LCAgentModelOption(
+                    id: "google/gemini-2.5-flash-image",
+                    displayName: "Gemini 2.5 Flash Image (OpenRouter)",
+                    provider: .openRouter,
+                    contextWindow: 32_768,
+                    supportsThinking: false,
+                    supportsVision: true,
+                    supportsImageGeneration: true,
+                    supportsTools: false,
+                    maxOutputTokens: 8_192
                 )
             ]
         case .custom:
@@ -773,7 +1103,8 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .custom,
                     contextWindow: 128_000,
                     supportsThinking: false,
-                    supportsVision: false
+                    supportsVision: false,
+                    supportsTools: true
                 ),
                 LCAgentModelOption(
                     id: "qwen2.5-coder:14b",
@@ -781,7 +1112,8 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .custom,
                     contextWindow: 128_000,
                     supportsThinking: false,
-                    supportsVision: false
+                    supportsVision: false,
+                    supportsTools: true
                 )
             ]
         case .appleFoundationModels:
@@ -792,7 +1124,8 @@ enum LCAgentProviderKind: String, CaseIterable, Identifiable, Codable, Sendable 
                     provider: .appleFoundationModels,
                     contextWindow: 4_096,
                     supportsThinking: false,
-                    supportsVision: false
+                    supportsVision: false,
+                    supportsTools: false
                 )
             ]
         }
@@ -806,6 +1139,13 @@ struct LCAgentModelOption: Identifiable, Codable, Hashable, Sendable {
     let contextWindow: Int
     let supportsThinking: Bool
     let supportsVision: Bool
+    let supportsText: Bool
+    let supportsAudio: Bool
+    let supportsVideo: Bool
+    let supportsDocuments: Bool
+    let supportsImageGeneration: Bool
+    let supportsTools: Bool
+    let maxOutputTokens: Int?
 
     init(
         id: String,
@@ -813,7 +1153,14 @@ struct LCAgentModelOption: Identifiable, Codable, Hashable, Sendable {
         provider: LCAgentProviderKind,
         contextWindow: Int = 128_000,
         supportsThinking: Bool = false,
-        supportsVision: Bool = false
+        supportsVision: Bool = false,
+        supportsText: Bool = true,
+        supportsAudio: Bool = false,
+        supportsVideo: Bool = false,
+        supportsDocuments: Bool = false,
+        supportsImageGeneration: Bool = false,
+        supportsTools: Bool = true,
+        maxOutputTokens: Int? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -821,6 +1168,50 @@ struct LCAgentModelOption: Identifiable, Codable, Hashable, Sendable {
         self.contextWindow = contextWindow
         self.supportsThinking = supportsThinking
         self.supportsVision = supportsVision
+        self.supportsText = supportsText
+        self.supportsAudio = supportsAudio
+        self.supportsVideo = supportsVideo
+        self.supportsDocuments = supportsDocuments
+        self.supportsImageGeneration = supportsImageGeneration
+        self.supportsTools = supportsTools
+        self.maxOutputTokens = maxOutputTokens
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case displayName
+        case provider
+        case contextWindow
+        case supportsThinking
+        case supportsVision
+        case supportsText
+        case supportsAudio
+        case supportsVideo
+        case supportsDocuments
+        case supportsImageGeneration
+        case supportsTools
+        case maxOutputTokens
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.displayName = try container.decode(String.self, forKey: .displayName)
+        self.provider = try container.decode(LCAgentProviderKind.self, forKey: .provider)
+        self.contextWindow = try container.decodeIfPresent(Int.self, forKey: .contextWindow) ?? 128_000
+        self.supportsThinking = try container.decodeIfPresent(Bool.self, forKey: .supportsThinking) ?? false
+        self.supportsVision = try container.decodeIfPresent(Bool.self, forKey: .supportsVision) ?? false
+        self.supportsText = try container.decodeIfPresent(Bool.self, forKey: .supportsText) ?? true
+        self.supportsAudio = try container.decodeIfPresent(Bool.self, forKey: .supportsAudio) ?? false
+        self.supportsVideo = try container.decodeIfPresent(Bool.self, forKey: .supportsVideo) ?? false
+        self.supportsDocuments = try container.decodeIfPresent(Bool.self, forKey: .supportsDocuments) ?? false
+        self.supportsImageGeneration = try container.decodeIfPresent(Bool.self, forKey: .supportsImageGeneration) ?? false
+        self.supportsTools = try container.decodeIfPresent(Bool.self, forKey: .supportsTools) ?? true
+        self.maxOutputTokens = try container.decodeIfPresent(Int.self, forKey: .maxOutputTokens)
+    }
+
+    var isTextOnly: Bool {
+        !supportsVision && !supportsAudio && !supportsVideo && !supportsImageGeneration
     }
 }
 
@@ -859,7 +1250,7 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
     var enableThinking: Bool = true
     var maxTurns: Int = 30
     var autoCheckpoint: Bool = true
-    var reasoningEffort: LCAgentReasoningEffort = .medium
+    var reasoningEffort: LCAgentReasoningEffort = .auto
     var openAIUseResponsesAPI: Bool = false
     var openAIOrganization: String = ""
     var openAIProject: String = ""
@@ -884,7 +1275,7 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         autoCheckpoint: Bool = true,
         customAuthMode: LCAgentAuthMode = .bearer,
         customAuthHeaderName: String = "X-API-Key",
-        reasoningEffort: LCAgentReasoningEffort = .medium,
+        reasoningEffort: LCAgentReasoningEffort = .auto,
         openAIUseResponsesAPI: Bool = false,
         openAIOrganization: String = "",
         openAIProject: String = "",
@@ -961,7 +1352,7 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         self.enableThinking = try container.decodeIfPresent(Bool.self, forKey: .enableThinking) ?? true
         self.maxTurns = try container.decodeIfPresent(Int.self, forKey: .maxTurns) ?? 30
         self.autoCheckpoint = try container.decodeIfPresent(Bool.self, forKey: .autoCheckpoint) ?? true
-        self.reasoningEffort = try container.decodeIfPresent(LCAgentReasoningEffort.self, forKey: .reasoningEffort) ?? .medium
+        self.reasoningEffort = try container.decodeIfPresent(LCAgentReasoningEffort.self, forKey: .reasoningEffort) ?? .auto
         self.openAIUseResponsesAPI = try container.decodeIfPresent(Bool.self, forKey: .openAIUseResponsesAPI) ?? false
         self.openAIOrganization = try container.decodeIfPresent(String.self, forKey: .openAIOrganization) ?? ""
         self.openAIProject = try container.decodeIfPresent(String.self, forKey: .openAIProject) ?? ""

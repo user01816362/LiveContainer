@@ -118,12 +118,17 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
         let isRing: Bool
 
         var fraction: Double {
-            guard maxValue > 0 else { return 0 }
-            return max(0, min(1, value / maxValue))
+            guard value.isFinite, maxValue.isFinite, maxValue > 0 else { return 0.0 }
+            let ratio = value / maxValue
+            guard ratio.isFinite else { return 0.0 }
+            return max(0.0, min(1.0, ratio))
         }
 
         var percentText: String {
-            "\(Int((fraction * 100.0).rounded()))%"
+            let pct = (fraction * 100.0).rounded()
+            guard pct.isFinite else { return "0%" }
+            let clamped = max(0.0, min(100.0, pct))
+            return "\(Int(clamped))%"
         }
     }
 
@@ -181,9 +186,16 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
         let kind: ComponentKind
     }
 
-    // MARK: Tolerant Parser
+    // MARK: Caps & Tolerant Parser
+
+    static let maxRawJSONUTF8Bytes = 128_000
+    static let maxComponents = 24
+    static let maxItemsPerComponent = 60
+    static let maxTableRows = 80
+    static let maxTableColumns = 12
 
     nonisolated static func parse(from rawJSON: String) -> LCAgentGenerativeUISpec? {
+        guard rawJSON.utf8.count <= maxRawJSONUTF8Bytes else { return nil }
         let trimmed = rawJSON.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
               let data = trimmed.data(using: .utf8),
@@ -193,7 +205,14 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
 
         switch rootValue {
         case .array(let array):
-            let parsed = array.enumerated().compactMap { parseComponent($0.element, index: $0.offset) }
+            var parsed: [Component] = []
+            parsed.reserveCapacity(min(array.count, maxComponents))
+            for (idx, element) in array.enumerated() {
+                guard parsed.count < maxComponents else { break }
+                if let component = parseComponent(element, index: idx) {
+                    parsed.append(component)
+                }
+            }
             guard !parsed.isEmpty else { return nil }
             return LCAgentGenerativeUISpec(title: nil, subtitle: nil, badge: nil, components: parsed)
 
@@ -204,7 +223,14 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
 
             if case .array(let rawComponents) = obj["components"] ?? obj["items"] ?? obj["blocks"] ?? obj["elements"] ?? obj["children"],
                obj["type"] == nil {
-                let parsed = rawComponents.enumerated().compactMap { parseComponent($0.element, index: $0.offset) }
+                var parsed: [Component] = []
+                parsed.reserveCapacity(min(rawComponents.count, maxComponents))
+                for (idx, element) in rawComponents.enumerated() {
+                    guard parsed.count < maxComponents else { break }
+                    if let component = parseComponent(element, index: idx) {
+                        parsed.append(component)
+                    }
+                }
                 guard !parsed.isEmpty else { return nil }
                 return LCAgentGenerativeUISpec(title: title, subtitle: subtitle, badge: badge, components: parsed)
             }
@@ -240,15 +266,18 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
             } else {
                 rawItems = []
             }
-            let stats: [StatItem] = rawItems.enumerated().compactMap { idx, item in
+            var stats: [StatItem] = []
+            stats.reserveCapacity(min(rawItems.count, maxItemsPerComponent))
+            for (idx, item) in rawItems.enumerated() {
+                guard stats.count < maxItemsPerComponent else { break }
                 guard case .object(let m) = item,
                       let label = nonEmptyString(m["label"] ?? m["title"] ?? m["name"]),
                       let val = nonEmptyString(m["value"] ?? m["metric"]) else {
-                    return nil
+                    continue
                 }
                 let delta = nonEmptyString(m["delta"] ?? m["change"] ?? m["subtitle"])
                 let trend = Trend.parse(stringValue(m["trend"]) ?? inferredTrend(from: delta))
-                return StatItem(
+                stats.append(StatItem(
                     id: "c\(index)-stat-\(idx)",
                     label: label,
                     value: val,
@@ -256,7 +285,7 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
                     trend: trend,
                     icon: nonEmptyString(m["icon"] ?? m["systemImage"]),
                     color: nonEmptyString(m["color"] ?? m["tint"])
-                )
+                ))
             }
             guard !stats.isEmpty else { return nil }
             return Component(id: "c-\(index)-stats", kind: .stats(title: sectionTitle, items: stats))
@@ -269,22 +298,26 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
             } else {
                 rawItems = [value]
             }
-            let items: [ProgressItem] = rawItems.enumerated().compactMap { idx, item in
+            var items: [ProgressItem] = []
+            items.reserveCapacity(min(rawItems.count, maxItemsPerComponent))
+            for (idx, item) in rawItems.enumerated() {
+                guard items.count < maxItemsPerComponent else { break }
                 guard case .object(let p) = item,
-                      let rawVal = doubleValue(p["value"] ?? p["current"] ?? p["progress"]) else {
-                    return nil
+                      let rawVal = doubleValue(p["value"] ?? p["current"] ?? p["progress"]),
+                      rawVal.isFinite else {
+                    continue
                 }
                 let label = nonEmptyString(p["label"] ?? p["title"] ?? p["name"]) ?? "Progress"
                 let explicitMax = doubleValue(p["max"] ?? p["total"] ?? p["target"])
                 let maxVal: Double
-                if let explicitMax, explicitMax > 0 {
+                if let explicitMax, explicitMax.isFinite, explicitMax > 0 {
                     maxVal = explicitMax
                 } else {
                     maxVal = rawVal <= 1.0 && rawVal >= 0.0 ? 1.0 : 100.0
                 }
                 let itemStyle = stringValue(p["style"] ?? p["variant"])?.lowercased()
                 let isRing = itemStyle.map { $0.contains("ring") || $0.contains("circ") } ?? defaultRing
-                return ProgressItem(
+                items.append(ProgressItem(
                     id: "c\(index)-prog-\(idx)",
                     label: label,
                     value: rawVal,
@@ -292,7 +325,7 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
                     detail: nonEmptyString(p["detail"] ?? p["subtitle"] ?? p["caption"]),
                     color: nonEmptyString(p["color"] ?? p["tint"]),
                     isRing: isRing
-                )
+                ))
             }
             guard !items.isEmpty else { return nil }
             return Component(id: "c-\(index)-progress", kind: .progress(title: rawItems.count > 1 ? sectionTitle : nil, items: items))
@@ -301,14 +334,17 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
             guard case .array(let arr) = obj["items"] ?? obj["steps"] ?? obj["tasks"] ?? obj["rows"] else {
                 return nil
             }
-            let steps: [StepItem] = arr.enumerated().compactMap { idx, item in
+            var steps: [StepItem] = []
+            steps.reserveCapacity(min(arr.count, maxItemsPerComponent))
+            for (idx, item) in arr.enumerated() {
+                guard steps.count < maxItemsPerComponent else { break }
                 switch item {
                 case .string(let text):
-                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                    return StepItem(id: "c\(index)-step-\(idx)", title: text, detail: nil, status: .pending)
+                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                    steps.append(StepItem(id: "c\(index)-step-\(idx)", title: text, detail: nil, status: .pending))
                 case .object(let s):
                     guard let title = nonEmptyString(s["title"] ?? s["label"] ?? s["text"] ?? s["name"]) else {
-                        return nil
+                        continue
                     }
                     let statusRaw: String?
                     if let sStr = stringValue(s["status"] ?? s["state"]) {
@@ -318,14 +354,14 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
                     } else {
                         statusRaw = "pending"
                     }
-                    return StepItem(
+                    steps.append(StepItem(
                         id: "c\(index)-step-\(idx)",
                         title: title,
                         detail: nonEmptyString(s["detail"] ?? s["subtitle"] ?? s["description"]),
                         status: StepStatus.parse(statusRaw)
-                    )
+                    ))
                 default:
-                    return nil
+                    continue
                 }
             }
             guard !steps.isEmpty else { return nil }
@@ -335,6 +371,7 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
             var rows: [KeyValueRow] = []
             if case .array(let arr) = obj["rows"] ?? obj["items"] ?? obj["pairs"] ?? obj["entries"] {
                 for (idx, item) in arr.enumerated() {
+                    guard rows.count < maxItemsPerComponent else { break }
                     guard case .object(let r) = item,
                           let key = nonEmptyString(r["key"] ?? r["label"] ?? r["name"]),
                           let val = nonEmptyString(r["value"]) else { continue }
@@ -348,6 +385,7 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
                 }
             } else if case .object(let dict) = obj["data"] ?? obj["values"] {
                 for (idx, pair) in dict.sorted(by: { $0.key < $1.key }).enumerated() {
+                    guard rows.count < maxItemsPerComponent else { break }
                     if let val = nonEmptyString(pair.value) {
                         rows.append(KeyValueRow(id: "c\(index)-kv-\(idx)", key: pair.key, value: val, badge: nil, monospaced: false))
                     }
@@ -359,22 +397,23 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
         case "table", "comparison", "grid", "matrix":
             let headers: [String]
             if case .array(let rawHeaders) = obj["headers"] ?? obj["columns"] {
-                headers = rawHeaders.compactMap { nonEmptyString($0) }
+                headers = Array(rawHeaders.compactMap { nonEmptyString($0) }.prefix(maxTableColumns))
             } else {
                 headers = []
             }
             var rows: [TableRow] = []
             if case .array(let rawRows) = obj["rows"] ?? obj["data"] {
                 for (idx, item) in rawRows.enumerated() {
+                    guard rows.count < maxTableRows else { break }
                     switch item {
                     case .array(let cells):
-                        let strCells = cells.map { stringValue($0) ?? "" }
+                        let strCells = cells.prefix(maxTableColumns).map { stringValue($0) ?? "" }
                         if !strCells.isEmpty {
                             rows.append(TableRow(id: "c\(index)-row-\(idx)", cells: strCells, highlight: false))
                         }
                     case .object(let rObj):
                         if case .array(let cells) = rObj["cells"] ?? rObj["values"] {
-                            let strCells = cells.map { stringValue($0) ?? "" }
+                            let strCells = cells.prefix(maxTableColumns).map { stringValue($0) ?? "" }
                             if !strCells.isEmpty {
                                 rows.append(TableRow(
                                     id: "c\(index)-row-\(idx)",
@@ -411,18 +450,21 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
             guard case .array(let rawEvents) = obj["events"] ?? obj["items"] ?? obj["entries"] else {
                 return nil
             }
-            let events: [TimelineEvent] = rawEvents.enumerated().compactMap { idx, item in
+            var events: [TimelineEvent] = []
+            events.reserveCapacity(min(rawEvents.count, maxItemsPerComponent))
+            for (idx, item) in rawEvents.enumerated() {
+                guard events.count < maxItemsPerComponent else { break }
                 guard case .object(let e) = item,
                       let title = nonEmptyString(e["title"] ?? e["label"] ?? e["event"]) else {
-                    return nil
+                    continue
                 }
-                return TimelineEvent(
+                events.append(TimelineEvent(
                     id: "c\(index)-ev-\(idx)",
                     time: nonEmptyString(e["time"] ?? e["timestamp"] ?? e["date"]),
                     title: title,
                     detail: nonEmptyString(e["detail"] ?? e["subtitle"] ?? e["description"]),
                     status: StepStatus.parse(stringValue(e["status"] ?? e["state"]))
-                )
+                ))
             }
             guard !events.isEmpty else { return nil }
             return Component(id: "c-\(index)-timeline", kind: .timeline(title: sectionTitle, events: events))
@@ -431,24 +473,27 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
             guard case .array(let rawItems) = obj["items"] ?? obj["badges"] ?? obj["tags"] ?? obj["values"] else {
                 return nil
             }
-            let badges: [BadgeItem] = rawItems.enumerated().compactMap { idx, item in
+            var badges: [BadgeItem] = []
+            badges.reserveCapacity(min(rawItems.count, maxItemsPerComponent))
+            for (idx, item) in rawItems.enumerated() {
+                guard badges.count < maxItemsPerComponent else { break }
                 switch item {
                 case .string(let s):
                     let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return nil }
-                    return BadgeItem(id: "c\(index)-b-\(idx)", label: trimmed, icon: nil, color: nil)
+                    guard !trimmed.isEmpty else { continue }
+                    badges.append(BadgeItem(id: "c\(index)-b-\(idx)", label: trimmed, icon: nil, color: nil))
                 case .object(let b):
                     guard let label = nonEmptyString(b["label"] ?? b["text"] ?? b["title"] ?? b["name"]) else {
-                        return nil
+                        continue
                     }
-                    return BadgeItem(
+                    badges.append(BadgeItem(
                         id: "c\(index)-b-\(idx)",
                         label: label,
                         icon: nonEmptyString(b["icon"] ?? b["systemImage"]),
                         color: nonEmptyString(b["color"] ?? b["tint"])
-                    )
+                    ))
                 default:
-                    return nil
+                    continue
                 }
             }
             guard !badges.isEmpty else { return nil }
@@ -481,12 +526,24 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
         return "neutral"
     }
 
+    private nonisolated static func safeInt(_ value: Double) -> Int? {
+        guard value.isFinite, value >= Double(Int.min), value < Double(Int.max) else {
+            return nil
+        }
+        return Int(value)
+    }
+
     private nonisolated static func stringValue(_ value: LCJSONValue?) -> String? {
         guard let value else { return nil }
         switch value {
         case .string(let s): return s
         case .int(let i): return String(i)
-        case .double(let d): return d.rounded() == d ? String(Int(d)) : String(d)
+        case .double(let d):
+            guard d.isFinite else { return nil }
+            if d.rounded() == d, let intVal = safeInt(d) {
+                return String(intVal)
+            }
+            return String(d)
         case .bool(let b): return b ? "true" : "false"
         default: return nil
         }
@@ -899,7 +956,9 @@ private struct LCAgentGenerativeUIComponentsStack: View {
                             }
 
                             GeometryReader { proxy in
-                                let fillWidth = max(4, proxy.size.width * item.fraction)
+                                let safeFraction = item.fraction.isFinite ? max(0, min(1, item.fraction)) : 0
+                                let rawWidth = proxy.size.width * safeFraction
+                                let fillWidth = (proxy.size.width.isFinite && rawWidth.isFinite) ? max(4, rawWidth) : 0
                                 ZStack(alignment: .leading) {
                                     Capsule()
                                         .fill(tint.opacity(0.16))
@@ -911,7 +970,7 @@ private struct LCAgentGenerativeUIComponentsStack: View {
                                                 endPoint: .trailing
                                             )
                                         )
-                                        .frame(width: item.fraction > 0 ? fillWidth : 0)
+                                        .frame(width: safeFraction > 0 ? fillWidth : 0)
                                 }
                             }
                             .frame(height: 8)

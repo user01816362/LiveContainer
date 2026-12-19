@@ -3318,6 +3318,7 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         }
 
         isBuilding = true
+        LCLiveDiagnosticsEngine.shared.cancelDeepChecksForBuild()
         currentPhaseProgress = 0.02
         let task = Task<LCStudioBuildResult, Never> { @MainActor in
             let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)

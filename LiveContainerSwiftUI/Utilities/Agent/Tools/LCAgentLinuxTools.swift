@@ -19,6 +19,7 @@
 //
 
 import Foundation
+import GhosttyTheme
 import SwiptermKit
 
 enum LCAgentLinuxTools {
@@ -42,7 +43,7 @@ enum LCAgentLinuxTools {
 
     private static let linuxOSManageDefinition = LCAgentToolDefinition(
         name: "linux_os_manage",
-        description: "Manage LiveContainer's on-device Linux OS containers and Linux CLI Workspace: list installed systems, inspect the optional distro & preset catalog (Alpine & Debian recommended), inspect runtime/network/mount/GitHub-bridge status, create & install a Linux OS, start/stop/restart/delete containers, import/export OS archives, toggle host mounts (/mnt/projects, /mnt/shared, /mnt/dumps, /mnt/modules), manage port forwarding, or open the Linux CLI Workspace UI.",
+        description: "Manage LiveContainer's on-device Linux OS containers and Linux CLI Workspace: list installed systems, inspect the optional distro & preset catalog (Alpine & Debian recommended), inspect runtime/network/mount/GitHub-bridge status, create & install a Linux OS, update container settings (name, RAM, vCPU, default shell, active selection), start/stop/restart/delete containers, import/export OS archives, toggle host mounts (/mnt/projects, /mnt/shared, /mnt/dumps, /mnt/modules), manage port forwarding, inspect/update terminal preferences & Ghostty themes, manage quick command shortcuts, or open the Linux CLI Workspace UI.",
         inputSchema: schema(
             properties: [
                 "action": enumProp(
@@ -51,6 +52,7 @@ enum LCAgentLinuxTools {
                         "catalog",
                         "status",
                         "create",
+                        "update_container",
                         "start",
                         "stop",
                         "restart",
@@ -59,12 +61,16 @@ enum LCAgentLinuxTools {
                         "export_archive",
                         "mounts",
                         "ports",
+                        "get_preferences",
+                        "update_preferences",
+                        "list_themes",
+                        "manage_shortcuts",
                         "open_cli"
                     ],
                     "Linux OS management action to execute."
                 ),
                 "container_id": prop("string", "Target Linux container ID or name (defaults to active container)."),
-                "name": prop("string", "Display name for a newly created or imported Linux OS container."),
+                "name": prop("string", "Display name for 'create', 'import_archive', 'update_container', or 'manage_shortcuts' (add)."),
                 "distro": enumProp(
                     [
                         "alpine",
@@ -85,16 +91,35 @@ enum LCAgentLinuxTools {
                     ["minimal", "devGitHub", "fullPolyglot"],
                     "Optional first-boot software preset for 'create': 'minimal', 'devGitHub' (default: git, gh, python3, curl, jq, openssh), or 'fullPolyglot' (adds node, clang, cmake, build tools)."
                 ),
-                "memory_mb": prop("integer", "RAM limit in MB for 'create' (default 1024, range 256-8192)."),
-                "cpu_count": prop("integer", "vCPU count for 'create' (default 2, range 1-8)."),
+                "memory_mb": prop("integer", "RAM limit in MB for 'create' or 'update_container' (default 1024, range 256-8192)."),
+                "memory_limit_mb": prop("integer", "RAM limit in MB for 'update_container' or 'create' (range 256-8192; alias of memory_mb)."),
+                "cpu_count": prop("integer", "vCPU count for 'create' or 'update_container' (default 2, range 1-8)."),
+                "default_shell": prop("string", "Default guest shell absolute path for 'update_container' (e.g. '/bin/bash' or '/bin/sh')."),
+                "select": prop("boolean", "Set the target container as the selected active container on 'update_container' (default false)."),
+                "light_theme": prop("string", "Light Ghostty terminal theme name for 'update_preferences' (discover via action='list_themes')."),
+                "dark_theme": prop("string", "Dark Ghostty terminal theme name for 'update_preferences' (discover via action='list_themes')."),
+                "font_family": prop("string", "Monospace font family name for 'update_preferences' (e.g. 'SF Mono', 'Menlo', 'Courier New', 'System Monospace', or an imported font)."),
+                "font_size": prop("number", "Terminal font size in points for 'update_preferences' (clamped 8-28)."),
+                "confirm_multiline_paste": prop("boolean", "Enable or disable multiline paste confirmation guard for 'update_preferences'."),
+                "show_accessory_bar": prop("boolean", "Show or hide the terminal accessory bar for 'update_preferences'."),
+                "query": prop("string", "Optional search filter for 'list_themes'."),
+                "appearance": enumProp(["all", "light", "dark"], "Optional theme brightness filter for 'list_themes' (default 'all')."),
+                "limit": prop("integer", "Maximum themes to return for 'list_themes' (default 50, max 200)."),
+                "shortcut_action": enumProp(
+                    ["list", "add", "remove", "reset_defaults"],
+                    "Sub-action for 'manage_shortcuts' (default 'list')."
+                ),
+                "shortcut_id": prop("string", "Shortcut ID (or name) for 'manage_shortcuts' ('remove' or optional ID for 'add')."),
+                "shortcut_name": prop("string", "Shortcut display name for 'manage_shortcuts' ('add' or 'remove'; falls back to 'name')."),
+                "system_image": prop("string", "Optional SF Symbol name for 'manage_shortcuts(shortcut_action: \"add\")' (default 'terminal')."),
                 "path": prop("string", "Sandbox path (inside Documents/, StudioProjects/, AppGroup/, Modules/, LinuxShared/, or tmp/) to a rootfs/OCI tar archive for 'import_archive'."),
                 "mount_id": prop("string", "Host mount ID (or guest_path/label) to toggle on 'mounts'."),
                 "port": prop("integer", "Guest/host port number (1-65535) for 'ports'."),
                 "protocol": enumProp(["tcp", "udp"], "Transport protocol for 'ports' (default 'tcp')."),
                 "enabled": prop("boolean", "Enable or disable the specified mount ('mounts') or forwarded port ('ports')."),
                 "tab": enumProp(["terminal", "browser", "files", "systems", "settings"], "Target Linux CLI Workspace tab for 'open_cli' (default 'terminal', or 'browser' when 'url' is provided)."),
-                "working_directory": prop("string", "Optional initial guest working directory for 'open_cli' (e.g. '/mnt/projects')."),
-                "command": prop("string", "Optional command to queue in the terminal for 'open_cli'."),
+                "working_directory": prop("string", "Optional guest working directory for 'open_cli' or 'manage_shortcuts(shortcut_action: \"add\")' (e.g. '/mnt/projects')."),
+                "command": prop("string", "Optional command to queue in the terminal for 'open_cli', or command string for 'manage_shortcuts(shortcut_action: \"add\")'."),
                 "url": prop("string", "Optional URL or search query to load in the Linux Browser tab for 'open_cli'."),
                 "confirm": prop("boolean", "Must be true for destructive 'delete' action.")
             ],
@@ -142,12 +167,15 @@ enum LCAgentLinuxTools {
 
     private static let githubManageDefinition = LCAgentToolDefinition(
         name: "github_manage",
-        description: "Manage authenticated GitHub account, repositories, pull requests, issues, Actions workflows, releases, and read-only GitHub REST API queries via LiveContainer's stored GitHub token. All outputs are automatically secret-scrubbed.",
+        description: "Manage authenticated GitHub account (PAT sign-in, sign-out, OAuth Device Flow Client ID), repositories, pull requests, issues, Actions workflows, releases, and read-only GitHub REST API queries via LiveContainer's Keychain-stored GitHub token. All outputs are automatically secret-scrubbed.",
         inputSchema: schema(
             properties: [
                 "action": enumProp(
                     [
                         "status",
+                        "set_token",
+                        "sign_out",
+                        "set_oauth_client_id",
                         "list_repos",
                         "create_repo",
                         "list_prs",
@@ -161,6 +189,8 @@ enum LCAgentLinuxTools {
                     ],
                     "GitHub management action to execute."
                 ),
+                "token": prop("string", "GitHub Personal Access Token for 'set_token' (verified against GitHub, saved in Keychain, and synced to Linux CLI; never echoed back)."),
+                "client_id": prop("string", "GitHub OAuth App Client ID for 'set_oauth_client_id' (pass empty string to clear)."),
                 "owner": prop("string", "Repository owner or organization (optional if repo uses 'owner/repo' shorthand)."),
                 "repo": prop("string", "Repository name, or 'owner/repo' shorthand."),
                 "name": prop("string", "Repository name for 'create_repo'."),
@@ -186,7 +216,7 @@ enum LCAgentLinuxTools {
                 "path": prop("string", "GitHub REST API path starting with '/' for read-only 'api_get' (e.g. '/user/orgs' or '/repos/owner/repo/branches')."),
                 "sort": enumProp(["updated", "created", "pushed", "full_name"], "Sort order for 'list_repos' (default 'updated')."),
                 "limit": prop("integer", "Maximum items to return for list actions (default 20, max 100)."),
-                "confirm": prop("boolean", "Must be true for mutating actions 'create_repo', 'create_pr', and 'dispatch_workflow'.")
+                "confirm": prop("boolean", "Must be true for mutating/destructive actions 'create_repo', 'create_pr', 'dispatch_workflow', and 'sign_out'.")
             ],
             required: ["action"]
         )
@@ -194,14 +224,36 @@ enum LCAgentLinuxTools {
 
     private static let linuxBrowserDefinition = LCAgentToolDefinition(
         name: "linux_browser",
-        description: "Control LiveContainer's native Linux Workspace WKWebView Browser tab: navigate to localhost loopback dev servers (e.g. http://127.0.0.1:3000, localhost:5173) or external websites/Google searches, list open tabs and forwarded ports, read captured JavaScript console logs (log/info/warn/error/debug) and network requests (fetch/XHR), evaluate JavaScript expressions live against the page, capture JPEG viewport snapshots for visual inspection, and close tabs.",
+        description: "Control LiveContainer's native Linux Workspace WKWebView Browser tab: navigate/reload/stop/back/forward, switch mobile/desktop User-Agent, manage bookmarks & browsing history, list open tabs and forwarded ports, read captured JavaScript console logs (log/info/warn/error/debug) and network requests (fetch/XHR), evaluate JavaScript expressions live against the page, capture JPEG viewport snapshots for visual inspection, and close tabs.",
         inputSchema: schema(
             properties: [
                 "action": enumProp(
-                    ["navigate", "list_tabs", "read_console", "read_network", "eval_js", "snapshot", "close_tab"],
+                    [
+                        "navigate",
+                        "reload",
+                        "stop",
+                        "back",
+                        "forward",
+                        "set_user_agent",
+                        "list_tabs",
+                        "list_bookmarks",
+                        "add_bookmark",
+                        "remove_bookmark",
+                        "list_history",
+                        "clear_history",
+                        "read_console",
+                        "read_network",
+                        "eval_js",
+                        "snapshot",
+                        "close_tab"
+                    ],
                     "Browser action to execute."
                 ),
-                "url": prop("string", "Target URL (e.g. 'http://127.0.0.1:3000', 'localhost:5173', 'https://example.com') or Google search query for 'navigate'."),
+                "url": prop("string", "Target URL (e.g. 'http://127.0.0.1:3000', 'localhost:5173', 'https://example.com') or Google search query for 'navigate', bookmark URL for 'add_bookmark', or URL match for 'remove_bookmark'."),
+                "title": prop("string", "Optional bookmark title for 'add_bookmark'."),
+                "id": prop("string", "Bookmark UUID for 'remove_bookmark' (alias of bookmark_id)."),
+                "bookmark_id": prop("string", "Bookmark UUID for 'remove_bookmark'."),
+                "mode": enumProp(["mobile", "desktop"], "User-Agent mode for 'set_user_agent'."),
                 "new_tab": prop("boolean", "Open 'url' in a new browser tab on 'navigate' (default false)."),
                 "open_ui": prop("boolean", "Present the Linux Workspace Hub on the Browser tab on 'navigate' (default false)."),
                 "tab_id": prop("string", "Optional target browser tab UUID (defaults to the active tab)."),
@@ -209,7 +261,7 @@ enum LCAgentLinuxTools {
                     ["all", "log", "info", "warn", "error", "debug"],
                     "Optional console log level filter for 'read_console' (default 'all')."
                 ),
-                "limit": prop("integer", "Maximum entries to return for 'read_console' (default 50, max 300) or 'read_network' (default 50, max 200)."),
+                "limit": prop("integer", "Maximum entries to return for 'read_console' (default 50, max 300), 'read_network' (default 50, max 200), or 'list_history' (default 30, max 100)."),
                 "script": prop("string", "JavaScript expression or script to evaluate against the page for 'eval_js'.")
             ],
             required: ["action"]
@@ -485,6 +537,21 @@ enum LCAgentLinuxTools {
             }
             return scrubbedOutcome(lines.joined(separator: "\n"))
 
+        case "get_preferences":
+            return formatLinuxPreferences(manager: manager)
+
+        case "update_preferences":
+            return executeUpdateLinuxPreferences(args: args, manager: manager)
+
+        case "list_themes":
+            return executeListLinuxThemes(args: args, manager: manager)
+
+        case "manage_shortcuts":
+            return executeManageLinuxShortcuts(args: args, manager: manager)
+
+        case "update_container":
+            return executeUpdateLinuxContainer(args: args, manager: manager)
+
         case "open_cli":
             let tabRaw = trimmedArg(args, "tab").lowercased()
             let tab: LCLinuxTab
@@ -521,8 +588,343 @@ enum LCAgentLinuxTools {
             return scrubbedOutcome(lines.joined(separator: "\n"))
 
         default:
-            return errorOutcome("Unknown linux_os_manage action '\(action)'. Allowed: list, catalog, status, create, start, stop, restart, delete, import_archive, export_archive, mounts, ports, open_cli.")
+            return errorOutcome("Unknown linux_os_manage action '\(action)'. Allowed: list, catalog, status, create, update_container, start, stop, restart, delete, import_archive, export_archive, mounts, ports, get_preferences, update_preferences, list_themes, manage_shortcuts, open_cli.")
         }
+    }
+
+    @MainActor
+    private static func formatLinuxPreferences(manager: LCLinuxWorkspaceManager) -> LCAgentToolExecutionOutcome {
+        let prefs = manager.preferences
+        var lines: [String] = [
+            "Linux Terminal & Workspace Preferences:",
+            "- light_theme: \(prefs.lightThemeName)",
+            "- dark_theme: \(prefs.darkThemeName)",
+            "- font_family: \(prefs.fontFamily)",
+            "- font_size: \(String(format: "%.1f", prefs.fontSize)) pt",
+            "- confirm_multiline_paste: \(prefs.confirmMultilinePaste)",
+            "- show_accessory_bar: \(prefs.showAccessoryBar)",
+            "- selected_container_id: \(manager.selectedContainerId ?? "(none)")"
+        ]
+        if !manager.customFontFamilies.isEmpty {
+            lines.append("- custom_font_families: \(manager.customFontFamilies.joined(separator: ", "))")
+        }
+        lines.append("- shortcuts (\(prefs.shortcuts.count)):")
+        if prefs.shortcuts.isEmpty {
+            lines.append("  (none)")
+        } else {
+            for sc in prefs.shortcuts {
+                lines.append("  • \(sc.name) (id=\(sc.id), icon=\(sc.systemImage), cwd=\(sc.workingDirectory)) -> \(sc.command)")
+            }
+        }
+        return scrubbedOutcome(lines.joined(separator: "\n"))
+    }
+
+    @MainActor
+    private static func executeUpdateLinuxPreferences(
+        args: [String: LCJSONValue],
+        manager: LCLinuxWorkspaceManager
+    ) -> LCAgentToolExecutionOutcome {
+        var updated = manager.preferences
+        var changedFields: [String] = []
+
+        if let rawLight = nonEmptyArg(args, "light_theme") {
+            guard let resolved = resolveGhosttyThemeName(rawLight) else {
+                return errorOutcome("Unknown light_theme '\(rawLight)'. Use linux_os_manage(action: 'list_themes', query: '\(rawLight)') to discover valid Ghostty themes.")
+            }
+            updated.lightThemeName = resolved
+            changedFields.append("light_theme=\(resolved)")
+        }
+
+        if let rawDark = nonEmptyArg(args, "dark_theme") {
+            guard let resolved = resolveGhosttyThemeName(rawDark) else {
+                return errorOutcome("Unknown dark_theme '\(rawDark)'. Use linux_os_manage(action: 'list_themes', query: '\(rawDark)') to discover valid Ghostty themes.")
+            }
+            updated.darkThemeName = resolved
+            changedFields.append("dark_theme=\(resolved)")
+        }
+
+        if let fontFamily = nonEmptyArg(args, "font_family") {
+            updated.fontFamily = fontFamily
+            changedFields.append("font_family=\(fontFamily)")
+        }
+
+        if let rawSize = args["font_size"]?.doubleValue ?? args["font_size"]?.intValue.map(Double.init) {
+            let clamped = min(max(8.0, rawSize), 28.0)
+            updated.fontSize = clamped
+            changedFields.append("font_size=\(String(format: "%.1f", clamped))")
+        }
+
+        if let confirmPaste = args["confirm_multiline_paste"]?.boolValue {
+            updated.confirmMultilinePaste = confirmPaste
+            changedFields.append("confirm_multiline_paste=\(confirmPaste)")
+        }
+
+        if let showAccessory = args["show_accessory_bar"]?.boolValue {
+            updated.showAccessoryBar = showAccessory
+            changedFields.append("show_accessory_bar=\(showAccessory)")
+        }
+
+        guard !changedFields.isEmpty else {
+            return errorOutcome("No preference fields provided for linux_os_manage(action: 'update_preferences'). Supply any of: light_theme, dark_theme, font_family, font_size (8-28), confirm_multiline_paste, show_accessory_bar.")
+        }
+
+        manager.preferences = updated
+        manager.savePreferences()
+
+        var lines: [String] = [
+            "Updated Linux terminal preferences (\(changedFields.joined(separator: ", "))):",
+            "- light_theme: \(manager.preferences.lightThemeName)",
+            "- dark_theme: \(manager.preferences.darkThemeName)",
+            "- font_family: \(manager.preferences.fontFamily)",
+            "- font_size: \(String(format: "%.1f", manager.preferences.fontSize)) pt",
+            "- confirm_multiline_paste: \(manager.preferences.confirmMultilinePaste)",
+            "- show_accessory_bar: \(manager.preferences.showAccessoryBar)"
+        ]
+        if let err = manager.lastError, !err.isEmpty {
+            lines.append("- warning: \(err)")
+        }
+        return scrubbedOutcome(lines.joined(separator: "\n"))
+    }
+
+    @MainActor
+    private static func executeListLinuxThemes(
+        args: [String: LCJSONValue],
+        manager: LCLinuxWorkspaceManager
+    ) -> LCAgentToolExecutionOutcome {
+        let query = trimmedArg(args, "query")
+        let appearanceRaw = trimmedArg(args, "appearance").lowercased()
+        let appearance = appearanceRaw.isEmpty ? "all" : appearanceRaw
+        guard ["all", "light", "dark"].contains(appearance) else {
+            return errorOutcome("Invalid appearance '\(appearanceRaw)'. Allowed: all, light, dark.")
+        }
+        let limit = min(max(1, args["limit"]?.intValue ?? 50), 200)
+
+        let baseThemes = query.isEmpty
+            ? GhosttyThemeCatalog.allThemes
+            : GhosttyThemeCatalog.search(query)
+
+        let filtered = baseThemes.filter { theme in
+            switch appearance {
+            case "light": return !theme.isDark
+            case "dark": return theme.isDark
+            default: return true
+            }
+        }
+
+        let slice = Array(filtered.prefix(limit))
+        var lines: [String] = [
+            "Ghostty Terminal Themes (showing \(slice.count) of \(filtered.count) matching; total catalog: \(GhosttyThemeCatalog.allThemes.count)):",
+            "- current_light_theme: \(manager.preferences.lightThemeName)",
+            "- current_dark_theme: \(manager.preferences.darkThemeName)"
+        ]
+        if !query.isEmpty {
+            lines.append("- query: '\(query)'")
+        }
+        if appearance != "all" {
+            lines.append("- appearance: \(appearance)")
+        }
+        lines.append("")
+        if slice.isEmpty {
+            lines.append("(no matching themes)")
+        } else {
+            for theme in slice {
+                let kind = theme.isDark ? "dark" : "light"
+                lines.append("- \(theme.name) [\(kind)] (bg=\(theme.background), fg=\(theme.foreground))")
+            }
+            if filtered.count > slice.count {
+                lines.append("… (\(filtered.count - slice.count) more theme(s); pass a narrower 'query' or higher 'limit' up to 200)")
+            }
+        }
+        return scrubbedOutcome(lines.joined(separator: "\n"))
+    }
+
+    @MainActor
+    private static func executeManageLinuxShortcuts(
+        args: [String: LCJSONValue],
+        manager: LCLinuxWorkspaceManager
+    ) -> LCAgentToolExecutionOutcome {
+        let subActionRaw = trimmedArg(args, "shortcut_action").lowercased()
+        let subAction = subActionRaw.isEmpty ? "list" : subActionRaw
+
+        switch subAction {
+        case "list":
+            let shortcuts = manager.preferences.shortcuts
+            var lines: [String] = ["Linux Terminal Command Shortcuts (\(shortcuts.count)):"]
+            if shortcuts.isEmpty {
+                lines.append("(none)")
+            } else {
+                for sc in shortcuts {
+                    lines.append("- \(sc.name) (id=\(sc.id), icon=\(sc.systemImage), cwd=\(sc.workingDirectory))")
+                    lines.append("  command: \(sc.command)")
+                }
+            }
+            return scrubbedOutcome(lines.joined(separator: "\n"))
+
+        case "add":
+            let name = nonEmptyArg(args, "shortcut_name") ?? nonEmptyArg(args, "name") ?? ""
+            let command = trimmedArg(args, "command")
+            guard !name.isEmpty else {
+                return errorOutcome("Missing required parameter 'shortcut_name' (or 'name') for manage_shortcuts(shortcut_action: 'add').")
+            }
+            guard !command.isEmpty else {
+                return errorOutcome("Missing required parameter 'command' for manage_shortcuts(shortcut_action: 'add').")
+            }
+            let workingDir = nonEmptyArg(args, "working_directory") ?? "/root"
+            let icon = nonEmptyArg(args, "system_image") ?? "terminal"
+            let shortcutId = nonEmptyArg(args, "shortcut_id") ?? UUID().uuidString
+
+            let shortcut = LCLinuxCommandShortcut(
+                id: shortcutId,
+                name: name,
+                systemImage: icon,
+                workingDirectory: workingDir,
+                command: command
+            )
+            if let existingIdx = manager.preferences.shortcuts.firstIndex(where: { $0.id == shortcutId }) {
+                manager.preferences.shortcuts[existingIdx] = shortcut
+            } else {
+                manager.preferences.shortcuts.append(shortcut)
+            }
+            manager.savePreferences()
+            return scrubbedOutcome(
+                """
+                Saved Linux command shortcut '\(shortcut.name)':
+                - id: \(shortcut.id)
+                - system_image: \(shortcut.systemImage)
+                - working_directory: \(shortcut.workingDirectory)
+                - command: \(shortcut.command)
+                - total_shortcuts: \(manager.preferences.shortcuts.count)
+                """
+            )
+
+        case "remove":
+            let query = nonEmptyArg(args, "shortcut_id")
+                ?? nonEmptyArg(args, "shortcut_name")
+                ?? nonEmptyArg(args, "name")
+                ?? ""
+            guard !query.isEmpty else {
+                return errorOutcome("Missing required parameter 'shortcut_id' (or 'shortcut_name'/'name') for manage_shortcuts(shortcut_action: 'remove').")
+            }
+            let idx = manager.preferences.shortcuts.firstIndex(where: { $0.id == query })
+                ?? manager.preferences.shortcuts.firstIndex(where: { $0.name.caseInsensitiveCompare(query) == .orderedSame })
+            guard let matchedIndex = idx else {
+                let available = manager.preferences.shortcuts.map { "\($0.name) (\($0.id))" }.joined(separator: ", ")
+                return errorOutcome("Shortcut '\(query)' not found. Existing shortcuts: \(available.isEmpty ? "(none)" : available).")
+            }
+            let removed = manager.preferences.shortcuts.remove(at: matchedIndex)
+            manager.savePreferences()
+            return scrubbedOutcome(
+                """
+                Removed Linux command shortcut '\(removed.name)' (\(removed.id)).
+                - remaining_shortcuts: \(manager.preferences.shortcuts.count)
+                """
+            )
+
+        case "reset_defaults":
+            manager.preferences.shortcuts = LCLinuxCommandShortcut.defaults
+            manager.savePreferences()
+            var lines: [String] = [
+                "Reset Linux command shortcuts to defaults (\(manager.preferences.shortcuts.count)):"
+            ]
+            for sc in manager.preferences.shortcuts {
+                lines.append("- \(sc.name) (id=\(sc.id), cwd=\(sc.workingDirectory)) -> \(sc.command)")
+            }
+            return scrubbedOutcome(lines.joined(separator: "\n"))
+
+        default:
+            return errorOutcome("Invalid shortcut_action '\(subActionRaw)'. Allowed: list, add, remove, reset_defaults.")
+        }
+    }
+
+    @MainActor
+    private static func executeUpdateLinuxContainer(
+        args: [String: LCJSONValue],
+        manager: LCLinuxWorkspaceManager
+    ) -> LCAgentToolExecutionOutcome {
+        guard let target = resolveContainer(args: args, manager: manager) else {
+            return errorOutcome(noContainerGuidance(args: args, manager: manager))
+        }
+
+        var updated = target
+        var changedConfig = false
+        var changes: [String] = []
+
+        if let newName = nonEmptyArg(args, "name") {
+            updated.name = newName
+            changedConfig = true
+            changes.append("name='\(newName)'")
+        }
+
+        if let rawMemory = args["memory_limit_mb"]?.intValue ?? args["memory_mb"]?.intValue {
+            let clampedMem = min(max(256, rawMemory), 8192)
+            updated.memoryLimitMB = clampedMem
+            changedConfig = true
+            changes.append("memory_limit_mb=\(clampedMem)")
+        }
+
+        if let rawCPU = args["cpu_count"]?.intValue {
+            let clampedCPU = min(max(1, rawCPU), 8)
+            updated.cpuCount = clampedCPU
+            changedConfig = true
+            changes.append("cpu_count=\(clampedCPU)")
+        }
+
+        if let shell = nonEmptyArg(args, "default_shell") {
+            guard isValidGuestPath(shell) else {
+                return errorOutcome("Invalid default_shell '\(shell)'. Must be an absolute guest path starting with '/' (e.g. '/bin/bash' or '/bin/sh').")
+            }
+            updated.defaultShell = shell
+            changedConfig = true
+            changes.append("default_shell='\(shell)'")
+        }
+
+        let selectContainer = args["select"]?.boolValue == true
+        if selectContainer {
+            changes.append("selected=true")
+        }
+
+        guard changedConfig || selectContainer else {
+            return errorOutcome("No updatable fields provided for linux_os_manage(action: 'update_container'). Supply any of: name, memory_limit_mb (or memory_mb), cpu_count, default_shell, select.")
+        }
+
+        if changedConfig {
+            do {
+                try manager.updateContainerConfig(updated)
+            } catch {
+                return errorOutcome("Failed to update Linux container '\(target.name)': \(error.localizedDescription)")
+            }
+        }
+        if selectContainer {
+            manager.selectedContainerId = target.id
+        }
+
+        let refreshed = manager.containers.first(where: { $0.id == target.id }) ?? updated
+        var lines: [String] = [
+            "Updated Linux OS container '\(refreshed.name)' (\(changes.joined(separator: ", "))):",
+            "- container_id: \(refreshed.id)",
+            "- name: \(refreshed.name)",
+            "- distro: \(refreshed.distro.displayName) (\(refreshed.distro.rawValue))",
+            "- memory_limit_mb: \(refreshed.memoryLimitMB)",
+            "- cpu_count: \(refreshed.cpuCount)",
+            "- default_shell: \(refreshed.defaultShell)",
+            "- selected: \(manager.selectedContainerId == refreshed.id)"
+        ]
+        if case .running(let runningId) = manager.runtimeState, runningId == refreshed.id, changedConfig {
+            lines.append("- note: Container is currently running; resource limit changes take effect on next restart and default_shell applies to new terminal sessions.")
+        }
+        return scrubbedOutcome(lines.joined(separator: "\n"))
+    }
+
+    private static func resolveGhosttyThemeName(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let exact = GhosttyThemeCatalog.theme(named: trimmed) {
+            return exact.name
+        }
+        if let ci = GhosttyThemeCatalog.allThemes.first(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return ci.name
+        }
+        return nil
     }
 
     @MainActor
@@ -659,7 +1061,8 @@ enum LCAgentLinuxTools {
 
         let explicitName = trimmedArg(args, "name")
         let resolvedName = explicitName.isEmpty ? distro.displayName : explicitName
-        let memoryMB = min(max(256, args["memory_mb"]?.intValue ?? 1024), 8192)
+        let rawMemoryMB = args["memory_limit_mb"]?.intValue ?? args["memory_mb"]?.intValue ?? 1024
+        let memoryMB = min(max(256, rawMemoryMB), 8192)
         let cpuCount = min(max(1, args["cpu_count"]?.intValue ?? 2), 8)
 
         progressHandler?("Installing \(resolvedName)…", distro.displayName)
@@ -1019,6 +1422,10 @@ enum LCAgentLinuxTools {
                 lines.append("- token_preview: \(masked)")
             }
             lines.append("- scopes: \(gh.tokenScopes.isEmpty ? "(none / fine-grained token)" : gh.tokenScopes.joined(separator: ", "))")
+            let oauthClientID = gh.customOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !oauthClientID.isEmpty {
+                lines.append("- oauth_client_id: \(oauthClientID)")
+            }
 
             if gh.isAuthenticated {
                 if let (status, data) = try? await gh.apiRequest(method: "GET", path: "/rate_limit", body: nil),
@@ -1417,8 +1824,78 @@ enum LCAgentLinuxTools {
                 return errorOutcome("github_manage(api_get) failed: \(error.localizedDescription)")
             }
 
+        case "set_token":
+            let rawToken = args["token"]?.stringValue ?? ""
+            let cleanedToken = LCAgentKeychain.sanitizeSecret(rawToken)
+            guard !cleanedToken.isEmpty else {
+                return errorOutcome("Missing required parameter 'token' for github_manage(action: 'set_token').")
+            }
+            progressHandler?("Verifying GitHub token…", "api.github.com")
+            do {
+                let profile = try await gh.savePersonalAccessToken(cleanedToken)
+                var lines: [String] = [
+                    "Saved GitHub Personal Access Token to Keychain and verified authentication:",
+                    "- authenticated: \(gh.isAuthenticated)",
+                    "- auth_method: \(gh.authMethod)",
+                    "- login: @\(profile.login)"
+                ]
+                if let name = profile.name, !name.isEmpty {
+                    lines.append("- name: \(name)")
+                }
+                if let masked = LCAgentKeychain.maskedGitHubTokenPreview() {
+                    lines.append("- token_preview: \(masked)")
+                }
+                lines.append("- scopes: \(gh.tokenScopes.isEmpty ? "(none / fine-grained token)" : gh.tokenScopes.joined(separator: ", "))")
+                lines.append("- linux_bridge: synced (GH_TOKEN, GITHUB_TOKEN, and git credential helper updated)")
+                return scrubbedOutcome(lines.joined(separator: "\n"))
+            } catch {
+                var detail = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
+                detail = detail.replacingOccurrences(of: cleanedToken, with: "[REDACTED]")
+                if !rawToken.isEmpty {
+                    detail = detail.replacingOccurrences(of: rawToken, with: "[REDACTED]")
+                }
+                return LCAgentToolExecutionOutcome(
+                    content: "Failed to save/verify GitHub token: \(detail)",
+                    isError: true
+                )
+            }
+
+        case "sign_out":
+            guard args["confirm"]?.boolValue == true else {
+                return errorOutcome("Signing out of GitHub removes the stored Keychain token and requires explicit confirm=true.")
+            }
+            let previousLogin = gh.profile?.login
+            gh.signOut()
+            var lines: [String] = [
+                "Signed out of GitHub:",
+                "- authenticated: \(gh.isAuthenticated)",
+                "- keychain_token_deleted: true",
+                "- linux_bridge: cleared"
+            ]
+            if let previousLogin, !previousLogin.isEmpty {
+                lines.append("- previous_account: @\(previousLogin)")
+            }
+            return scrubbedOutcome(lines.joined(separator: "\n"))
+
+        case "set_oauth_client_id":
+            guard let rawClientId = args["client_id"]?.stringValue else {
+                return errorOutcome("Missing required parameter 'client_id' for github_manage(action: 'set_oauth_client_id'). Pass an empty string to clear.")
+            }
+            let trimmedClientId = rawClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+            gh.customOAuthClientID = trimmedClientId
+            if trimmedClientId.isEmpty {
+                return scrubbedOutcome("Cleared custom GitHub OAuth App Client ID.")
+            }
+            return scrubbedOutcome(
+                """
+                Updated GitHub OAuth App Client ID:
+                - oauth_client_id: \(trimmedClientId)
+                - persisted: true
+                """
+            )
+
         default:
-            return errorOutcome("Unknown github_manage action '\(action)'. Allowed: status, list_repos, create_repo, list_prs, create_pr, list_issues, create_issue, list_workflows, dispatch_workflow, list_releases, api_get.")
+            return errorOutcome("Unknown github_manage action '\(action)'. Allowed: status, set_token, sign_out, set_oauth_client_id, list_repos, create_repo, list_prs, create_pr, list_issues, create_issue, list_workflows, dispatch_workflow, list_releases, api_get.")
         }
     }
 
@@ -1672,6 +2149,218 @@ enum LCAgentLinuxTools {
                 return errorOutcome(error.localizedDescription)
             }
 
+        case "reload":
+            guard let targetTab = browser.tab(for: parsedTabId) else {
+                return errorOutcome("No active browser tab.")
+            }
+            progressHandler?("Reloading page…", targetTab.displayTitle)
+            targetTab.reload()
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if !targetTab.isLoading {
+                    break
+                }
+            }
+            return scrubbedOutcome(
+                """
+                Reloaded browser tab:
+                - tab_id: \(targetTab.id.uuidString)
+                - title: \(targetTab.displayTitle)
+                - current_url: \(targetTab.urlString.isEmpty ? "(start page)" : targetTab.urlString)
+                - is_loading: \(targetTab.isLoading)
+                - can_go_back: \(targetTab.canGoBack)
+                - can_go_forward: \(targetTab.canGoForward)
+                """
+            )
+
+        case "stop":
+            guard let targetTab = browser.tab(for: parsedTabId) else {
+                return errorOutcome("No active browser tab.")
+            }
+            targetTab.stopLoading()
+            return scrubbedOutcome(
+                """
+                Stopped loading browser tab:
+                - tab_id: \(targetTab.id.uuidString)
+                - title: \(targetTab.displayTitle)
+                - current_url: \(targetTab.urlString.isEmpty ? "(start page)" : targetTab.urlString)
+                - is_loading: \(targetTab.isLoading)
+                """
+            )
+
+        case "back":
+            guard let targetTab = browser.tab(for: parsedTabId) else {
+                return errorOutcome("No active browser tab.")
+            }
+            guard targetTab.canGoBack else {
+                return errorOutcome("Browser tab '\(targetTab.displayTitle)' has no back history.")
+            }
+            targetTab.goBack()
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if !targetTab.isLoading {
+                    break
+                }
+            }
+            return scrubbedOutcome(
+                """
+                Navigated back in browser tab:
+                - tab_id: \(targetTab.id.uuidString)
+                - title: \(targetTab.displayTitle)
+                - current_url: \(targetTab.urlString.isEmpty ? "(start page)" : targetTab.urlString)
+                - is_loading: \(targetTab.isLoading)
+                - can_go_back: \(targetTab.canGoBack)
+                - can_go_forward: \(targetTab.canGoForward)
+                """
+            )
+
+        case "forward":
+            guard let targetTab = browser.tab(for: parsedTabId) else {
+                return errorOutcome("No active browser tab.")
+            }
+            guard targetTab.canGoForward else {
+                return errorOutcome("Browser tab '\(targetTab.displayTitle)' has no forward history.")
+            }
+            targetTab.goForward()
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if !targetTab.isLoading {
+                    break
+                }
+            }
+            return scrubbedOutcome(
+                """
+                Navigated forward in browser tab:
+                - tab_id: \(targetTab.id.uuidString)
+                - title: \(targetTab.displayTitle)
+                - current_url: \(targetTab.urlString.isEmpty ? "(start page)" : targetTab.urlString)
+                - is_loading: \(targetTab.isLoading)
+                - can_go_back: \(targetTab.canGoBack)
+                - can_go_forward: \(targetTab.canGoForward)
+                """
+            )
+
+        case "set_user_agent":
+            guard let targetTab = browser.tab(for: parsedTabId) else {
+                return errorOutcome("No active browser tab.")
+            }
+            let modeRaw = trimmedArg(args, "mode").lowercased()
+            guard let mode = LCBrowserUserAgentMode(rawValue: modeRaw) else {
+                return errorOutcome("Invalid or missing 'mode' for linux_browser(action: 'set_user_agent'). Allowed: mobile, desktop.")
+            }
+            let previous = targetTab.userAgentMode
+            targetTab.setUserAgentMode(mode)
+            if previous != mode {
+                for _ in 0..<10 {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    if !targetTab.isLoading {
+                        break
+                    }
+                }
+            }
+            return scrubbedOutcome(
+                """
+                Set browser User-Agent mode:
+                - tab_id: \(targetTab.id.uuidString)
+                - previous_mode: \(previous.rawValue)
+                - user_agent_mode: \(targetTab.userAgentMode.rawValue)
+                - current_url: \(targetTab.urlString.isEmpty ? "(start page)" : targetTab.urlString)
+                - reloaded: \(previous != mode && !targetTab.urlString.isEmpty)
+                """
+            )
+
+        case "list_bookmarks":
+            var lines: [String] = ["Linux Browser Bookmarks (\(browser.bookmarks.count)):"]
+            if browser.bookmarks.isEmpty {
+                lines.append("  (none)")
+            } else {
+                for bookmark in browser.bookmarks {
+                    lines.append("- \(bookmark.title) | url: \(bookmark.url) | id: \(bookmark.id.uuidString)")
+                }
+            }
+            return scrubbedOutcome(lines.joined(separator: "\n"))
+
+        case "add_bookmark":
+            let targetTab = browser.tab(for: parsedTabId)
+            let rawURL = nonEmptyArg(args, "url") ?? targetTab?.urlString.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !rawURL.isEmpty, let resolvedURL = LCLinuxBrowserManager.resolveURL(from: rawURL) else {
+                return errorOutcome("Missing or invalid 'url' for linux_browser(action: 'add_bookmark') (and active tab has no loaded URL).")
+            }
+            let titleArg = nonEmptyArg(args, "title") ?? targetTab?.displayTitle
+            let normalizedURL = resolvedURL.absoluteString
+            browser.addBookmark(title: titleArg, url: normalizedURL)
+            if let saved = browser.bookmarks.first(where: { $0.url.caseInsensitiveCompare(normalizedURL) == .orderedSame }) {
+                return scrubbedOutcome(
+                    """
+                    Saved browser bookmark:
+                    - id: \(saved.id.uuidString)
+                    - title: \(saved.title)
+                    - url: \(saved.url)
+                    - total_bookmarks: \(browser.bookmarks.count)
+                    """
+                )
+            }
+            return errorOutcome("Failed to save bookmark for '\(rawURL)'.")
+
+        case "remove_bookmark":
+            let rawId = nonEmptyArg(args, "bookmark_id") ?? nonEmptyArg(args, "id")
+            let rawURL = nonEmptyArg(args, "url")
+            guard rawId != nil || rawURL != nil else {
+                return errorOutcome("Missing required parameter 'id' (or 'bookmark_id') or 'url' for linux_browser(action: 'remove_bookmark').")
+            }
+
+            var matched: LCBrowserBookmark? = nil
+            if let rawId {
+                guard let uuid = UUID(uuidString: rawId) else {
+                    return errorOutcome("Invalid bookmark UUID '\(rawId)'.")
+                }
+                matched = browser.bookmarks.first(where: { $0.id == uuid })
+            }
+            if matched == nil, let rawURL {
+                let normalizedURL = LCLinuxBrowserManager.resolveURL(from: rawURL)?.absoluteString ?? rawURL
+                matched = browser.bookmarks.first(where: {
+                    $0.url.caseInsensitiveCompare(rawURL) == .orderedSame
+                        || $0.url.caseInsensitiveCompare(normalizedURL) == .orderedSame
+                })
+            }
+            guard let bookmark = matched else {
+                return errorOutcome("No matching browser bookmark found. Call linux_browser(action: 'list_bookmarks') to see saved bookmarks.")
+            }
+            browser.removeBookmark(id: bookmark.id)
+            return scrubbedOutcome(
+                """
+                Removed browser bookmark '\(bookmark.title)' (\(bookmark.url)):
+                - id: \(bookmark.id.uuidString)
+                - remaining_bookmarks: \(browser.bookmarks.count)
+                """
+            )
+
+        case "list_history":
+            let limit = max(1, min(args["limit"]?.intValue ?? 30, 100))
+            let slice = Array(browser.recentURLs.prefix(limit))
+            var lines: [String] = [
+                "Linux Browser Recent History (showing \(slice.count) of \(browser.recentURLs.count)):"
+            ]
+            if slice.isEmpty {
+                lines.append("  (empty)")
+            } else {
+                for (index, url) in slice.enumerated() {
+                    lines.append("\(index + 1). \(url)")
+                }
+            }
+            return scrubbedOutcome(lines.joined(separator: "\n"))
+
+        case "clear_history":
+            let previousCount = browser.recentURLs.count
+            browser.clearRecentURLs()
+            return scrubbedOutcome(
+                """
+                Cleared Linux browser recent history.
+                - cleared_entries: \(previousCount)
+                - remaining_entries: \(browser.recentURLs.count)
+                """
+            )
+
         case "close_tab":
             guard let targetTab = browser.tab(for: parsedTabId) else {
                 return errorOutcome("No browser tab available to close.")
@@ -1688,7 +2377,7 @@ enum LCAgentLinuxTools {
             )
 
         default:
-            return errorOutcome("Unknown linux_browser action '\(action)'. Allowed: navigate, list_tabs, read_console, read_network, eval_js, snapshot, close_tab.")
+            return errorOutcome("Unknown linux_browser action '\(action)'. Allowed: navigate, reload, stop, back, forward, set_user_agent, list_tabs, list_bookmarks, add_bookmark, remove_bookmark, list_history, clear_history, read_console, read_network, eval_js, snapshot, close_tab.")
         }
     }
 

@@ -2,953 +2,16 @@
 //  LCLinuxBrowserManager.swift
 //  LiveContainerSwiftUI
 //
-//  Native WebKit browser manager for the Linux Hub's Liquid Glass Browser tab,
-//  providing multi-tab WKWebView lifecycle management, `.atDocumentStart`
-//  DevTools console/network instrumentation, localhost self-signed TLS tolerance,
-//  JS alert/confirm/prompt bridging, bookmarks/history persistence, JS evaluation,
-//  and JPEG viewport snapshots for the AI Agent.
+//  Native WebKit browser manager singleton for the Linux Hub's Liquid Glass
+//  Browser tab, managing bounded multi-tab lifecycles, bookmarks/history
+//  persistence, single-execution async JavaScript evaluation, memory-warning
+//  log reclamation, and JPEG viewport snapshots for the AI Agent.
 //
 
 import Foundation
 import Observation
 import UIKit
 import WebKit
-
-// MARK: - Browser Models
-
-enum LCBrowserConsoleLevel: String, CaseIterable, Codable, Hashable, Sendable {
-    case log
-    case info
-    case warn
-    case error
-    case debug
-}
-
-struct LCBrowserConsoleEntry: Identifiable, Codable, Hashable, Sendable {
-    let id: UUID
-    let level: LCBrowserConsoleLevel
-    let message: String
-    let source: String
-    let timestamp: Date
-
-    init(
-        id: UUID = UUID(),
-        level: LCBrowserConsoleLevel,
-        message: String,
-        source: String = "",
-        timestamp: Date = Date()
-    ) {
-        self.id = id
-        self.level = level
-        self.message = message
-        self.source = source
-        self.timestamp = timestamp
-    }
-}
-
-enum LCBrowserNetworkKind: String, CaseIterable, Codable, Hashable, Sendable {
-    case fetch
-    case xhr
-}
-
-struct LCBrowserNetworkEntry: Identifiable, Codable, Hashable, Sendable {
-    let id: UUID
-    let method: String
-    let url: String
-    let status: Int
-    let durationMs: Int
-    let kind: LCBrowserNetworkKind
-    let error: String?
-    let timestamp: Date
-
-    init(
-        id: UUID = UUID(),
-        method: String,
-        url: String,
-        status: Int,
-        durationMs: Int,
-        kind: LCBrowserNetworkKind,
-        error: String? = nil,
-        timestamp: Date = Date()
-    ) {
-        self.id = id
-        self.method = method
-        self.url = url
-        self.status = status
-        self.durationMs = durationMs
-        self.kind = kind
-        self.error = error
-        self.timestamp = timestamp
-    }
-}
-
-struct LCBrowserBookmark: Identifiable, Codable, Hashable, Sendable {
-    let id: UUID
-    var title: String
-    var url: String
-
-    init(id: UUID = UUID(), title: String, url: String) {
-        self.id = id
-        self.title = title
-        self.url = url
-    }
-}
-
-enum LCBrowserUserAgentMode: String, CaseIterable, Codable, Sendable {
-    case mobile
-    case desktop
-
-    var displayName: String {
-        switch self {
-        case .mobile:
-            return "Mobile"
-        case .desktop:
-            return "Desktop"
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .mobile:
-            return "iphone"
-        case .desktop:
-            return "desktopcomputer"
-        }
-    }
-
-    var customUserAgent: String {
-        let v = ProcessInfo.processInfo.operatingSystemVersion
-        let safariStr = "\(v.majorVersion).\(v.minorVersion)"
-        switch self {
-        case .mobile:
-            let osStr = "\(v.majorVersion)_\(v.minorVersion)\(v.patchVersion > 0 ? "_\(v.patchVersion)" : "")"
-            return "Mozilla/5.0 (iPhone; CPU iPhone OS \(osStr) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(safariStr) Mobile/15E148 Safari/604.1"
-        case .desktop:
-            return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(safariStr) Safari/605.1.15"
-        }
-    }
-}
-
-// MARK: - Pending JS Dialog State
-
-@MainActor
-final class LCBrowserPendingJSDialog: Identifiable {
-    enum Kind {
-        case alert
-        case confirm
-        case prompt(defaultText: String?)
-    }
-
-    let id = UUID()
-    let kind: Kind
-    let message: String
-    let origin: String
-
-    private var isResolved = false
-    private let alertCompletion: (() -> Void)?
-    private let confirmCompletion: ((Bool) -> Void)?
-    private let promptCompletion: ((String?) -> Void)?
-
-    init(
-        message: String,
-        origin: String,
-        onAlertDismiss: @escaping () -> Void
-    ) {
-        self.kind = .alert
-        self.message = message
-        self.origin = origin
-        self.alertCompletion = onAlertDismiss
-        self.confirmCompletion = nil
-        self.promptCompletion = nil
-    }
-
-    init(
-        message: String,
-        origin: String,
-        onConfirm: @escaping (Bool) -> Void
-    ) {
-        self.kind = .confirm
-        self.message = message
-        self.origin = origin
-        self.alertCompletion = nil
-        self.confirmCompletion = onConfirm
-        self.promptCompletion = nil
-    }
-
-    init(
-        message: String,
-        defaultText: String?,
-        origin: String,
-        onPrompt: @escaping (String?) -> Void
-    ) {
-        self.kind = .prompt(defaultText: defaultText)
-        self.message = message
-        self.origin = origin
-        self.alertCompletion = nil
-        self.confirmCompletion = nil
-        self.promptCompletion = onPrompt
-    }
-
-    func resolveAlert() {
-        guard !isResolved else { return }
-        isResolved = true
-        alertCompletion?()
-    }
-
-    func resolveConfirm(_ accepted: Bool) {
-        guard !isResolved else { return }
-        isResolved = true
-        confirmCompletion?(accepted)
-    }
-
-    func resolvePrompt(_ text: String?) {
-        guard !isResolved else { return }
-        isResolved = true
-        promptCompletion?(text)
-    }
-
-    func cancelIfNeeded() {
-        guard !isResolved else { return }
-        isResolved = true
-        switch kind {
-        case .alert:
-            alertCompletion?()
-        case .confirm:
-            confirmCompletion?(false)
-        case .prompt:
-            promptCompletion?(nil)
-        }
-    }
-}
-
-// MARK: - Browser Error
-
-enum LCLinuxBrowserError: LocalizedError, Sendable {
-    case noActiveTab
-    case invalidURL(String)
-    case javaScriptFailed(String)
-    case snapshotFailed(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .noActiveTab:
-            return "No browser tab is available."
-        case .invalidURL(let raw):
-            return "Could not resolve '\(raw)' into a valid URL."
-        case .javaScriptFailed(let reason):
-            return "JavaScript evaluation failed: \(reason)"
-        case .snapshotFailed(let reason):
-            return "Browser snapshot failed: \(reason)"
-        }
-    }
-}
-
-// MARK: - Weak Script Message Handler Proxy
-
-@MainActor
-private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
-    weak var target: LCLinuxBrowserTabModel?
-
-    init(target: LCLinuxBrowserTabModel) {
-        self.target = target
-        super.init()
-    }
-
-    func userContentController(
-        _ userContentController: WKUserContentController,
-        didReceive message: WKScriptMessage
-    ) {
-        target?.handleScriptMessage(message)
-    }
-}
-
-// MARK: - Navigation & UI Delegate Bridge
-
-@MainActor
-private final class LCLinuxBrowserTabDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
-    weak var owner: LCLinuxBrowserTabModel?
-
-    init(owner: LCLinuxBrowserTabModel) {
-        self.owner = owner
-        super.init()
-    }
-
-    // MARK: WKNavigationDelegate
-
-    func webView(
-        _ webView: WKWebView,
-        didStartProvisionalNavigation navigation: WKNavigation!
-    ) {
-        owner?.lastError = nil
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        didFinish navigation: WKNavigation!
-    ) {
-        guard let owner else { return }
-        owner.lastError = nil
-        if let title = webView.title, !title.isEmpty {
-            owner.title = title
-        }
-        if let currentURL = webView.url?.absoluteString, !currentURL.isEmpty {
-            owner.urlString = currentURL
-            LCLinuxBrowserManager.shared.recordRecentURL(currentURL)
-        }
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        didFail navigation: WKNavigation!,
-        withError error: Error
-    ) {
-        handleNavigationError(error)
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        didFailProvisionalNavigation navigation: WKNavigation!,
-        withError error: Error
-    ) {
-        handleNavigationError(error)
-    }
-
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        owner?.lastError = "Web content process terminated. Tap Reload to recover."
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        didReceive challenge: URLAuthenticationChallenge
-    ) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
-        let space = challenge.protectionSpace
-        if space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           LCLinuxBrowserTabModel.isLoopbackHost(space.host),
-           let trust = space.serverTrust {
-            return (.useCredential, URLCredential(trust: trust))
-        }
-        return (.performDefaultHandling, nil)
-    }
-
-    private func handleNavigationError(_ error: Error) {
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
-            return
-        }
-        // WebKitFrameLoadInterruptedByPolicyChange (102) occurs normally on downloads/redirects.
-        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
-            return
-        }
-        owner?.lastError = error.localizedDescription
-    }
-
-    // MARK: WKUIDelegate
-
-    func webView(
-        _ webView: WKWebView,
-        createWebViewWith configuration: WKWebViewConfiguration,
-        for navigationAction: WKNavigationAction,
-        windowFeatures: WKWindowFeatures
-    ) -> WKWebView? {
-        if navigationAction.targetFrame == nil,
-           let targetURL = navigationAction.request.url {
-            LCLinuxBrowserManager.shared.newTab(urlString: targetURL.absoluteString, select: true)
-        }
-        return nil
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        runJavaScriptAlertPanelWithMessage message: String,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor () -> Void
-    ) {
-        guard let owner else {
-            completionHandler()
-            return
-        }
-        let origin = Self.displayOrigin(for: frame)
-        owner.presentJSDialog(
-            LCBrowserPendingJSDialog(
-                message: message,
-                origin: origin,
-                onAlertDismiss: completionHandler
-            )
-        )
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        runJavaScriptConfirmPanelWithMessage message: String,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor (Bool) -> Void
-    ) {
-        guard let owner else {
-            completionHandler(false)
-            return
-        }
-        let origin = Self.displayOrigin(for: frame)
-        owner.presentJSDialog(
-            LCBrowserPendingJSDialog(
-                message: message,
-                origin: origin,
-                onConfirm: completionHandler
-            )
-        )
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        runJavaScriptTextInputPanelWithPrompt prompt: String,
-        defaultText: String?,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor (String?) -> Void
-    ) {
-        guard let owner else {
-            completionHandler(nil)
-            return
-        }
-        let origin = Self.displayOrigin(for: frame)
-        owner.presentJSDialog(
-            LCBrowserPendingJSDialog(
-                message: prompt,
-                defaultText: defaultText,
-                origin: origin,
-                onPrompt: completionHandler
-            )
-        )
-    }
-
-    private static func displayOrigin(for frame: WKFrameInfo) -> String {
-        let origin = frame.securityOrigin
-        if origin.host.isEmpty {
-            return "Page"
-        }
-        if origin.port != 0 {
-            return "\(origin.host):\(origin.port)"
-        }
-        return origin.host
-    }
-}
-
-// MARK: - Browser Tab Model
-
-@MainActor
-@Observable
-final class LCLinuxBrowserTabModel: Identifiable {
-    static let devToolsHandlerName = "lcDevTools"
-    private static let maxConsoleEntries = 300
-    private static let maxNetworkEntries = 200
-
-    let id: UUID
-    @ObservationIgnored let webView: WKWebView
-
-    var title: String = "New Tab"
-    var urlString: String = ""
-    var isLoading: Bool = false
-    var estimatedProgress: Double = 0
-    var canGoBack: Bool = false
-    var canGoForward: Bool = false
-    var userAgentMode: LCBrowserUserAgentMode = .mobile
-    var consoleLogs: [LCBrowserConsoleEntry] = []
-    var networkLogs: [LCBrowserNetworkEntry] = []
-    var lastError: String? = nil
-    var pendingJSAlert: LCBrowserPendingJSDialog? = nil
-
-    @ObservationIgnored private var observations: [NSKeyValueObservation] = []
-    @ObservationIgnored private var delegateBridge: LCLinuxBrowserTabDelegate?
-    @ObservationIgnored private var isTornDown = false
-
-    init(id: UUID = UUID(), userAgentMode: LCBrowserUserAgentMode = .mobile) {
-        self.id = id
-        self.userAgentMode = userAgentMode
-
-        let config = WKWebViewConfiguration()
-        config.allowsInlineMediaPlayback = true
-        config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.preferences.javaScriptCanOpenWindowsAutomatically = true
-
-        let devToolsScript = WKUserScript(
-            source: Self.devToolsBootstrapScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
-        )
-        config.userContentController.addUserScript(devToolsScript)
-
-        self.webView = WKWebView(frame: .zero, configuration: config)
-        self.webView.isInspectable = true
-        self.webView.allowsBackForwardNavigationGestures = true
-        self.webView.customUserAgent = userAgentMode.customUserAgent
-        self.webView.backgroundColor = .systemBackground
-
-        let proxy = WeakScriptMessageProxy(target: self)
-        config.userContentController.add(proxy, name: Self.devToolsHandlerName)
-
-        let bridge = LCLinuxBrowserTabDelegate(owner: self)
-        self.delegateBridge = bridge
-        self.webView.navigationDelegate = bridge
-        self.webView.uiDelegate = bridge
-
-        installObservations()
-    }
-
-    var errorConsoleCount: Int {
-        consoleLogs.reduce(into: 0) { count, entry in
-            if entry.level == .error { count += 1 }
-        }
-    }
-
-    var isLocalhost: Bool {
-        guard let url = URL(string: urlString), let host = url.host else { return false }
-        return Self.isLoopbackHost(host)
-    }
-
-    var isSecure: Bool {
-        URL(string: urlString)?.scheme?.lowercased() == "https"
-    }
-
-    var displayTitle: String {
-        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedTitle.isEmpty && trimmedTitle != "New Tab" {
-            return trimmedTitle
-        }
-        if let url = URL(string: urlString), let host = url.host, !host.isEmpty {
-            if let port = url.port {
-                return "\(host):\(port)"
-            }
-            return host
-        }
-        return "New Tab"
-    }
-
-    static func isLoopbackHost(_ host: String) -> Bool {
-        let normalized = host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        return normalized == "localhost"
-            || normalized == "127.0.0.1"
-            || normalized == "::1"
-            || normalized == "[::1]"
-            || normalized.hasSuffix(".localhost")
-    }
-
-    func load(url: URL) {
-        lastError = nil
-        urlString = url.absoluteString
-        if title == "New Tab", let host = url.host, !host.isEmpty {
-            title = url.port.map { "\(host):\($0)" } ?? host
-        }
-        var request = URLRequest(url: url)
-        request.cachePolicy = .useProtocolCachePolicy
-        webView.load(request)
-    }
-
-    func reload() {
-        lastError = nil
-        if webView.url != nil {
-            webView.reload()
-        } else if let url = URL(string: urlString) {
-            load(url: url)
-        }
-    }
-
-    func stopLoading() {
-        webView.stopLoading()
-    }
-
-    func goBack() {
-        if webView.canGoBack {
-            webView.goBack()
-        }
-    }
-
-    func goForward() {
-        if webView.canGoForward {
-            webView.goForward()
-        }
-    }
-
-    func setUserAgentMode(_ mode: LCBrowserUserAgentMode) {
-        guard userAgentMode != mode else { return }
-        userAgentMode = mode
-        webView.customUserAgent = mode.customUserAgent
-        if webView.url != nil {
-            webView.reload()
-        }
-    }
-
-    func clearDevTools() {
-        consoleLogs.removeAll(keepingCapacity: false)
-        networkLogs.removeAll(keepingCapacity: false)
-    }
-
-    func clearConsole() {
-        consoleLogs.removeAll(keepingCapacity: false)
-    }
-
-    func clearNetwork() {
-        networkLogs.removeAll(keepingCapacity: false)
-    }
-
-    func presentJSDialog(_ dialog: LCBrowserPendingJSDialog) {
-        pendingJSAlert?.cancelIfNeeded()
-        pendingJSAlert = dialog
-    }
-
-    func dismissPendingJSDialog() {
-        pendingJSAlert?.cancelIfNeeded()
-        pendingJSAlert = nil
-    }
-
-    func tearDown() {
-        guard !isTornDown else { return }
-        isTornDown = true
-
-        pendingJSAlert?.cancelIfNeeded()
-        pendingJSAlert = nil
-
-        for obs in observations {
-            obs.invalidate()
-        }
-        observations.removeAll()
-
-        webView.stopLoading()
-        webView.navigationDelegate = nil
-        webView.uiDelegate = nil
-        delegateBridge = nil
-
-        let controller = webView.configuration.userContentController
-        controller.removeScriptMessageHandler(forName: Self.devToolsHandlerName)
-        controller.removeAllUserScripts()
-    }
-
-    fileprivate func handleScriptMessage(_ message: WKScriptMessage) {
-        guard message.name == Self.devToolsHandlerName,
-              let body = message.body as? [String: Any],
-              let eventType = body["type"] as? String else {
-            return
-        }
-
-        switch eventType {
-        case "console":
-            let levelRaw = (body["level"] as? String ?? "log").lowercased()
-            let level = LCBrowserConsoleLevel(rawValue: levelRaw) ?? .log
-            let msg = body["message"] as? String ?? ""
-            let source = body["source"] as? String ?? ""
-            appendConsole(LCBrowserConsoleEntry(
-                level: level,
-                message: msg,
-                source: source
-            ))
-
-        case "network":
-            let method = (body["method"] as? String ?? "GET").uppercased()
-            let url = body["url"] as? String ?? ""
-            let status = (body["status"] as? NSNumber)?.intValue ?? 0
-            let durationMs = max(0, (body["durationMs"] as? NSNumber)?.intValue ?? 0)
-            let kindRaw = (body["kind"] as? String ?? "fetch").lowercased()
-            let kind = LCBrowserNetworkKind(rawValue: kindRaw) ?? .fetch
-            let errText = body["error"] as? String
-            appendNetwork(LCBrowserNetworkEntry(
-                method: method,
-                url: url,
-                status: status,
-                durationMs: durationMs,
-                kind: kind,
-                error: (errText?.isEmpty == false) ? errText : nil
-            ))
-
-        default:
-            break
-        }
-    }
-
-    private func appendConsole(_ entry: LCBrowserConsoleEntry) {
-        consoleLogs.append(entry)
-        if consoleLogs.count > Self.maxConsoleEntries {
-            consoleLogs.removeFirst(consoleLogs.count - Self.maxConsoleEntries)
-        }
-    }
-
-    private func appendNetwork(_ entry: LCBrowserNetworkEntry) {
-        networkLogs.append(entry)
-        if networkLogs.count > Self.maxNetworkEntries {
-            networkLogs.removeFirst(networkLogs.count - Self.maxNetworkEntries)
-        }
-    }
-
-    private func installObservations() {
-        observations = [
-            webView.observe(\.title, options: [.initial, .new]) { [weak self] _, _ in
-                Task { @MainActor [weak self] in
-                    guard let self, !self.isTornDown else { return }
-                    if let currentTitle = self.webView.title, !currentTitle.isEmpty {
-                        self.title = currentTitle
-                    }
-                }
-            },
-            webView.observe(\.url, options: [.initial, .new]) { [weak self] _, _ in
-                Task { @MainActor [weak self] in
-                    guard let self, !self.isTornDown else { return }
-                    if let currentURL = self.webView.url?.absoluteString, !currentURL.isEmpty {
-                        self.urlString = currentURL
-                    }
-                }
-            },
-            webView.observe(\.isLoading, options: [.initial, .new]) { [weak self] _, _ in
-                Task { @MainActor [weak self] in
-                    guard let self, !self.isTornDown else { return }
-                    self.isLoading = self.webView.isLoading
-                }
-            },
-            webView.observe(\.estimatedProgress, options: [.initial, .new]) { [weak self] _, _ in
-                Task { @MainActor [weak self] in
-                    guard let self, !self.isTornDown else { return }
-                    self.estimatedProgress = self.webView.estimatedProgress
-                }
-            },
-            webView.observe(\.canGoBack, options: [.initial, .new]) { [weak self] _, _ in
-                Task { @MainActor [weak self] in
-                    guard let self, !self.isTornDown else { return }
-                    self.canGoBack = self.webView.canGoBack
-                }
-            },
-            webView.observe(\.canGoForward, options: [.initial, .new]) { [weak self] _, _ in
-                Task { @MainActor [weak self] in
-                    guard let self, !self.isTornDown else { return }
-                    self.canGoForward = self.webView.canGoForward
-                }
-            }
-        ]
-    }
-
-    // MARK: - .atDocumentStart DevTools Bootstrap
-
-    private static let devToolsBootstrapScript = #"""
-    (function() {
-      try {
-        if (window.__lcDevToolsInstalled) { return; }
-        window.__lcDevToolsInstalled = true;
-
-        function post(payload) {
-          try {
-            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.lcDevTools) {
-              window.webkit.messageHandlers.lcDevTools.postMessage(payload);
-            }
-          } catch (_) {}
-        }
-
-        function formatArg(val) {
-          try {
-            if (val === null) return "null";
-            if (val === undefined) return "undefined";
-            var t = typeof val;
-            if (t === "string") return val.length > 2000 ? val.slice(0, 2000) + "…" : val;
-            if (t === "number" || t === "boolean" || t === "bigint" || t === "symbol") return String(val);
-            if (val instanceof Error) {
-              return val.stack ? String(val.stack) : (val.name + ": " + val.message);
-            }
-            var seen = typeof WeakSet !== "undefined" ? new WeakSet() : null;
-            var json = JSON.stringify(val, function(key, value) {
-              if (typeof value === "object" && value !== null) {
-                if (seen) {
-                  if (seen.has(value)) return "[Circular]";
-                  seen.add(value);
-                }
-              }
-              if (typeof value === "bigint") return value.toString();
-              return value;
-            });
-            if (typeof json === "string") {
-              return json.length > 2000 ? json.slice(0, 2000) + "…" : json;
-            }
-            return String(val);
-          } catch (_) {
-            try { return String(val); } catch (__) { return "[Unserializable]"; }
-          }
-        }
-
-        function currentSource() {
-          try { return String(window.location && window.location.href ? window.location.href : ""); } catch (_) { return ""; }
-        }
-
-        // 1. Console hooks
-        var levels = ["log", "info", "warn", "error", "debug"];
-        if (window.console) {
-          for (var i = 0; i < levels.length; i++) {
-            (function(lvl) {
-              try {
-                var orig = window.console[lvl];
-                if (typeof orig !== "function") return;
-                window.console[lvl] = function() {
-                  try {
-                    var parts = [];
-                    for (var j = 0; j < arguments.length; j++) {
-                      parts.push(formatArg(arguments[j]));
-                    }
-                    post({
-                      type: "console",
-                      level: lvl,
-                      message: parts.join(" "),
-                      source: currentSource()
-                    });
-                  } catch (_) {}
-                  return orig.apply(this, arguments);
-                };
-              } catch (_) {}
-            })(levels[i]);
-          }
-        }
-
-        // 2. Global error & unhandled rejection hooks
-        try {
-          window.addEventListener("error", function(ev) {
-            try {
-              var msg = (ev && ev.message) ? String(ev.message) : "Script error";
-              var src = (ev && ev.filename) ? (ev.filename + ":" + (ev.lineno || 0) + ":" + (ev.colno || 0)) : currentSource();
-              post({ type: "console", level: "error", message: msg, source: src });
-            } catch (_) {}
-          }, true);
-        } catch (_) {}
-
-        try {
-          window.addEventListener("unhandledrejection", function(ev) {
-            try {
-              var reason = ev ? ev.reason : "Unknown rejection";
-              post({
-                type: "console",
-                level: "error",
-                message: "Unhandled Promise Rejection: " + formatArg(reason),
-                source: currentSource()
-              });
-            } catch (_) {}
-          });
-        } catch (_) {}
-
-        // 3. window.fetch hook
-        try {
-          if (typeof window.fetch === "function") {
-            var origFetch = window.fetch;
-            window.fetch = function(input, init) {
-              var method = "GET";
-              var url = "";
-              var start = Date.now();
-              try {
-                if (typeof input === "string") {
-                  url = input;
-                } else if (input && typeof input.url === "string") {
-                  url = input.url;
-                  if (input.method) method = String(input.method).toUpperCase();
-                } else if (input) {
-                  url = String(input);
-                }
-                if (init && init.method) {
-                  method = String(init.method).toUpperCase();
-                }
-              } catch (_) {}
-
-              var promise;
-              try {
-                promise = origFetch.apply(this, arguments);
-              } catch (syncErr) {
-                post({
-                  type: "network",
-                  kind: "fetch",
-                  method: method,
-                  url: url,
-                  status: 0,
-                  durationMs: Date.now() - start,
-                  error: formatArg(syncErr)
-                });
-                throw syncErr;
-              }
-
-              if (promise && typeof promise.then === "function") {
-                return promise.then(function(response) {
-                  try {
-                    post({
-                      type: "network",
-                      kind: "fetch",
-                      method: method,
-                      url: (response && response.url) ? String(response.url) : url,
-                      status: (response && typeof response.status === "number") ? response.status : 0,
-                      durationMs: Date.now() - start,
-                      error: null
-                    });
-                  } catch (_) {}
-                  return response;
-                }, function(err) {
-                  try {
-                    post({
-                      type: "network",
-                      kind: "fetch",
-                      method: method,
-                      url: url,
-                      status: 0,
-                      durationMs: Date.now() - start,
-                      error: formatArg(err)
-                    });
-                  } catch (_) {}
-                  throw err;
-                });
-              }
-              return promise;
-            };
-          }
-        } catch (_) {}
-
-        // 4. XMLHttpRequest hook
-        try {
-          if (typeof window.XMLHttpRequest === "function" && window.XMLHttpRequest.prototype) {
-            var xhrProto = window.XMLHttpRequest.prototype;
-            var origOpen = xhrProto.open;
-            var origSend = xhrProto.send;
-
-            if (typeof origOpen === "function" && typeof origSend === "function") {
-              xhrProto.open = function(method, url) {
-                try {
-                  this.__lcMethod = method ? String(method).toUpperCase() : "GET";
-                  this.__lcUrl = url ? String(url) : "";
-                } catch (_) {}
-                return origOpen.apply(this, arguments);
-              };
-
-              xhrProto.send = function() {
-                try {
-                  var xhr = this;
-                  var start = Date.now();
-                  var method = xhr.__lcMethod || "GET";
-                  var url = xhr.__lcUrl || "";
-                  var reported = false;
-                  var report = function(errText) {
-                    if (reported) return;
-                    reported = true;
-                    try {
-                      var finalUrl = (xhr.responseURL && xhr.responseURL.length > 0) ? String(xhr.responseURL) : url;
-                      var status = typeof xhr.status === "number" ? xhr.status : 0;
-                      post({
-                        type: "network",
-                        kind: "xhr",
-                        method: method,
-                        url: finalUrl,
-                        status: status,
-                        durationMs: Date.now() - start,
-                        error: errText || (status === 0 ? "Network error or aborted" : null)
-                      });
-                    } catch (_) {}
-                  };
-                  xhr.addEventListener("loadend", function() { report(null); });
-                  xhr.addEventListener("error", function() { report("XHR network error"); });
-                  xhr.addEventListener("timeout", function() { report("XHR timeout"); });
-                  xhr.addEventListener("abort", function() { report("XHR aborted"); });
-                } catch (_) {}
-                return origSend.apply(this, arguments);
-              };
-            }
-          }
-        } catch (_) {}
-      } catch (_) {}
-    })();
-    """#
-}
 
 // MARK: - Browser Manager Singleton
 
@@ -957,14 +20,26 @@ final class LCLinuxBrowserTabModel: Identifiable {
 final class LCLinuxBrowserManager {
     static let shared = LCLinuxBrowserManager()
 
+    static let maxTabs = 16
     private static let bookmarksStorageKey = "LCLinuxBrowser.bookmarks.v1"
     private static let recentURLsStorageKey = "LCLinuxBrowser.recentURLs.v1"
     private static let maxRecentURLs = 30
 
     var tabs: [LCLinuxBrowserTabModel] = []
-    var activeTabId: UUID? = nil
+    var activeTabId: UUID? = nil {
+        didSet {
+            if oldValue != activeTabId,
+               let oldId = oldValue,
+               let previousTab = tabs.first(where: { $0.id == oldId }) {
+                previousTab.dismissPendingJSDialog()
+            }
+        }
+    }
     var bookmarks: [LCBrowserBookmark] = []
     var recentURLs: [String] = []
+    var noticeMessage: String? = nil
+
+    @ObservationIgnored nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
 
     var activeTab: LCLinuxBrowserTabModel? {
         if let activeTabId, let match = tabs.first(where: { $0.id == activeTabId }) {
@@ -973,9 +48,39 @@ final class LCLinuxBrowserManager {
         return tabs.first
     }
 
+    var isAtTabLimit: Bool {
+        tabs.count >= Self.maxTabs
+    }
+
     private init() {
         loadBookmarks()
         loadRecentURLs()
+        installMemoryWarningObserver()
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func installMemoryWarningObserver() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleMemoryWarning()
+            }
+        }
+    }
+
+    func handleMemoryWarning() {
+        let currentActiveId = activeTab?.id
+        for tab in tabs {
+            tab.trimForMemoryWarning(keepActive: tab.id == currentActiveId)
+        }
     }
 
     func ensureInitialTab() {
@@ -986,18 +91,34 @@ final class LCLinuxBrowserManager {
         }
     }
 
+    func selectTab(id: UUID) {
+        guard tabs.contains(where: { $0.id == id }) else { return }
+        activeTabId = id
+    }
+
     @discardableResult
     func newTab(urlString: String? = nil, select: Bool = true) -> LCLinuxBrowserTabModel {
+        let trimmedURL = urlString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if tabs.count >= Self.maxTabs, let reused = activeTab ?? tabs.last {
+            noticeMessage = "Tab limit reached (\(Self.maxTabs) tabs). Close a tab to open another."
+            if select {
+                activeTabId = reused.id
+            }
+            if !trimmedURL.isEmpty, let resolved = Self.resolveURL(from: trimmedURL) {
+                reused.load(url: resolved)
+            }
+            return reused
+        }
+
         let inheritedUA = activeTab?.userAgentMode ?? .mobile
         let tab = LCLinuxBrowserTabModel(userAgentMode: inheritedUA)
         tabs.append(tab)
         if select || activeTabId == nil {
             activeTabId = tab.id
         }
-        if let urlString, !urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if let resolved = Self.resolveURL(from: urlString) {
-                tab.load(url: resolved)
-            }
+        if !trimmedURL.isEmpty, let resolved = Self.resolveURL(from: trimmedURL) {
+            tab.load(url: resolved)
         }
         return tab
     }
@@ -1005,6 +126,7 @@ final class LCLinuxBrowserManager {
     func closeTab(id: UUID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         let removed = tabs.remove(at: index)
+        removed.dismissPendingJSDialog()
         removed.tearDown()
 
         if tabs.isEmpty {
@@ -1068,32 +190,24 @@ final class LCLinuxBrowserManager {
         tab.setUserAgentMode(next)
     }
 
+    /// Evaluates JavaScript ONCE via `callAsyncJavaScript` and formats any return
+    /// value (including `undefined`, Promises, DOM nodes, BigInt, circular objects)
+    /// into a string inside the page world so WebKit never throws unsupported-type
+    /// errors or re-executes side-effecting expressions.
     func evaluateJavaScript(_ script: String, tabId: UUID? = nil) async throws -> String {
         guard let target = tab(for: tabId) else {
             throw LCLinuxBrowserError.noActiveTab
         }
 
+        let functionBody = Self.buildSingleShotAsyncJSBody(for: script)
         do {
-            let result = try await target.webView.evaluateJavaScript(script)
+            let result = try await target.webView.callAsyncJavaScript(
+                functionBody,
+                arguments: [:],
+                in: nil,
+                contentWorld: .page
+            )
             return Self.formatJSResult(result)
-        } catch let wkError as WKError where wkError.code == .javaScriptResultTypeIsUnsupported {
-            // Fallback for expressions returning undefined, functions, or DOM nodes.
-            let wrapped = """
-            (function() {
-              var __lcRes = (function() { return (\(script)); })();
-              if (__lcRes === undefined) return "undefined";
-              if (__lcRes === null) return "null";
-              if (typeof __lcRes === "string") return __lcRes;
-              if (typeof __lcRes === "number" || typeof __lcRes === "boolean") return String(__lcRes);
-              try { return JSON.stringify(__lcRes, null, 2); } catch (_) { return String(__lcRes); }
-            })()
-            """
-            do {
-                let fallback = try await target.webView.evaluateJavaScript(wrapped)
-                return Self.formatJSResult(fallback)
-            } catch {
-                return "undefined"
-            }
         } catch {
             throw LCLinuxBrowserError.javaScriptFailed(error.localizedDescription)
         }
@@ -1302,6 +416,102 @@ final class LCLinuxBrowserManager {
         }
         let allowedHostChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-."))
         return host.unicodeScalars.allSatisfy { allowedHostChars.contains($0) }
+    }
+
+    // MARK: - Single-Shot Async JS Formatting
+
+    private static func buildSingleShotAsyncJSBody(for rawScript: String) -> String {
+        let trimmed = rawScript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutTrailingSemicolon: String
+        if trimmed.hasSuffix(";") {
+            withoutTrailingSemicolon = String(trimmed.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            withoutTrailingSemicolon = trimmed
+        }
+
+        let invocation: String
+        if looksLikeStatementBlock(trimmed, stripped: withoutTrailingSemicolon) {
+            invocation = """
+            const __lcVal = await (async () => {
+            \(trimmed)
+            })();
+            """
+        } else {
+            invocation = """
+            const __lcVal = await (async () => (
+            \(withoutTrailingSemicolon)
+            ))();
+            """
+        }
+
+        return """
+        const __lcFormat = (val) => {
+          if (val === undefined) return "undefined";
+          if (val === null) return "null";
+          const t = typeof val;
+          if (t === "string") return val;
+          if (t === "number" || t === "boolean" || t === "bigint" || t === "symbol" || t === "function") return String(val);
+          if (val instanceof Error) return val.stack ? String(val.stack) : (val.name + ": " + val.message);
+          if (typeof Element !== "undefined" && val instanceof Element) {
+            try {
+              const html = String(val.outerHTML || "");
+              return html.length > 1000 ? html.slice(0, 1000) + "…" : html;
+            } catch (_) {
+              return String(val);
+            }
+          }
+          try {
+            const seen = typeof WeakSet !== "undefined" ? new WeakSet() : null;
+            const json = JSON.stringify(val, (_, value) => {
+              if (typeof value === "object" && value !== null && seen) {
+                if (seen.has(value)) return "[Circular]";
+                seen.add(value);
+              }
+              if (typeof value === "bigint") return value.toString();
+              return value;
+            }, 2);
+            if (typeof json === "string") return json;
+          } catch (_) {}
+          try { return String(val); } catch (_) { return "[Unserializable]"; }
+        };
+        \(invocation)
+        return __lcFormat(__lcVal);
+        """
+    }
+
+    private static func looksLikeStatementBlock(_ raw: String, stripped: String) -> Bool {
+        guard !stripped.isEmpty else { return true }
+        let statementPrefixes = [
+            "return ", "return;", "const ", "let ", "var ",
+            "if ", "if(", "for ", "for(", "while ", "while(",
+            "switch ", "switch(", "try ", "try{", "throw ",
+            "class ", "function ", "async function ", "do ", "do{"
+        ]
+        if statementPrefixes.contains(where: { stripped.hasPrefix($0) }) {
+            return true
+        }
+        // Multiple statements separated by semicolons outside quotes
+        var inSingle = false
+        var inDouble = false
+        var inBacktick = false
+        var escaped = false
+        for ch in stripped {
+            if escaped {
+                escaped = false
+                continue
+            }
+            if ch == "\\" && (inSingle || inDouble || inBacktick) {
+                escaped = true
+                continue
+            }
+            if ch == "'" && !inDouble && !inBacktick { inSingle.toggle(); continue }
+            if ch == "\"" && !inSingle && !inBacktick { inDouble.toggle(); continue }
+            if ch == "`" && !inSingle && !inDouble { inBacktick.toggle(); continue }
+            if ch == ";" && !inSingle && !inDouble && !inBacktick {
+                return true
+            }
+        }
+        return false
     }
 
     private static func formatJSResult(_ result: Any?) -> String {

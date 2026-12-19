@@ -4,14 +4,14 @@
 //
 //  Native iOS 27 Liquid Glass Browser tab for the Linux Workspace Hub with
 //  persistent multi-tab WKWebView hosting, 1-tap localhost loopback pills for
-//  forwarded Linux ports, collapsible DevTools drawer (Console, Network, JS REPL),
-//  bookmarks sheet, JS dialog bridging, and Ask Agent float integration.
+//  forwarded Linux ports, collapsible DevTools drawer, bookmarks sheet,
+//  safe JS dialog bridging, and Ask Agent float integration.
 //
 
 import SwiftUI
+import SwiptermKit
 import UIKit
 import WebKit
-import SwiptermKit
 
 // MARK: - Persistent WKWebView Host
 
@@ -53,24 +53,6 @@ private struct LCLinuxWebViewHost: UIViewRepresentable {
     }
 }
 
-// MARK: - DevTools Drawer Models
-
-private enum LCBrowserDevToolsTab: String, CaseIterable, Identifiable {
-    case console = "Console"
-    case network = "Network"
-    case repl = "REPL"
-
-    var id: String { rawValue }
-}
-
-private struct LCBrowserREPLEntry: Identifiable {
-    let id = UUID()
-    let expression: String
-    let output: String
-    let isError: Bool
-    let timestamp = Date()
-}
-
 // MARK: - Main Browser Tab View
 
 struct LCLinuxBrowserTab: View {
@@ -85,13 +67,12 @@ struct LCLinuxBrowserTab: View {
 
     @State private var showDevTools = false
     @State private var selectedDevToolsTab: LCBrowserDevToolsTab = .console
-    @State private var replInput: String = ""
-    @State private var replHistory: [LCBrowserREPLEntry] = []
-    @State private var isEvaluatingREPL = false
-    @State private var copiedFeedback = false
 
     @State private var showBookmarksSheet = false
     @State private var showShareSheet = false
+
+    @State private var presentedJSDialog: LCBrowserPendingJSDialog?
+    @State private var isJSDialogPresented = false
     @State private var jsPromptInput = ""
 
     private var activeTab: LCLinuxBrowserTabModel? {
@@ -139,19 +120,47 @@ struct LCLinuxBrowserTab: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if showDevTools, let tab = activeTab {
-                    devToolsDrawer(for: tab)
-                        .frame(height: max(220, min(geometry.size.height * 0.38, 400)))
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    LCLinuxBrowserDevToolsDrawer(
+                        tab: tab,
+                        browserManager: browserManager,
+                        selectedTab: $selectedDevToolsTab,
+                        onClose: {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                showDevTools = false
+                            }
+                        }
+                    )
+                    .frame(height: max(220, min(geometry.size.height * 0.38, 400)))
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .background(Color(.systemBackground))
         }
+        .overlay(alignment: .bottom) {
+            if let notice = browserManager.noticeMessage, !notice.isEmpty {
+                Text(notice)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .glassEffect(.regular, in: .capsule)
+                    .padding(.bottom, 12)
+                    .transition(.opacity)
+            }
+        }
+        .task(id: browserManager.noticeMessage) {
+            guard browserManager.noticeMessage != nil else { return }
+            try? await Task.sleep(for: .seconds(2.4))
+            guard !Task.isCancelled else { return }
+            browserManager.noticeMessage = nil
+        }
         .onAppear {
             browserManager.ensureInitialTab()
             syncAddressFieldFromActiveTab()
+            syncPendingJSDialogFromActiveTab()
         }
         .onChange(of: browserManager.activeTabId) { _, _ in
             syncAddressFieldFromActiveTab()
+            syncPendingJSDialogFromActiveTab()
         }
         .onChange(of: activeTab?.urlString ?? "") { _, newValue in
             if !isAddressFieldFocused {
@@ -159,10 +168,20 @@ struct LCLinuxBrowserTab: View {
             }
         }
         .onChange(of: activeTab?.pendingJSAlert?.id) { _, _ in
-            if case .prompt(let defaultText) = activeTab?.pendingJSAlert?.kind {
-                jsPromptInput = defaultText ?? ""
-            } else {
-                jsPromptInput = ""
+            syncPendingJSDialogFromActiveTab()
+        }
+        .onChange(of: isJSDialogPresented) { _, isPresented in
+            guard !isPresented, let remaining = presentedJSDialog else { return }
+            // Defer one MainActor turn so tapping OK/Cancel resolves the dialog
+            // before any fallback cancellation can run.
+            Task { @MainActor in
+                if presentedJSDialog?.id == remaining.id {
+                    remaining.cancelIfNeeded()
+                    presentedJSDialog = nil
+                    if activeTab?.pendingJSAlert?.id == remaining.id {
+                        activeTab?.pendingJSAlert = nil
+                    }
+                }
             }
         }
         .sheet(isPresented: $showBookmarksSheet) {
@@ -181,38 +200,37 @@ struct LCLinuxBrowserTab: View {
         }
         .alert(
             jsDialogTitle,
-            isPresented: jsDialogPresentedBinding
-        ) {
-            if let dialog = activeTab?.pendingJSAlert {
-                switch dialog.kind {
-                case .alert:
-                    Button("OK") {
-                        dialog.resolveAlert()
-                        activeTab?.pendingJSAlert = nil
-                    }
-                case .confirm:
-                    Button("Cancel", role: .cancel) {
-                        dialog.resolveConfirm(false)
-                        activeTab?.pendingJSAlert = nil
-                    }
-                    Button("OK") {
-                        dialog.resolveConfirm(true)
-                        activeTab?.pendingJSAlert = nil
-                    }
-                case .prompt:
-                    TextField("Enter value", text: $jsPromptInput)
-                    Button("Cancel", role: .cancel) {
-                        dialog.resolvePrompt(nil)
-                        activeTab?.pendingJSAlert = nil
-                    }
-                    Button("OK") {
-                        dialog.resolvePrompt(jsPromptInput)
-                        activeTab?.pendingJSAlert = nil
-                    }
+            isPresented: $isJSDialogPresented,
+            presenting: presentedJSDialog
+        ) { dialog in
+            switch dialog.kind {
+            case .alert:
+                Button("OK") {
+                    dialog.resolveAlert()
+                    clearResolvedJSDialog(dialog)
+                }
+            case .confirm:
+                Button("Cancel", role: .cancel) {
+                    dialog.resolveConfirm(false)
+                    clearResolvedJSDialog(dialog)
+                }
+                Button("OK") {
+                    dialog.resolveConfirm(true)
+                    clearResolvedJSDialog(dialog)
+                }
+            case .prompt:
+                TextField("Enter value", text: $jsPromptInput)
+                Button("Cancel", role: .cancel) {
+                    dialog.resolvePrompt(nil)
+                    clearResolvedJSDialog(dialog)
+                }
+                Button("OK") {
+                    dialog.resolvePrompt(jsPromptInput)
+                    clearResolvedJSDialog(dialog)
                 }
             }
-        } message: {
-            Text(activeTab?.pendingJSAlert?.message ?? "")
+        } message: { dialog in
+            Text(dialog.message)
         }
     }
 
@@ -309,6 +327,7 @@ struct LCLinuxBrowserTab: View {
                             .glassEffect(.regular.interactive(), in: .capsule)
                     }
                     .buttonStyle(.plain)
+                    .opacity(browserManager.isAtTabLimit ? 0.5 : 1)
                     .accessibilityLabel("New Browser Tab")
 
                     devToolsToggleButton
@@ -502,7 +521,6 @@ struct LCLinuxBrowserTab: View {
 
             Button(role: .destructive) {
                 activeTab?.clearDevTools()
-                replHistory.removeAll()
             } label: {
                 Label("Clear DevTools", systemImage: "trash")
             }
@@ -560,6 +578,7 @@ struct LCLinuxBrowserTab: View {
                                 .glassEffect(.regular.interactive(), in: .circle)
                         }
                         .buttonStyle(.plain)
+                        .opacity(browserManager.isAtTabLimit ? 0.5 : 1)
                         .accessibilityLabel("New Tab")
                     }
                 }
@@ -574,7 +593,7 @@ struct LCLinuxBrowserTab: View {
         let isSelected = (tab.id == activeTab?.id)
         return HStack(spacing: 5) {
             Button {
-                browserManager.activeTabId = tab.id
+                browserManager.selectTab(id: tab.id)
             } label: {
                 HStack(spacing: 4) {
                     if tab.isLoading {
@@ -780,277 +799,7 @@ struct LCLinuxBrowserTab: View {
         .background(Color(.systemBackground))
     }
 
-    // MARK: - Collapsible DevTools Inspector Drawer
-
-    private func devToolsDrawer(for tab: LCLinuxBrowserTabModel) -> some View {
-        VStack(spacing: 0) {
-            Divider()
-
-            HStack(spacing: 8) {
-                Picker("DevTools Panel", selection: $selectedDevToolsTab) {
-                    ForEach(LCBrowserDevToolsTab.allCases) { panel in
-                        Text(devToolsSegmentTitle(panel, tab: tab)).tag(panel)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                if selectedDevToolsTab != .repl {
-                    Button {
-                        copyCurrentDevToolsPanel(tab: tab)
-                    } label: {
-                        Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityLabel("Copy Logs")
-                }
-
-                Button {
-                    clearCurrentDevToolsPanel(tab: tab)
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .accessibilityLabel("Clear Panel")
-
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        showDevTools = false
-                    }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .bold))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .accessibilityLabel("Close DevTools")
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-
-            Divider()
-
-            Group {
-                switch selectedDevToolsTab {
-                case .console:
-                    consoleInspectorList(entries: tab.consoleLogs)
-                case .network:
-                    networkInspectorList(entries: tab.networkLogs)
-                case .repl:
-                    replInspectorView(tab: tab)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .background(.ultraThinMaterial)
-        .glassEffect(.regular, in: .rect(cornerRadius: 0))
-    }
-
-    private func devToolsSegmentTitle(_ panel: LCBrowserDevToolsTab, tab: LCLinuxBrowserTabModel) -> String {
-        switch panel {
-        case .console:
-            return tab.consoleLogs.isEmpty ? "Console" : "Console (\(tab.consoleLogs.count))"
-        case .network:
-            return tab.networkLogs.isEmpty ? "Network" : "Network (\(tab.networkLogs.count))"
-        case .repl:
-            return "REPL"
-        }
-    }
-
-    @ViewBuilder
-    private func consoleInspectorList(entries: [LCBrowserConsoleEntry]) -> some View {
-        if entries.isEmpty {
-            ContentUnavailableView {
-                Label("No Console Logs", systemImage: "text.alignleft")
-                    .font(.subheadline)
-            } description: {
-                Text("console.log, warn, error, and uncaught exceptions appear here.")
-                    .font(.caption)
-            }
-        } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(entries.reversed()) { entry in
-                        HStack(alignment: .top, spacing: 6) {
-                            Text(entry.level.rawValue.uppercased())
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundStyle(consoleLevelColor(entry.level))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(consoleLevelColor(entry.level).opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.message)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(entry.level == .error ? .red : .primary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                                HStack(spacing: 6) {
-                                    Text(entry.timestamp, format: .dateTime.hour().minute().second())
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(.tertiary)
-                                    if !entry.source.isEmpty {
-                                        Text(entry.source)
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            entry.level == .error
-                                ? Color.red.opacity(0.06)
-                                : (entry.level == .warn ? Color.orange.opacity(0.06) : Color.clear)
-                        )
-                        Divider()
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func networkInspectorList(entries: [LCBrowserNetworkEntry]) -> some View {
-        if entries.isEmpty {
-            ContentUnavailableView {
-                Label("No Network Requests", systemImage: "network")
-                    .font(.subheadline)
-            } description: {
-                Text("fetch() and XMLHttpRequest traffic appears here.")
-                    .font(.caption)
-            }
-        } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(entries.reversed()) { entry in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(entry.method)
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(.primary)
-
-                                Text(entry.status == 0 ? "ERR" : "\(entry.status)")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(networkStatusColor(entry.status))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(networkStatusColor(entry.status).opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
-
-                                Text(entry.kind.rawValue.uppercased())
-                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-
-                                Spacer()
-
-                                Text("\(entry.durationMs) ms")
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-
-                            Text(entry.url)
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                                .truncationMode(.middle)
-                                .textSelection(.enabled)
-
-                            if let err = entry.error, !err.isEmpty {
-                                Text(err)
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.red)
-                                    .lineLimit(2)
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        Divider()
-                    }
-                }
-            }
-        }
-    }
-
-    private func replInspectorView(tab: LCLinuxBrowserTabModel) -> some View {
-        VStack(spacing: 0) {
-            if replHistory.isEmpty {
-                ContentUnavailableView {
-                    Label("JavaScript REPL", systemImage: "chevron.left.forwardslash.chevron.right")
-                        .font(.subheadline)
-                } description: {
-                    Text("Evaluate JavaScript live against \(tab.displayTitle).")
-                        .font(.caption)
-                }
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(replHistory.reversed()) { item in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("> \(item.expression)")
-                                    .font(.system(.caption, design: .monospaced).weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                Text(item.output)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(item.isError ? .red : .primary)
-                                    .textSelection(.enabled)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            Divider()
-                        }
-                    }
-                }
-            }
-
-            Divider()
-
-            HStack(spacing: 8) {
-                Text(">")
-                    .font(.system(.subheadline, design: .monospaced).weight(.bold))
-                    .foregroundStyle(Color.accentColor)
-
-                TextField("document.title", text: $replInput)
-                    .font(.system(.caption, design: .monospaced))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.send)
-                    .onSubmit {
-                        runREPLExpression()
-                    }
-
-                Button {
-                    runREPLExpression()
-                } label: {
-                    if isEvaluatingREPL {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "play.fill")
-                            .font(.caption.weight(.bold))
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(replInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isEvaluatingREPL)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-        }
-    }
-
-    // MARK: - Actions & Helpers
+    // MARK: - Actions & JS Dialog Helpers
 
     private func syncAddressFieldFromActiveTab() {
         addressText = activeTab?.urlString ?? ""
@@ -1070,179 +819,38 @@ struct LCLinuxBrowserTab: View {
         }
     }
 
-    private func runREPLExpression() {
-        let expr = replInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !expr.isEmpty else { return }
-        let targetTabId = activeTab?.id
-        replInput = ""
-        isEvaluatingREPL = true
-        Task { @MainActor in
-            defer { isEvaluatingREPL = false }
-            do {
-                let output = try await browserManager.evaluateJavaScript(expr, tabId: targetTabId)
-                replHistory.append(LCBrowserREPLEntry(expression: expr, output: output, isError: false))
-            } catch {
-                replHistory.append(LCBrowserREPLEntry(expression: expr, output: error.localizedDescription, isError: true))
+    private func syncPendingJSDialogFromActiveTab() {
+        guard let dialog = activeTab?.pendingJSAlert else {
+            isJSDialogPresented = false
+            presentedJSDialog = nil
+            jsPromptInput = ""
+            return
+        }
+
+        if presentedJSDialog?.id != dialog.id {
+            presentedJSDialog = dialog
+            if case .prompt(let defaultText) = dialog.kind {
+                jsPromptInput = defaultText ?? ""
+            } else {
+                jsPromptInput = ""
             }
         }
+        isJSDialogPresented = true
     }
 
-    private func copyCurrentDevToolsPanel(tab: LCLinuxBrowserTabModel) {
-        let text: String
-        switch selectedDevToolsTab {
-        case .console:
-            text = tab.consoleLogs.map { "[\($0.level.rawValue.uppercased())] \($0.message)" }.joined(separator: "\n")
-        case .network:
-            text = tab.networkLogs.map { "\($0.method) \($0.status) \($0.durationMs)ms \($0.url)" }.joined(separator: "\n")
-        case .repl:
-            text = replHistory.map { "> \($0.expression)\n\($0.output)" }.joined(separator: "\n")
+    private func clearResolvedJSDialog(_ dialog: LCBrowserPendingJSDialog) {
+        if presentedJSDialog?.id == dialog.id {
+            presentedJSDialog = nil
         }
-        guard !text.isEmpty else { return }
-        UIPasteboard.general.string = text
-        copiedFeedback = true
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.2))
-            copiedFeedback = false
+        if activeTab?.pendingJSAlert?.id == dialog.id {
+            activeTab?.pendingJSAlert = nil
         }
-    }
-
-    private func clearCurrentDevToolsPanel(tab: LCLinuxBrowserTabModel) {
-        switch selectedDevToolsTab {
-        case .console:
-            tab.clearConsole()
-        case .network:
-            tab.clearNetwork()
-        case .repl:
-            replHistory.removeAll()
-        }
-    }
-
-    private func consoleLevelColor(_ level: LCBrowserConsoleLevel) -> Color {
-        switch level {
-        case .log: return .primary
-        case .info: return .blue
-        case .warn: return .orange
-        case .error: return .red
-        case .debug: return .secondary
-        }
-    }
-
-    private func networkStatusColor(_ status: Int) -> Color {
-        switch status {
-        case 200..<300: return .green
-        case 300..<400: return .blue
-        case 400..<600, 0: return .red
-        default: return .secondary
-        }
+        isJSDialogPresented = false
+        jsPromptInput = ""
     }
 
     private var jsDialogTitle: String {
-        guard let dialog = activeTab?.pendingJSAlert else { return "Page Alert" }
+        guard let dialog = presentedJSDialog else { return "Page Alert" }
         return dialog.origin.isEmpty ? "Page Alert" : dialog.origin
-    }
-
-    private var jsDialogPresentedBinding: Binding<Bool> {
-        Binding(
-            get: { activeTab?.pendingJSAlert != nil },
-            set: { isPresented in
-                if !isPresented {
-                    activeTab?.dismissPendingJSDialog()
-                }
-            }
-        )
-    }
-}
-
-// MARK: - Bookmarks Sheet
-
-private struct LCLinuxBrowserBookmarksSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let browserManager: LCLinuxBrowserManager
-    let onSelectURL: (String) -> Void
-
-    @State private var newTitle = ""
-    @State private var newURL = ""
-    @State private var showAddSection = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if let active = browserManager.activeTab, !active.urlString.isEmpty {
-                    Section {
-                        Button {
-                            browserManager.addBookmark(title: active.displayTitle, url: active.urlString)
-                        } label: {
-                            Label("Bookmark Current Page", systemImage: "bookmark.fill")
-                        }
-                    }
-                }
-
-                if showAddSection {
-                    Section("New Bookmark") {
-                        TextField("Title", text: $newTitle)
-                        TextField("URL (e.g. http://127.0.0.1:8000)", text: $newURL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                        Button("Save Bookmark") {
-                            browserManager.addBookmark(title: newTitle, url: newURL)
-                            newTitle = ""
-                            newURL = ""
-                            showAddSection = false
-                        }
-                        .disabled(newURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-
-                Section("Bookmarks") {
-                    if browserManager.bookmarks.isEmpty {
-                        Text("No bookmarks saved yet.")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(browserManager.bookmarks) { bookmark in
-                            Button {
-                                onSelectURL(bookmark.url)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(bookmark.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text(bookmark.url)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                Button(role: .destructive) {
-                                    browserManager.removeBookmark(id: bookmark.id)
-                                } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Bookmarks")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        withAnimation {
-                            showAddSection.toggle()
-                        }
-                    } label: {
-                        Image(systemName: showAddSection ? "minus" : "plus")
-                    }
-                    .accessibilityLabel("Add Bookmark")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") {
-                        dismiss()
-                    }
-                }
-            }
-        }
     }
 }

@@ -155,11 +155,12 @@ enum LCAgentLiveContainerTools {
             ),
             LCAgentToolDefinition(
                 name: "app_update_settings",
-                description: "Safely update one or more per-app settings on an installed LiveContainer app (persisted to LCAppInfo.plist) and return a before/after diff.",
+                description: "Safely update one or more per-app settings on an installed LiveContainer app (persisted to LCAppInfo.plist), reset auto-clean stats, load/encode a JIT launch JS script, or read/update guest app Settings.bundle preferences, returning a before/after diff.",
                 inputSchema: schema(
                     properties: [
                         "bundle_id": prop("string", "Bundle identifier or relative .app folder name of the installed app."),
                         "name": prop("string", "Display name of the installed app (used if bundle_id is omitted)."),
+                        "container_folder_name": prop("string", "Optional container folderName or display name for Settings.bundle app_preferences (defaults to active selected container)."),
                         "settings": .object([
                             "type": .string("object"),
                             "description": .string("Map of per-app settings to update."),
@@ -181,13 +182,21 @@ enum LCAgentLiveContainerTools {
                                 "orientation_lock": enumProp(["disabled", "landscape", "portrait"], "Orientation lock."),
                                 "multitask_mode": enumProp(["default", "no", "yes"], "Multitask override (also accepts raw JSON boolean)."),
                                 "is_jit_needed": prop("boolean", "Require JIT (64-bit apps)."),
-                                "jit_launch_script_js": prop("string", "Custom JIT launch JS script, or '' to clear."),
+                                "jit_launch_script_js": prop("string", "Base64-encoded JIT launch JS script (legacy/direct), or '' to clear."),
+                                "jit_launch_script_path": prop("string", "Sandbox path (Documents/, StudioProjects/, AppGroup/, tmp/) to a local .js file to read and Base64-encode as the JIT launch script, or '' to clear."),
+                                "jit_launch_script_raw_js": prop("string", "Raw UTF-8 JavaScript source to Base64-encode and store as the JIT launch script, or '' to clear."),
                                 "helper_processes_support": prop("boolean", "Enable helper processes (64-bit apps)."),
                                 "classic_mode": prop("boolean", "Enable classic launch mode."),
                                 "selected_32bit_emulator": prop("string", "32-bit emulator selection, or '' to clear."),
                                 "debug_mode_enabled": prop("boolean", "Enable debug mode."),
                                 "auto_clean_cache_on_launch": prop("boolean", "Auto-clean cache on launch."),
-                                "remark": prop("string", "User note, or '' to clear.")
+                                "reset_autoclean_stats": prop("boolean", "When true, resets recorded auto-clean cache savings statistics for this app."),
+                                "remark": prop("string", "User note, or '' to clear."),
+                                "read_app_preferences": prop("boolean", "When true, reads and returns the guest app's Settings.bundle preferences for the target container."),
+                                "app_preferences": .object([
+                                    "type": .string("object"),
+                                    "description": .string("Map of guest app Settings.bundle preference keys to new values (use null to reset a key to its default).")
+                                ])
                             ])
                         ])
                     ],
@@ -308,13 +317,19 @@ enum LCAgentLiveContainerTools {
             ),
             LCAgentToolDefinition(
                 name: "app_clear_cache",
-                description: "Clear caches, temp files, host caches, or icon caches, reporting items/bytes freed. Preserves WebKit stores, active guest host-tmp folders, active LCStaging sessions, StudioModuleCache, and LCDownloads while any download is incomplete.",
+                description: "Estimate reclaimable cache/deep-clean bytes ('estimate') or clear caches, temp files, host caches, icon caches, or opt-in deep-clean targets ('deep_clean'), reporting items/bytes freed. Safe tiers preserve WebKit stores, active guest host-tmp folders, active LCStaging sessions, StudioModuleCache, and LCDownloads while any download is incomplete.",
                 inputSchema: schema(
                     properties: [
-                        "scope": enumProp(["app", "all_apps", "temp", "host_caches", "icons", "all"], "Cleanup scope."),
-                        "bundle_id": prop("string", "Target app bundle ID (required for scope='app')."),
-                        "name": prop("string", "Target app display name (if bundle_id omitted for scope='app')."),
-                        "reset_autoclean_stats": prop("boolean", "Reset recorded auto-clean savings stats for cleared app(s) (default false).")
+                        "scope": enumProp(["app", "all_apps", "temp", "host_caches", "icons", "all", "estimate", "deep_clean"], "Cleanup or read-only estimate scope."),
+                        "bundle_id": prop("string", "Target app bundle ID (required for scope='app'; optional for scope='estimate')."),
+                        "name": prop("string", "Target app display name (if bundle_id omitted for scope='app' or 'estimate')."),
+                        "reset_autoclean_stats": prop("boolean", "Reset recorded auto-clean savings stats for cleared app(s) (default false)."),
+                        "include_user_managed_assets": prop("boolean", "For scope='deep_clean': remove com.apple.UserManagedAssets caches (default false)."),
+                        "include_webkit_site_data": prop("boolean", "For scope='deep_clean': wipe all WebKit cookies/site data across containers (requires confirm=true; default false)."),
+                        "include_studio_module_cache": prop("boolean", "For scope='deep_clean': clear StudioModuleCache PCM cache (default false)."),
+                        "include_app_icon_caches": prop("boolean", "For scope='deep_clean': clear generated app icon caches (default false)."),
+                        "include_unused_containers_and_orphan_temp": prop("boolean", "For scope='deep_clean': permanently remove unbound/unused data containers, their Keychain/WebKit data, and orphan temp folders (requires confirm=true; default false)."),
+                        "confirm": prop("boolean", "Must be explicitly true for scope='deep_clean' when include_webkit_site_data or include_unused_containers_and_orphan_temp is true.")
                     ],
                     required: ["scope"]
                 )
@@ -818,6 +833,22 @@ enum LCAgentLiveContainerTools {
         lines.append("- settings:")
         lines.append(contentsOf: snap.settingsLines)
 
+        if let bundlePath = snap.bundlePath, !bundlePath.isEmpty,
+           let selectedContainer = snap.containers.first(where: { $0.isSelected }) ?? snap.containers.first,
+           let containerURL = selectedContainer.url {
+            let prefLines = await MainActor.run {
+                readGuestSettingsBundleLines(
+                    bundlePath: bundlePath,
+                    bundleId: snap.bundleId,
+                    containerURL: containerURL
+                )
+            }
+            if !prefLines.isEmpty {
+                lines.append("- settings_bundle_preferences (container=\(selectedContainer.name) [\(selectedContainer.folderName)]):")
+                lines.append(contentsOf: prefLines)
+            }
+        }
+
         return LCAgentToolExecutionOutcome(content: LCAgentToolRegistry.truncateOutput(lines.joined(separator: "\n")))
     }
 
@@ -848,6 +879,8 @@ enum LCAgentLiveContainerTools {
         var unchanged: [String] = []
         var warnings: [String] = []
         var errors: [String] = []
+        var readAppPrefsOutput: [String] = []
+        var shouldSaveAppInfo = false
 
         for key in settingsDict.keys.sorted() {
             let value = settingsDict[key]!
@@ -953,7 +986,198 @@ enum LCAgentLiveContainerTools {
                     unchanged.append("jit_launch_script_js: \(afterDesc)")
                 } else {
                     app.jitLaunchScriptJs = resolved
+                    shouldSaveAppInfo = true
                     changes.append("jit_launch_script_js: \(beforeDesc) -> \(afterDesc)")
+                }
+
+            case "jit_launch_script_path":
+                let current = (app.jitLaunchScriptJs?.isEmpty == false) ? app.jitLaunchScriptJs : nil
+                let beforeDesc = current.map { "set (\($0.count) base64 chars)" } ?? "(none)"
+                if case .null = value {
+                    if current == nil {
+                        unchanged.append("jit_launch_script_js: (none)")
+                    } else {
+                        app.jitLaunchScriptJs = nil
+                        shouldSaveAppInfo = true
+                        changes.append("jit_launch_script_js: \(beforeDesc) -> (none)")
+                    }
+                } else if let rawPath = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    if rawPath.isEmpty {
+                        if current == nil {
+                            unchanged.append("jit_launch_script_js: (none)")
+                        } else {
+                            app.jitLaunchScriptJs = nil
+                            shouldSaveAppInfo = true
+                            changes.append("jit_launch_script_js: \(beforeDesc) -> (none)")
+                        }
+                    } else {
+                        switch resolveAllowedLocalArtifactPath(rawPath) {
+                        case .failure(let err):
+                            errors.append("jit_launch_script_path: \(err.content)")
+                        case .success(let fileURL):
+                            do {
+                                let scriptData: Data = try await Task.detached(priority: .userInitiated) {
+                                    var isDir: ObjCBool = false
+                                    guard FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDir), !isDir.boolValue else {
+                                        throw "Script file not found at '\(rawPath)'."
+                                    }
+                                    let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+                                    if let size = (attrs[.size] as? NSNumber)?.uint64Value, size > 2 * 1024 * 1024 {
+                                        throw "Script file exceeds 2 MB limit."
+                                    }
+                                    return try Data(contentsOf: fileURL)
+                                }.value
+                                let encoded = scriptData.base64EncodedString()
+                                if current == encoded {
+                                    unchanged.append("jit_launch_script_js: set (\(encoded.count) base64 chars from \(fileURL.lastPathComponent))")
+                                } else {
+                                    app.jitLaunchScriptJs = encoded
+                                    shouldSaveAppInfo = true
+                                    changes.append("jit_launch_script_js: \(beforeDesc) -> set (\(scriptData.count) raw bytes -> \(encoded.count) base64 chars from '\(fileURL.lastPathComponent)')")
+                                }
+                            } catch {
+                                errors.append("jit_launch_script_path: \(error.localizedDescription)")
+                            }
+                        }
+                    }
+                } else {
+                    errors.append("jit_launch_script_path: expected string or null.")
+                }
+
+            case "jit_launch_script_raw_js":
+                let current = (app.jitLaunchScriptJs?.isEmpty == false) ? app.jitLaunchScriptJs : nil
+                let beforeDesc = current.map { "set (\($0.count) base64 chars)" } ?? "(none)"
+                if case .null = value {
+                    if current == nil {
+                        unchanged.append("jit_launch_script_js: (none)")
+                    } else {
+                        app.jitLaunchScriptJs = nil
+                        shouldSaveAppInfo = true
+                        changes.append("jit_launch_script_js: \(beforeDesc) -> (none)")
+                    }
+                } else if let rawJS = value.stringValue {
+                    if rawJS.isEmpty {
+                        if current == nil {
+                            unchanged.append("jit_launch_script_js: (none)")
+                        } else {
+                            app.jitLaunchScriptJs = nil
+                            shouldSaveAppInfo = true
+                            changes.append("jit_launch_script_js: \(beforeDesc) -> (none)")
+                        }
+                    } else {
+                        let rawData = Data(rawJS.utf8)
+                        if rawData.count > 2 * 1024 * 1024 {
+                            errors.append("jit_launch_script_raw_js: script exceeds 2 MB limit.")
+                            continue
+                        }
+                        let encoded = rawData.base64EncodedString()
+                        if current == encoded {
+                            unchanged.append("jit_launch_script_js: set (\(encoded.count) base64 chars)")
+                        } else {
+                            app.jitLaunchScriptJs = encoded
+                            shouldSaveAppInfo = true
+                            changes.append("jit_launch_script_js: \(beforeDesc) -> set (\(rawData.count) UTF-8 bytes -> \(encoded.count) base64 chars)")
+                        }
+                    }
+                } else {
+                    errors.append("jit_launch_script_raw_js: expected string or null.")
+                }
+
+            case "reset_autoclean_stats", "reset_auto_clean_stats":
+                guard let flag = value.boolValue else {
+                    errors.append("reset_autoclean_stats: expected boolean.")
+                    continue
+                }
+                if flag {
+                    if app.appInfo is BuiltInSideStoreAppInfo {
+                        warnings.append("reset_autoclean_stats: not applicable to built-in SideStore.")
+                    } else {
+                        let prevTotal = app.appInfo.autoCleanTotalBytesSaved
+                        app.appInfo.resetAutoCleanStats()
+                        shouldSaveAppInfo = true
+                        changes.append("reset_autoclean_stats: cleared (was \(formatBytes(prevTotal)))")
+                    }
+                } else {
+                    unchanged.append("reset_autoclean_stats: false")
+                }
+
+            case "read_app_preferences":
+                guard let flag = value.boolValue else {
+                    errors.append("read_app_preferences: expected boolean.")
+                    continue
+                }
+                if flag {
+                    guard let bundlePath = app.appInfo.bundlePath(), !bundlePath.isEmpty else {
+                        errors.append("read_app_preferences: app bundle path unavailable.")
+                        continue
+                    }
+                    let containerQuery = trimmedArg(args, "container_folder_name")
+                    let targetContainer: LCContainer?
+                    if containerQuery.isEmpty {
+                        targetContainer = app.uiSelectedContainer ?? app.uiContainers.first
+                    } else {
+                        targetContainer = matchContainer(in: app.uiContainers, query: containerQuery)
+                    }
+                    guard let container = targetContainer else {
+                        errors.append("read_app_preferences: target container not found (launch app or create a container first).")
+                        continue
+                    }
+                    do {
+                        let (containerURL, stopAccess) = try resolveAccessibleContainerURL(container)
+                        defer { stopAccess() }
+                        let prefLines = readGuestSettingsBundleLines(
+                            bundlePath: bundlePath,
+                            bundleId: app.bundleIdentifier,
+                            containerURL: containerURL
+                        )
+                        if prefLines.isEmpty {
+                            readAppPrefsOutput = ["  (app has no Settings.bundle preferences)"]
+                        } else {
+                            readAppPrefsOutput = prefLines
+                        }
+                    } catch {
+                        errors.append("read_app_preferences: \(error.localizedDescription)")
+                    }
+                }
+
+            case "app_preferences":
+                guard let prefUpdates = value.objectValue else {
+                    errors.append("app_preferences: expected JSON object of {key: value | null}.")
+                    continue
+                }
+                if prefUpdates.isEmpty {
+                    unchanged.append("app_preferences: (empty)")
+                    continue
+                }
+                guard let bundlePath = app.appInfo.bundlePath(), !bundlePath.isEmpty else {
+                    errors.append("app_preferences: app bundle path unavailable.")
+                    continue
+                }
+                let containerQuery = trimmedArg(args, "container_folder_name")
+                let targetContainer: LCContainer?
+                if containerQuery.isEmpty {
+                    targetContainer = app.uiSelectedContainer ?? app.uiContainers.first
+                } else {
+                    targetContainer = matchContainer(in: app.uiContainers, query: containerQuery)
+                }
+                guard let container = targetContainer else {
+                    errors.append("app_preferences: target container not found (specify container_folder_name or create a container first).")
+                    continue
+                }
+                do {
+                    let (containerURL, stopAccess) = try resolveAccessibleContainerURL(container)
+                    defer { stopAccess() }
+                    applyGuestSettingsBundleUpdates(
+                        updates: prefUpdates,
+                        bundlePath: bundlePath,
+                        bundleId: app.bundleIdentifier,
+                        containerURL: containerURL,
+                        changes: &changes,
+                        unchanged: &unchanged,
+                        errors: &errors
+                    )
+                } catch {
+                    errors.append("app_preferences: \(error.localizedDescription)")
                 }
 
             case "selected_32bit_emulator", "selected_32_bit_emulator", "selected32_bit_emulator":
@@ -1071,18 +1295,27 @@ enum LCAgentLiveContainerTools {
             }
         }
 
-        if !changes.isEmpty {
+        if !changes.isEmpty || shouldSaveAppInfo {
             app.appInfo.save()
             LCLaunchCatalogSync.syncFromSharedModel()
         }
 
         var lines: [String] = []
         if changes.isEmpty {
-            lines.append("No settings were changed for '\(app.displayName)' (\(app.bundleIdentifier)).")
+            if readAppPrefsOutput.isEmpty {
+                lines.append("No settings were changed for '\(app.displayName)' (\(app.bundleIdentifier)).")
+            } else {
+                lines.append("Guest app Settings.bundle preferences for '\(app.displayName)' (\(app.bundleIdentifier)):")
+                lines.append(contentsOf: readAppPrefsOutput)
+            }
         } else {
             lines.append("Updated \(changes.count) setting(s) for '\(app.displayName)' (\(app.bundleIdentifier)):")
             for c in changes {
                 lines.append("  - \(c)")
+            }
+            if !readAppPrefsOutput.isEmpty {
+                lines.append("Settings.bundle preferences:")
+                lines.append(contentsOf: readAppPrefsOutput)
             }
         }
         if !unchanged.isEmpty {
@@ -2701,11 +2934,102 @@ enum LCAgentLiveContainerTools {
     ) async -> LCAgentToolExecutionOutcome {
         let scope = trimmedArg(args, "scope").lowercased()
         let resetAutoCleanStats = args["reset_autoclean_stats"]?.boolValue ?? false
-        guard ["app", "all_apps", "temp", "host_caches", "icons", "all"].contains(scope) else {
-            return errorOutcome("Invalid scope '\(scope)'. Allowed: app, all_apps, temp, host_caches, icons, all.")
+        guard ["app", "all_apps", "temp", "host_caches", "icons", "all", "estimate", "deep_clean"].contains(scope) else {
+            return errorOutcome("Invalid scope '\(scope)'. Allowed: app, all_apps, temp, host_caches, icons, all, estimate, deep_clean.")
         }
 
         switch scope {
+        case "estimate":
+            let bundleId = trimmedArg(args, "bundle_id")
+            let name = trimmedArg(args, "name")
+            let model = await MainActor.run { DataManager.shared.model }
+            var lines: [String] = []
+
+            if !bundleId.isEmpty || !name.isEmpty {
+                let targetResult: ToolResolution<LCAppModel> = await MainActor.run {
+                    guard let app = LCAgentToolRegistry.findInstalledApp(in: model, bundleId: bundleId, name: name) else {
+                        return .failure(appNotFoundOutcome(model: model, bundleId: bundleId, name: name))
+                    }
+                    return .success(app)
+                }
+                let targetApp: LCAppModel
+                switch targetResult {
+                case .success(let resolvedApp): targetApp = resolvedApp
+                case .failure(let err): return err
+                }
+                do {
+                    try await requireUnlockedIfNeeded(targetApp)
+                } catch {
+                    return errorOutcome(error.localizedDescription)
+                }
+                await MainActor.run {
+                    progressHandler?("Estimating cache size…", targetApp.displayName)
+                }
+                let appBytes = await LCCacheCleaner.estimateReclaimableBytes(for: targetApp)
+                let appDisplay = await MainActor.run { "\(targetApp.displayName) (\(targetApp.bundleIdentifier))" }
+                lines.append("Reclaimable cache estimate for '\(appDisplay)':")
+                lines.append("- app_reclaimable: \(formatBytes(appBytes)) (\(formatMB(appBytes)), \(appBytes) bytes)")
+                lines.append("")
+            }
+
+            await MainActor.run {
+                progressHandler?("Estimating reclaimable caches…", "Global & Deep Clean")
+            }
+            let globalBytes = await LCCacheCleaner.estimateGlobalReclaimableBytes(sharedModel: model)
+            let deep = await LCCacheCleaner.estimateDeepCleanBytes(sharedModel: model)
+            lines.append("Global Safe Clean & Deep Clean Estimates (read-only):")
+            lines.append("- global_safe_reclaimable: \(formatBytes(globalBytes)) (\(formatMB(globalBytes)), \(globalBytes) bytes)")
+            lines.append("- deep_clean.user_managed_assets: \(formatBytes(deep.userManagedAssetsBytes)) (\(deep.userManagedAssetsBytes) bytes)")
+            lines.append("- deep_clean.studio_module_cache: \(formatBytes(deep.studioModuleCacheBytes)) (\(deep.studioModuleCacheBytes) bytes)")
+            lines.append("- deep_clean.app_icon_caches: \(formatBytes(deep.appIconCachesBytes)) (\(deep.appIconCachesBytes) bytes)")
+            lines.append("- deep_clean.unused_containers_and_orphan_temp: \(formatBytes(deep.unusedContainersAndOrphanTempBytes)) (\(deep.unusedContainersCount) unused container(s), \(deep.unusedContainersAndOrphanTempBytes) bytes)")
+            lines.append("- deep_clean.webkit_store_count: \(deep.webKitStoreCount) container store(s)")
+            return LCAgentToolExecutionOutcome(content: lines.joined(separator: "\n"))
+
+        case "deep_clean":
+            let options = LCDeepCleanOptions(
+                includeUserManagedAssets: args["include_user_managed_assets"]?.boolValue ?? false,
+                includeWebKitSiteData: args["include_webkit_site_data"]?.boolValue ?? false,
+                includeStudioModuleCache: args["include_studio_module_cache"]?.boolValue ?? false,
+                includeAppIconCaches: args["include_app_icon_caches"]?.boolValue ?? false,
+                includeUnusedContainersAndOrphanTemp: args["include_unused_containers_and_orphan_temp"]?.boolValue ?? false
+            )
+            guard options.hasAnySelection else {
+                return errorOutcome("scope='deep_clean' requires at least one option set to true: include_user_managed_assets, include_webkit_site_data, include_studio_module_cache, include_app_icon_caches, or include_unused_containers_and_orphan_temp.")
+            }
+            if (options.includeWebKitSiteData || options.includeUnusedContainersAndOrphanTemp) && args["confirm"]?.boolValue != true {
+                return errorOutcome("Safety guard: deep_clean with include_webkit_site_data or include_unused_containers_and_orphan_temp permanently deletes cookies/site data or unused containers and requires confirm=true.")
+            }
+
+            var selectedLabels: [String] = []
+            if options.includeUserManagedAssets { selectedLabels.append("user_managed_assets") }
+            if options.includeWebKitSiteData { selectedLabels.append("webkit_site_data") }
+            if options.includeStudioModuleCache { selectedLabels.append("studio_module_cache") }
+            if options.includeAppIconCaches { selectedLabels.append("app_icon_caches") }
+            if options.includeUnusedContainersAndOrphanTemp { selectedLabels.append("unused_containers_and_orphan_temp") }
+
+            let model = await MainActor.run { DataManager.shared.model }
+            await MainActor.run {
+                progressHandler?("Running Deep Clean…", selectedLabels.joined(separator: ", "))
+            }
+            let summary = await LCCacheCleaner.cleanDeep(options: options, sharedModel: model)
+            if resetAutoCleanStats {
+                await MainActor.run {
+                    let pool = model.isHiddenAppUnlocked ? (model.apps + model.hiddenApps) : model.apps
+                    for app in pool where !(app.appInfo is BuiltInSideStoreAppInfo) {
+                        app.appInfo.resetAutoCleanStats()
+                    }
+                }
+            }
+            var notes = formatCleanSummaryNotes(summary)
+            if resetAutoCleanStats {
+                notes.append("auto-clean stats reset")
+            }
+            let noteSuffix = notes.isEmpty ? "" : " [\(notes.joined(separator: "; "))]"
+            return LCAgentToolExecutionOutcome(
+                content: "Deep Clean complete (\(selectedLabels.joined(separator: ", "))): removed \(summary.itemsRemoved) item(s), freed \(formatBytes(summary.bytesFreed)) (\(formatMB(summary.bytesFreed)))\(noteSuffix)."
+            )
+
         case "app":
             let bundleId = trimmedArg(args, "bundle_id")
             let name = trimmedArg(args, "name")
@@ -5247,6 +5571,302 @@ enum LCAgentLiveContainerTools {
         case .Portrait: return "portrait"
         @unknown default: return "unknown(\(value.rawValue))"
         }
+    }
+
+    // MARK: - Guest App Settings.bundle Preferences Bridge
+
+    private struct GuestPreferenceSpecifier {
+        let key: String
+        let type: String
+        let title: String
+        let pane: String
+        let suiteName: String
+        let defaultValue: Any?
+        let trueValue: Any?
+        let falseValue: Any?
+        let values: [Any]?
+        let titles: [String]?
+        let minimumValue: Float?
+        let maximumValue: Float?
+    }
+
+    @MainActor
+    private static func loadGuestSettingsBundleSpecifiers(
+        bundlePath: String,
+        bundleId: String
+    ) -> [GuestPreferenceSpecifier] {
+        let settingsBundleURL = URL(fileURLWithPath: bundlePath, isDirectory: true)
+            .appendingPathComponent("Settings.bundle", isDirectory: true)
+        guard let settingsBundle = Bundle(url: settingsBundleURL) else {
+            return []
+        }
+        let enBundle = settingsBundle.path(forResource: "en", ofType: "lproj").flatMap(Bundle.init(path:))
+        var result: [GuestPreferenceSpecifier] = []
+        var visited = Set<String>()
+
+        func localize(_ raw: String, table: String?) -> String {
+            guard let table, !table.isEmpty else { return raw }
+            let localized = NSLocalizedString(raw, tableName: table, bundle: settingsBundle, comment: "")
+            if localized != raw { return localized }
+            if let fallback = enBundle?.localizedString(forKey: raw, value: nil, table: table) {
+                return fallback
+            }
+            return raw
+        }
+
+        func walk(plistName: String, depth: Int) {
+            guard depth < 8 else { return }
+            let normalizedName = plistName.hasSuffix(".plist") ? String(plistName.dropLast(6)) : plistName
+            guard !normalizedName.isEmpty, visited.insert(normalizedName.lowercased()).inserted else { return }
+            let plistURL = settingsBundleURL.appendingPathComponent(normalizedName).appendingPathExtension("plist")
+            guard let dict = NSDictionary(contentsOf: plistURL) as? [String: Any],
+                  let items = dict["PreferenceSpecifiers"] as? [[String: Any]] else {
+                return
+            }
+            let suiteName = (dict["ApplicationGroupContainerIdentifier"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? bundleId
+            let table = dict["StringsTable"] as? String
+
+            for item in items {
+                guard let type = item["Type"] as? String else { continue }
+                if type == "PSChildPaneSpecifier" {
+                    if let file = item["File"] as? String, !file.isEmpty {
+                        walk(plistName: file, depth: depth + 1)
+                    }
+                    continue
+                }
+                guard type == "PSTitleValueSpecifier"
+                    || type == "PSTextFieldSpecifier"
+                    || type == "PSMultiValueSpecifier"
+                    || type == "PSRadioGroupSpecifier"
+                    || type == "PSToggleSwitchSpecifier"
+                    || type == "PSSliderSpecifier",
+                    let key = item["Key"] as? String, !key.isEmpty else {
+                    continue
+                }
+                let rawTitle = (item["Title"] as? String) ?? key
+                let rawTitles = item["Titles"] as? [String]
+                let localizedTitles = rawTitles?.map { localize($0, table: table) }
+                let minVal = (item["MinimumValue"] as? NSNumber)?.floatValue
+                let maxVal = (item["MaximumValue"] as? NSNumber)?.floatValue
+
+                result.append(GuestPreferenceSpecifier(
+                    key: key,
+                    type: type,
+                    title: localize(rawTitle, table: table),
+                    pane: normalizedName,
+                    suiteName: suiteName,
+                    defaultValue: item["DefaultValue"],
+                    trueValue: item["TrueValue"],
+                    falseValue: item["FalseValue"],
+                    values: item["Values"] as? [Any],
+                    titles: localizedTitles,
+                    minimumValue: minVal,
+                    maximumValue: maxVal
+                ))
+            }
+        }
+
+        walk(plistName: "Root", depth: 0)
+        return result
+    }
+
+    @MainActor
+    private static func readGuestSettingsBundleLines(
+        bundlePath: String,
+        bundleId: String,
+        containerURL: URL
+    ) -> [String] {
+        let specs = loadGuestSettingsBundleSpecifiers(bundlePath: bundlePath, bundleId: bundleId)
+        guard !specs.isEmpty else { return [] }
+
+        var defaultsCache: [String: UserDefaults] = [:]
+        var lines: [String] = []
+        for spec in specs.prefix(80) {
+            let defaults: UserDefaults?
+            if let cached = defaultsCache[spec.suiteName] {
+                defaults = cached
+            } else if let created = UserDefaults()._init(withSuiteName: spec.suiteName, container: containerURL) {
+                defaultsCache[spec.suiteName] = created
+                defaults = created
+            } else {
+                defaults = nil
+            }
+            let stored = defaults?.object(forKey: spec.key)
+            let currentDesc = stored.map(formatPreferenceValue) ?? "(default: \(spec.defaultValue.map(formatPreferenceValue) ?? "nil"))"
+            var meta: [String] = [spec.type]
+            if !spec.title.isEmpty && spec.title != spec.key {
+                meta.append("title='\(spec.title)'")
+            }
+            if let vals = spec.values, !vals.isEmpty {
+                let preview = vals.prefix(8).map(formatPreferenceValue).joined(separator: "|")
+                meta.append("values=[\(preview)\(vals.count > 8 ? "|…" : "")]")
+            }
+            if let minV = spec.minimumValue, let maxV = spec.maximumValue {
+                meta.append("range=\(minV)...\(maxV)")
+            }
+            lines.append("  - \(spec.key) = \(currentDesc) (\(meta.joined(separator: ", ")))")
+        }
+        if specs.count > 80 {
+            lines.append("  … and \(specs.count - 80) more preference key(s).")
+        }
+        return lines
+    }
+
+    @MainActor
+    private static func applyGuestSettingsBundleUpdates(
+        updates: [String: LCJSONValue],
+        bundlePath: String,
+        bundleId: String,
+        containerURL: URL,
+        changes: inout [String],
+        unchanged: inout [String],
+        errors: inout [String]
+    ) {
+        let specs = loadGuestSettingsBundleSpecifiers(bundlePath: bundlePath, bundleId: bundleId)
+        guard !specs.isEmpty else {
+            errors.append("app_preferences: this app has no Settings.bundle preferences.")
+            return
+        }
+        let specByKey = Dictionary(specs.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        var defaultsCache: [String: UserDefaults] = [:]
+
+        for prefKey in updates.keys.sorted() {
+            let jsonVal = updates[prefKey]!
+            guard let spec = specByKey[prefKey] else {
+                errors.append("app_preferences.\(prefKey): unknown Settings.bundle preference key.")
+                continue
+            }
+            if spec.type == "PSTitleValueSpecifier" {
+                errors.append("app_preferences.\(prefKey): PSTitleValueSpecifier is read-only.")
+                continue
+            }
+            let defaults: UserDefaults
+            if let cached = defaultsCache[spec.suiteName] {
+                defaults = cached
+            } else if let created = UserDefaults()._init(withSuiteName: spec.suiteName, container: containerURL) {
+                defaultsCache[spec.suiteName] = created
+                defaults = created
+            } else {
+                errors.append("app_preferences.\(prefKey): failed to open UserDefaults store for suite '\(spec.suiteName)'.")
+                continue
+            }
+
+            let beforeObj = defaults.object(forKey: prefKey)
+            let beforeDesc = beforeObj.map(formatPreferenceValue) ?? "(default)"
+
+            if case .null = jsonVal {
+                if beforeObj == nil {
+                    unchanged.append("app_preferences.\(prefKey): (default)")
+                } else {
+                    defaults.removeObject(forKey: prefKey)
+                    changes.append("app_preferences.\(prefKey): \(beforeDesc) -> (default)")
+                }
+                continue
+            }
+
+            let resolvedObj: Any?
+            switch spec.type {
+            case "PSToggleSwitchSpecifier":
+                if let b = jsonVal.boolValue {
+                    if b {
+                        resolvedObj = spec.trueValue ?? true
+                    } else {
+                        resolvedObj = spec.falseValue ?? false
+                    }
+                } else {
+                    let candidate = jsonVal.toFoundationObject()
+                    if let tv = spec.trueValue, preferenceValuesEqual(candidate, tv) {
+                        resolvedObj = tv
+                    } else if let fv = spec.falseValue, preferenceValuesEqual(candidate, fv) {
+                        resolvedObj = fv
+                    } else {
+                        errors.append("app_preferences.\(prefKey): expected boolean for PSToggleSwitchSpecifier.")
+                        continue
+                    }
+                }
+
+            case "PSTextFieldSpecifier":
+                if let s = jsonVal.stringValue {
+                    resolvedObj = s
+                } else if let i = jsonVal.intValue {
+                    resolvedObj = String(i)
+                } else if let d = jsonVal.doubleValue {
+                    resolvedObj = String(d)
+                } else {
+                    errors.append("app_preferences.\(prefKey): expected string for PSTextFieldSpecifier.")
+                    continue
+                }
+
+            case "PSSliderSpecifier":
+                guard let d = jsonVal.doubleValue, d.isFinite else {
+                    errors.append("app_preferences.\(prefKey): expected numeric value for PSSliderSpecifier.")
+                    continue
+                }
+                let f = Float(d)
+                if let minV = spec.minimumValue, f < minV {
+                    errors.append("app_preferences.\(prefKey): value \(f) is below minimum \(minV).")
+                    continue
+                }
+                if let maxV = spec.maximumValue, f > maxV {
+                    errors.append("app_preferences.\(prefKey): value \(f) exceeds maximum \(maxV).")
+                    continue
+                }
+                resolvedObj = f
+
+            case "PSMultiValueSpecifier", "PSRadioGroupSpecifier":
+                guard let allowed = spec.values, !allowed.isEmpty else {
+                    resolvedObj = jsonVal.toFoundationObject()
+                    break
+                }
+                let candidate = jsonVal.toFoundationObject()
+                if let direct = allowed.first(where: { preferenceValuesEqual(candidate, $0) }) {
+                    resolvedObj = direct
+                } else if let strCandidate = jsonVal.stringValue,
+                          let titles = spec.titles,
+                          let idx = titles.firstIndex(where: { $0.caseInsensitiveCompare(strCandidate) == .orderedSame }),
+                          idx < allowed.count {
+                    resolvedObj = allowed[idx]
+                } else if let strCandidate = jsonVal.stringValue,
+                          let strMatch = allowed.first(where: { formatPreferenceValue($0).caseInsensitiveCompare(strCandidate) == .orderedSame }) {
+                    resolvedObj = strMatch
+                } else {
+                    let allowedDesc = allowed.map(formatPreferenceValue).joined(separator: ", ")
+                    errors.append("app_preferences.\(prefKey): invalid value. Allowed: [\(allowedDesc)].")
+                    continue
+                }
+
+            default:
+                resolvedObj = jsonVal.toFoundationObject()
+            }
+
+            guard let valueToWrite = resolvedObj else { continue }
+            if let beforeObj, preferenceValuesEqual(beforeObj, valueToWrite) {
+                unchanged.append("app_preferences.\(prefKey): \(formatPreferenceValue(valueToWrite))")
+            } else {
+                defaults.set(valueToWrite, forKey: prefKey)
+                changes.append("app_preferences.\(prefKey): \(beforeDesc) -> \(formatPreferenceValue(valueToWrite))")
+            }
+        }
+    }
+
+    private static func preferenceValuesEqual(_ lhs: Any, _ rhs: Any) -> Bool {
+        if let l = lhs as? NSObject, let r = rhs as? NSObject {
+            return l.isEqual(r)
+        }
+        return String(describing: lhs) == String(describing: rhs)
+    }
+
+    private static func formatPreferenceValue(_ value: Any) -> String {
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return num.boolValue ? "true" : "false"
+            }
+            return num.stringValue
+        }
+        if let str = value as? String {
+            return "\"\(str)\""
+        }
+        return String(describing: value)
     }
 
     private static func multitaskSpecifiedName(_ value: MultitaskSpecified) -> String {

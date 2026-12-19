@@ -10,6 +10,31 @@
 
 import SwiftUI
 
+/// Non-`@Observable` reference cache so looking up or lazily creating a
+/// session's imperative surface handle during `View.body` never mutates SwiftUI
+/// `@State` during a view update pass.
+@MainActor
+private final class TerminalHandleCache {
+    private var storage: [UUID: LCLinuxTerminalSurfaceHandle] = [:]
+
+    func handle(for id: UUID) -> LCLinuxTerminalSurfaceHandle {
+        if let existing = storage[id] {
+            return existing
+        }
+        let created = LCLinuxTerminalSurfaceHandle()
+        storage[id] = created
+        return created
+    }
+
+    func remove(id: UUID) {
+        storage.removeValue(forKey: id)
+    }
+
+    func prune(keeping validIDs: Set<UUID>) {
+        storage = storage.filter { validIDs.contains($0.key) }
+    }
+}
+
 struct LCLinuxTerminalTab: View {
     @EnvironmentObject private var sharedModel: SharedModel
     @Binding var requestedDirectoryPath: String?
@@ -19,8 +44,9 @@ struct LCLinuxTerminalTab: View {
 
     private let linuxManager = LCLinuxWorkspaceManager.shared
 
-    @State private var handles: [UUID: LCLinuxTerminalSurfaceHandle] = [:]
+    @State private var handleCache = TerminalHandleCache()
     @State private var showFindDock = false
+    @State private var isBootingOrSpawning = false
     @State private var errorMessage: String?
 
     private var activeSessionID: UUID? {
@@ -74,12 +100,13 @@ struct LCLinuxTerminalTab: View {
                             }
                         }
 
-                        if showFindDock, let activeHandle {
+                        if showFindDock, let activeHandle, let activeSessionID {
                             LCLinuxFindDockView(handle: activeHandle) {
                                 withAnimation(.snappy(duration: 0.2)) {
                                     showFindDock = false
                                 }
                             }
+                            .id(activeSessionID)
                             .transition(.move(edge: .top).combined(with: .opacity))
                         }
                     }
@@ -334,6 +361,7 @@ struct LCLinuxTerminalTab: View {
                                 .padding(.vertical, 4)
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(isBootingOrSpawning)
                     }
 
                 case .failed(let reason):
@@ -353,6 +381,7 @@ struct LCLinuxTerminalTab: View {
                                     .padding(.vertical, 4)
                             }
                             .buttonStyle(.borderedProminent)
+                            .disabled(isBootingOrSpawning)
                         }
                         Button("Manage Systems", action: onOpenSystems)
                             .buttonStyle(.bordered)
@@ -387,6 +416,7 @@ struct LCLinuxTerminalTab: View {
                                     .padding(.vertical, 4)
                             }
                             .buttonStyle(.borderedProminent)
+                            .disabled(isBootingOrSpawning)
 
                             Button("Manage or Download OS", action: onOpenSystems)
                                 .font(.subheadline)
@@ -454,24 +484,40 @@ struct LCLinuxTerminalTab: View {
     // MARK: - Actions & Helpers
 
     private func handle(for id: UUID) -> LCLinuxTerminalSurfaceHandle {
-        if let existing = handles[id] {
-            return existing
-        }
-        let created = LCLinuxTerminalSurfaceHandle()
-        handles[id] = created
-        return created
+        handleCache.handle(for: id)
     }
 
     private func pruneStaleHandles() {
         let validIDs = Set(linuxManager.sessions.map(\.id))
-        handles = handles.filter { validIDs.contains($0.key) }
+        handleCache.prune(keeping: validIDs)
     }
 
     private func bootContainer(_ container: LCLinuxContainerRecord) {
+        guard !isBootingOrSpawning else { return }
+        isBootingOrSpawning = true
         Task {
+            defer { isBootingOrSpawning = false }
             do {
                 try await linuxManager.startOS(containerId: container.id)
-                if linuxManager.sessions.isEmpty {
+
+                let dir = requestedDirectoryPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cmd = requestedCommand?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasDir = !(dir?.isEmpty ?? true)
+                let hasCmd = !(cmd?.isEmpty ?? true)
+
+                if hasDir || hasCmd {
+                    requestedDirectoryPath = nil
+                    requestedCommand = nil
+                    if let existing = activeSession {
+                        sendPending(dir: hasDir ? dir : nil, cmd: hasCmd ? cmd : nil, to: existing)
+                    } else if linuxManager.sessions.isEmpty {
+                        let created = try await linuxManager.createSession(
+                            workingDirectory: hasDir ? dir : nil,
+                            initialCommand: hasCmd ? cmd : nil
+                        )
+                        linuxManager.activeSessionId = created.id
+                    }
+                } else if linuxManager.sessions.isEmpty {
                     let created = try await linuxManager.createSession()
                     linuxManager.activeSessionId = created.id
                 }
@@ -496,7 +542,7 @@ struct LCLinuxTerminalTab: View {
     }
 
     private func closeSession(_ id: UUID) {
-        handles.removeValue(forKey: id)
+        handleCache.remove(id: id)
         linuxManager.closeSession(id: id)
         if linuxManager.sessions.isEmpty {
             showFindDock = false
@@ -522,6 +568,10 @@ struct LCLinuxTerminalTab: View {
         let hasCmd = !(cmd?.isEmpty ?? true)
         guard hasDir || hasCmd else { return }
 
+        // If a boot/spawn task is already running, it will consume the pending
+        // request once `startOS` completes without spawning a duplicate session.
+        guard !isBootingOrSpawning else { return }
+
         guard linuxManager.isRunning else {
             if let target = selectedOrFirstContainer, case .stopped = linuxManager.runtimeState {
                 bootContainer(target)
@@ -533,18 +583,22 @@ struct LCLinuxTerminalTab: View {
         requestedCommand = nil
 
         if let session = activeSession {
-            if hasDir, let dir, hasCmd, let cmd {
-                session.sendCommand("cd \(shellEscaped(dir)) && \(cmd)")
-            } else if hasDir, let dir {
-                session.sendCommand("cd \(shellEscaped(dir))")
-            } else if hasCmd, let cmd {
-                session.sendCommand(cmd)
-            }
+            sendPending(dir: hasDir ? dir : nil, cmd: hasCmd ? cmd : nil, to: session)
         } else {
             createNewSession(
                 workingDirectory: hasDir ? dir : nil,
                 initialCommand: hasCmd ? cmd : nil
             )
+        }
+    }
+
+    private func sendPending(dir: String?, cmd: String?, to session: LCLinuxTerminalSession) {
+        if let dir, let cmd {
+            session.sendCommand("cd \(shellEscaped(dir)) && \(cmd)")
+        } else if let dir {
+            session.sendCommand("cd \(shellEscaped(dir))")
+        } else if let cmd {
+            session.sendCommand(cmd)
         }
     }
 

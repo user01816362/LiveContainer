@@ -23,7 +23,7 @@ struct LCAgentFloatingOverlayView: View {
     // Draggable pill offset relative to its default top-center anchor
     @State private var pillOffset: CGSize = .zero
     @GestureState private var pillDragTranslation: CGSize = .zero
-    @State private var pillSize: CGSize = CGSize(width: 220, height: 42)
+    @State private var pillSize: CGSize = CGSize(width: 286, height: 56)
     @State private var lastPillDragEndedAt: Date = .distantPast
 
     // Card height drag feedback
@@ -37,8 +37,9 @@ struct LCAgentFloatingOverlayView: View {
     // Amber pulse animation when agent has pending ask_user questions
     @State private var questionPulse = false
 
-    // Debug inspector sheet bound to the single shared activeDebugManager
+    // Debug inspector & agent settings sheets
     @State private var showInspectorSheet = false
+    @State private var showSettingsSheet = false
 
     private var activeDebugManager: LCDebugStudioManager? {
         sharedModel.activeDebugManager ?? DataManager.shared.model.activeDebugManager
@@ -161,6 +162,13 @@ struct LCAgentFloatingOverlayView: View {
                 )
             }
         }
+        .sheet(isPresented: $showSettingsSheet, onDismiss: {
+            if !overlayManager.isExpanded {
+                overlayManager.releaseKeyWindowToPrimaryHost()
+            }
+        }) {
+            LCAgentSettingsView()
+        }
     }
 
     // MARK: - State 1: Collapsed Pill
@@ -178,8 +186,8 @@ struct LCAgentFloatingOverlayView: View {
         let baseX = containerWidth * 0.5
         let baseY = defaultTopY + halfPillHeight
 
-        let horizontalEdgeClearance: CGFloat = 58
-        let halfPillWidth = max(pillSize.width * 0.5, 92)
+        let horizontalEdgeClearance: CGFloat = 16
+        let halfPillWidth = max(pillSize.width * 0.5, 134)
         let minX = min(baseX, horizontalEdgeClearance + halfPillWidth)
         let maxX = max(baseX, containerWidth - horizontalEdgeClearance - halfPillWidth)
 
@@ -227,7 +235,7 @@ struct LCAgentFloatingOverlayView: View {
 
     private var collapsedPillContent: some View {
         GlassEffectContainer(spacing: 6) {
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 Button {
                     guard !isDraggingPill && Date().timeIntervalSince(lastPillDragEndedAt) > 0.2 else {
                         return
@@ -244,50 +252,72 @@ struct LCAgentFloatingOverlayView: View {
                     pillVoiceError = nil
                     overlayManager.setExpanded(true)
                 } label: {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 8) {
                         pillStatusIndicator
 
-                        VStack(alignment: .leading, spacing: 1) {
+                        VStack(alignment: .leading, spacing: 2) {
                             Text(pillPrimaryLabel)
-                                .font(.caption.weight(.semibold))
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
-                            if let subtitle = pillSecondaryLabel {
+                            if isPillVoiceRecording {
+                                LCAgentLiveVoiceWaveformView(
+                                    bands: voiceController.frequencyBands,
+                                    dominantHz: voiceController.dominantFrequencyHz,
+                                    tint: .red,
+                                    barWidth: 2.8,
+                                    barSpacing: 2.2,
+                                    maxBarHeight: 16,
+                                    minBarHeight: 3.5,
+                                    showHzLabel: true
+                                )
+                            } else if let subtitle = pillSecondaryLabel {
                                 Text(subtitle)
-                                    .font(.caption2)
+                                    .font(.caption)
                                     .foregroundStyle(pillSubtitleColor)
                                     .lineLimit(pillSubtitleAllowsTwoLines ? 2 : 1)
                                     .contentTransition(.opacity)
                             }
                         }
                     }
+                    .frame(minHeight: 46)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Expand LiveContainer AI Agent")
+                .accessibilityLabel(agentManager.isIncognito ? "Expand Incognito AI Agent" : "Expand LiveContainer AI Agent")
 
-                // Quick Voice Dictation button (dictate & auto-send/steer right from the pill)
+                // Quick Voice Dictation button (HIG 44x44pt touch target, live audio-reactive ring)
                 Button {
                     togglePillVoiceDictation()
                 } label: {
                     Group {
                         if isPillVoiceStarting || isPillVoiceFinishing {
                             ProgressView()
-                                .controlSize(.mini)
+                                .controlSize(.small)
                                 .tint(.white)
                         } else {
-                            Image(systemName: isPillVoiceRecording ? "waveform" : "mic.fill")
-                                .font(.caption.weight(.semibold))
+                            Image(systemName: isPillVoiceRecording ? "stop.fill" : "mic.fill")
+                                .font(.callout.weight(.semibold))
                                 .foregroundStyle(isPillVoiceRecording ? .white : .primary)
                         }
                     }
-                    .frame(width: 28, height: 28)
+                    .frame(width: 38, height: 38)
                     .background(
                         isPillVoiceActive
                             ? AnyShapeStyle(Color.red)
                             : AnyShapeStyle(Color.primary.opacity(0.08)),
                         in: Circle()
                     )
+                    .overlay {
+                        if isPillVoiceRecording {
+                            Circle()
+                                .stroke(Color.red.opacity(0.45), lineWidth: 2)
+                                .scaleEffect(1.0 + CGFloat(voiceController.audioLevel) * 0.28)
+                                .animation(.easeOut(duration: 0.08), value: voiceController.audioLevel)
+                        }
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(isPillVoiceFinishing)
@@ -299,31 +329,35 @@ struct LCAgentFloatingOverlayView: View {
                         agentManager.cancelRun()
                     } label: {
                         Image(systemName: "stop.fill")
-                            .font(.caption2.weight(.bold))
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(.white)
-                            .frame(width: 28, height: 28)
+                            .frame(width: 36, height: 36)
                             .background(Color.red.opacity(0.9), in: Circle())
+                            .frame(minWidth: 42, minHeight: 44)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Stop Agent Run")
                 } else if overlayManager.isUserPinnedFloating {
                     Button {
-                        overlayManager.exitFloatingMode()
+                        closeFloatingModeCompletely()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.caption2.weight(.semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 26, height: 26)
+                            .frame(width: 36, height: 36)
                             .background(Color.primary.opacity(0.08), in: Circle())
+                            .frame(minWidth: 42, minHeight: 44)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Close Floating Mode")
                 }
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 8)
-            .padding(.vertical, 6)
-            .frame(maxWidth: 304)
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
+            .padding(.vertical, 5)
+            .frame(minWidth: 268, maxWidth: 356, minHeight: 56)
             .glassEffect(.regular, in: .capsule)
             .contextMenu {
                 Button("Expand Chat", systemImage: "arrow.up.left.and.arrow.down.right") {
@@ -331,6 +365,10 @@ struct LCAgentFloatingOverlayView: View {
                 }
                 Button("Open Full Chat", systemImage: "macwindow") {
                     overlayManager.openFullStudio()
+                }
+                Button("Agent Settings", systemImage: "gearshape") {
+                    overlayManager.acquireKeyWindowForInput()
+                    showSettingsSheet = true
                 }
                 Button("Open Builder", systemImage: "hammer") {
                     sharedModel.openBuilder(tab: sharedModel.activeBuilderTab)
@@ -340,7 +378,7 @@ struct LCAgentFloatingOverlayView: View {
                 }
                 Divider()
                 Button("Close Floating Mode", systemImage: "xmark", role: .destructive) {
-                    overlayManager.exitFloatingMode()
+                    closeFloatingModeCompletely()
                 }
             }
             .overlay {
@@ -355,12 +393,16 @@ struct LCAgentFloatingOverlayView: View {
                     Capsule()
                         .strokeBorder(Color.red.opacity(0.85), lineWidth: 1.5)
                         .allowsHitTesting(false)
+                } else if agentManager.isIncognito {
+                    Capsule()
+                        .strokeBorder(Color.indigo.opacity(0.65), lineWidth: 1.4)
+                        .allowsHitTesting(false)
                 }
             }
             .shadow(
                 color: status.hasPendingQuestions
                     ? Color.orange.opacity(questionPulse ? 0.42 : 0.14)
-                    : Color.black.opacity(0.18),
+                    : (agentManager.isIncognito ? Color.indigo.opacity(0.24) : Color.black.opacity(0.18)),
                 radius: status.hasPendingQuestions ? 12 : 8,
                 y: 4
             )
@@ -381,10 +423,13 @@ struct LCAgentFloatingOverlayView: View {
         } else if status.isRunning {
             ProgressView()
                 .controlSize(.mini)
-                .tint(.accentColor)
+                .tint(agentManager.isIncognito ? Color.indigo : Color.accentColor)
+        } else if agentManager.isIncognito {
+            LCAgentIncognitoHatIcon(size: 17)
+                .foregroundStyle(.indigo)
         } else {
             Image(systemName: "sparkles")
-                .font(.caption.weight(.semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.tint)
         }
     }
@@ -406,6 +451,9 @@ struct LCAgentFloatingOverlayView: View {
         }
         if status.isRunning {
             return status.phaseText.isEmpty ? "Working…" : status.phaseText
+        }
+        if agentManager.isIncognito {
+            return "Incognito"
         }
         return pillContextTitle
     }
@@ -482,8 +530,8 @@ struct LCAgentFloatingOverlayView: View {
         let safeBottom = geo.safeAreaInsets.bottom
         let totalHeight = geo.size.height
         let desiredHeight: CGFloat = overlayManager.isFullHeightCard
-            ? max(420, totalHeight * 0.84)
-            : max(320, totalHeight * 0.50)
+            ? max(440, totalHeight * 0.84)
+            : max(360, totalHeight * 0.56)
         let maxAvailableHeight = max(180, totalHeight - safeTop - safeBottom - 16)
         let interactiveHeight = max(
             180,
@@ -491,13 +539,16 @@ struct LCAgentFloatingOverlayView: View {
         )
 
         return VStack(spacing: 0) {
-            // Grabber & Compact Liquid Glass Header
+            // Grabber & Official HIG Liquid Glass Header
             VStack(spacing: 4) {
                 Capsule()
                     .fill(Color.secondary.opacity(0.45))
                     .frame(width: 40, height: 4.5)
                     .padding(.top, 8)
                     .padding(.bottom, 2)
+                    .onTapGesture {
+                        overlayManager.isFullHeightCard.toggle()
+                    }
 
                 expandedCardHeader
                     .padding(.horizontal, 12)
@@ -544,7 +595,7 @@ struct LCAgentFloatingOverlayView: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: 640)
         .frame(height: interactiveHeight)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
         .overlay {
@@ -552,8 +603,8 @@ struct LCAgentFloatingOverlayView: View {
                 .strokeBorder(
                     status.hasPendingQuestions
                         ? Color.orange.opacity(0.65)
-                        : Color.white.opacity(0.18),
-                    lineWidth: status.hasPendingQuestions ? 1.5 : 0.75
+                        : (agentManager.isIncognito ? Color.indigo.opacity(0.55) : Color.white.opacity(0.18)),
+                    lineWidth: (status.hasPendingQuestions || agentManager.isIncognito) ? 1.5 : 0.75
                 )
                 .allowsHitTesting(false)
         }
@@ -570,84 +621,120 @@ struct LCAgentFloatingOverlayView: View {
     }
 
     private var expandedCardHeader: some View {
-        HStack(spacing: 8) {
+        GlassEffectContainer(spacing: 6) {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(headerStatusColor)
-                    .frame(width: 8, height: 8)
+                HStack(spacing: 7) {
+                    if agentManager.isIncognito {
+                        LCAgentIncognitoHatIcon(size: 17)
+                            .foregroundStyle(.indigo)
+                    } else {
+                        Circle()
+                            .fill(headerStatusColor)
+                            .frame(width: 8, height: 8)
+                    }
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(resolvedAppName)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    Text(headerSubtitle)
-                        .font(.caption2)
-                        .foregroundStyle(status.hasPendingQuestions ? Color.orange : Color.secondary)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(agentManager.isIncognito ? "Incognito" : resolvedAppName)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Text(headerSubtitle)
+                            .font(.caption2)
+                            .foregroundStyle(
+                                status.hasPendingQuestions
+                                    ? Color.orange
+                                    : (agentManager.isIncognito ? Color.indigo : Color.secondary)
+                            )
+                            .lineLimit(1)
+                    }
                 }
-            }
+                .layoutPriority(0)
 
-            Spacer(minLength: 4)
+                Spacer(minLength: 4)
 
-            if activeDebugManager != nil {
-                Button {
-                    overlayManager.acquireKeyWindowForInput()
-                    showInspectorSheet = true
-                } label: {
-                    Label("Inspect", systemImage: "waveform.path.ecg")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.glass)
-                .controlSize(.small)
-                .accessibilityLabel("Open Live Debug Inspector")
-            }
-
-            Button {
-                overlayManager.isFullHeightCard.toggle()
-            } label: {
-                Image(systemName: overlayManager.isFullHeightCard
-                      ? "arrow.down.right.and.arrow.up.left"
-                      : "arrow.up.left.and.arrow.down.right")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.glass)
-            .controlSize(.small)
-            .accessibilityLabel(overlayManager.isFullHeightCard ? "Shrink Chat Card" : "Expand Chat Card")
-
-            Button {
-                overlayManager.openFullStudio()
-            } label: {
                 if activeDebugManager != nil {
-                    Image(systemName: "macwindow")
-                        .font(.caption.weight(.semibold))
-                } else {
-                    Label("Full Chat", systemImage: "macwindow")
-                        .font(.caption.weight(.semibold))
+                    Button {
+                        overlayManager.acquireKeyWindowForInput()
+                        showInspectorSheet = true
+                    } label: {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(minWidth: 42, minHeight: 44)
+                            .glassEffect(.regular.interactive(), in: .circle)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open Live Debug Inspector")
                 }
-            }
-            .buttonStyle(.glass)
-            .controlSize(.small)
-            .accessibilityLabel("Open Full Chat")
 
-            Button {
-                overlayManager.setExpanded(false)
-            } label: {
-                Image(systemName: "chevron.down")
-                    .font(.caption.weight(.bold))
-            }
-            .buttonStyle(.glass)
-            .controlSize(.small)
-            .accessibilityLabel("Collapse Overlay to Pill")
+                // Official iOS 27 HIG 42x44pt Liquid Glass Action Cluster (16–17pt icons)
+                HStack(spacing: 0) {
+                    Button {
+                        overlayManager.acquireKeyWindowForInput()
+                        showSettingsSheet = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.body.weight(.medium))
+                            .frame(minWidth: 42, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Agent Settings")
 
-            Button {
-                overlayManager.exitFloatingMode()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.bold))
+                    if activeDebugManager == nil {
+                        Button {
+                            overlayManager.isFullHeightCard.toggle()
+                        } label: {
+                            Image(systemName: overlayManager.isFullHeightCard
+                                  ? "arrow.down.right.and.arrow.up.left"
+                                  : "arrow.up.left.and.arrow.down.right")
+                                .font(.callout.weight(.medium))
+                                .frame(minWidth: 42, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(overlayManager.isFullHeightCard ? "Shrink Chat Card" : "Expand Chat Card")
+                    }
+
+                    Button {
+                        overlayManager.openFullStudio()
+                    } label: {
+                        Image(systemName: "macwindow")
+                            .font(.body.weight(.medium))
+                            .frame(minWidth: 42, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Open Full Chat")
+
+                    Button {
+                        overlayManager.setExpanded(false)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.body.weight(.semibold))
+                            .frame(minWidth: 42, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Minimize Overlay to Pill")
+
+                    Button {
+                        closeFloatingModeCompletely()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.body.weight(.semibold))
+                            .frame(minWidth: 42, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Close Floating Agent")
+                }
+                .foregroundStyle(.primary)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .fixedSize()
             }
-            .buttonStyle(.glass)
-            .controlSize(.small)
-            .accessibilityLabel("Close Floating Agent")
+        }
+    }
+
+    private func closeFloatingModeCompletely() {
+        overlayManager.exitFloatingMode()
+        if agentManager.isIncognito {
+            agentManager.exitIncognitoMode(restorePrevious: true)
         }
     }
 
@@ -708,6 +795,9 @@ struct LCAgentFloatingOverlayView: View {
         }
         if status.isRunning {
             return status.detailText.isEmpty ? status.phaseText : "\(status.phaseText) · \(status.detailText)"
+        }
+        if agentManager.isIncognito {
+            return "Disappears on exit"
         }
         if let debugManager = activeDebugManager {
             if debugManager.isConnected {

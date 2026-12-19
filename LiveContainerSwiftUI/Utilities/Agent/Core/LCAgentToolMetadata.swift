@@ -22,8 +22,14 @@ enum LCAgentToolMetadata {
         "read_tool_output": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "load_toolset": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
         "web_search": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
+        "mcp_manage": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
         "mcp_list_resources": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "mcp_read_resource": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
+        "agent_settings": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
+        "generate_image": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
+        "skills_manage": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
+        "agent_memory": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
+        "agent_sessions": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "lc_file_manager": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
         "list_installed_apps": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "app_get_details": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
@@ -114,6 +120,10 @@ enum LCAgentToolMetadata {
 
     /// Pure read-only action values on multi-action tools that are safe to execute concurrently.
     private static let readOnlyActionsByTool: [String: Set<String>] = [
+        "mcp_manage": ["list", "get", "test", "list_tools"],
+        "agent_settings": ["get", "list_models", "get_web_search"],
+        "skills_manage": ["list", "read", "read_resource"],
+        "agent_memory": ["list", "search", "read_markdown"],
         "lc_file_manager": ["list", "stat", "search"],
         "update_project_notes": ["read"],
         "sources_manage": ["list", "search", "updates", "versions"],
@@ -132,9 +142,9 @@ enum LCAgentToolMetadata {
         "dumps_manage": ["list_headers"],
         "binary_patch_macho": ["list_revisions"],
         "debug_script": ["list"],
-        "linux_os_manage": ["list", "catalog", "status"],
+        "linux_os_manage": ["list", "catalog", "status", "get_preferences", "list_themes"],
         "linux_fs": ["list", "read"],
-        "linux_browser": ["list_tabs", "read_console", "read_network", "snapshot"],
+        "linux_browser": ["list_tabs", "list_bookmarks", "list_history", "read_console", "read_network", "snapshot"],
         "github_manage": [
             "status",
             "list_repos",
@@ -204,6 +214,13 @@ enum LCAgentToolMetadata {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return deleteFilename.isEmpty ? .parallelReadOnly : .serialMutating
         }
+        if call.name == "app_clear_cache" {
+            let decodedArgs = call.decodedArguments()
+            let scope = (decodedArgs?["scope"]?.stringValue ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            return scope == "estimate" ? .parallelReadOnly : .serialMutating
+        }
         guard let readActions = readOnlyActionsByTool[call.name] else {
             return .serialMutating
         }
@@ -213,6 +230,12 @@ enum LCAgentToolMetadata {
             .lowercased()
         if action.isEmpty && call.name == "update_project_notes" {
             return .parallelReadOnly
+        }
+        if call.name == "linux_os_manage" && action == "manage_shortcuts" {
+            let shortcutAction = (decodedArgs?["shortcut_action"]?.stringValue ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            return (shortcutAction.isEmpty || shortcutAction == "list") ? .parallelReadOnly : .serialMutating
         }
         if call.name == "studio_manage" {
             if action == "cache_manage" {

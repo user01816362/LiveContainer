@@ -12,6 +12,7 @@
 //  Review sheets.
 //
 
+import Photos
 import SwiftUI
 import UIKit
 
@@ -234,16 +235,125 @@ struct LCAgentImagePreviewItem: Identifiable {
     let caption: String?
 }
 
+// MARK: - Image Save, Copy & Share Helpers
+
+@MainActor
+enum LCAgentImageActions {
+    enum SaveResult: Equatable, Sendable {
+        case saved
+        case denied(String)
+        case failed(String)
+    }
+
+    static func saveToPhotos(_ image: UIImage) async -> SaveResult {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        switch status {
+        case .authorized, .limited:
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.creationRequestForAsset(from: image)
+                }
+                return .saved
+            } catch {
+                return .failed("Could not save to Photos: \(error.localizedDescription)")
+            }
+        case .denied, .restricted:
+            return .denied("Photos access denied. Tap Share → Save to Files, or enable Photos access in Settings.")
+        default:
+            return .failed("Photos permission not granted. Tap Share → Save to Files instead.")
+        }
+    }
+
+    static func copyImage(_ image: UIImage) {
+        UIPasteboard.general.image = image
+    }
+
+    static func writeTempPNG(_ image: UIImage, suggestedName: String? = nil) async -> URL? {
+        let baseName = sanitizeFilename(suggestedName ?? "studio-image")
+        return await Task.detached(priority: .userInitiated) {
+            let encodedData: Data?
+            let ext: String
+            if let png = image.pngData() {
+                encodedData = png
+                ext = "png"
+            } else if let jpeg = image.jpegData(compressionQuality: 0.92) {
+                encodedData = jpeg
+                ext = "jpg"
+            } else {
+                return nil
+            }
+            guard let data = encodedData else { return nil }
+
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LCAgentImageShares", isDirectory: true)
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+            // Prune stale temp exports older than 1 hour
+            if let existing = try? FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                let cutoff = Date().addingTimeInterval(-3600)
+                for fileURL in existing {
+                    if let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]),
+                       let modified = values.contentModificationDate,
+                       modified < cutoff {
+                        try? FileManager.default.removeItem(at: fileURL)
+                    }
+                }
+            }
+
+            let prefix = String(UUID().uuidString.prefix(8))
+            let finalURL = directory.appendingPathComponent("\(prefix)-\(baseName).\(ext)")
+            do {
+                try data.write(to: finalURL, options: .atomic)
+                return finalURL
+            } catch {
+                return nil
+            }
+        }.value
+    }
+
+    static func removeTempFile(at url: URL?) {
+        guard let url else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private nonisolated static func sanitizeFilename(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "studio-image" }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let mapped = trimmed.unicodeScalars.map { scalar -> String in
+            allowed.contains(scalar) ? String(scalar) : "-"
+        }.joined()
+        let collapsed = mapped
+            .replacingOccurrences(of: "--+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return collapsed.isEmpty ? "studio-image" : String(collapsed.prefix(48))
+    }
+}
+
 struct LCAgentCachedBase64ImageView: View {
     let base64: String
     var caption: String? = nil
     var contentMode: ContentMode = .fit
     var maxHeight: CGFloat = 220
     var cornerRadius: CGFloat = 14
+    var showsExpandBadge: Bool = false
     var onTap: ((UIImage) -> Void)? = nil
+
+    private struct QuickToast: Equatable {
+        let message: String
+        let isError: Bool
+    }
 
     @State private var loadedImage: UIImage?
     @State private var didFailDecode = false
+    @State private var shareItem: LCAgentPNGShareItem?
+    @State private var activeShareURL: URL?
+    @State private var quickToast: QuickToast?
+    @State private var toastNonce = 0
 
     private var key: String {
         LCAgentImageCache.cacheKey(for: base64)
@@ -263,6 +373,44 @@ struct LCAgentCachedBase64ImageView: View {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
                     }
+                    .overlay(alignment: .topTrailing) {
+                        if showsExpandBadge && onTap != nil {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(6)
+                                .background {
+                                    Circle()
+                                        .fill(.black.opacity(0.45))
+                                }
+                                .glassEffect(.regular, in: .circle)
+                                .padding(8)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if let toast = quickToast {
+                            HStack(spacing: 5) {
+                                Image(systemName: toast.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(toast.isError ? Color.orange : Color.green)
+                                Text(toast.message)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(2)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background {
+                                Capsule()
+                                    .fill(.black.opacity(0.72))
+                            }
+                            .padding(8)
+                            .allowsHitTesting(false)
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                        }
+                    }
 
                 if let onTap {
                     Button {
@@ -271,6 +419,36 @@ struct LCAgentCachedBase64ImageView: View {
                         imageView
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("View Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right") {
+                            onTap(displayImage)
+                        }
+                        Button("Save to Photos", systemImage: "square.and.arrow.down") {
+                            Task {
+                                let result = await LCAgentImageActions.saveToPhotos(displayImage)
+                                switch result {
+                                case .saved:
+                                    presentToast("Saved to Photos", isError: false)
+                                case .denied(let msg), .failed(let msg):
+                                    presentToast(msg, isError: true)
+                                }
+                            }
+                        }
+                        Button("Copy Image", systemImage: "doc.on.doc") {
+                            LCAgentImageActions.copyImage(displayImage)
+                            presentToast("Copied", isError: false)
+                        }
+                        Button("Share", systemImage: "square.and.arrow.up") {
+                            Task {
+                                if let url = await LCAgentImageActions.writeTempPNG(displayImage, suggestedName: caption) {
+                                    activeShareURL = url
+                                    shareItem = LCAgentPNGShareItem(url: url)
+                                } else {
+                                    presentToast("Could not prepare image for sharing.", isError: true)
+                                }
+                            }
+                        }
+                    }
                     .accessibilityLabel(caption ?? "Attached image")
                     .accessibilityHint("Opens full-screen image preview.")
                 } else {
@@ -300,6 +478,20 @@ struct LCAgentCachedBase64ImageView: View {
                     }
             }
         }
+        .sheet(item: $shareItem, onDismiss: {
+            LCAgentImageActions.removeTempFile(at: activeShareURL)
+            activeShareURL = nil
+        }) { item in
+            ActivityViewController(activityItems: [item.url])
+                .presentationDetents([.medium, .large])
+        }
+        .task(id: toastNonce) {
+            guard quickToast != nil else { return }
+            let delay: Duration = (quickToast?.isError == true) ? .seconds(4.0) : .seconds(2.2)
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            quickToast = nil
+        }
         .task(id: key) {
             if let cached = LCAgentImageCache.shared.cachedImage(forKey: key) {
                 loadedImage = cached
@@ -315,55 +507,349 @@ struct LCAgentCachedBase64ImageView: View {
             }
         }
     }
+
+    private func presentToast(_ message: String, isError: Bool) {
+        quickToast = QuickToast(message: message, isError: isError)
+        toastNonce &+= 1
+    }
 }
 
 struct LCAgentImagePreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let item: LCAgentImagePreviewItem
+
+    private struct StatusBanner: Equatable {
+        let message: String
+        let systemImage: String
+        let isError: Bool
+    }
+
+    @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+    @State private var isCaptionExpanded = false
+    @State private var isSavingToPhotos = false
+    @State private var didSaveToPhotos = false
     @State private var copiedTick = 0
+    @State private var savedTick = 0
+    @State private var statusBanner: StatusBanner?
+    @State private var bannerNonce = 0
+    @State private var shareItem: LCAgentPNGShareItem?
+    @State private var activeShareURL: URL?
+
+    private static let minScale: CGFloat = 1.0
+    private static let maxScale: CGFloat = 5.0
+    private static let doubleTapScale: CGFloat = 2.5
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                ScrollView([.horizontal, .vertical]) {
+            GeometryReader { proxy in
+                let containerSize = proxy.size
+
+                ZStack {
+                    Color.black
+                        .ignoresSafeArea()
+
                     Image(uiImage: item.image)
                         .resizable()
                         .scaledToFit()
-                        .padding(16)
-                        .containerRelativeFrame([.horizontal, .vertical])
-                }
-
-                if let caption = LCAgentDisplayHelpers.nonEmpty(item.caption) {
-                    Text(caption)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 12)
+                        .scaleEffect(scale)
+                        .offset(offset)
+                        .frame(width: containerSize.width, height: containerSize.height)
+                        .contentShape(Rectangle())
+                        .gesture(magnifyGesture(containerSize: containerSize))
+                        .gesture(panGesture(containerSize: containerSize), isEnabled: scale > 1.01)
+                        .onTapGesture(count: 2) {
+                            toggleDoubleTapZoom()
+                        }
+                        .accessibilityLabel(LCAgentDisplayHelpers.nonEmpty(item.caption) ?? "Full-screen image")
+                        .accessibilityHint("Double tap to zoom in or out. Pinch to zoom.")
                 }
             }
-            .background {
-                Color(.systemBackground)
-                    .ignoresSafeArea()
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 8) {
+                    if let statusBanner {
+                        HStack(spacing: 8) {
+                            Image(systemName: statusBanner.systemImage)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(statusBanner.isError ? Color.orange : Color.green)
+                                .accessibilityHidden(true)
+
+                            Text(statusBanner.message)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background {
+                            Capsule()
+                                .fill(.black.opacity(0.76))
+                        }
+                        .glassEffect(.regular, in: .capsule)
+                        .padding(.horizontal, 16)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
+
+                    if let caption = LCAgentDisplayHelpers.nonEmpty(item.caption) {
+                        Button {
+                            if reduceMotion {
+                                isCaptionExpanded.toggle()
+                            } else {
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    isCaptionExpanded.toggle()
+                                }
+                            }
+                        } label: {
+                            HStack(alignment: .top, spacing: 6) {
+                                Text(caption)
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .lineLimit(isCaptionExpanded ? nil : 2)
+                                    .multilineTextAlignment(.leading)
+
+                                Image(systemName: isCaptionExpanded ? "chevron.down" : "chevron.up")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white.opacity(0.65))
+                                    .padding(.top, 2)
+                                    .accessibilityHidden(true)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(.black.opacity(0.62))
+                            }
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(.white.opacity(0.14), lineWidth: 0.6)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 16)
+                        .accessibilityLabel("Image caption: \(caption)")
+                        .accessibilityHint(isCaptionExpanded ? "Collapses caption." : "Expands full caption.")
+                    }
+                }
+                .padding(.bottom, 8)
             }
             .navigationTitle("Image Preview")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Done") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        UIPasteboard.general.image = item.image
-                        copiedTick += 1
+                        dismiss()
                     } label: {
-                        Label(copiedTick > 0 ? "Copied" : "Copy Image", systemImage: copiedTick > 0 ? "checkmark" : "doc.on.doc")
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .accessibilityLabel("Close")
+                }
+
+                if scale > 1.05 {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            resetZoom()
+                        } label: {
+                            Text(String(format: "%.1f×", scale))
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                        }
+                        .accessibilityLabel("Reset zoom from \(String(format: "%.1f", scale)) times")
+                    }
+                }
+
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button {
+                        Task { await saveToPhotos() }
+                    } label: {
+                        if isSavingToPhotos {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label(
+                                didSaveToPhotos ? "Saved" : "Save",
+                                systemImage: didSaveToPhotos ? "checkmark" : "square.and.arrow.down"
+                            )
+                        }
+                    }
+                    .disabled(isSavingToPhotos)
+                    .sensoryFeedback(.success, trigger: savedTick)
+                    .accessibilityLabel(didSaveToPhotos ? "Saved to Photos" : "Save to Photos")
+
+                    Spacer()
+
+                    Button {
+                        LCAgentImageActions.copyImage(item.image)
+                        copiedTick += 1
+                        showBanner(message: "Copied to Clipboard", systemImage: "checkmark.circle.fill", isError: false)
+                    } label: {
+                        Label(
+                            copiedTick > 0 ? "Copied" : "Copy",
+                            systemImage: copiedTick > 0 ? "checkmark" : "doc.on.doc"
+                        )
                     }
                     .sensoryFeedback(.success, trigger: copiedTick)
+                    .accessibilityLabel(copiedTick > 0 ? "Copied Image" : "Copy Image")
+
+                    Spacer()
+
+                    Button {
+                        Task { await shareImage() }
+                    } label: {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("Share Image")
                 }
             }
+            .sheet(item: $shareItem, onDismiss: {
+                LCAgentImageActions.removeTempFile(at: activeShareURL)
+                activeShareURL = nil
+            }) { item in
+                ActivityViewController(activityItems: [item.url])
+                    .presentationDetents([.medium, .large])
+            }
+            .task(id: bannerNonce) {
+                guard let current = statusBanner else { return }
+                try? await Task.sleep(for: current.isError ? .seconds(4.5) : .seconds(2.6))
+                guard !Task.isCancelled else { return }
+                statusBanner = nil
+            }
         }
+        .preferredColorScheme(.dark)
+    }
+
+    private func magnifyGesture(containerSize: CGSize) -> some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                let nextScale = min(Self.maxScale, max(Self.minScale, lastScale * value.magnification))
+                scale = nextScale
+                if nextScale <= 1.01 {
+                    offset = .zero
+                    lastOffset = .zero
+                } else {
+                    offset = clampedOffset(offset, in: containerSize, scale: nextScale)
+                }
+            }
+            .onEnded { value in
+                let finalScale = min(Self.maxScale, max(Self.minScale, lastScale * value.magnification))
+                if finalScale <= 1.05 {
+                    resetZoom()
+                } else {
+                    let clamped = clampedOffset(offset, in: containerSize, scale: finalScale)
+                    if reduceMotion {
+                        scale = finalScale
+                        lastScale = finalScale
+                        offset = clamped
+                        lastOffset = clamped
+                    } else {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
+                            scale = finalScale
+                            lastScale = finalScale
+                            offset = clamped
+                            lastOffset = clamped
+                        }
+                    }
+                }
+            }
+    }
+
+    private func panGesture(containerSize: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 4)
+            .onChanged { value in
+                let proposed = CGSize(
+                    width: lastOffset.width + value.translation.width,
+                    height: lastOffset.height + value.translation.height
+                )
+                offset = clampedOffset(proposed, in: containerSize, scale: scale)
+            }
+            .onEnded { value in
+                let proposed = CGSize(
+                    width: lastOffset.width + value.translation.width,
+                    height: lastOffset.height + value.translation.height
+                )
+                let clamped = clampedOffset(proposed, in: containerSize, scale: scale)
+                offset = clamped
+                lastOffset = clamped
+            }
+    }
+
+    private func clampedOffset(_ proposed: CGSize, in containerSize: CGSize, scale: CGFloat) -> CGSize {
+        guard scale > 1.01 else { return .zero }
+        let maxX = max(0, (containerSize.width * (scale - 1.0)) / 2.0)
+        let maxY = max(0, (containerSize.height * (scale - 1.0)) / 2.0)
+        return CGSize(
+            width: min(maxX, max(-maxX, proposed.width)),
+            height: min(maxY, max(-maxY, proposed.height))
+        )
+    }
+
+    private func toggleDoubleTapZoom() {
+        let targetScale: CGFloat = scale > 1.05 ? Self.minScale : Self.doubleTapScale
+        let apply = {
+            scale = targetScale
+            lastScale = targetScale
+            offset = .zero
+            lastOffset = .zero
+        }
+        if reduceMotion {
+            apply()
+        } else {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                apply()
+            }
+        }
+    }
+
+    private func resetZoom() {
+        let apply = {
+            scale = Self.minScale
+            lastScale = Self.minScale
+            offset = .zero
+            lastOffset = .zero
+        }
+        if reduceMotion {
+            apply()
+        } else {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                apply()
+            }
+        }
+    }
+
+    private func saveToPhotos() async {
+        guard !isSavingToPhotos else { return }
+        isSavingToPhotos = true
+        defer { isSavingToPhotos = false }
+
+        let result = await LCAgentImageActions.saveToPhotos(item.image)
+        switch result {
+        case .saved:
+            didSaveToPhotos = true
+            savedTick += 1
+            showBanner(message: "Saved to Photos", systemImage: "checkmark.circle.fill", isError: false)
+        case .denied(let msg):
+            showBanner(message: msg, systemImage: "exclamationmark.triangle.fill", isError: true)
+        case .failed(let msg):
+            showBanner(message: msg, systemImage: "exclamationmark.triangle.fill", isError: true)
+        }
+    }
+
+    private func shareImage() async {
+        guard let url = await LCAgentImageActions.writeTempPNG(item.image, suggestedName: item.caption) else {
+            showBanner(message: "Could not export image for sharing.", systemImage: "exclamationmark.triangle.fill", isError: true)
+            return
+        }
+        activeShareURL = url
+        shareItem = LCAgentPNGShareItem(url: url)
+    }
+
+    private func showBanner(message: String, systemImage: String, isError: Bool) {
+        statusBanner = StatusBanner(message: message, systemImage: systemImage, isError: isError)
+        bannerNonce &+= 1
     }
 }
 
@@ -1527,37 +2013,408 @@ struct LCAgentBadgePill: View {
     }
 }
 
+// MARK: - Model Modality Filter & Capability Icons
+
+enum LCAgentModelModalityFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case vision
+    case audioVideo
+    case thinking
+    case imageGen
+    case textOnly
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all:
+            return "All"
+        case .vision:
+            return "Vision"
+        case .audioVideo:
+            return "Audio/Video"
+        case .thinking:
+            return "Thinking"
+        case .imageGen:
+            return "Image Gen"
+        case .textOnly:
+            return "Text Only"
+        }
+    }
+
+    var systemImage: String? {
+        switch self {
+        case .all:
+            return nil
+        case .vision:
+            return "photo"
+        case .audioVideo:
+            return "waveform"
+        case .thinking:
+            return "brain"
+        case .imageGen:
+            return "photo.badge.plus"
+        case .textOnly:
+            return "textformat"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .all:
+            return .accentColor
+        case .vision:
+            return .blue
+        case .audioVideo:
+            return .teal
+        case .thinking:
+            return .purple
+        case .imageGen:
+            return .pink
+        case .textOnly:
+            return .secondary
+        }
+    }
+
+    func matches(_ model: LCAgentModelOption) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .vision:
+            return model.supportsVision
+        case .audioVideo:
+            return model.supportsAudio || model.supportsVideo
+        case .thinking:
+            return model.supportsThinking
+        case .imageGen:
+            return model.supportsImageGeneration
+        case .textOnly:
+            return model.isTextOnly
+        }
+    }
+}
+
+struct LCAgentModelModalityFilterBar: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Binding var selectedFilter: LCAgentModelModalityFilter
+    let models: [LCAgentModelOption]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(LCAgentModelModalityFilter.allCases) { filter in
+                    let isSelected = filter == selectedFilter
+                    let matchCount = models.reduce(into: 0) { count, model in
+                        if filter.matches(model) { count += 1 }
+                    }
+                    let activeTint = filter == .textOnly ? Color.accentColor : filter.tint
+                    let foreground: Color = isSelected
+                        ? LCAgentDisplayHelpers.adaptiveBadgeForeground(for: activeTint, colorScheme: colorScheme)
+                        : .primary
+
+                    Button {
+                        selectedFilter = filter
+                    } label: {
+                        HStack(spacing: 5) {
+                            if let systemImage = filter.systemImage {
+                                Image(systemName: systemImage)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(isSelected ? foreground : LCAgentDisplayHelpers.adaptiveBadgeForeground(for: filter.tint, colorScheme: colorScheme))
+                                    .accessibilityHidden(true)
+                            }
+                            Text(filter.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(foreground)
+                                .lineLimit(1)
+
+                            if filter != .all && matchCount > 0 {
+                                Text("\(matchCount)")
+                                    .font(.caption2.monospacedDigit().weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(minHeight: 34)
+                        .background {
+                            Capsule()
+                                .fill(
+                                    isSelected
+                                        ? activeTint.opacity(colorScheme == .light ? 0.16 : 0.24)
+                                        : Color(.secondarySystemGroupedBackground)
+                                )
+                        }
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    isSelected ? activeTint.opacity(0.45) : Color.primary.opacity(0.08),
+                                    lineWidth: 0.8
+                                )
+                        }
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(filter.title), \(matchCount) models")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+    }
+}
+
+struct LCAgentModelModalityIconsRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    let contextWindow: Int
+    let supportsText: Bool
+    let supportsVision: Bool
+    let supportsAudio: Bool
+    let supportsVideo: Bool
+    let supportsDocuments: Bool
+    let supportsThinking: Bool
+    let supportsImageGeneration: Bool
+    let supportsTools: Bool
+    let isTextOnly: Bool
+
+    init(model: LCAgentModelOption) {
+        self.contextWindow = model.contextWindow
+        self.supportsText = model.supportsText
+        self.supportsVision = model.supportsVision
+        self.supportsAudio = model.supportsAudio
+        self.supportsVideo = model.supportsVideo
+        self.supportsDocuments = model.supportsDocuments
+        self.supportsThinking = model.supportsThinking
+        self.supportsImageGeneration = model.supportsImageGeneration
+        self.supportsTools = model.supportsTools
+        self.isTextOnly = model.isTextOnly
+    }
+
+    init(
+        contextWindow: Int,
+        supportsText: Bool = true,
+        supportsVision: Bool = false,
+        supportsAudio: Bool = false,
+        supportsVideo: Bool = false,
+        supportsDocuments: Bool = false,
+        supportsThinking: Bool = false,
+        supportsImageGeneration: Bool = false,
+        supportsTools: Bool = true,
+        isTextOnly: Bool? = nil
+    ) {
+        self.contextWindow = contextWindow
+        self.supportsText = supportsText
+        self.supportsVision = supportsVision
+        self.supportsAudio = supportsAudio
+        self.supportsVideo = supportsVideo
+        self.supportsDocuments = supportsDocuments
+        self.supportsThinking = supportsThinking
+        self.supportsImageGeneration = supportsImageGeneration
+        self.supportsTools = supportsTools
+        self.isTextOnly = isTextOnly ?? (
+            !supportsVision
+            && !supportsAudio
+            && !supportsVideo
+            && !supportsImageGeneration
+        )
+    }
+
+    @ViewBuilder
+    private var contextBadge: some View {
+        if contextWindow > 0 {
+            let formatted = LCAgentDisplayHelpers.formatContextWindow(contextWindow)
+            LCAgentBadgePill("\(formatted) ctx", tint: .secondary)
+                .accessibilityLabel("\(formatted) token context window")
+        }
+    }
+
+    @ViewBuilder
+    private var modalityBadges: some View {
+        if supportsText {
+            if isTextOnly {
+                textOnlyPill
+            } else {
+                textIconBadge
+            }
+        }
+        if supportsVision {
+            iconBadge(systemImage: "photo", tint: .blue, accessibilityLabel: "Supports vision and image input")
+        }
+        if supportsAudio {
+            iconBadge(systemImage: "waveform", tint: .teal, accessibilityLabel: "Supports audio input")
+        }
+        if supportsVideo {
+            iconBadge(systemImage: "film", tint: .indigo, accessibilityLabel: "Supports video input")
+        }
+        if supportsDocuments {
+            iconBadge(systemImage: "doc.text", tint: .orange, accessibilityLabel: "Supports documents and PDF input")
+        }
+        if supportsThinking {
+            iconBadge(systemImage: "brain", tint: .purple, accessibilityLabel: "Supports thinking and reasoning")
+        }
+        if supportsImageGeneration {
+            iconBadge(systemImage: "photo.badge.plus", tint: .pink, accessibilityLabel: "Supports image generation")
+        }
+    }
+
+    @ViewBuilder
+    private var noToolsBadge: some View {
+        if !supportsTools {
+            LCAgentBadgePill("No Tools", systemImage: "slash.circle", tint: .orange)
+                .accessibilityLabel("Does not support tool calling")
+        }
+    }
+
+    private var textIconBadge: some View {
+        let foreground = LCAgentDisplayHelpers.adaptiveBadgeForeground(for: .secondary, colorScheme: colorScheme)
+        return Text("T")
+            .font(.caption2.monospaced().weight(.bold))
+            .foregroundStyle(foreground)
+            .frame(minWidth: 20, minHeight: 20)
+            .padding(.horizontal, 3)
+            .background {
+                Capsule()
+                    .fill(Color.secondary.opacity(colorScheme == .light ? 0.14 : 0.22))
+            }
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color.secondary.opacity(colorScheme == .light ? 0.16 : 0.24), lineWidth: 0.5)
+            }
+            .accessibilityLabel("Supports text input")
+    }
+
+    private var textOnlyPill: some View {
+        let foreground = LCAgentDisplayHelpers.adaptiveBadgeForeground(for: .secondary, colorScheme: colorScheme)
+        return HStack(spacing: 3) {
+            Text("T")
+                .font(.caption2.monospaced().weight(.bold))
+            Text("· Text")
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(foreground)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .frame(minHeight: 20)
+        .background {
+            Capsule()
+                .fill(Color.secondary.opacity(colorScheme == .light ? 0.14 : 0.22))
+        }
+        .overlay {
+            Capsule()
+                .strokeBorder(Color.secondary.opacity(colorScheme == .light ? 0.16 : 0.24), lineWidth: 0.5)
+        }
+        .accessibilityLabel("Text only model")
+    }
+
+    private func iconBadge(systemImage: String, tint: Color, accessibilityLabel: String) -> some View {
+        let foreground = LCAgentDisplayHelpers.adaptiveBadgeForeground(for: tint, colorScheme: colorScheme)
+        return Image(systemName: systemImage)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(foreground)
+            .frame(minWidth: 20, minHeight: 20)
+            .padding(.horizontal, 4)
+            .background {
+                Capsule()
+                    .fill(tint.opacity(colorScheme == .light ? 0.14 : 0.22))
+            }
+            .overlay {
+                Capsule()
+                    .strokeBorder(tint.opacity(colorScheme == .light ? 0.18 : 0.28), lineWidth: 0.5)
+            }
+            .accessibilityLabel(accessibilityLabel)
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 5) {
+                contextBadge
+                modalityBadges
+                noToolsBadge
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    modalityBadges
+                }
+                HStack(spacing: 5) {
+                    contextBadge
+                    noToolsBadge
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Shared Model Picker Row
 
 struct LCAgentModelPickerRow: View {
     let displayName: String
     let modelID: String
     let contextWindow: Int
-    let supportsThinking: Bool
+    let supportsText: Bool
     let supportsVision: Bool
+    let supportsAudio: Bool
+    let supportsVideo: Bool
+    let supportsDocuments: Bool
+    let supportsThinking: Bool
+    let supportsImageGeneration: Bool
+    let supportsTools: Bool
+    let isTextOnly: Bool
     let isSelected: Bool
     let onSelect: () -> Void
 
-    @ViewBuilder
-    private var capabilityBadges: some View {
-        if contextWindow > 0 {
-            LCAgentBadgePill(
-                "\(LCAgentDisplayHelpers.formatContextWindow(contextWindow)) ctx",
-                tint: .secondary
-            )
-        }
-        if supportsThinking {
-            LCAgentBadgePill("Thinking", systemImage: "brain", tint: .purple)
-        }
-        if supportsVision {
-            LCAgentBadgePill("Vision", systemImage: "eye", tint: .blue)
-        }
+    init(
+        displayName: String,
+        modelID: String,
+        contextWindow: Int,
+        supportsThinking: Bool,
+        supportsVision: Bool,
+        isSelected: Bool,
+        onSelect: @escaping () -> Void
+    ) {
+        self.displayName = displayName
+        self.modelID = modelID
+        self.contextWindow = contextWindow
+        self.supportsText = true
+        self.supportsVision = supportsVision
+        self.supportsAudio = false
+        self.supportsVideo = false
+        self.supportsDocuments = false
+        self.supportsThinking = supportsThinking
+        self.supportsImageGeneration = false
+        self.supportsTools = true
+        self.isTextOnly = !supportsVision
+        self.isSelected = isSelected
+        self.onSelect = onSelect
+    }
+
+    init(
+        model: LCAgentModelOption,
+        isSelected: Bool,
+        onSelect: @escaping () -> Void
+    ) {
+        self.displayName = model.displayName
+        self.modelID = model.id
+        self.contextWindow = model.contextWindow
+        self.supportsText = model.supportsText
+        self.supportsVision = model.supportsVision
+        self.supportsAudio = model.supportsAudio
+        self.supportsVideo = model.supportsVideo
+        self.supportsDocuments = model.supportsDocuments
+        self.supportsThinking = model.supportsThinking
+        self.supportsImageGeneration = model.supportsImageGeneration
+        self.supportsTools = model.supportsTools
+        self.isTextOnly = model.isTextOnly
+        self.isSelected = isSelected
+        self.onSelect = onSelect
     }
 
     var body: some View {
         Button(action: onSelect) {
             HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text(displayName)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
@@ -1568,14 +2425,18 @@ struct LCAgentModelPickerRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
 
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 6) {
-                            capabilityBadges
-                        }
-                        VStack(alignment: .leading, spacing: 4) {
-                            capabilityBadges
-                        }
-                    }
+                    LCAgentModelModalityIconsRow(
+                        contextWindow: contextWindow,
+                        supportsText: supportsText,
+                        supportsVision: supportsVision,
+                        supportsAudio: supportsAudio,
+                        supportsVideo: supportsVideo,
+                        supportsDocuments: supportsDocuments,
+                        supportsThinking: supportsThinking,
+                        supportsImageGeneration: supportsImageGeneration,
+                        supportsTools: supportsTools,
+                        isTextOnly: isTextOnly
+                    )
                 }
 
                 Spacer(minLength: 8)
@@ -1586,7 +2447,7 @@ struct LCAgentModelPickerRow: View {
                         .accessibilityLabel("Selected model")
                 }
             }
-            .padding(.vertical, 2)
+            .padding(.vertical, 3)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }

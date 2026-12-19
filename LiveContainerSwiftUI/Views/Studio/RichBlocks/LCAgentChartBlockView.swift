@@ -101,11 +101,33 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
     let seriesList: [SeriesInfo]
     let isMultiSeries: Bool
 
+    static let maxRawJSONUTF8Bytes = 200_000
+    static let maxPoints = 250
+    static let maxSeries = 16
+    static let maxNumberMagnitude = 1e15
+
     var totalValue: Double {
-        points.reduce(0) { $0 + max(0, $1.value) }
+        points.reduce(0) { acc, datum in
+            guard datum.value.isFinite, datum.value > 0 else { return acc }
+            let next = acc + datum.value
+            return next.isFinite ? next : acc
+        }
+    }
+
+    nonisolated static func safeInt(_ value: Double) -> Int? {
+        guard value.isFinite, value >= Double(Int.min), value < Double(Int.max) else {
+            return nil
+        }
+        return Int(value)
+    }
+
+    private nonisolated static func validatedNumber(_ d: Double) -> Double? {
+        guard d.isFinite, abs(d) <= maxNumberMagnitude else { return nil }
+        return d
     }
 
     nonisolated static func parse(from rawJSON: String) -> LCAgentChartSpec? {
+        guard rawJSON.utf8.count <= maxRawJSONUTF8Bytes else { return nil }
         let trimmed = rawJSON.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
               let data = trimmed.data(using: .utf8),
@@ -128,8 +150,10 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
         var isMultiSeries = false
 
         if case .array(let rawSeries) = root["series"], !rawSeries.isEmpty {
-            isMultiSeries = rawSeries.count > 1
-            for (sIdx, item) in rawSeries.enumerated() {
+            let cappedSeries = rawSeries.prefix(maxSeries)
+            isMultiSeries = cappedSeries.count > 1
+            for (sIdx, item) in cappedSeries.enumerated() {
+                guard points.count < maxPoints else { break }
                 guard case .object(let sObj) = item else { continue }
                 let name = nonEmptyString(sObj["name"] ?? sObj["label"] ?? sObj["title"]) ?? "Series \(sIdx + 1)"
                 let seriesColor = nonEmptyString(sObj["color"])
@@ -138,6 +162,7 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
 
                 var addedForSeries = 0
                 for (pIdx, pVal) in rawPoints.enumerated() {
+                    guard points.count < maxPoints else { break }
                     if let parsedPoint = parseSeriesPoint(pVal, index: pIdx, seriesName: name, seriesIndex: sIdx, fallbackColor: seriesColor) {
                         points.append(parsedPoint)
                         addedForSeries += 1
@@ -147,6 +172,7 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
                     seriesList.append(SeriesInfo(id: "\(sIdx)-\(name)", name: name, colorToken: seriesColor, index: sIdx))
                 }
             }
+            isMultiSeries = seriesList.count > 1
         }
 
         if points.isEmpty, case .array(let rawData) = root["data"] ?? root["values"] ?? root["points"] {
@@ -155,17 +181,19 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
             var hasExplicitGroups = false
 
             for (idx, item) in rawData.enumerated() {
+                guard points.count < maxPoints else { break }
                 if let parsed = parseSingleDatum(item, index: idx) {
-                    points.append(parsed.datum)
-                    if parsed.hasGroup {
-                        hasExplicitGroups = true
-                    }
                     let groupName = parsed.datum.seriesName
                     if seenGroups[groupName] == nil {
+                        guard seenGroups.count < maxSeries else { continue }
                         seenGroups[groupName] = seenGroups.count
                         if let color = parsed.datum.colorToken {
                             groupColors[groupName] = color
                         }
+                    }
+                    points.append(parsed.datum)
+                    if parsed.hasGroup {
+                        hasExplicitGroups = true
                     }
                 }
             }
@@ -218,9 +246,11 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
             )
             return (datum, group != nil)
         case .int(let n):
-            return (Datum(id: "d-\(index)", index: index, label: "\(index + 1)", value: Double(n), seriesName: "Value", colorToken: nil), false)
+            guard let numeric = validatedNumber(Double(n)) else { return nil }
+            return (Datum(id: "d-\(index)", index: index, label: "\(index + 1)", value: numeric, seriesName: "Value", colorToken: nil), false)
         case .double(let d):
-            return (Datum(id: "d-\(index)", index: index, label: "\(index + 1)", value: d, seriesName: "Value", colorToken: nil), false)
+            guard let numeric = validatedNumber(d) else { return nil }
+            return (Datum(id: "d-\(index)", index: index, label: "\(index + 1)", value: numeric, seriesName: "Value", colorToken: nil), false)
         default:
             return nil
         }
@@ -260,9 +290,11 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
                 colorToken: fallbackColor
             )
         case .int(let n):
-            return Datum(id: "s\(seriesIndex)-p\(index)", index: index, label: "\(index + 1)", value: Double(n), seriesName: seriesName, colorToken: fallbackColor)
+            guard let numeric = validatedNumber(Double(n)) else { return nil }
+            return Datum(id: "s\(seriesIndex)-p\(index)", index: index, label: "\(index + 1)", value: numeric, seriesName: seriesName, colorToken: fallbackColor)
         case .double(let d):
-            return Datum(id: "s\(seriesIndex)-p\(index)", index: index, label: "\(index + 1)", value: d, seriesName: seriesName, colorToken: fallbackColor)
+            guard let numeric = validatedNumber(d) else { return nil }
+            return Datum(id: "s\(seriesIndex)-p\(index)", index: index, label: "\(index + 1)", value: numeric, seriesName: seriesName, colorToken: fallbackColor)
         default:
             return nil
         }
@@ -276,7 +308,11 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
         case .int(let i):
             return String(i)
         case .double(let d):
-            return d.rounded() == d ? String(Int(d)) : String(d)
+            guard d.isFinite else { return nil }
+            if d.rounded() == d, let intVal = safeInt(d) {
+                return String(intVal)
+            }
+            return String(d)
         case .bool(let b):
             return b ? "true" : "false"
         default:
@@ -294,17 +330,17 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
         guard let value else { return nil }
         switch value {
         case .double(let d):
-            return d.isFinite ? d : nil
+            return validatedNumber(d)
         case .int(let i):
-            return Double(i)
+            return validatedNumber(Double(i))
         case .string(let s):
             let cleaned = s
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .replacingOccurrences(of: ",", with: "")
                 .replacingOccurrences(of: "%", with: "")
                 .replacingOccurrences(of: "$", with: "")
-            guard let parsed = Double(cleaned), parsed.isFinite else { return nil }
-            return parsed
+            guard let parsed = Double(cleaned) else { return nil }
+            return validatedNumber(parsed)
         default:
             return nil
         }
@@ -326,14 +362,15 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
     }
 
     func formattedValue(_ value: Double) -> String {
+        guard value.isFinite else { return "—" }
         let numberText: String
         let absVal = abs(value)
         if absVal >= 1_000_000 {
             numberText = String(format: "%.1fM", value / 1_000_000)
         } else if absVal >= 10_000 {
             numberText = String(format: "%.1fk", value / 1_000)
-        } else if value.rounded() == value {
-            numberText = Int(value).formatted()
+        } else if value.rounded() == value, let intVal = Self.safeInt(value) {
+            numberText = intVal.formatted()
         } else if absVal < 10 {
             numberText = String(format: "%.2f", value)
         } else {
@@ -536,7 +573,7 @@ struct LCAgentChartBlockView: View {
     private func interactiveLegend(for spec: LCAgentChartSpec) -> some View {
         if spec.isMultiSeries && !spec.seriesList.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
+                LazyHStack(spacing: 6) {
                     ForEach(spec.seriesList) { series in
                         let isSelected = selectedSeriesName == series.name
                         let color = LCAgentRichColorPalette.resolveColor(
@@ -573,7 +610,7 @@ struct LCAgentChartBlockView: View {
             }
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
+                LazyHStack(spacing: 6) {
                     ForEach(spec.points) { point in
                         let isSelected = selectedDatumID == point.id
                         let color = LCAgentRichColorPalette.resolveColor(
@@ -622,9 +659,14 @@ struct LCAgentChartBlockView: View {
             )
             let total = spec.totalValue
             let shareText: String
-            if total > 0 && (spec.type == .donut || spec.type == .pie || !spec.isMultiSeries) {
-                let pct = Int(((max(0, datum.value) / total) * 100.0).rounded())
-                shareText = "\(spec.formattedValue(datum.value)) (\(pct)%)"
+            if total.isFinite && total > 0 && (spec.type == .donut || spec.type == .pie || !spec.isMultiSeries) {
+                let rawPct = (max(0, datum.value) / total) * 100.0
+                let roundedPct = rawPct.rounded()
+                if rawPct.isFinite, roundedPct.isFinite, let pct = LCAgentChartSpec.safeInt(roundedPct) {
+                    shareText = "\(spec.formattedValue(datum.value)) (\(pct)%)"
+                } else {
+                    shareText = spec.formattedValue(datum.value)
+                }
             } else {
                 shareText = spec.formattedValue(datum.value)
             }
@@ -633,8 +675,11 @@ struct LCAgentChartBlockView: View {
 
         if let selectedSeriesName,
            let series = spec.seriesList.first(where: { $0.name == selectedSeriesName }) {
-            let seriesPoints = spec.points.filter { $0.seriesName == selectedSeriesName }
-            let sum = seriesPoints.reduce(0) { $0 + $1.value }
+            let seriesPoints = spec.points.filter { $0.seriesName == selectedSeriesName && $0.value.isFinite }
+            let sum = seriesPoints.reduce(0) { acc, item in
+                let next = acc + item.value
+                return next.isFinite ? next : acc
+            }
             let avg = seriesPoints.isEmpty ? 0 : sum / Double(seriesPoints.count)
             let color = LCAgentRichColorPalette.resolveColor(
                 series.colorToken,
@@ -828,13 +873,15 @@ private struct LCAgentChartCanvasBody: View {
     }
 
     private var lineChart: some View {
+        let countsBySeries = Dictionary(grouping: spec.points, by: \.seriesName).mapValues(\.count)
         let base = Chart(spec.points) { point in
+            let interpolation: InterpolationMethod = (countsBySeries[point.seriesName] ?? 0) >= 3 ? .catmullRom : .linear
             LineMark(
                 x: .value(spec.xLabel ?? "X", point.label),
                 y: .value(spec.yLabel ?? "Y", point.value),
                 series: .value("Series", point.seriesName)
             )
-            .interpolationMethod(spec.points.count >= 3 ? .catmullRom : .linear)
+            .interpolationMethod(interpolation)
             .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
             .foregroundStyle(color(for: point))
             .opacity(opacity(for: point))
@@ -854,14 +901,16 @@ private struct LCAgentChartCanvasBody: View {
     }
 
     private var areaChart: some View {
+        let countsBySeries = Dictionary(grouping: spec.points, by: \.seriesName).mapValues(\.count)
         let base = Chart(spec.points) { point in
             let lineColor = color(for: point)
+            let interpolation: InterpolationMethod = (countsBySeries[point.seriesName] ?? 0) >= 3 ? .catmullRom : .linear
             AreaMark(
                 x: .value(spec.xLabel ?? "X", point.label),
                 y: .value(spec.yLabel ?? "Y", point.value),
                 series: .value("Series", point.seriesName)
             )
-            .interpolationMethod(spec.points.count >= 3 ? .catmullRom : .linear)
+            .interpolationMethod(interpolation)
             .foregroundStyle(
                 LinearGradient(
                     colors: [lineColor.opacity(0.32), lineColor.opacity(0.03)],
@@ -876,7 +925,7 @@ private struct LCAgentChartCanvasBody: View {
                 y: .value(spec.yLabel ?? "Y", point.value),
                 series: .value("Series", point.seriesName)
             )
-            .interpolationMethod(spec.points.count >= 3 ? .catmullRom : .linear)
+            .interpolationMethod(interpolation)
             .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
             .foregroundStyle(lineColor)
             .opacity(opacity(for: point))
@@ -891,7 +940,11 @@ private struct LCAgentChartCanvasBody: View {
         let firstVal = spec.points.first?.value ?? 0
         let lastVal = spec.points.last?.value ?? 0
         let delta = lastVal - firstVal
-        let pctChange: Double? = firstVal != 0 ? (delta / abs(firstVal)) * 100.0 : nil
+        let rawPct: Double? = (firstVal.isFinite && lastVal.isFinite && delta.isFinite && firstVal != 0)
+            ? (delta / abs(firstVal)) * 100.0
+            : nil
+        let pctChange: Double? = rawPct.flatMap { $0.isFinite ? $0 : nil }
+        let sparkInterpolation: InterpolationMethod = spec.points.count >= 3 ? .catmullRom : .linear
         let accentColor = LCAgentRichColorPalette.resolveColor(
             spec.points.first?.colorToken,
             fallback: delta >= 0 ? .green : .red
@@ -903,7 +956,7 @@ private struct LCAgentChartCanvasBody: View {
                     .font(.title3.monospacedDigit().weight(.bold))
                     .foregroundStyle(.primary)
 
-                if let pctChange {
+                if let pctChange, pctChange.isFinite {
                     let sign = pctChange >= 0 ? "+" : ""
                     LCAgentBadgePill(
                         String(format: "%@%.1f%%", sign, pctChange),
@@ -926,7 +979,7 @@ private struct LCAgentChartCanvasBody: View {
                     x: .value("Index", point.index),
                     y: .value("Value", point.value)
                 )
-                .interpolationMethod(.catmullRom)
+                .interpolationMethod(sparkInterpolation)
                 .foregroundStyle(
                     LinearGradient(
                         colors: [accentColor.opacity(0.28), accentColor.opacity(0.02)],
@@ -939,7 +992,7 @@ private struct LCAgentChartCanvasBody: View {
                     x: .value("Index", point.index),
                     y: .value("Value", point.value)
                 )
-                .interpolationMethod(.catmullRom)
+                .interpolationMethod(sparkInterpolation)
                 .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
                 .foregroundStyle(accentColor)
             }
@@ -968,37 +1021,59 @@ private struct LCAgentChartCanvasBody: View {
         }
     }
 
+    @ViewBuilder
     private func sectorChart(innerRatio: Double) -> some View {
-        let positivePoints = spec.points.filter { $0.value > 0 }
-        let displayPoints = positivePoints.isEmpty ? spec.points : positivePoints
-        let selectedDatum = displayPoints.first { $0.id == selectedDatumID }
-
-        return Chart(displayPoints) { point in
-            SectorMark(
-                angle: .value("Value", max(0.0001, abs(point.value))),
-                innerRadius: innerRatio > 0 ? .ratio(innerRatio) : .ratio(0.0),
-                angularInset: 1.5
-            )
-            .cornerRadius(4)
-            .foregroundStyle(color(for: point))
-            .opacity(opacity(for: point))
+        let positivePoints = spec.points.filter { $0.value.isFinite && $0.value > 0 }
+        let totalPositive = positivePoints.reduce(0.0) { acc, pt in
+            let next = acc + pt.value
+            return next.isFinite ? next : acc
         }
-        .chartLegend(.hidden)
-        .chartBackground { _ in
-            if innerRatio > 0 {
-                VStack(spacing: 2) {
-                    Text(selectedDatum?.label ?? "Total")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: 96)
-                    Text(spec.formattedValue(selectedDatum?.value ?? spec.totalValue))
-                        .font(.subheadline.monospacedDigit().weight(.bold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+
+        if positivePoints.isEmpty || !totalPositive.isFinite || totalPositive <= 0 || spec.totalValue <= 0 {
+            VStack(spacing: 8) {
+                Image(systemName: "chart.pie")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                Text("No positive values to display")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 160)
+            .background {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.primary.opacity(0.04))
+            }
+        } else {
+            let selectedDatum = positivePoints.first { $0.id == selectedDatumID }
+
+            Chart(positivePoints) { point in
+                SectorMark(
+                    angle: .value("Value", point.value),
+                    innerRadius: innerRatio > 0 ? .ratio(innerRatio) : .ratio(0.0),
+                    angularInset: 1.5
+                )
+                .cornerRadius(4)
+                .foregroundStyle(color(for: point))
+                .opacity(opacity(for: point))
+            }
+            .chartLegend(.hidden)
+            .chartBackground { _ in
+                if innerRatio > 0 {
+                    VStack(spacing: 2) {
+                        Text(selectedDatum?.label ?? "Total")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .frame(maxWidth: 96)
+                        Text(spec.formattedValue(selectedDatum?.value ?? totalPositive))
+                            .font(.subheadline.monospacedDigit().weight(.bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
                 }
             }
+            .frame(height: 215)
         }
-        .frame(height: 215)
     }
 }

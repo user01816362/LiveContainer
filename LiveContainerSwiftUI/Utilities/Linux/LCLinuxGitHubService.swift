@@ -211,6 +211,13 @@ final class LCLinuxGitHubService {
         activeDeviceChallenge = challenge
         deviceFlowStatus = "Waiting for browser authorization…"
 
+        defer {
+            if activeDeviceChallenge?.deviceCode == challenge.deviceCode {
+                activeDeviceChallenge = nil
+                deviceFlowStatus = nil
+            }
+        }
+
         let deadline = Date().addingTimeInterval(TimeInterval(max(challenge.expiresIn, 30)))
         var pollIntervalSeconds = max(challenge.interval, 5)
 
@@ -449,6 +456,9 @@ final class LCLinuxGitHubService {
     ) async throws -> (statusCode: Int, data: Data) {
         let serializedBody: Data?
         if let body {
+            guard JSONSerialization.isValidJSONObject(body) else {
+                throw LCLinuxError.githubAuthFailed("GitHub API request body is not a valid JSON object.")
+            }
             serializedBody = try JSONSerialization.data(withJSONObject: body, options: [])
         } else {
             serializedBody = nil

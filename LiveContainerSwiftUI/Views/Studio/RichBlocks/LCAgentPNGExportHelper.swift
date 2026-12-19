@@ -35,8 +35,10 @@ enum LCAgentPNGExportHelper {
         scale: CGFloat = 3.0,
         colorScheme: ColorScheme? = nil
     ) -> UIImage? {
-        let clampedWidth = max(240, width)
-        let clampedScale = max(1.0, scale)
+        let safeWidth = width.isFinite ? width : 390
+        let safeScale = scale.isFinite ? scale : 3.0
+        let clampedWidth = min(600, max(240, safeWidth))
+        let clampedScale = min(3.0, max(1.0, safeScale))
 
         let preparedView = LCAgentPNGExportCanvasWrapper(
             width: clampedWidth,
@@ -124,6 +126,8 @@ private struct LCAgentPNGExportCanvasWrapper<Content: View>: View {
         let base = content()
             .frame(width: width, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
+            .frame(maxHeight: 2_400, alignment: .top)
+            .clipped()
 
         if let colorScheme {
             base.environment(\.colorScheme, colorScheme)
@@ -146,7 +150,9 @@ nonisolated struct LCAgentRGBA: Equatable, Sendable {
     }
 
     func withAlpha(_ alpha: Double) -> LCAgentRGBA {
-        LCAgentRGBA(r: r, g: g, b: b, a: max(0, min(1, a * alpha)))
+        let product = a * alpha
+        let safeAlpha = product.isFinite ? max(0, min(1, product)) : 0
+        return LCAgentRGBA(r: r, g: g, b: b, a: safeAlpha)
     }
 }
 
@@ -284,18 +290,18 @@ nonisolated enum LCAgentRichColorPalette {
         guard tokens.count >= 3 else { return nil }
 
         func parseChannel(_ token: String) -> Double? {
-            if token.hasSuffix("%"), let pct = Double(token.dropLast()) {
+            if token.hasSuffix("%"), let pct = Double(token.dropLast()), pct.isFinite {
                 return max(0, min(1, pct / 100.0))
             }
-            guard let val = Double(token) else { return nil }
+            guard let val = Double(token), val.isFinite else { return nil }
             return max(0, min(1, val / 255.0))
         }
 
         func parseAlpha(_ token: String) -> Double? {
-            if token.hasSuffix("%"), let pct = Double(token.dropLast()) {
+            if token.hasSuffix("%"), let pct = Double(token.dropLast()), pct.isFinite {
                 return max(0, min(1, pct / 100.0))
             }
-            guard let val = Double(token) else { return nil }
+            guard let val = Double(token), val.isFinite else { return nil }
             return max(0, min(1, val))
         }
 

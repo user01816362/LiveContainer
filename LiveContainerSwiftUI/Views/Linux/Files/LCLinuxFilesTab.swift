@@ -58,6 +58,7 @@ private struct LCLinuxGuestEditorDocument: Identifiable {
 private struct LCLinuxExportedFileItem: Identifiable {
     let id = UUID()
     let url: URL
+    let tempDirectory: URL
 }
 
 struct LCLinuxFilesTab: View {
@@ -89,6 +90,28 @@ struct LCLinuxFilesTab: View {
     @State private var pendingDeleteEntry: LCLinuxGuestFileEntry?
     @State private var activeEditorDoc: LCLinuxGuestEditorDocument?
     @State private var shareItem: LCLinuxExportedFileItem?
+    @State private var activeExportTempDir: URL?
+
+    private var selectedOrFirstContainer: LCLinuxContainerRecord? {
+        if let active = linuxManager.activeContainer {
+            return active
+        }
+        if let selectedId = linuxManager.selectedContainerId,
+           let match = linuxManager.containers.first(where: { $0.id == selectedId }) {
+            return match
+        }
+        return linuxManager.containers.first
+    }
+
+    private var isRuntimeTransitioning: Bool {
+        if linuxManager.isOperating { return true }
+        switch linuxManager.runtimeState {
+        case .booting, .stopping, .provisioning:
+            return true
+        case .stopped, .running, .failed:
+            return false
+        }
+    }
 
     private var filteredEntries: [LCLinuxGuestFileEntry] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -160,6 +183,9 @@ struct LCLinuxFilesTab: View {
                 guard !Task.isCancelled else { return }
                 statusToast = nil
             }
+            .alert("Files", item: $actionError) { _ in
+                Button("OK", role: .cancel) {}
+            } message: { Text($0) }
         }
     }
 
@@ -176,6 +202,8 @@ struct LCLinuxFilesTab: View {
                 Button("Download an OS", action: onOpenSystems)
                     .buttonStyle(.borderedProminent)
             }
+        } else if !linuxManager.isRunning {
+            stoppedGuestView
         } else {
             VStack(spacing: 0) {
                 breadcrumbBar
@@ -284,6 +312,9 @@ struct LCLinuxFilesTab: View {
             .onChange(of: linuxManager.isRunning) { _, isRunning in
                 if isRunning {
                     Task { await reloadGuestDirectory() }
+                } else {
+                    entries = []
+                    loadError = nil
                 }
             }
             .alert("New File", isPresented: $showNewFileAlert) {
@@ -319,17 +350,74 @@ struct LCLinuxFilesTab: View {
             } message: { entry in
                 Text("This permanently removes \(entry.path) from the Linux filesystem.")
             }
-            .alert("Files", item: $actionError) { _ in
-                Button("OK", role: .cancel) {}
-            } message: { Text($0) }
             .sheet(item: $activeEditorDoc) { doc in
                 LCLinuxGuestFileEditorSheet(document: doc) { updatedText in
                     try await saveGuestFile(path: doc.path, text: updatedText)
                 }
             }
-            .sheet(item: $shareItem) { item in
+            .sheet(item: $shareItem, onDismiss: {
+                if let dir = activeExportTempDir {
+                    activeExportTempDir = nil
+                    cleanupExportDirectory(dir)
+                }
+            }) { item in
                 ActivityViewController(activityItems: [item.url])
                     .presentationDetents([.medium, .large])
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var stoppedGuestView: some View {
+        switch linuxManager.runtimeState {
+        case .booting(let message):
+            ContentUnavailableView {
+                Label("Booting Linux OS", systemImage: "bolt.horizontal.circle")
+            } description: {
+                Text(message.isEmpty ? "Starting virtualized Linux environment…" : message)
+            } actions: {
+                ProgressView()
+            }
+        case .provisioning(let message, _):
+            ContentUnavailableView {
+                Label("Installing Linux OS", systemImage: "arrow.down.circle")
+            } description: {
+                Text(message.isEmpty ? "Setting up Linux root filesystem…" : message)
+            } actions: {
+                ProgressView()
+            }
+        case .stopping:
+            ContentUnavailableView {
+                Label("Stopping Linux OS", systemImage: "power.circle")
+            } description: {
+                Text("Shutting down the guest filesystem…")
+            } actions: {
+                ProgressView()
+            }
+        default:
+            ContentUnavailableView {
+                Label("Linux OS is Stopped", systemImage: "folder.badge.gearshape")
+            } description: {
+                Text("Start your Linux OS to browse and edit guest files, or switch to Shared Folders above.")
+            } actions: {
+                if let target = selectedOrFirstContainer {
+                    Button {
+                        Task {
+                            do {
+                                try await linuxManager.startOS(containerId: target.id)
+                                await reloadGuestDirectory()
+                            } catch {
+                                actionError = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        Label("Start Linux", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isRuntimeTransitioning)
+                }
+                Button("Manage Systems", action: onOpenSystems)
+                    .buttonStyle(.bordered)
             }
         }
     }
@@ -528,6 +616,12 @@ struct LCLinuxFilesTab: View {
     }
 
     private func reloadGuestDirectory() async {
+        guard linuxManager.isRunning else {
+            isLoading = false
+            loadError = nil
+            entries = []
+            return
+        }
         isLoading = true
         loadError = nil
         do {
@@ -626,18 +720,31 @@ struct LCLinuxFilesTab: View {
         Task {
             do {
                 let data = try await linuxManager.readGuestFile(path: entry.path, maxBytes: 16 * 1024 * 1024)
-                let tempURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("linux-export-\(UUID().uuidString)")
-                    .appendingPathComponent(entry.name)
-                try FileManager.default.createDirectory(
-                    at: tempURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try data.write(to: tempURL, options: .atomic)
-                shareItem = LCLinuxExportedFileItem(url: tempURL)
+                let safeName = (entry.name as NSString).lastPathComponent
+                let fileName = safeName.isEmpty ? "exported-file" : safeName
+                let (tempDir, tempURL) = try await Task.detached(priority: .userInitiated) { () throws -> (URL, URL) in
+                    let dir = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("linux-export-\(UUID().uuidString)", isDirectory: true)
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let fileURL = dir.appendingPathComponent(fileName)
+                    try data.write(to: fileURL, options: .atomic)
+                    return (dir, fileURL)
+                }.value
+
+                if let previousDir = activeExportTempDir {
+                    cleanupExportDirectory(previousDir)
+                }
+                activeExportTempDir = tempDir
+                shareItem = LCLinuxExportedFileItem(url: tempURL, tempDirectory: tempDir)
             } catch {
                 actionError = error.localizedDescription
             }
+        }
+    }
+
+    private func cleanupExportDirectory(_ dir: URL) {
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: dir)
         }
     }
 

@@ -4,13 +4,10 @@
 //
 //  Metal-backed Ghostty terminal surface for LiveContainer's Linux Workspace.
 //  Wraps a custom `UITerminalView` subclass with hardware-keyboard-aware Liquid
-//  Glass accessory bar, press-and-hold auto-repeat arrows, spacebar floating
-//  cursor navigation, multiline paste guard, live Ghostty theme/font syncing,
-//  and a sleek URL action sheet with CoreImage QR code preview.
+//  Glass accessory bar, spacebar floating cursor navigation, multiline paste
+//  guard, live Ghostty theme/font syncing, and safe dismantle/teardown.
 //
 
-import CoreImage
-import CoreImage.CIFilterBuiltins
 import GhosttyTerminal
 import GhosttyTheme
 import Observation
@@ -147,7 +144,7 @@ final class LCLinuxTerminalSurfaceHandle {
     }
 }
 
-// MARK: - Pending Paste & URL Sheet Models
+// MARK: - Pending Paste Confirmation Model
 
 private struct LCLinuxPendingPaste: Identifiable {
     let id = UUID()
@@ -165,12 +162,6 @@ private struct LCLinuxPendingPaste: Identifiable {
         }
         return String(trimmed.prefix(220)) + "…"
     }
-}
-
-private struct LCLinuxTappedURLItem: Identifiable {
-    let id = UUID()
-    let rawString: String
-    let url: URL?
 }
 
 // MARK: - SwiftUI Surface Wrapper
@@ -300,7 +291,7 @@ private struct LCLinuxGhosttyRepresentable: UIViewRepresentable {
 
     static func dismantleUIView(_ view: LCLinuxGhosttyView, coordinator: Coordinator) {
         view.setSurfaceVisible(false)
-        coordinator.teardown()
+        coordinator.teardown(view: view)
     }
 
     @MainActor
@@ -366,9 +357,20 @@ private struct LCLinuxGhosttyRepresentable: UIViewRepresentable {
             }
         }
 
-        func teardown() {
+        func teardown(view: LCLinuxGhosttyView) {
+            let isCurrentView = (handle.terminalView === view || handle.terminalView == nil)
+            if outputBound && isCurrentView {
+                session.detachOutputHandler()
+            }
+            outputBound = false
+
             inMemorySession?.setOutputBacklogHandler(highWater: 256 * 1024, lowWater: 64 * 1024, nil)
-            if handle.terminalView != nil {
+            view.delegate = nil
+            view.onRequestMultilinePaste = nil
+            view.setStickyModifierChangeHandler(nil)
+            view.stopAccessoryRepeating()
+
+            if handle.terminalView === view {
                 handle.terminalView = nil
             }
         }
@@ -445,7 +447,7 @@ final class LCLinuxGhosttyView: UITerminalView {
     var confirmMultilinePaste: Bool = true
     var onRequestMultilinePaste: ((String) -> Void)?
 
-    private lazy var customAccessoryBar = LCLinuxTerminalAccessoryBar(terminalView: self)
+    private var accessoryBarStorage: LCLinuxTerminalAccessoryBar?
     nonisolated(unsafe) private var keyboardObservers: [NSObjectProtocol] = []
 
     // Spacebar floating cursor state
@@ -475,6 +477,10 @@ final class LCLinuxGhosttyView: UITerminalView {
         for observer in keyboardObservers {
             NotificationCenter.default.removeObserver(observer)
         }
+    }
+
+    func stopAccessoryRepeating() {
+        accessoryBarStorage?.stopAllRepeating()
     }
 
     private func installHardwareKeyboardObservers() {
@@ -515,7 +521,12 @@ final class LCLinuxGhosttyView: UITerminalView {
         guard showsAccessoryBar, !isHardwareKeyboardAttached else {
             return nil
         }
-        return customAccessoryBar
+        if let existing = accessoryBarStorage {
+            return existing
+        }
+        let created = LCLinuxTerminalAccessoryBar(terminalView: self)
+        accessoryBarStorage = created
+        return created
     }
 
     // MARK: - Multiline Paste Confirmation Guard
@@ -588,428 +599,5 @@ final class LCLinuxGhosttyView: UITerminalView {
 
     @objc func endFloatingCursor() {
         floatingCursorAnchor = nil
-    }
-}
-
-// MARK: - Liquid Glass Terminal Accessory Bar with Auto-Repeat Arrows
-
-@MainActor
-private final class LCLinuxTerminalAccessoryBar: UIView {
-    private static let barHeight: CGFloat = 50
-    private static let buttonSize: CGFloat = 34
-    private static let preferredHeight: CGFloat = 58
-
-    private weak var terminalView: LCLinuxGhosttyView?
-    private let glassView: UIVisualEffectView
-    private let scrollView = UIScrollView()
-    private let stackView = UIStackView()
-    private var modifierButtons: [(TerminalPublicStickyModifier, UIButton)] = []
-
-    init(terminalView: LCLinuxGhosttyView) {
-        self.terminalView = terminalView
-        let glassEffect = UIGlassEffect(style: .regular)
-        glassEffect.isInteractive = true
-        self.glassView = UIVisualEffectView(effect: glassEffect)
-
-        super.init(frame: CGRect(x: 0, y: 0, width: 0, height: Self.preferredHeight))
-        autoresizingMask = .flexibleWidth
-        setupLayout()
-        buildButtons()
-
-        terminalView.setStickyModifierChangeHandler { [weak self] in
-            self?.refreshModifierStyles()
-        }
-        refreshModifierStyles()
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override var intrinsicContentSize: CGSize {
-        CGSize(width: UIView.noIntrinsicMetric, height: Self.preferredHeight)
-    }
-
-    private func setupLayout() {
-        backgroundColor = .clear
-
-        glassView.translatesAutoresizingMaskIntoConstraints = false
-        glassView.clipsToBounds = true
-        glassView.layer.cornerCurve = .continuous
-        glassView.layer.cornerRadius = Self.barHeight / 2
-        addSubview(glassView)
-
-        NSLayoutConstraint.activate([
-            glassView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            glassView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            glassView.topAnchor.constraint(equalTo: topAnchor),
-            glassView.heightAnchor.constraint(equalToConstant: Self.barHeight)
-        ])
-
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.showsHorizontalScrollIndicator = false
-        scrollView.showsVerticalScrollIndicator = false
-        scrollView.alwaysBounceHorizontal = true
-        glassView.contentView.addSubview(scrollView)
-
-        NSLayoutConstraint.activate([
-            scrollView.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor),
-            scrollView.topAnchor.constraint(equalTo: glassView.contentView.topAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor)
-        ])
-
-        stackView.translatesAutoresizingMaskIntoConstraints = false
-        stackView.axis = .horizontal
-        stackView.alignment = .center
-        stackView.spacing = 6
-        scrollView.addSubview(stackView)
-
-        NSLayoutConstraint.activate([
-            stackView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 10),
-            stackView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -10),
-            stackView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
-            stackView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
-            stackView.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor)
-        ])
-    }
-
-    private func buildButtons() {
-        // Primary control keys
-        stackView.addArrangedSubview(makeKeyButton(title: "Esc", symbol: nil, accessibility: "Escape") { [weak self] in
-            _ = self?.terminalView?.sendKey(.escape)
-        })
-        stackView.addArrangedSubview(makeKeyButton(title: nil, symbol: "arrow.right.to.line", accessibility: "Tab") { [weak self] in
-            _ = self?.terminalView?.sendKey(.tab)
-        })
-        stackView.addArrangedSubview(makeModifierButton(title: "Ctrl", modifier: .ctrl))
-        stackView.addArrangedSubview(makeModifierButton(title: "Alt", modifier: .alt))
-        stackView.addArrangedSubview(makeModifierButton(title: "Cmd", modifier: .command))
-
-        stackView.addArrangedSubview(makeDivider())
-
-        // Press-and-hold auto-repeat arrow keys
-        stackView.addArrangedSubview(makeRepeatingArrowButton(symbol: "chevron.left", accessibility: "Left Arrow", key: .arrowLeft))
-        stackView.addArrangedSubview(makeRepeatingArrowButton(symbol: "chevron.up", accessibility: "Up Arrow", key: .arrowUp))
-        stackView.addArrangedSubview(makeRepeatingArrowButton(symbol: "chevron.down", accessibility: "Down Arrow", key: .arrowDown))
-        stackView.addArrangedSubview(makeRepeatingArrowButton(symbol: "chevron.right", accessibility: "Right Arrow", key: .arrowRight))
-
-        stackView.addArrangedSubview(makeDivider())
-
-        // Quick shell punctuation
-        for symbol in ["|", "/", "-", "~", "_", ":", "$"] {
-            stackView.addArrangedSubview(makeKeyButton(title: symbol, symbol: nil, accessibility: symbol) { [weak self] in
-                self?.terminalView?.insertText(symbol)
-            })
-        }
-
-        stackView.addArrangedSubview(makeDivider())
-
-        // Guarded paste + dismiss keyboard
-        stackView.addArrangedSubview(makeKeyButton(title: nil, symbol: "doc.on.clipboard", accessibility: "Paste") { [weak self] in
-            self?.terminalView?.performGuardedPaste()
-        })
-        stackView.addArrangedSubview(makeKeyButton(title: nil, symbol: "keyboard.chevron.compact.down", accessibility: "Dismiss Keyboard") { [weak self] in
-            self?.terminalView?.resignFirstResponder()
-        })
-    }
-
-    private func makeDivider() -> UIView {
-        let dot = UIView()
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        dot.backgroundColor = .secondaryLabel.withAlphaComponent(0.35)
-        dot.layer.cornerRadius = 2.5
-        NSLayoutConstraint.activate([
-            dot.widthAnchor.constraint(equalToConstant: 5),
-            dot.heightAnchor.constraint(equalToConstant: 5)
-        ])
-        return dot
-    }
-
-    private func makeKeyButton(
-        title: String?,
-        symbol: String?,
-        accessibility: String,
-        action: @escaping () -> Void
-    ) -> UIButton {
-        let button = UIButton(type: .system)
-        configurePillButton(button, title: title, symbol: symbol, accessibility: accessibility)
-        button.addAction(UIAction { _ in action() }, for: .touchUpInside)
-        return button
-    }
-
-    private func makeModifierButton(
-        title: String,
-        modifier: TerminalPublicStickyModifier
-    ) -> UIButton {
-        let button = UIButton(type: .system)
-        configurePillButton(button, title: title, symbol: nil, accessibility: title)
-        button.addAction(UIAction { [weak self] _ in
-            self?.terminalView?.toggleStickyModifier(modifier)
-            self?.refreshModifierStyles()
-        }, for: .touchUpInside)
-        modifierButtons.append((modifier, button))
-        return button
-    }
-
-    private func makeRepeatingArrowButton(
-        symbol: String,
-        accessibility: String,
-        key: TerminalKey
-    ) -> UIButton {
-        let button = LCLinuxRepeatingAccessoryButton { [weak self] in
-            _ = self?.terminalView?.sendKey(key)
-        }
-        configurePillButton(button, title: nil, symbol: symbol, accessibility: accessibility)
-        return button
-    }
-
-    private func configurePillButton(
-        _ button: UIButton,
-        title: String?,
-        symbol: String?,
-        accessibility: String
-    ) {
-        button.translatesAutoresizingMaskIntoConstraints = false
-        button.layer.cornerRadius = Self.buttonSize / 2
-        button.layer.cornerCurve = .continuous
-        button.clipsToBounds = true
-        button.tintColor = .label
-        button.backgroundColor = UIColor.secondarySystemFill
-        button.accessibilityLabel = accessibility
-
-        if let symbol {
-            let config = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-            button.setImage(UIImage(systemName: symbol, withConfiguration: config), for: .normal)
-            NSLayoutConstraint.activate([
-                button.widthAnchor.constraint(equalToConstant: Self.buttonSize),
-                button.heightAnchor.constraint(equalToConstant: Self.buttonSize)
-            ])
-        } else if let title {
-            var config = UIButton.Configuration.plain()
-            config.baseForegroundColor = .label
-            config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 9, bottom: 0, trailing: 9)
-            config.attributedTitle = AttributedString(
-                title,
-                attributes: AttributeContainer([
-                    .font: UIFont.monospacedSystemFont(ofSize: 12.5, weight: .semibold)
-                ])
-            )
-            button.configuration = config
-            NSLayoutConstraint.activate([
-                button.widthAnchor.constraint(greaterThanOrEqualToConstant: Self.buttonSize),
-                button.heightAnchor.constraint(equalToConstant: Self.buttonSize)
-            ])
-        }
-    }
-
-    private func refreshModifierStyles() {
-        for (modifier, button) in modifierButtons {
-            let state = terminalView?.stickyActivation(for: modifier) ?? .inactive
-            switch state {
-            case .inactive:
-                button.backgroundColor = UIColor.secondarySystemFill
-                button.tintColor = .label
-                button.configuration?.baseForegroundColor = .label
-                button.layer.borderWidth = 0
-            case .armed:
-                button.backgroundColor = UIColor.tintColor
-                button.tintColor = .white
-                button.configuration?.baseForegroundColor = .white
-                button.layer.borderWidth = 0
-            case .locked:
-                button.backgroundColor = UIColor.tintColor
-                button.tintColor = .white
-                button.configuration?.baseForegroundColor = .white
-                button.layer.borderWidth = 2
-                button.layer.borderColor = UIColor.white.withAlphaComponent(0.75).cgColor
-            }
-        }
-    }
-}
-
-/// UIButton subclass supporting press-and-hold auto-repeat for terminal arrows.
-@MainActor
-private final class LCLinuxRepeatingAccessoryButton: UIButton {
-    private let onFire: () -> Void
-    private var initialDelayTask: Task<Void, Never>?
-    private var repeatTimer: Timer?
-
-    init(onFire: @escaping () -> Void) {
-        self.onFire = onFire
-        super.init(frame: .zero)
-        addTarget(self, action: #selector(handleTouchDown), for: .touchDown)
-        addTarget(self, action: #selector(handleTouchEnd), for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func willMove(toWindow newWindow: UIWindow?) {
-        super.willMove(toWindow: newWindow)
-        if newWindow == nil {
-            stopRepeating()
-        }
-    }
-
-    @objc private func handleTouchDown() {
-        stopRepeating()
-        onFire()
-        initialDelayTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(340))
-            guard !Task.isCancelled, let self, self.isHighlighted else { return }
-            self.repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.065, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.isHighlighted else {
-                        self?.stopRepeating()
-                        return
-                    }
-                    self.onFire()
-                }
-            }
-        }
-    }
-
-    @objc private func handleTouchEnd() {
-        stopRepeating()
-    }
-
-    private func stopRepeating() {
-        initialDelayTask?.cancel()
-        initialDelayTask = nil
-        repeatTimer?.invalidate()
-        repeatTimer = nil
-    }
-}
-
-// MARK: - URL Action Sheet with CoreImage QR Code Preview
-
-private struct LCLinuxURLActionSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let item: LCLinuxTappedURLItem
-
-    @State private var showInAppSafari = false
-    @State private var copied = false
-
-    private var canOpenInAppSafari: Bool {
-        guard let scheme = item.url?.scheme?.lowercased() else { return false }
-        return scheme == "http" || scheme == "https"
-    }
-
-    private var qrImage: UIImage? {
-        LCLinuxQRCodeRenderer.generate(from: item.rawString)
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("Link") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if let host = item.url?.host, !host.isEmpty {
-                            Text(host)
-                                .font(.headline)
-                        }
-                        Text(item.rawString)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                    .padding(.vertical, 2)
-                }
-
-                Section("Actions") {
-                    Button {
-                        UIPasteboard.general.string = item.rawString
-                        copied = true
-                    } label: {
-                        Label(copied ? "Copied to Clipboard" : "Copy Link", systemImage: copied ? "checkmark.circle.fill" : "doc.on.doc")
-                    }
-
-                    if canOpenInAppSafari, item.url != nil {
-                        Button {
-                            showInAppSafari = true
-                        } label: {
-                            Label("Open in In-App Safari", systemImage: "safari")
-                        }
-                    }
-
-                    if let url = item.url {
-                        Button {
-                            UIApplication.shared.open(url)
-                            dismiss()
-                        } label: {
-                            Label("Open Externally", systemImage: "arrow.up.forward.app")
-                        }
-                    }
-                }
-
-                if let qrImage {
-                    Section("QR Code") {
-                        HStack {
-                            Spacer()
-                            Image(uiImage: qrImage)
-                                .interpolation(.none)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 180, height: 180)
-                                .padding(12)
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                .accessibilityLabel("QR code for \(item.rawString)")
-                            Spacer()
-                        }
-                        .padding(.vertical, 6)
-                    }
-                }
-            }
-            .navigationTitle("Terminal Link")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-            .sheet(isPresented: $showInAppSafari) {
-                if let url = item.url {
-                    SafariView(url: .constant(url))
-                        .ignoresSafeArea()
-                }
-            }
-        }
-    }
-}
-
-private enum LCLinuxQRCodeRenderer {
-    private static let context = CIContext()
-
-    static func generate(from string: String) -> UIImage? {
-        guard let data = string.data(using: .utf8) else { return nil }
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = data
-        filter.correctionLevel = "M"
-        guard let outputImage = filter.outputImage else { return nil }
-        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return UIImage(cgImage: cgImage)
-    }
-}
-
-// MARK: - Hex Color Helper
-
-extension Color {
-    init(lcHex hex: String) {
-        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "#", with: "")
-        guard cleaned.count >= 6,
-              let value = UInt64(cleaned.prefix(6), radix: 16) else {
-            self = .black
-            return
-        }
-        let r = Double((value >> 16) & 0xFF) / 255.0
-        let g = Double((value >> 8) & 0xFF) / 255.0
-        let b = Double(value & 0xFF) / 255.0
-        self = Color(red: r, green: g, blue: b)
     }
 }

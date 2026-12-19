@@ -968,8 +968,8 @@ enum LCAgentBedrockClient {
         // 4. Thinking / Reasoning & inferenceConfig
         let (maxTokens, additionalFields) = buildInferenceAndAdditionalFields(
             modelID: modelID,
-            enableThinking: config.enableThinking,
-            reasoningEffort: config.reasoningEffort
+            config: config,
+            messages: messages
         )
 
         body["inferenceConfig"] = [
@@ -985,37 +985,42 @@ enum LCAgentBedrockClient {
 
     private static func buildInferenceAndAdditionalFields(
         modelID: String,
-        enableThinking: Bool,
-        reasoningEffort: LCAgentReasoningEffort
+        config: LCAgentProviderConfig,
+        messages: [LCAgentMessage]
     ) -> (maxTokens: Int, additionalModelRequestFields: [String: Any]?) {
-        guard enableThinking else {
+        guard config.enableThinking && !config.reasoningEffort.isDisabled else {
             return (8_192, nil)
         }
 
         let lower = modelID.lowercased()
 
-        // Claude 4.6 adaptive thinking
-        if lower.contains("claude-opus-4-6")
-            || lower.contains("claude-sonnet-4-6")
-            || lower.contains("claude-opus-4.6")
-            || lower.contains("claude-sonnet-4.6") {
-            return (
-                16_384,
-                [
-                    "thinking": [
-                        "type": "adaptive"
-                    ]
+        // Claude 4.6 / 4.7 / 4.8 / 5.x+ adaptive thinking.
+        // In .auto mode, omit output_config so Bedrock/Claude dynamically adjusts thinking depth.
+        if LCAgentLLMClient.isAnthropicAdaptiveThinkingModel(modelID) {
+            var fields: [String: Any] = [
+                "thinking": [
+                    "type": "adaptive"
                 ]
-            )
+            ]
+            if let effort = config.reasoningEffort.anthropicAdaptiveEffort(forModel: modelID) {
+                fields["output_config"] = ["effort": effort]
+            }
+            let maxTokens = max(16_384, min(64_000, config.reasoningEffort.anthropicBudgetTokens + 8_192))
+            return (maxTokens, fields)
         }
 
-        // Claude 3.7 / 4 / 4.5 budgeted extended thinking (maxTokens strictly > budget_tokens)
+        // Legacy Claude 3.7 / 4.0 / 4.1 / 4.5 budgeted extended thinking (maxTokens strictly > budget_tokens)
         if lower.contains("claude-3-7")
             || lower.contains("claude-3.7")
             || lower.contains("claude-sonnet-4")
             || lower.contains("claude-opus-4")
-            || lower.contains("claude-haiku-4") {
-            let requestedBudget = max(1_024, reasoningEffort.anthropicBudgetTokens)
+            || lower.contains("claude-haiku-4")
+            || lower.contains("claude-4") {
+            let resolvedEffort = LCAgentLLMClient.effectiveReasoningEffort(config: config, messages: messages)
+            guard !resolvedEffort.isDisabled else {
+                return (8_192, nil)
+            }
+            let requestedBudget = max(1_024, resolvedEffort.anthropicBudgetTokens)
             let budget = min(requestedBudget, 56_000)
             let maxTokens = min(64_000, max(16_384, budget + 8_192))
             return (
@@ -1031,7 +1036,11 @@ enum LCAgentBedrockClient {
 
         // Amazon Nova reasoning models
         if lower.contains("amazon.nova") && lower.contains("reasoning") {
-            let effort = novaReasoningEffort(for: reasoningEffort)
+            let resolvedEffort = LCAgentLLMClient.effectiveReasoningEffort(config: config, messages: messages)
+            guard !resolvedEffort.isDisabled else {
+                return (8_192, nil)
+            }
+            let effort = novaReasoningEffort(for: resolvedEffort)
             return (
                 16_384,
                 [
@@ -1048,11 +1057,11 @@ enum LCAgentBedrockClient {
 
     private static func novaReasoningEffort(for effort: LCAgentReasoningEffort) -> String {
         switch effort {
-        case .low:
+        case .off, .minimal, .low:
             return "low"
-        case .medium:
+        case .auto, .medium:
             return "medium"
-        case .high, .max:
+        case .high, .xhigh, .max:
             return "high"
         }
     }
@@ -1366,7 +1375,13 @@ enum LCAgentBedrockClient {
                             provider: .awsBedrock,
                             contextWindow: inferContextWindow(for: profileID),
                             supportsThinking: inferSupportsThinking(for: profileID),
-                            supportsVision: inferSupportsVision(for: profileID)
+                            supportsVision: inferSupportsVision(for: profileID),
+                            supportsText: true,
+                            supportsAudio: inferSupportsAudio(for: profileID),
+                            supportsVideo: inferSupportsVideo(for: profileID),
+                            supportsDocuments: inferSupportsDocuments(for: profileID),
+                            supportsImageGeneration: false,
+                            supportsTools: inferSupportsTools(for: profileID)
                         )
                     )
                 }
@@ -1455,7 +1470,14 @@ enum LCAgentBedrockClient {
 
             let inputModalities = (item["inputModalities"] as? [String] ?? [])
                 .map { $0.uppercased() }
+            let supportsText = inputModalities.isEmpty ? true : inputModalities.contains("TEXT")
             let supportsVision = inputModalities.contains("IMAGE") || inferSupportsVision(for: modelID)
+            let supportsVideo = inputModalities.contains("VIDEO") || inferSupportsVideo(for: modelID)
+            let supportsDocuments = inputModalities.contains("DOCUMENT") || inferSupportsDocuments(for: modelID)
+            let supportsAudio = inputModalities.contains("SPEECH")
+                || inputModalities.contains("AUDIO")
+                || inferSupportsAudio(for: modelID)
+            let supportsTools = inferSupportsTools(for: modelID)
 
             models.append(
                 LCAgentModelOption(
@@ -1464,7 +1486,13 @@ enum LCAgentBedrockClient {
                     provider: .awsBedrock,
                     contextWindow: inferContextWindow(for: modelID),
                     supportsThinking: inferSupportsThinking(for: modelID),
-                    supportsVision: supportsVision
+                    supportsVision: supportsVision,
+                    supportsText: supportsText,
+                    supportsAudio: supportsAudio,
+                    supportsVideo: supportsVideo,
+                    supportsDocuments: supportsDocuments,
+                    supportsImageGeneration: false,
+                    supportsTools: supportsTools
                 )
             )
         }
@@ -1519,6 +1547,7 @@ enum LCAgentBedrockClient {
             || lower.contains("claude-sonnet-4")
             || lower.contains("claude-haiku-4")
             || lower.contains("claude-4")
+            || lower.contains("claude-5")
             || lower.contains("claude-3-7")
             || lower.contains("claude-3.7")
             || lower.contains("deepseek.r1")
@@ -1536,6 +1565,7 @@ enum LCAgentBedrockClient {
             || lower.contains("claude-opus-4")
             || lower.contains("claude-haiku-4")
             || lower.contains("claude-4")
+            || lower.contains("claude-5")
             || lower.contains("nova-pro")
             || lower.contains("nova-lite")
             || lower.contains("nova-premier")
@@ -1546,6 +1576,48 @@ enum LCAgentBedrockClient {
             || lower.contains("llama-4")
             || lower.contains("pixtral")
             || lower.contains("vision")
+    }
+
+    private static func inferSupportsVideo(for modelID: String) -> Bool {
+        let lower = modelID.lowercased()
+        return lower.contains("nova-pro")
+            || lower.contains("nova-lite")
+            || lower.contains("nova-premier")
+            || lower.contains("nova-2")
+    }
+
+    private static func inferSupportsDocuments(for modelID: String) -> Bool {
+        let lower = modelID.lowercased()
+        return lower.contains("claude-3-5")
+            || lower.contains("claude-3.5")
+            || lower.contains("claude-3-7")
+            || lower.contains("claude-3.7")
+            || lower.contains("claude-sonnet-4")
+            || lower.contains("claude-opus-4")
+            || lower.contains("claude-haiku-4")
+            || lower.contains("claude-4")
+            || lower.contains("claude-5")
+            || lower.contains("nova-pro")
+            || lower.contains("nova-lite")
+            || lower.contains("nova-premier")
+            || lower.contains("nova-2")
+            || lower.contains("cohere.command")
+            || lower.contains("mistral")
+    }
+
+    private static func inferSupportsAudio(for modelID: String) -> Bool {
+        let lower = modelID.lowercased()
+        return lower.contains("nova-2-omni")
+            || lower.contains("speech")
+            || lower.contains("audio")
+    }
+
+    private static func inferSupportsTools(for modelID: String) -> Bool {
+        let lower = modelID.lowercased()
+        if lower.contains("titan-text-lite") || lower.contains("titan-text-express") {
+            return false
+        }
+        return true
     }
 
     private static func deduplicateModels(_ models: [LCAgentModelOption]) -> [LCAgentModelOption] {

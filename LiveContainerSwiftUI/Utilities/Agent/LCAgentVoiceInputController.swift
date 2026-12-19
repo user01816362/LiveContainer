@@ -36,6 +36,12 @@ final class LCAgentVoiceInputController {
     private(set) var activeOwnerID: String?
     private(set) var errorMessage: String?
     private(set) var usesOnDeviceRecognition = false
+    /// Real-time normalized microphone RMS amplitude (`0...1`).
+    private(set) var audioLevel: Float = 0
+    /// Real-time 7-band human-voice frequency spectrum (`140 Hz` ... `4800 Hz`, normalized `0...1`).
+    private(set) var frequencyBands: [Float] = Array(repeating: 0, count: 7)
+    /// Real-time dominant voice band frequency in Hz while speaking (`0` when silent).
+    private(set) var dominantFrequencyHz: Int = 0
 
     var isActive: Bool {
         isStarting || isRecording || isFinishing
@@ -181,6 +187,9 @@ final class LCAgentVoiceInputController {
         isFinishing = false
         activeOwnerID = nil
         usesOnDeviceRecognition = false
+        audioLevel = 0
+        frequencyBands = Array(repeating: 0, count: 7)
+        dominantFrequencyHz = 0
         onTranscript = nil
         onComplete = nil
         latestTranscript = ""
@@ -309,7 +318,30 @@ final class LCAgentVoiceInputController {
                 }
             }
 
-            Self.installTap(on: inputNode, request: request)
+            Self.installTap(on: inputNode, request: request) { [weak self] level, bands, peakHz in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionID == currentSessionID, self.isRecording else { return }
+                    // Smooth attack/release envelope for natural 30Hz real-time visualization.
+                    let smoothLevel = level > self.audioLevel
+                        ? self.audioLevel * 0.35 + level * 0.65
+                        : self.audioLevel * 0.65 + level * 0.35
+                    self.audioLevel = smoothLevel
+                    if self.frequencyBands.count == bands.count {
+                        var nextBands = self.frequencyBands
+                        for idx in 0..<bands.count {
+                            let target = bands[idx]
+                            let current = nextBands[idx]
+                            nextBands[idx] = target > current
+                                ? current * 0.30 + target * 0.70
+                                : current * 0.62 + target * 0.38
+                        }
+                        self.frequencyBands = nextBands
+                    } else {
+                        self.frequencyBands = bands
+                    }
+                    self.dominantFrequencyHz = smoothLevel > 0.06 ? peakHz : 0
+                }
+            }
             hasInstalledTap = true
 
             engine.prepare()
@@ -357,6 +389,9 @@ final class LCAgentVoiceInputController {
         isFinishing = false
         activeOwnerID = nil
         usesOnDeviceRecognition = false
+        audioLevel = 0
+        frequencyBands = Array(repeating: 0, count: 7)
+        dominantFrequencyHz = 0
         onTranscript = nil
         onComplete = nil
         latestTranscript = ""
@@ -565,15 +600,125 @@ final class LCAgentVoiceInputController {
         }
     }
 
+    private final class VoiceMeterThrottle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastEmitTime: CFAbsoluteTime = 0
+
+        func shouldEmit(minInterval: CFAbsoluteTime = 1.0 / 30.0) -> Bool {
+            let now = CFAbsoluteTimeGetCurrent()
+            lock.lock()
+            defer { lock.unlock() }
+            if now - lastEmitTime >= minInterval {
+                lastEmitTime = now
+                return true
+            }
+            return false
+        }
+    }
+
+    nonisolated private static let voiceBandFrequenciesHz: [Double] = [
+        140, 280, 500, 900, 1600, 2800, 4800
+    ]
+
     nonisolated private static func installTap(
         on node: AVAudioInputNode,
-        request: SFSpeechAudioBufferRecognitionRequest
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onAudioMetrics: @escaping @Sendable (Float, [Float], Int) -> Void
     ) {
         node.removeTap(onBus: 0)
         let requestBox = UncheckedSpeechRequest(request: request)
+        let throttle = VoiceMeterThrottle()
         node.installTap(onBus: 0, bufferSize: 1024, format: nil) { @Sendable buffer, _ in
             requestBox.request.append(buffer)
+            guard throttle.shouldEmit() else { return }
+            let metrics = Self.computeVoiceSpectrum(from: buffer)
+            onAudioMetrics(metrics.rmsLevel, metrics.bands, metrics.dominantHz)
         }
+    }
+
+    nonisolated private static func computeVoiceSpectrum(
+        from buffer: AVAudioPCMBuffer
+    ) -> (rmsLevel: Float, bands: [Float], dominantHz: Int) {
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 0, let channelData = buffer.floatChannelData else {
+            return (0, Array(repeating: 0, count: voiceBandFrequenciesHz.count), 0)
+        }
+
+        let samples = channelData[0]
+        let sampleRate = buffer.format.sampleRate
+        guard sampleRate > 1_000, sampleRate.isFinite else {
+            return (0, Array(repeating: 0, count: voiceBandFrequenciesHz.count), 0)
+        }
+
+        // Subsample up to 256 samples for ultra-low CPU Goertzel DFT across 7 voice bands.
+        let strideStep = max(1, frameCount / 256)
+        let effectiveRate = sampleRate / Double(strideStep)
+        var sumSquares: Double = 0
+        var sampleCount = 0
+
+        var idx = 0
+        while idx < frameCount {
+            let v = Double(samples[idx])
+            if v.isFinite {
+                sumSquares += v * v
+                sampleCount += 1
+            }
+            idx += strideStep
+        }
+
+        guard sampleCount > 8 else {
+            return (0, Array(repeating: 0, count: voiceBandFrequenciesHz.count), 0)
+        }
+
+        let rms = sqrt(sumSquares / Double(sampleCount))
+        let rmsDB = 20.0 * log10(max(rms, 1e-6))
+        // Map -54 dB .. -8 dB -> 0.0 .. 1.0
+        let normalizedRMS = Float(max(0.0, min(1.0, (rmsDB + 54.0) / 46.0)))
+
+        var bands = Array(repeating: Float(0), count: voiceBandFrequenciesHz.count)
+        var maxMag: Double = 0
+        var peakHz = 0
+        let invN = 1.0 / Double(sampleCount)
+
+        for (bandIdx, targetHz) in voiceBandFrequenciesHz.enumerated() {
+            guard targetHz < effectiveRate * 0.48 else {
+                bands[bandIdx] = normalizedRMS * 0.35
+                continue
+            }
+            let omega = (2.0 * Double.pi * targetHz) / effectiveRate
+            let coeff = 2.0 * cos(omega)
+            var s0: Double = 0
+            var s1: Double = 0
+            var s2: Double = 0
+
+            var i = 0
+            var n = 0
+            while i < frameCount {
+                // Lightweight Hann window to suppress spectral leakage
+                let window = 0.5 * (1.0 - cos(2.0 * Double.pi * Double(n) * invN))
+                let x = Double(samples[i]) * window
+                s0 = (x.isFinite ? x : 0) + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+                i += strideStep
+                n += 1
+            }
+
+            let power = max(0, s1 * s1 + s2 * s2 - coeff * s1 * s2)
+            let magnitude = sqrt(power) * invN * 2.0
+            let bandDB = 20.0 * log10(max(magnitude, 1e-6))
+            // Slightly boost upper vocal formants so all 7 bands animate vividly during speech.
+            let tiltBoost = Double(bandIdx) * 1.4
+            let normalizedBand = Float(max(0.0, min(1.0, (bandDB + 58.0 + tiltBoost) / 46.0)))
+            bands[bandIdx] = normalizedBand
+
+            if magnitude > maxMag {
+                maxMag = magnitude
+                peakHz = Int(targetHz)
+            }
+        }
+
+        return (normalizedRMS, bands, peakHz)
     }
 
     nonisolated private static func startRecognitionTask(

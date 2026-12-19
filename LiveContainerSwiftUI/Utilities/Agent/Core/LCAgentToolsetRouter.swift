@@ -146,15 +146,15 @@ enum LCAgentToolsetRouter {
         return selected
     }
 
-    /// Concise 4-line static catalog appended to the system prompt on non-Anthropic providers
+    /// Concise static catalog appended to the system prompt on non-Anthropic providers
     /// so the model knows when to call `load_toolset`.
     static let nonAnthropicCatalogPrompt: String = """
     Deferred domain toolsets (call `load_toolset(groups: [...])` once to unlock for this session):
     - `binary_re`: ARM64 disassembly/xrefs/assembler, Mach-O inspect & patch, security triage, crash analysis, bundle resources, IPA repack/sign, dump diff/notes/manage.
     - `debug_runtime`: Debug Studio open, live telemetry/status, console logs, network capture, screenshots, automated UI driving, view hierarchy, runtime inspection.
-    - `app_ops_containers`: App settings/lifecycle/launch/multitask/install/uninstall/resign, data containers & privacy profiles, SQLite queries, modules, AltStore sources, downloads, diagnostics.
-    - `studio_ide`: Builder projects (create/write/edit/delete/notes), Swift/ObjC/C build & export, on-device toolchain management, online iOS SDK search/download/verify, Apple docs lookup, and `web_fetch` / `github_search` / `download_file`.
-    - `linux_cli`: Linux OS create/install/start/stop/import/export, headless shell exec (`git`, `gh`, `python3`, `node`), guest OS filesystem read/write/edit/delete, and authenticated GitHub API/PR/workflow management.
+    - `app_ops_containers`: App settings (JIT launch scripts, Settings.bundle prefs, auto-clean stats), lifecycle/launch/multitask/install/uninstall/resign, data containers & privacy profiles (`apply_current_device`, presets), cache `estimate`/`deep_clean`, SQLite queries, modules, AltStore sources, downloads, LiveContainer settings (certs, `developer_mode`, `LCKeepMinimizedAppsActive`, SideStore/dyld/bundle export), diagnostics.
+    - `studio_ide`: Builder projects (create/write/edit/delete/notes), Swift/ObjC/C/Python/Web build & export, live lint toggles, on-device toolchain download/pause/resume/cancel/verify, online iOS SDK search/download/verify, Apple docs lookup, and `web_fetch` / `github_search` / `download_file`.
+    - `linux_cli`: Linux OS create/update/install/start/stop/import/export, terminal prefs/themes/shortcuts, headless shell exec (`git`, `gh`, `python3`, `node`), guest OS filesystem read/write/mkdir/rename/delete, WKWebView browser (nav/UA/bookmarks/history/console/network/JS/snapshots), and authenticated GitHub auth (PAT/sign-out/OAuth client ID) & API/PR/workflow management.
     """
 
     // MARK: - Execution (`load_toolset`)

@@ -1762,8 +1762,14 @@ enum LCAgentToolRegistry {
         LCAgentToolSpilloverStore.toolDefinition,
         LCAgentToolsetRouter.toolDefinition,
         LCAgentFileManagerTools.toolDefinition,
-        LCAgentSDKTools.toolDefinition
-    ] + LCAgentLiveContainerTools.toolDefinitions
+        LCAgentSDKTools.toolDefinition,
+        LCMCPClientManager.mcpManageToolDefinition,
+        LCAgentImageGenTool.generateImageToolDefinition,
+        LCAgentSkillManager.skillsManageToolDefinition,
+        LCAgentMemoryManager.agentMemoryToolDefinition,
+        LCAgentMemoryManager.agentSessionsToolDefinition
+    ] + LCAgentSelfConfigTools.toolDefinitions
+      + LCAgentLiveContainerTools.toolDefinitions
       + LCAgentBinaryPatchTools.toolDefinitions
       + LCAgentExtendedAppTools.toolDefinitions
       + LCAgentExtendedDevTools.toolDefinitions
@@ -1881,13 +1887,50 @@ enum LCAgentToolRegistry {
                 isError: true
             )
 
-        // Core Engine Meta-Tools & File Manager
+        // Core Engine Meta-Tools, Self-Config, Image Gen, Skills, Memory & File Manager
         case "read_tool_output":
             return await LCAgentToolSpilloverStore.execute(toolCall: call)
         case "load_toolset":
             return LCAgentToolExecutionOutcome(
                 content: "load_toolset must be handled by the active agent session manager.",
                 isError: true
+            )
+        case "agent_settings":
+            if let settingsOutcome = await LCAgentSelfConfigTools.execute(toolCall: call) {
+                return settingsOutcome
+            }
+            return LCAgentToolExecutionOutcome(
+                content: "Unknown agent settings tool '\(call.name)'.",
+                isError: true
+            )
+        case "generate_image":
+            if let imageOutcome = await LCAgentImageGenTool.execute(toolCall: call) {
+                return imageOutcome
+            }
+            return LCAgentToolExecutionOutcome(
+                content: "Unknown image generation tool '\(call.name)'.",
+                isError: true
+            )
+        case "skills_manage":
+            let projectRoot = activeProjectId.map { LCStudioProjectStore.projectDirectory(id: $0) }
+            return await LCAgentSkillManager.shared.executeSkillsManage(
+                args: args,
+                projectRoot: projectRoot
+            )
+        case "agent_memory":
+            let isIncognito = await MainActor.run { LCAgentSessionManager.shared.isIncognito }
+            return await LCAgentMemoryManager.shared.executeAgentMemory(
+                args: args,
+                activeProjectId: activeProjectId,
+                isIncognito: isIncognito
+            )
+        case "agent_sessions":
+            let activeSessionId = await MainActor.run { LCAgentSessionManager.shared.currentThread.id }
+            let sessionsDir = LCPath.agentDataPath.appendingPathComponent("sessions", isDirectory: true)
+            return await LCAgentMemoryManager.shared.executeAgentSessions(
+                args: args,
+                sessionsDirectory: sessionsDir,
+                activeSessionId: activeSessionId
             )
         case "lc_file_manager":
             return await LCAgentFileManagerTools.execute(args: args, activeProjectId: activeProjectId)

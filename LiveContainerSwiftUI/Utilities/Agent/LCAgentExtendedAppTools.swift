@@ -9,8 +9,12 @@
 //  - livecontainer_settings: allowlisted global/multitask/JIT/dev settings, sort order, multi-LC & maintenance
 //
 
+import AVFoundation
 import Combine
+import Darwin
 import Foundation
+import Metal
+import Security
 import SQLite3
 import UIKit
 import UserNotifications
@@ -96,7 +100,7 @@ enum LCAgentExtendedAppTools {
                         "action": enumProp(
                             [
                                 "get", "update", "audit", "autofix", "telemetry",
-                                "list_catalog", "apply_hardware", "apply_preset", "randomize",
+                                "list_catalog", "apply_hardware", "apply_current_device", "apply_preset", "randomize",
                                 "list_presets", "save_preset", "rename_preset", "delete_preset",
                                 "set_default_policy", "apply_default_to_all",
                                 "export_presets_json", "import_presets_json"
@@ -141,19 +145,21 @@ enum LCAgentExtendedAppTools {
             ),
             LCAgentToolDefinition(
                 name: "livecontainer_settings",
-                description: "Read/update allowlisted LiveContainer settings (global, multitask, JIT, dev), manage app sort order and multi-LC launch priority, build a secondary LC IPA, or run maintenance actions.",
+                description: "Read/update allowlisted LiveContainer settings (global, multitask, JIT, dev, developer_mode), manage app sort order, signing certificates (import_certificate, import_builtin_sidestore_cert, remove_certificate), multi-LC launch priority & IPA builder, developer exports (export_dyld, export_main_bundle), and maintenance actions (clear_notifications, reset_symbol_offsets, move_app_group, move_dangling_folders, wipe_guest_keychain, nuke_sidestore).",
                 inputSchema: schema(
                     properties: [
                         "action": enumProp(
                             [
                                 "get", "set", "sort_get", "sort_set",
                                 "multi_lc_priority", "multi_lc_build_ipa",
+                                "import_certificate", "import_builtin_sidestore_cert", "remove_certificate",
+                                "nuke_sidestore", "export_dyld", "export_main_bundle",
                                 "clear_notifications", "reset_symbol_offsets",
                                 "move_app_group", "move_dangling_folders", "wipe_guest_keychain"
                             ],
-                            "Settings or maintenance action."
+                            "Settings, certificate, export, or maintenance action."
                         ),
-                        "key": prop("string", "Allowlisted setting key (for 'set', or optional filter for 'get')."),
+                        "key": prop("string", "Allowlisted setting key (including 'developer_mode' and 'LCKeepMinimizedAppsActive') for 'set', or optional filter for 'get'."),
                         "value": prop("string", "Setting value as string (for 'set'; bools 'true'/'false', enums by name or int)."),
                         "settings": .object([
                             "type": .string("array"),
@@ -167,6 +173,8 @@ enum LCAgentExtendedAppTools {
                                 "required": .array([.string("key"), .string("value")])
                             ])
                         ]),
+                        "p12_path": prop("string", "Sandbox path (Documents/, StudioProjects/, AppGroup/, tmp/) to a .p12 signing certificate (for 'import_certificate')."),
+                        "password": prop("string", "Signing certificate .p12 password (for 'import_certificate'; never echoed back)."),
                         "sort_type": enumProp(
                             ["default", "alphabetical", "reverse_alphabetical", "last_launched", "installationDate", "custom"],
                             "App list sort order (sort_set)."
@@ -176,7 +184,7 @@ enum LCAgentExtendedAppTools {
                         "lc_name": enumProp(["LiveContainer2", "LiveContainer3"], "Secondary LiveContainer bundle name (multi_lc_build_ipa, default 'LiveContainer2')."),
                         "open_in_sidestore": prop("boolean", "Hand built IPA to built-in SideStore (multi_lc_build_ipa, default false)."),
                         "direction": enumProp(["private_to_shared", "shared_to_private"], "Direction for move_app_group."),
-                        "confirm": prop("boolean", "Must be true for clear_notifications, reset_symbol_offsets, move_app_group, move_dangling_folders, wipe_guest_keychain.")
+                        "confirm": prop("boolean", "Must be true for remove_certificate, nuke_sidestore, clear_notifications, reset_symbol_offsets, move_app_group, move_dangling_folders, and wipe_guest_keychain.")
                     ],
                     required: ["action"]
                 )
@@ -967,7 +975,7 @@ enum LCAgentExtendedAppTools {
             return profileExportPresetsJSON()
         case "import_presets_json":
             return profileImportPresetsJSON(args: args)
-        case "get", "update", "audit", "autofix", "telemetry", "apply_hardware", "apply_preset", "randomize", "save_preset":
+        case "get", "update", "audit", "autofix", "telemetry", "apply_hardware", "apply_current_device", "apply_preset", "randomize", "save_preset":
             return await executeContainerTargetedProfileAction(action: action, args: args)
         default:
             return errorOutcome("Unknown container_profile_manage action '\(action)'.")
@@ -1073,6 +1081,17 @@ enum LCAgentExtendedAppTools {
                 return errorOutcome(error.localizedDescription)
             }
             return LCAgentToolExecutionOutcome(content: "Applied hardware '\(spec.marketingName)' (\(spec.variantId), \(spec.shortSummary), \(container.spoofSystemName) \(container.spoofSystemVersion)) to '\(container.name)'.")
+        case "apply_current_device":
+            container.spoofProfileEnabled = true
+            applyCurrentDeviceProfileValues(to: container)
+            do {
+                try persistContainerProfile(app: app, container: container)
+            } catch {
+                return errorOutcome(error.localizedDescription)
+            }
+            return LCAgentToolExecutionOutcome(
+                content: "Applied current host device profile values to '\(container.name)': \(container.spoofDeviceName) (\(container.spoofHardwareModel) / \(container.spoofBoardModel)), \(container.spoofSystemName) \(container.spoofSystemVersion), locale \(container.spoofLocaleIdentifier), tz \(container.spoofTimeZoneIdentifier), GPU \(container.spoofGPUName), IDFV \(container.spoofedIdentifier ?? "none")."
+            )
         case "apply_preset":
             let query = trimmedArg(args, "preset_id")
             guard !query.isEmpty else {
@@ -1907,6 +1926,94 @@ enum LCAgentExtendedAppTools {
     }
 
     @MainActor
+    private static func applyCurrentDeviceProfileValues(to container: LCContainer) {
+        container.spoofIdentifierForVendor = true
+        container.spoofedIdentifier = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+        container.spoofDeviceName = UIDevice.current.name
+        container.spoofDeviceModel = UIDevice.current.model
+        container.spoofSystemName = UIDevice.current.systemName
+        container.spoofSystemVersion = UIDevice.current.systemVersion
+        container.spoofLocaleIdentifier = Locale.current.identifier
+        container.spoofTimeZoneIdentifier = TimeZone.current.identifier
+        container.spoofBatteryLevel = 0.85
+        container.spoofBatteryState = UIDevice.BatteryState.charging.rawValue
+        container.spoofLowPowerModeEnabled = false
+        container.spoofSubscriberIdentifier = ""
+        container.spoofSubscriberCarrierTokenBase64 = ""
+        container.spoofSubscriberSIMInsertedEnabled = false
+        container.spoofSubscriberSIMInserted = false
+        container.spoofRadioAccessTechnology = ""
+        let machine = LCProfileLeakAnalyzer.currentHostMachine()
+        container.spoofHardwareModel = machine
+        container.spoofDeviceVariantId = LCDeviceModelSpec.find(hwMachine: machine)?.variantId ?? ""
+        container.spoofHostName = currentSysctlString("kern.hostname")
+        container.spoofBoardModel = currentSysctlString("hw.model")
+        container.spoofKernelVersion = currentSysctlString("kern.version")
+        container.spoofBootTime = Int64(Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime)
+        container.spoofCPUType = Int(currentSysctlInt64("hw.cputype"))
+        container.spoofCPUSubtype = Int(currentSysctlInt64("hw.cpusubtype"))
+        container.spoofProcessorCount = ProcessInfo.processInfo.processorCount
+        container.spoofPhysicalMemory = Int64(ProcessInfo.processInfo.physicalMemory)
+        container.spoofThermalState = ProcessInfo.processInfo.thermalState.rawValue
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            let screen = scene.screen
+            container.spoofScreenWidth = screen.nativeBounds.width
+            container.spoofScreenHeight = screen.nativeBounds.height
+            container.spoofScreenScale = screen.scale
+            container.spoofScreenNativeScale = screen.nativeScale
+            container.spoofMaximumFramesPerSecond = screen.maximumFramesPerSecond
+            container.spoofScreenBrightness = screen.brightness
+            let traits = scene.traitCollection
+            container.spoofUserInterfaceStyle = traits.userInterfaceStyle.rawValue
+            container.spoofAccessibilityContrast = traits.accessibilityContrast.rawValue
+            container.spoofDisplayGamut = traits.displayGamut.rawValue
+            container.spoofHorizontalSizeClass = traits.horizontalSizeClass.rawValue
+            container.spoofVerticalSizeClass = traits.verticalSizeClass.rawValue
+            container.spoofPreferredContentSizeCategory = traits.preferredContentSizeCategory.rawValue
+            if let window = scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first {
+                container.spoofSafeAreaTop = window.safeAreaInsets.top
+                container.spoofSafeAreaLeft = window.safeAreaInsets.left
+                container.spoofSafeAreaBottom = window.safeAreaInsets.bottom
+                container.spoofSafeAreaRight = window.safeAreaInsets.right
+            }
+        }
+        if let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]) {
+            container.spoofStorageTotalCapacity = Int64(values.volumeTotalCapacity ?? Int(container.spoofStorageTotalCapacity))
+            container.spoofStorageAvailableCapacity = Int64(values.volumeAvailableCapacity ?? Int(container.spoofStorageAvailableCapacity))
+        }
+        if let gpu = MTLCreateSystemDefaultDevice() {
+            container.spoofGPUName = gpu.name
+            container.spoofGPUWorkingSetSize = Int64(clamping: gpu.recommendedMaxWorkingSetSize)
+        }
+        let audio = AVAudioSession.sharedInstance()
+        container.spoofAudioOutputVolume = Double(audio.outputVolume)
+        container.spoofAudioSampleRate = audio.sampleRate
+        container.spoofAudioOutputLatency = audio.outputLatency
+        container.spoofAudioInputLatency = audio.inputLatency
+        container.spoofAudioOtherPlaying = audio.isOtherAudioPlaying
+        container.spoofAudioOutputChannels = audio.outputNumberOfChannels
+        container.spoofAudioInputChannels = audio.inputNumberOfChannels
+    }
+
+    private static func currentSysctlString(_ name: String) -> String {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return "" }
+        var value = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname(name, &value, &size, nil, 0) == 0 else { return "" }
+        return String(decoding: value.prefix(while: { $0 != 0 }), as: UTF8.self)
+    }
+
+    private static func currentSysctlInt64(_ name: String) -> Int64 {
+        var value: Int64 = 0
+        var size = MemoryLayout<Int64>.size
+        if sysctlbyname(name, &value, &size, nil, 0) == 0 { return value }
+        var value32: Int32 = 0
+        size = MemoryLayout<Int32>.size
+        if sysctlbyname(name, &value32, &size, nil, 0) == 0 { return Int64(value32) }
+        return 0
+    }
+
+    @MainActor
     private static func persistContainerProfile(app: LCAppModel, container: LCContainer) throws {
         guard let bundleId = app.appInfo.bundleIdentifier(), !bundleId.isEmpty else {
             throw "App bundle identifier is missing."
@@ -2364,6 +2471,7 @@ enum LCAgentExtendedAppTools {
         .init(key: "LCAutoHideMultitaskDockDelay", suite: .appGroup, category: "multitask", kind: .double(defaultValue: 3, min: 1, max: 10)),
         .init(key: "LCRedirectURLToHost", suite: .appGroup, category: "multitask", kind: .bool(defaultValue: false)),
         .init(key: "LCMultitaskEmulateSpoofViewport", suite: .appGroup, category: "multitask", kind: .bool(defaultValue: false)),
+        .init(key: "LCKeepMinimizedAppsActive", suite: .appGroup, category: "multitask", kind: .bool(defaultValue: false)),
 
         // Developer (UserDefaults.standard)
         .init(key: "LCLoadModulesToSelf", suite: .standard, category: "dev", kind: .bool(defaultValue: false)),
@@ -2393,6 +2501,18 @@ enum LCAgentExtendedAppTools {
             return settingsMultiLCPriority(args: args)
         case "multi_lc_build_ipa":
             return await settingsMultiLCBuildIPA(args: args, progressHandler: progressHandler)
+        case "import_certificate":
+            return await settingsImportCertificate(args: args)
+        case "import_builtin_sidestore_cert":
+            return settingsImportBuiltInSideStoreCert()
+        case "remove_certificate":
+            return settingsRemoveCertificate(args: args)
+        case "nuke_sidestore":
+            return await settingsNukeSideStore(args: args)
+        case "export_dyld":
+            return await settingsExportDyld()
+        case "export_main_bundle":
+            return await settingsExportMainBundle(progressHandler: progressHandler)
         case "clear_notifications":
             guard args["confirm"]?.boolValue == true else {
                 return errorOutcome("clear_notifications requires confirm: true.")
@@ -2431,7 +2551,12 @@ enum LCAgentExtendedAppTools {
     private static func settingsGet(args: [String: LCJSONValue]) -> LCAgentToolExecutionOutcome {
         let model = DataManager.shared.model
         let filter = trimmedArg(args, "key").lowercased()
-        var lines = ["developerMode (in-memory, read-only): \(model.developerMode)", "multiLCStatus: \(model.multiLCStatus)"]
+        let hasCert = LCUtils.certificateData() != nil && LCSharedUtils.certificatePassword() != nil
+        var lines = [
+            "developer_mode (in-memory, mutable): \(model.developerMode)",
+            "multiLCStatus: \(model.multiLCStatus)",
+            "has_signing_certificate: \(hasCert)"
+        ]
         for desc in allowedSettings {
             if !filter.isEmpty && desc.key.lowercased() != filter && desc.category.lowercased() != filter {
                 continue
@@ -2468,10 +2593,23 @@ enum LCAgentExtendedAppTools {
 
         let byLower = Dictionary(uniqueKeysWithValues: allowedSettings.map { ($0.key.lowercased(), $0) })
         var resolved: [(SettingDescriptor, String)] = []
+        var pendingDeveloperMode: Bool? = nil
         var needsAuth = false
+        var errors: [String] = []
         for (rawKey, rawVal) in pairs {
+            let norm = canonicalKey(rawKey)
+            if norm == "developermode" {
+                let trimmed = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let parsed = parseBoolString(trimmed) {
+                    pendingDeveloperMode = parsed
+                } else {
+                    errors.append("developer_mode: expected boolean ('true'/'false').")
+                }
+                continue
+            }
             guard let desc = byLower[rawKey.lowercased()] else {
-                return errorOutcome("Setting '\(rawKey)' is not in the allowlist. Allowed keys: \(allowedSettings.map(\.key).joined(separator: ", "))")
+                let allowedList = (["developer_mode"] + allowedSettings.map(\.key)).joined(separator: ", ")
+                return errorOutcome("Setting '\(rawKey)' is not in the allowlist. Allowed keys: \(allowedList)")
             }
             if desc.key == "LCStrictHiding" {
                 needsAuth = true
@@ -2480,7 +2618,6 @@ enum LCAgentExtendedAppTools {
         }
 
         var pendingWrites: [(SettingDescriptor, ParsedSettingValue)] = []
-        var errors: [String] = []
         for (desc, rawVal) in resolved {
             let trimmed = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
             switch desc.kind {
@@ -2522,6 +2659,11 @@ enum LCAgentExtendedAppTools {
         }
 
         var changes: [String] = []
+        if let nextDevMode = pendingDeveloperMode {
+            let before = model.developerMode
+            model.developerMode = nextDevMode
+            changes.append("developer_mode [in-memory]: \(before) -> \(nextDevMode)")
+        }
         var touchedStrictHiding = false
         for (desc, parsedValue) in pendingWrites {
             let before = readSettingDisplayValue(desc)
@@ -2710,6 +2852,213 @@ enum LCAgentExtendedAppTools {
             )
         } catch {
             return errorOutcome("Failed to build \(lcName) IPA: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func settingsImportCertificate(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let model = DataManager.shared.model
+        guard model.multiLCStatus != 2 else {
+            return errorOutcome("Signing certificates cannot be imported from a secondary LiveContainer.")
+        }
+        let rawPath = trimmedArg(args, "p12_path")
+        guard !rawPath.isEmpty else {
+            return errorOutcome("import_certificate requires 'p12_path' (sandbox path to a .p12 file) and 'password'.")
+        }
+        guard let certificatePassword = args["password"]?.stringValue else {
+            return errorOutcome("import_certificate requires a 'password' string argument (use \"\" if the .p12 has an empty password).")
+        }
+
+        let resolvedURL: URL
+        do {
+            resolvedURL = try resolveAllowedSandboxCertificatePath(rawPath, isHiddenUnlocked: model.isHiddenAppUnlocked)
+        } catch {
+            return errorOutcome(LCAgentKeychain.scrubSecrets(from: "Invalid p12_path: \(error.localizedDescription)"))
+        }
+
+        let certificateData: Data
+        do {
+            certificateData = try await lcRunOffMain {
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: resolvedURL.path, isDirectory: &isDir), !isDir.boolValue else {
+                    throw "Certificate file not found at '\(rawPath)'."
+                }
+                let attrs = try FileManager.default.attributesOfItem(atPath: resolvedURL.path)
+                if let size = (attrs[.size] as? NSNumber)?.uint64Value, size > 4 * 1024 * 1024 {
+                    throw "Certificate file exceeds 4 MB safety limit."
+                }
+                return try Data(contentsOf: resolvedURL)
+            }
+        } catch {
+            return errorOutcome(LCAgentKeychain.scrubSecrets(from: "Failed to read certificate file: \(error.localizedDescription)"))
+        }
+
+        guard let certTeamId = LCUtils.getCertTeamId(withKeyData: certificateData, password: certificatePassword),
+              let expectedTeamId = LCSharedUtils.teamIdentifier(),
+              certTeamId == expectedTeamId else {
+            return errorOutcome("Invalid .p12 certificate or password, or certificate Team ID does not match this LiveContainer installation's Team ID.")
+        }
+
+        LCSharedUtils.saveCertificateData(certificateData, password: certificatePassword)
+        UserDefaults.standard.set(LCSharedUtils.appGroupID(), forKey: "LCAppGroupID")
+
+        return LCAgentToolExecutionOutcome(
+            content: "Imported JIT-less signing certificate from '\(resolvedURL.lastPathComponent)' (\(formatBytes(Int64(certificateData.count))), Team ID: \(certTeamId)) and updated LCAppGroupID."
+        )
+    }
+
+    @MainActor
+    private static func settingsImportBuiltInSideStoreCert() -> LCAgentToolExecutionOutcome {
+        let model = DataManager.shared.model
+        guard model.multiLCStatus != 2 else {
+            return errorOutcome("Signing certificates cannot be imported from a secondary LiveContainer.")
+        }
+        guard UserDefaults.sideStoreExist() else {
+            return errorOutcome("Built-in SideStore is not installed in this LiveContainer instance.")
+        }
+
+        let certQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: "signingCertificate",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecAttrService as String: "com.kdt.livecontainer",
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny
+        ]
+
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(certQuery as CFDictionary, &item)
+        guard status == errSecSuccess else {
+            if status == errSecItemNotFound {
+                return errorOutcome("No signing certificate was found in built-in SideStore's Keychain.")
+            }
+            return errorOutcome("Keychain read error while reading built-in SideStore certificate (OSStatus \(status)).")
+        }
+        guard let certData = item as? Data, !certData.isEmpty else {
+            return errorOutcome("Failed to decode built-in SideStore signing certificate data.")
+        }
+
+        let passwordQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: "signingCertificatePassword",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecAttrService as String: "com.kdt.livecontainer",
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny
+        ]
+        var passwordItem: CFTypeRef?
+        let passwordStatus = SecItemCopyMatching(passwordQuery as CFDictionary, &passwordItem)
+        var password = ""
+        if passwordStatus == errSecSuccess,
+           let passwordData = passwordItem as? Data,
+           let pwd = String(data: passwordData, encoding: .utf8) {
+            password = pwd
+        }
+
+        LCSharedUtils.saveCertificateData(certData, password: password)
+        UserDefaults.standard.set(LCSharedUtils.appGroupID(), forKey: "LCAppGroupID")
+
+        let teamId = LCUtils.getCertTeamId(withKeyData: certData, password: password)
+        let teamNote = teamId.map { ", Team ID: \($0)" } ?? ""
+        return LCAgentToolExecutionOutcome(
+            content: "Imported signing certificate from built-in SideStore (\(formatBytes(Int64(certData.count)))\(teamNote))."
+        )
+    }
+
+    @MainActor
+    private static func settingsRemoveCertificate(args: [String: LCJSONValue]) -> LCAgentToolExecutionOutcome {
+        guard args["confirm"]?.boolValue == true else {
+            return errorOutcome("remove_certificate removes the stored JIT-less signing certificate and requires confirm: true.")
+        }
+        guard DataManager.shared.model.multiLCStatus != 2 else {
+            return errorOutcome("Signing certificates cannot be removed from a secondary LiveContainer.")
+        }
+        LCSharedUtils.clearCertificateData()
+        UserDefaults.standard.set(nil, forKey: "LCAppGroupID")
+        return LCAgentToolExecutionOutcome(
+            content: "Removed stored JIT-less signing certificate and cleared LCAppGroupID."
+        )
+    }
+
+    @MainActor
+    private static func settingsNukeSideStore(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        guard args["confirm"]?.boolValue == true else {
+            return errorOutcome("nuke_sidestore permanently deletes built-in SideStore's Database and Apps directories and requires confirm: true.")
+        }
+        guard DataManager.shared.model.multiLCStatus != 2 else {
+            return errorOutcome("Built-in SideStore cannot be nuked from a secondary LiveContainer.")
+        }
+        do {
+            let removed = try await lcRunOffMain { () -> [String] in
+                let fm = FileManager.default
+                let sidestoreAppGroupURL = LCPath.lcGroupDocPath.deletingLastPathComponent()
+                let databaseURL = sidestoreAppGroupURL.appendingPathComponent("Database")
+                let appsURL = sidestoreAppGroupURL.appendingPathComponent("Apps")
+                var deleted: [String] = []
+                if fm.fileExists(atPath: databaseURL.path) {
+                    try fm.removeItem(at: databaseURL)
+                    deleted.append("Database")
+                }
+                if fm.fileExists(atPath: appsURL.path) {
+                    try fm.removeItem(at: appsURL)
+                    deleted.append("Apps")
+                }
+                return deleted
+            }
+            LCAppStorageSizeStore.shared.invalidateAllData()
+            if removed.isEmpty {
+                return LCAgentToolExecutionOutcome(content: "No built-in SideStore Database or Apps directories were present to remove.")
+            }
+            return LCAgentToolExecutionOutcome(
+                content: "Removed built-in SideStore directories (\(removed.joined(separator: ", "))) and invalidated storage size cache."
+            )
+        } catch {
+            return errorOutcome("Failed to nuke built-in SideStore: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func settingsExportDyld() async -> LCAgentToolExecutionOutcome {
+        do {
+            let destURL = try await lcRunOffMain { () -> URL in
+                let fm = FileManager.default
+                let sourceURL = URL(fileURLWithPath: "/usr/lib/dyld")
+                let dir = Self.exportsDirectoryURL()
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dest = Self.nextAvailableFileURL(in: dir, fileName: sourceURL.lastPathComponent, fileManager: fm)
+                try fm.copyItem(at: sourceURL, to: dest)
+                return dest
+            }
+            let size = (try? lcCalculateItemSize(at: destURL)) ?? 0
+            return LCAgentToolExecutionOutcome(
+                content: "Exported /usr/lib/dyld to \(destURL.path) (Documents/\(exportsFolderName)/\(destURL.lastPathComponent), \(formatBytes(size)))."
+            )
+        } catch {
+            return errorOutcome("Failed to export dyld: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func settingsExportMainBundle(
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)?
+    ) async -> LCAgentToolExecutionOutcome {
+        progressHandler?("Exporting Main Bundle", "Copying LiveContainer.app to Documents/\(exportsFolderName)…")
+        do {
+            let destURL = try await lcRunOffMain { () -> URL in
+                let fm = FileManager.default
+                let sourceURL = Bundle.main.bundleURL
+                let dir = Self.exportsDirectoryURL()
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dest = Self.nextAvailableFileURL(in: dir, fileName: sourceURL.lastPathComponent, fileManager: fm)
+                try fm.copyItem(at: sourceURL, to: dest)
+                return dest
+            }
+            let size = (try? lcCalculateItemSize(at: destURL)) ?? 0
+            return LCAgentToolExecutionOutcome(
+                content: "Exported main bundle to \(destURL.path) (Documents/\(exportsFolderName)/\(destURL.lastPathComponent), \(formatBytes(size)))."
+            )
+        } catch {
+            return errorOutcome("Failed to export main bundle: \(error.localizedDescription)")
         }
     }
 
@@ -3035,6 +3384,50 @@ enum LCAgentExtendedAppTools {
             let protectedRoots = [LCPath.bundlePath, LCPath.lcGroupBundlePath, LCPath.dataPath, LCPath.lcGroupDataPath]
             if !inTargetBundle && protectedRoots.contains(where: { isInside(resolved, root: $0) }) {
                 throw "Cannot read plist from another app's bundle or data directory while locked/hidden apps are locked."
+            }
+        }
+        return resolved
+    }
+
+    private static func resolveAllowedSandboxCertificatePath(
+        _ rawPath: String,
+        isHiddenUnlocked: Bool
+    ) throws -> URL {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\\"), !trimmed.contains("\0") else {
+            throw "Invalid certificate path '\(rawPath)'."
+        }
+        let allowedRoots: [(prefix: String, url: URL)] = [
+            ("documents/", LCPath.docPath),
+            ("studioprojects/", LCPath.studioProjectsPath),
+            ("appgroup/", LCPath.lcGroupDocPath),
+            ("tmp/", FileManager.default.temporaryDirectory)
+        ]
+
+        let resolved: URL
+        if trimmed.hasPrefix("/") {
+            let candidate = URL(fileURLWithPath: trimmed).resolvingSymlinksInPath().standardizedFileURL
+            guard allowedRoots.contains(where: { isInside(candidate, root: $0.url) }) else {
+                throw "Blocked out-of-sandbox certificate path '\(rawPath)'."
+            }
+            resolved = candidate
+        } else {
+            let lowered = trimmed.lowercased()
+            if let match = allowedRoots.first(where: { lowered.hasPrefix($0.prefix) }) {
+                let remainder = String(trimmed.dropFirst(match.prefix.count))
+                resolved = try resolveSafeRelativePath(rootURL: match.url, relativePath: remainder)
+            } else if let found = allowedRoots.compactMap({ try? resolveSafeRelativePath(rootURL: $0.url, relativePath: trimmed) })
+                .first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+                resolved = found
+            } else {
+                throw "Could not find '\(rawPath)' inside Documents/, StudioProjects/, AppGroup/, or tmp/."
+            }
+        }
+
+        if !isHiddenUnlocked {
+            let protectedRoots = [LCPath.bundlePath, LCPath.lcGroupBundlePath, LCPath.dataPath, LCPath.lcGroupDataPath]
+            if protectedRoots.contains(where: { isInside(resolved, root: $0) }) {
+                throw "Cannot read certificate from an app bundle or data container while locked/hidden apps are locked."
             }
         }
         return resolved

@@ -22,13 +22,28 @@ import Observation
 final class LCLiveDiagnosticsEngine {
     static let shared = LCLiveDiagnosticsEngine()
 
+    private static let maxLiveLintBytes = 250_000
+    private static let maxCachedFiles = 40
+
+    private static let tscRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^([^\(\n]+)\((\d+),(\d+)\):\s*(error|warning)\s+(TS\d+):\s*(.+)$"#
+    )
+    private static let ruffRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^([^:\n]+):(\d+):(\d+):\s*([A-Z]{1,4}\d{2,4})\s+(.+)$"#
+    )
+    private static let pyFileRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"File\s+\"([^\"]+)\",\s+line\s+(\d+)"#
+    )
+
     var liveDiagnosticsByFile: [String: [LCStudioDiagnostic]] = [:]
     var isChecking: Bool = false
     var lastCheckLabel: String? = nil
     var staleBuildFiles: Set<String> = []
 
     @ObservationIgnored private var activeProjectId: String?
+    @ObservationIgnored private var sessionEpoch: UInt64 = 0
     @ObservationIgnored private var generationByFile: [String: UInt64] = [:]
+    @ObservationIgnored private var fileAccessOrder: [String] = []
     @ObservationIgnored private var tier1Tasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var tier2Tasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var tier3Tasks: [String: Task<Void, Never>] = [:]
@@ -63,15 +78,33 @@ final class LCLiveDiagnosticsEngine {
         let nextGen = (generationByFile[normalizedPath] ?? 0) &+ 1
         generationByFile[normalizedPath] = nextGen
 
-        tier1Tasks[normalizedPath]?.cancel()
-        tier2Tasks[normalizedPath]?.cancel()
-        tier3Tasks[normalizedPath]?.cancel()
+        tier1Tasks.removeValue(forKey: normalizedPath)?.cancel()
+        tier2Tasks.removeValue(forKey: normalizedPath)?.cancel()
+        tier3Tasks.removeValue(forKey: normalizedPath)?.cancel()
+
+        // Guard very large generated files at the top of scheduleCheck so neither Tier 1 nor Tier 2/3
+        // freezes the UI or spikes memory. Clear any stale diagnostics for the oversized file.
+        if content.utf8.count > Self.maxLiveLintBytes {
+            tier1Results.removeValue(forKey: normalizedPath)
+            tier2Results.removeValue(forKey: normalizedPath)
+            tier3Results.removeValue(forKey: normalizedPath)
+            liveDiagnosticsByFile.removeValue(forKey: normalizedPath)
+            fileAccessOrder.removeAll { $0 == normalizedPath }
+            return
+        }
+
+        touchFileInCache(normalizedPath)
 
         let prefs = LCBuilderGlobalPreferences.shared
 
         // Tier 1: Fast zero-compiler-cost structural & static lint (250ms debounce)
         if prefs.liveLintEnabled {
             tier1Tasks[normalizedPath] = Task { @MainActor [weak self] in
+                defer {
+                    if let self, self.generationByFile[normalizedPath] == nextGen {
+                        self.tier1Tasks.removeValue(forKey: normalizedPath)
+                    }
+                }
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, let self, self.generationByFile[normalizedPath] == nextGen else { return }
 
@@ -98,6 +131,11 @@ final class LCLiveDiagnosticsEngine {
             && !LCStudioBuildManager.shared.isBuilding
             && nativeExts.contains(ext) {
             tier2Tasks[normalizedPath] = Task { @MainActor [weak self] in
+                defer {
+                    if let self, self.generationByFile[normalizedPath] == nextGen {
+                        self.tier2Tasks.removeValue(forKey: normalizedPath)
+                    }
+                }
                 try? await Task.sleep(for: .milliseconds(1_400))
                 guard !Task.isCancelled, let self, self.generationByFile[normalizedPath] == nextGen else { return }
                 guard LCBuilderGlobalPreferences.shared.liveTypecheckEnabled,
@@ -105,9 +143,10 @@ final class LCLiveDiagnosticsEngine {
                       !LCStudioBuildManager.shared.isBuilding else { return }
                 guard let sdk = LCSDKManager.shared.resolveSDK(version: settings.sdkVersion) else { return }
 
+                self.cancelOtherDeepChecks(except: normalizedPath)
                 let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
                 let fileName = (normalizedPath as NSString).lastPathComponent
-                self.beginDeepCheck(label: "Typechecking \(fileName)…")
+                let epoch = self.beginDeepCheck(label: "Typechecking \(fileName)…")
                 let diagnostics = await LCOnDeviceToolchainAdapter.runLiveSyntaxCheck(
                     projectDir: projectDir,
                     activeFilePath: normalizedPath,
@@ -115,9 +154,11 @@ final class LCLiveDiagnosticsEngine {
                     settings: settings,
                     sdk: sdk
                 )
-                self.endDeepCheck()
+                self.endDeepCheck(epoch: epoch)
 
-                guard !Task.isCancelled, self.generationByFile[normalizedPath] == nextGen else { return }
+                guard !Task.isCancelled,
+                      self.sessionEpoch == epoch,
+                      self.generationByFile[normalizedPath] == nextGen else { return }
                 self.tier2Results[normalizedPath] = diagnostics
                 self.rebuildLiveDiagnostics(for: normalizedPath)
             }
@@ -129,24 +170,34 @@ final class LCLiveDiagnosticsEngine {
         // Tier 3: Linux OS CLI linters (1.5s debounce)
         let linuxLintExts: Set<String> = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "sh", "bash"]
         if prefs.liveLinuxLintEnabled
+            && !LCStudioBuildManager.shared.isBuilding
             && LCLinuxWorkspaceManager.shared.isRunning
             && linuxLintExts.contains(ext) {
             tier3Tasks[normalizedPath] = Task { @MainActor [weak self] in
+                defer {
+                    if let self, self.generationByFile[normalizedPath] == nextGen {
+                        self.tier3Tasks.removeValue(forKey: normalizedPath)
+                    }
+                }
                 try? await Task.sleep(for: .milliseconds(1_500))
                 guard !Task.isCancelled, let self, self.generationByFile[normalizedPath] == nextGen else { return }
                 guard LCBuilderGlobalPreferences.shared.liveLinuxLintEnabled,
+                      !LCStudioBuildManager.shared.isBuilding,
                       LCLinuxWorkspaceManager.shared.isRunning else { return }
 
+                self.cancelOtherDeepChecks(except: normalizedPath)
                 let fileName = (normalizedPath as NSString).lastPathComponent
-                self.beginDeepCheck(label: "Linting \(fileName)…")
+                let epoch = self.beginDeepCheck(label: "Linting \(fileName)…")
                 let diagnostics = await Self.runLinuxCLILint(
                     projectId: projectId,
                     filePath: normalizedPath,
                     ext: ext
                 )
-                self.endDeepCheck()
+                self.endDeepCheck(epoch: epoch)
 
-                guard !Task.isCancelled, self.generationByFile[normalizedPath] == nextGen else { return }
+                guard !Task.isCancelled,
+                      self.sessionEpoch == epoch,
+                      self.generationByFile[normalizedPath] == nextGen else { return }
                 self.tier3Results[normalizedPath] = diagnostics
                 self.rebuildLiveDiagnostics(for: normalizedPath)
             }
@@ -154,6 +205,18 @@ final class LCLiveDiagnosticsEngine {
             tier3Results[normalizedPath] = []
             rebuildLiveDiagnostics(for: normalizedPath)
         }
+    }
+
+    @MainActor
+    func cancelDeepChecksForBuild() {
+        sessionEpoch &+= 1
+        for task in tier2Tasks.values { task.cancel() }
+        for task in tier3Tasks.values { task.cancel() }
+        tier2Tasks.removeAll()
+        tier3Tasks.removeAll()
+        activeDeepCheckCount = 0
+        isChecking = false
+        lastCheckLabel = nil
     }
 
     // MARK: - Merging & Stale State
@@ -217,31 +280,57 @@ final class LCLiveDiagnosticsEngine {
         let nsContent = content as NSString
         let totalLength = nsContent.length
         let lineStarts = computeLineStarts(nsContent)
-        guard startLine - 1 < lineStarts.count else { return nil }
+        guard startLine <= lineStarts.count else { return nil }
 
-        let lineStartOffset = lineStarts[startLine - 1]
-        let lineEndOffset: Int = (startLine < lineStarts.count) ? lineStarts[startLine] : totalLength
+        func lineContentEnd(for oneBasedLine: Int) -> Int {
+            let lineStart = lineStarts[oneBasedLine - 1]
+            var lineEnd = (oneBasedLine < lineStarts.count) ? lineStarts[oneBasedLine] : totalLength
+            if lineEnd > lineStart && nsContent.character(at: lineEnd - 1) == 0x0A {
+                lineEnd -= 1
+            }
+            if lineEnd > lineStart && nsContent.character(at: lineEnd - 1) == 0x0D {
+                lineEnd -= 1
+            }
+            return lineEnd
+        }
+
+        let startLineStart = lineStarts[startLine - 1]
+        let startLineContentEnd = lineContentEnd(for: startLine)
 
         let startCol = max(1, diagnostic.column ?? 1)
-        let startOffset = min(lineStartOffset + (startCol - 1), totalLength)
+        let startOffset = min(startLineStart + (startCol - 1), startLineContentEnd)
 
         let endOffset: Int
-        if let endLine = diagnostic.endLine, endLine > 0, endLine - 1 < lineStarts.count,
-           let endCol = diagnostic.endColumn, endCol > 0 {
+        if let endLine = diagnostic.endLine {
+            // Require endLine to be strictly within valid line bounds; never fall through to another line.
+            guard endLine >= startLine, endLine <= lineStarts.count else { return nil }
             let endLineStart = lineStarts[endLine - 1]
-            endOffset = min(max(startOffset, endLineStart + (endCol - 1)), totalLength)
-        } else if let endCol = diagnostic.endColumn, endCol > 0 {
-            endOffset = min(max(startOffset, lineStartOffset + (endCol - 1)), totalLength)
+            let endLineContentEnd = lineContentEnd(for: endLine)
+            if let endCol = diagnostic.endColumn {
+                guard endCol > 0 else { return nil }
+                let clampedEnd = min(endLineStart + (endCol - 1), endLineContentEnd)
+                guard clampedEnd >= startOffset else { return nil }
+                endOffset = clampedEnd
+            } else {
+                endOffset = max(startOffset, endLineContentEnd)
+            }
+        } else if let endCol = diagnostic.endColumn {
+            guard endCol > 0 else { return nil }
+            let clampedEnd = min(startLineStart + (endCol - 1), startLineContentEnd)
+            guard clampedEnd >= startOffset else { return nil }
+            endOffset = clampedEnd
         } else {
-            // Fall back to replacing the single line's content (excluding trailing newline)
-            var trimEnd = lineEndOffset
-            if trimEnd > lineStartOffset && nsContent.character(at: trimEnd - 1) == 0x0A {
-                trimEnd -= 1
-            }
-            if trimEnd > lineStartOffset && nsContent.character(at: trimEnd - 1) == 0x0D {
-                trimEnd -= 1
-            }
-            endOffset = max(startOffset, trimEnd)
+            endOffset = max(startOffset, startLineContentEnd)
+        }
+
+        // Validate UTF-16 boundaries so we never split a surrogate pair (low surrogate 0xDC00...0xDFFF).
+        func landsOnLowSurrogate(_ offset: Int) -> Bool {
+            guard offset >= 0, offset < totalLength else { return false }
+            let codeUnit = nsContent.character(at: offset)
+            return codeUnit >= 0xDC00 && codeUnit <= 0xDFFF
+        }
+        guard !landsOnLowSurrogate(startOffset), !landsOnLowSurrogate(endOffset) else {
+            return nil
         }
 
         let range = NSRange(location: startOffset, length: max(0, endOffset - startOffset))
@@ -251,6 +340,7 @@ final class LCLiveDiagnosticsEngine {
     // MARK: - Internal Helpers
 
     private func resetForProjectSwitch(to projectId: String) {
+        sessionEpoch &+= 1
         for task in tier1Tasks.values { task.cancel() }
         for task in tier2Tasks.values { task.cancel() }
         for task in tier3Tasks.values { task.cancel() }
@@ -261,6 +351,7 @@ final class LCLiveDiagnosticsEngine {
         tier2Results.removeAll()
         tier3Results.removeAll()
         generationByFile.removeAll()
+        fileAccessOrder.removeAll()
         liveDiagnosticsByFile.removeAll()
         staleBuildFiles.removeAll()
         activeDeepCheckCount = 0
@@ -269,13 +360,52 @@ final class LCLiveDiagnosticsEngine {
         activeProjectId = projectId
     }
 
-    private func beginDeepCheck(label: String) {
+    private func cancelOtherDeepChecks(except normalizedPath: String) {
+        for (path, task) in tier2Tasks where path != normalizedPath {
+            task.cancel()
+            tier2Tasks.removeValue(forKey: path)
+        }
+        for (path, task) in tier3Tasks where path != normalizedPath {
+            task.cancel()
+            tier3Tasks.removeValue(forKey: path)
+        }
+    }
+
+    private func touchFileInCache(_ normalizedPath: String) {
+        if let existingIdx = fileAccessOrder.firstIndex(of: normalizedPath) {
+            fileAccessOrder.remove(at: existingIdx)
+        }
+        fileAccessOrder.append(normalizedPath)
+        evictOverflowCacheEntries(preserving: normalizedPath)
+    }
+
+    private func evictOverflowCacheEntries(preserving currentPath: String) {
+        while fileAccessOrder.count > Self.maxCachedFiles {
+            let oldest = fileAccessOrder.removeFirst()
+            if oldest == currentPath {
+                fileAccessOrder.append(oldest)
+                break
+            }
+            tier1Tasks.removeValue(forKey: oldest)?.cancel()
+            tier2Tasks.removeValue(forKey: oldest)?.cancel()
+            tier3Tasks.removeValue(forKey: oldest)?.cancel()
+            tier1Results.removeValue(forKey: oldest)
+            tier2Results.removeValue(forKey: oldest)
+            tier3Results.removeValue(forKey: oldest)
+            liveDiagnosticsByFile.removeValue(forKey: oldest)
+            generationByFile.removeValue(forKey: oldest)
+        }
+    }
+
+    private func beginDeepCheck(label: String) -> UInt64 {
         activeDeepCheckCount += 1
         isChecking = true
         lastCheckLabel = label
+        return sessionEpoch
     }
 
-    private func endDeepCheck() {
+    private func endDeepCheck(epoch: UInt64) {
+        guard epoch == sessionEpoch else { return }
         activeDeepCheckCount = max(0, activeDeepCheckCount - 1)
         if activeDeepCheckCount == 0 {
             isChecking = false
@@ -284,6 +414,7 @@ final class LCLiveDiagnosticsEngine {
     }
 
     private func rebuildLiveDiagnostics(for normalizedPath: String) {
+        touchFileInCache(normalizedPath)
         let combined = (tier2Results[normalizedPath] ?? [])
             + (tier3Results[normalizedPath] ?? [])
             + (tier1Results[normalizedPath] ?? [])
@@ -513,21 +644,11 @@ final class LCLiveDiagnosticsEngine {
         }
 
         // 2. TypeScript `tsc` format: `src/App.tsx(12,5): error TS2322: Type ...`
+        // 3. Ruff concise format: `app.py:12:5: F401 `os` imported but unused`
+        // 4. Python `py_compile` traceback: `  File "app.py", line 12` followed by `SyntaxError: ...`
         let lines = output
             .replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: "\n")
-
-        let tscRegex = try? NSRegularExpression(
-            pattern: #"^([^\(\n]+)\((\d+),(\d+)\):\s*(error|warning)\s+(TS\d+):\s*(.+)$"#
-        )
-        // 3. Ruff concise format: `app.py:12:5: F401 `os` imported but unused`
-        let ruffRegex = try? NSRegularExpression(
-            pattern: #"^([^:\n]+):(\d+):(\d+):\s*([A-Z]{1,4}\d{2,4})\s+(.+)$"#
-        )
-        // 4. Python `py_compile` traceback: `  File "app.py", line 12` followed by `SyntaxError: ...`
-        let pyFileRegex = try? NSRegularExpression(
-            pattern: #"File\s+\"([^\"]+)\",\s+line\s+(\d+)"#
-        )
 
         var pendingPyLine: Int? = nil
         for rawLine in lines {
@@ -536,7 +657,7 @@ final class LCLiveDiagnosticsEngine {
             let nsLine = trimmed as NSString
             let fullRange = NSRange(location: 0, length: nsLine.length)
 
-            if let match = tscRegex?.firstMatch(in: trimmed, range: fullRange), match.numberOfRanges == 7 {
+            if let match = Self.tscRegex?.firstMatch(in: trimmed, range: fullRange), match.numberOfRanges == 7 {
                 let rawPath = normalizePath(nsLine.substring(with: match.range(at: 1))
                     .replacingOccurrences(of: guestProjectDir + "/", with: ""))
                 if rawPath == targetFilePath || rawPath.hasSuffix("/\(targetFilePath)") || targetFilePath.hasSuffix("/\(rawPath)") {
@@ -558,7 +679,7 @@ final class LCLiveDiagnosticsEngine {
                 continue
             }
 
-            if let match = ruffRegex?.firstMatch(in: trimmed, range: fullRange), match.numberOfRanges == 6 {
+            if let match = Self.ruffRegex?.firstMatch(in: trimmed, range: fullRange), match.numberOfRanges == 6 {
                 let rawPath = normalizePath(nsLine.substring(with: match.range(at: 1))
                     .replacingOccurrences(of: guestProjectDir + "/", with: ""))
                 if rawPath == targetFilePath || rawPath.hasSuffix("/\(targetFilePath)") || targetFilePath.hasSuffix("/\(rawPath)") {
@@ -580,7 +701,7 @@ final class LCLiveDiagnosticsEngine {
                 continue
             }
 
-            if let match = pyFileRegex?.firstMatch(in: trimmed, range: fullRange), match.numberOfRanges == 3 {
+            if let match = Self.pyFileRegex?.firstMatch(in: trimmed, range: fullRange), match.numberOfRanges == 3 {
                 let rawPath = normalizePath(nsLine.substring(with: match.range(at: 1))
                     .replacingOccurrences(of: guestProjectDir + "/", with: ""))
                 if rawPath == targetFilePath || rawPath.hasSuffix("/\(targetFilePath)") || targetFilePath.hasSuffix("/\(rawPath)") {
@@ -615,6 +736,67 @@ final class LCLiveDiagnosticsEngine {
 // MARK: - Tier 1 Static Lint Analyzer (Zero Compiler Cost, Nonisolated)
 
 private enum LCStaticLintAnalyzer {
+    // Hoisted constant NSRegularExpression instances
+    private static let swiftForceTryRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\btry!"#)
+    private static let swiftNavViewRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\bNavigationView\b"#)
+    private static let swiftUIScreenMainRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\bUIScreen\.main\b"#)
+    private static let swiftStrongDelegateRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^\s*(?:(?:public|internal|fileprivate|private|open)\s+)?(var)\s+[A-Za-z_]*[Dd](?:elegate|ataSource)\s*:"#
+    )
+    private static let swiftLegacyOnChangeRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\.onChange\s*\(\s*of\s*:[^)]*\)\s*\{\s*[A-Za-z_][A-Za-z0-9_]*\s+in\b"#
+    )
+    private static let swiftEmptyCatchSingleLineRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\bcatch\b[^{]*\{\s*\}"#
+    )
+    private static let swiftProtocolOrStructRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\b(?:protocol|struct)\s+[A-Za-z_]"#
+    )
+    private static let swiftDispatchRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"DispatchQueue\.[A-Za-z0-9_().]+\.async(?:After)?\b[^{;\n]*\{"#
+    )
+    private static let swiftTaskDetachedRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"Task\.detached\b[^{;\n]*\{"#
+    )
+    private static let swiftSelfDotRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\bself\."#)
+
+    private static let objcIdInitRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"-\s*\(\s*(id)\s*\)\s*init\b"#
+    )
+    private static let objcAssignObjRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"@property\s*\([^)]*\b(assign)\b[^)]*\)\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]+>)?\s*\*|id\b)"#
+    )
+    private static let objcBlockRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\^(?:\s*\([^)]*\))?\s*\{"#
+    )
+    private static let objcSelfRefRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\bself\.|\[\s*self\b"#
+    )
+
+    private static let jsLooseEqRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<![=!])(==|!=)(?!=)"#
+    )
+    private static let jsNullBeforeRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\bnull\s*$"#)
+    private static let jsNullAfterRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"^\s*null\b"#)
+    private static let jsVarDeclRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\b(var)\s+[A-Za-z_$]"#
+    )
+    private static let reactAsyncUseEffectRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\buseEffect\s*\(\s*async\b"#
+    )
+    private static let reactHookRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\b(useState|useEffect|useRef)\s*(?:<[^>]+>)?\s*\("#
+    )
+
+    private static let lineColErrorRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"line\s+(\d+),\s*column\s+(\d+)"#,
+        options: .caseInsensitive
+    )
+    private static let lineNumberErrorRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"line\s+(\d+)"#,
+        options: .caseInsensitive
+    )
+
     private enum LanguageFamily {
         case swift
         case cFamily(isHeader: Bool, isObjC: Bool)
@@ -627,8 +809,8 @@ private enum LCStaticLintAnalyzer {
     }
 
     static func analyze(filePath: String, content: String) -> [LCStudioDiagnostic] {
-        // Guard very large generated files (> 400 KB) to keep Tier 1 instant.
-        guard content.utf8.count <= 400_000 else { return [] }
+        // Guard very large generated files (> 250 KB) to keep Tier 1 instant.
+        guard content.utf8.count <= 250_000 else { return [] }
 
         let ext = (filePath as NSString).pathExtension.lowercased()
         let family = detectLanguage(ext: ext)
@@ -1094,18 +1276,6 @@ private enum LCStaticLintAnalyzer {
         var diagnostics: [LCStudioDiagnostic] = []
         let maskedLines = masked.components(separatedBy: "\n")
 
-        // Line-level rules
-        let forceTryRegex = try? NSRegularExpression(pattern: #"\btry!"#)
-        let navViewRegex = try? NSRegularExpression(pattern: #"\bNavigationView\b"#)
-        let uiScreenMainRegex = try? NSRegularExpression(pattern: #"\bUIScreen\.main\b"#)
-        let strongDelegateRegex = try? NSRegularExpression(
-            pattern: #"^\s*(?:(?:public|internal|fileprivate|private|open)\s+)?(var)\s+[A-Za-z_]*[Dd](?:elegate|ataSource)\s*:"#
-        )
-        let legacyOnChangeRegex = try? NSRegularExpression(
-            pattern: #"\.onChange\s*\(\s*of\s*:[^)]*\)\s*\{\s*[A-Za-z_][A-Za-z0-9_]*\s+in\b"#
-        )
-        let emptyCatchSingleLineRegex = try? NSRegularExpression(pattern: #"\bcatch\b[^{]*\{\s*\}"#)
-
         var insideProtocolOrStruct = false
         var braceDepth = 0
         var typeScopeExitDepth: Int? = nil
@@ -1116,7 +1286,8 @@ private enum LCStaticLintAnalyzer {
             let lineRange = NSRange(location: 0, length: nsLine.length)
 
             let trimmed = lineText.trimmingCharacters(in: .whitespaces)
-            if trimmed.range(of: #"\b(?:protocol|struct)\s+[A-Za-z_]"#, options: .regularExpression) != nil {
+            let trimmedRange = NSRange(location: 0, length: (trimmed as NSString).length)
+            if swiftProtocolOrStructRegex?.firstMatch(in: trimmed, range: trimmedRange) != nil {
                 insideProtocolOrStruct = true
                 typeScopeExitDepth = braceDepth
             }
@@ -1132,7 +1303,7 @@ private enum LCStaticLintAnalyzer {
             }
 
             // 1. try!
-            if let matches = forceTryRegex?.matches(in: lineText, range: lineRange) {
+            if let matches = swiftForceTryRegex?.matches(in: lineText, range: lineRange) {
                 for m in matches {
                     let col = m.range.location + 1
                     diagnostics.append(LCStudioDiagnostic(
@@ -1152,7 +1323,7 @@ private enum LCStaticLintAnalyzer {
             }
 
             // 2. Deprecated NavigationView -> NavigationStack quick-fix
-            if let matches = navViewRegex?.matches(in: lineText, range: lineRange) {
+            if let matches = swiftNavViewRegex?.matches(in: lineText, range: lineRange) {
                 for m in matches {
                     let col = m.range.location + 1
                     diagnostics.append(LCStudioDiagnostic(
@@ -1172,7 +1343,7 @@ private enum LCStaticLintAnalyzer {
             }
 
             // 3. Deprecated UIScreen.main
-            if let matches = uiScreenMainRegex?.matches(in: lineText, range: lineRange) {
+            if let matches = swiftUIScreenMainRegex?.matches(in: lineText, range: lineRange) {
                 for m in matches {
                     let col = m.range.location + 1
                     diagnostics.append(LCStudioDiagnostic(
@@ -1190,7 +1361,7 @@ private enum LCStaticLintAnalyzer {
             }
 
             // 4. Legacy 1-argument .onChange(of:)
-            if let matches = legacyOnChangeRegex?.matches(in: lineText, range: lineRange) {
+            if let matches = swiftLegacyOnChangeRegex?.matches(in: lineText, range: lineRange) {
                 for m in matches {
                     let col = m.range.location + 1
                     diagnostics.append(LCStudioDiagnostic(
@@ -1211,7 +1382,7 @@ private enum LCStaticLintAnalyzer {
             if !insideProtocolOrStruct,
                !lineText.contains("weak "),
                !lineText.contains("unowned "),
-               let match = strongDelegateRegex?.firstMatch(in: lineText, range: lineRange),
+               let match = swiftStrongDelegateRegex?.firstMatch(in: lineText, range: lineRange),
                match.numberOfRanges > 1 {
                 let varRange = match.range(at: 1)
                 let col = varRange.location + 1
@@ -1231,7 +1402,7 @@ private enum LCStaticLintAnalyzer {
             }
 
             // 6. Empty catch {} (single-line)
-            if let match = emptyCatchSingleLineRegex?.firstMatch(in: lineText, range: lineRange) {
+            if let match = swiftEmptyCatchSingleLineRegex?.firstMatch(in: lineText, range: lineRange) {
                 let col = match.range.location + 1
                 diagnostics.append(LCStudioDiagnostic(
                     filePath: filePath,
@@ -1263,25 +1434,25 @@ private enum LCStaticLintAnalyzer {
         }
 
         // Multi-line block checks: DispatchQueue.*.async & Task.detached capturing self without [weak self]
-        let dispatchRegex = try? NSRegularExpression(
-            pattern: #"DispatchQueue\.[A-Za-z0-9_().]+\.async(?:After)?\b[^{;\n]*\{"#
-        )
-        let taskDetachedRegex = try? NSRegularExpression(
-            pattern: #"Task\.detached\b[^{;\n]*\{"#
-        )
+        let nsMasked = masked as NSString
+        var cachedLineStarts: [Int]? = nil
 
         diagnostics.append(contentsOf: checkSwiftClosureCaptures(
-            regex: dispatchRegex,
+            regex: swiftDispatchRegex,
             filePath: filePath,
             masked: masked,
+            nsMasked: nsMasked,
+            cachedLineStarts: &cachedLineStarts,
             ruleId: "swift.retain_cycle.dispatch",
             message: "`DispatchQueue.async` closure captures `self` strongly; add `[weak self]` to avoid retain cycles."
         ))
 
         diagnostics.append(contentsOf: checkSwiftClosureCaptures(
-            regex: taskDetachedRegex,
+            regex: swiftTaskDetachedRegex,
             filePath: filePath,
             masked: masked,
+            nsMasked: nsMasked,
+            cachedLineStarts: &cachedLineStarts,
             ruleId: "swift.retain_cycle.task_detached",
             message: "`Task.detached` captures `self` strongly across isolation boundaries; use `[weak self]` or structured concurrency."
         ))
@@ -1293,23 +1464,40 @@ private enum LCStaticLintAnalyzer {
         regex: NSRegularExpression?,
         filePath: String,
         masked: String,
+        nsMasked: NSString,
+        cachedLineStarts: inout [Int]?,
         ruleId: String,
         message: String
     ) -> [LCStudioDiagnostic] {
         guard let regex else { return [] }
-        let nsMasked = masked as NSString
         let fullRange = NSRange(location: 0, length: nsMasked.length)
-        var results: [LCStudioDiagnostic] = []
+        let matches = regex.matches(in: masked, range: fullRange)
+        guard !matches.isEmpty else { return [] }
 
-        for match in regex.matches(in: masked, range: fullRange) {
+        let lineStarts: [Int]
+        if let existing = cachedLineStarts {
+            lineStarts = existing
+        } else {
+            let computed = computeLineStarts(nsMasked)
+            cachedLineStarts = computed
+            lineStarts = computed
+        }
+
+        var results: [LCStudioDiagnostic] = []
+        for match in matches {
             let braceIndex = NSMaxRange(match.range) - 1
             guard let blockBody = extractBalancedBlock(in: nsMasked, openBraceIndex: braceIndex) else { continue }
             let hasWeakSelf = blockBody.contains("[weak self")
                 || blockBody.contains("[unowned self")
                 || blockBody.contains("weak self]")
-            let usesSelf = blockBody.range(of: #"\bself\."#, options: .regularExpression) != nil
+            let bodyRange = NSRange(location: 0, length: (blockBody as NSString).length)
+            let usesSelf = swiftSelfDotRegex?.firstMatch(in: blockBody, range: bodyRange) != nil
             if usesSelf && !hasWeakSelf {
-                let (line, col) = lineAndColumn(atUTF16Offset: match.range.location, in: nsMasked)
+                let (line, col) = lineAndColumn(
+                    atUTF16Offset: match.range.location,
+                    lineStarts: lineStarts,
+                    totalLength: nsMasked.length
+                )
                 results.append(LCStudioDiagnostic(
                     filePath: filePath,
                     line: line,
@@ -1339,18 +1527,13 @@ private enum LCStaticLintAnalyzer {
         let maskedLines = masked.components(separatedBy: "\n")
 
         if isObjC {
-            let idInitRegex = try? NSRegularExpression(pattern: #"-\s*\(\s*(id)\s*\)\s*init\b"#)
-            let assignObjRegex = try? NSRegularExpression(
-                pattern: #"@property\s*\([^)]*\b(assign)\b[^)]*\)\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]+>)?\s*\*|id\b)"#
-            )
-
             for (idx, lineText) in maskedLines.enumerated() {
                 let lineNo = idx + 1
                 let nsLine = lineText as NSString
                 let lineRange = NSRange(location: 0, length: nsLine.length)
 
                 // 1. - (id)init -> instancetype
-                if let match = idInitRegex?.firstMatch(in: lineText, range: lineRange), match.numberOfRanges > 1 {
+                if let match = objcIdInitRegex?.firstMatch(in: lineText, range: lineRange), match.numberOfRanges > 1 {
                     let idRange = match.range(at: 1)
                     let col = idRange.location + 1
                     diagnostics.append(LCStudioDiagnostic(
@@ -1369,7 +1552,7 @@ private enum LCStaticLintAnalyzer {
                 }
 
                 // 2. @property (assign) on ObjC object pointers
-                if let match = assignObjRegex?.firstMatch(in: lineText, range: lineRange), match.numberOfRanges > 1 {
+                if let match = objcAssignObjRegex?.firstMatch(in: lineText, range: lineRange), match.numberOfRanges > 1 {
                     let assignRange = match.range(at: 1)
                     let col = assignRange.location + 1
                     diagnostics.append(LCStudioDiagnostic(
@@ -1392,12 +1575,13 @@ private enum LCStaticLintAnalyzer {
             if !isHeader {
                 let nsMasked = masked as NSString
                 let fullRange = NSRange(location: 0, length: nsMasked.length)
-                let blockRegex = try? NSRegularExpression(pattern: #"\^(?:\s*\([^)]*\))?\s*\{"#)
-                if let matches = blockRegex?.matches(in: masked, range: fullRange) {
+                if let matches = objcBlockRegex?.matches(in: masked, range: fullRange), !matches.isEmpty {
+                    let lineStarts = computeLineStarts(nsMasked)
                     for match in matches {
                         let braceIndex = NSMaxRange(match.range) - 1
                         guard let blockBody = extractBalancedBlock(in: nsMasked, openBraceIndex: braceIndex) else { continue }
-                        let referencesSelf = blockBody.range(of: #"\bself\.|\[\s*self\b"#, options: .regularExpression) != nil
+                        let bodyRange = NSRange(location: 0, length: (blockBody as NSString).length)
+                        let referencesSelf = objcSelfRefRegex?.firstMatch(in: blockBody, range: bodyRange) != nil
                         if !referencesSelf { continue }
 
                         // Look back up to 350 UTF-16 chars for `__weak` declaration
@@ -1406,7 +1590,11 @@ private enum LCStaticLintAnalyzer {
                             with: NSRange(location: lookbackStart, length: match.range.location - lookbackStart)
                         )
                         if !contextBefore.contains("__weak") && !blockBody.contains("weakSelf") {
-                            let (line, col) = lineAndColumn(atUTF16Offset: match.range.location, in: nsMasked)
+                            let (line, col) = lineAndColumn(
+                                atUTF16Offset: match.range.location,
+                                lineStarts: lineStarts,
+                                totalLength: nsMasked.length
+                            )
                             diagnostics.append(LCStudioDiagnostic(
                                 filePath: filePath,
                                 line: line,
@@ -1467,7 +1655,8 @@ private enum LCStaticLintAnalyzer {
             } else if let charIndex = error.userInfo["NSJSONSerializationErrorIndex"] as? Int {
                 let nsStr = content as NSString
                 let clamped = max(0, min(charIndex, max(0, nsStr.length - 1)))
-                let pos = lineAndColumn(atUTF16Offset: clamped, in: nsStr)
+                let lineStarts = computeLineStarts(nsStr)
+                let pos = lineAndColumn(atUTF16Offset: clamped, lineStarts: lineStarts, totalLength: nsStr.length)
                 line = pos.line
                 col = pos.col
             }
@@ -1603,11 +1792,6 @@ private enum LCStaticLintAnalyzer {
         var diagnostics: [LCStudioDiagnostic] = []
         let maskedLines = masked.components(separatedBy: "\n")
 
-        let looseEqRegex = try? NSRegularExpression(pattern: #"(?<![=!])(==|!=)(?!=)"#)
-        let varDeclRegex = try? NSRegularExpression(pattern: #"\b(var)\s+[A-Za-z_$]"#)
-        let asyncUseEffectRegex = try? NSRegularExpression(pattern: #"\buseEffect\s*\(\s*async\b"#)
-        let reactHookRegex = try? NSRegularExpression(pattern: #"\b(useState|useEffect|useRef)\s*(?:<[^>]+>)?\s*\("#)
-
         var firstHookLocation: (line: Int, col: Int, length: Int, name: String)? = nil
 
         for (idx, lineText) in maskedLines.enumerated() {
@@ -1616,7 +1800,7 @@ private enum LCStaticLintAnalyzer {
             let lineRange = NSRange(location: 0, length: nsLine.length)
 
             // 1. Loose == / != (excluding comparisons with `null`)
-            if let matches = looseEqRegex?.matches(in: lineText, range: lineRange) {
+            if let matches = jsLooseEqRegex?.matches(in: lineText, range: lineRange) {
                 for m in matches {
                     let op = nsLine.substring(with: m.range(at: 1))
                     let beforeStart = max(0, m.range.location - 12)
@@ -1625,8 +1809,10 @@ private enum LCStaticLintAnalyzer {
                     let afterLen = min(12, nsLine.length - afterStart)
                     let afterSlice = afterLen > 0 ? nsLine.substring(with: NSRange(location: afterStart, length: afterLen)) : ""
 
-                    let comparesNull = beforeSlice.range(of: #"\bnull\s*$"#, options: .regularExpression) != nil
-                        || afterSlice.range(of: #"^\s*null\b"#, options: .regularExpression) != nil
+                    let beforeRange = NSRange(location: 0, length: (beforeSlice as NSString).length)
+                    let afterRange = NSRange(location: 0, length: (afterSlice as NSString).length)
+                    let comparesNull = jsNullBeforeRegex?.firstMatch(in: beforeSlice, range: beforeRange) != nil
+                        || jsNullAfterRegex?.firstMatch(in: afterSlice, range: afterRange) != nil
                     if comparesNull { continue }
 
                     let strictOp = op == "==" ? "===" : "!=="
@@ -1648,7 +1834,7 @@ private enum LCStaticLintAnalyzer {
             }
 
             // 2. var declarations
-            if let matches = varDeclRegex?.matches(in: lineText, range: lineRange) {
+            if let matches = jsVarDeclRegex?.matches(in: lineText, range: lineRange) {
                 for m in matches where m.numberOfRanges > 1 {
                     let varRange = m.range(at: 1)
                     let col = varRange.location + 1
@@ -1669,7 +1855,7 @@ private enum LCStaticLintAnalyzer {
             }
 
             // 3. useEffect(async ...)
-            if let matches = asyncUseEffectRegex?.matches(in: lineText, range: lineRange) {
+            if let matches = reactAsyncUseEffectRegex?.matches(in: lineText, range: lineRange) {
                 for m in matches {
                     let col = m.range.location + 1
                     diagnostics.append(LCStudioDiagnostic(
@@ -1756,25 +1942,41 @@ private enum LCStaticLintAnalyzer {
         return nsText.substring(with: NSRange(location: openBraceIndex, length: limit - openBraceIndex))
     }
 
-    private static func lineAndColumn(atUTF16Offset offset: Int, in nsText: NSString) -> (line: Int, col: Int) {
-        let clamped = max(0, min(offset, nsText.length))
-        var line = 1
-        var lastLineStart = 0
+    private static func computeLineStarts(_ nsText: NSString) -> [Int] {
+        let length = nsText.length
+        var starts: [Int] = [0]
         var idx = 0
-        while idx < clamped {
+        while idx < length {
             if nsText.character(at: idx) == 0x0A {
-                line += 1
-                lastLineStart = idx + 1
+                starts.append(idx + 1)
             }
             idx += 1
         }
-        return (line, (clamped - lastLineStart) + 1)
+        return starts
+    }
+
+    private static func lineAndColumn(
+        atUTF16Offset offset: Int,
+        lineStarts: [Int],
+        totalLength: Int
+    ) -> (line: Int, col: Int) {
+        let clamped = max(0, min(offset, totalLength))
+        guard !lineStarts.isEmpty else { return (1, clamped + 1) }
+        var lo = 0
+        var hi = lineStarts.count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if lineStarts[mid] <= clamped {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return (lo + 1, (clamped - lineStarts[lo]) + 1)
     }
 
     private static func parseLineCol(from text: String) -> (line: Int, col: Int)? {
-        guard let regex = try? NSRegularExpression(pattern: #"line\s+(\d+),\s*column\s+(\d+)"#, options: .caseInsensitive) else {
-            return nil
-        }
+        guard let regex = lineColErrorRegex else { return nil }
         let nsText = text as NSString
         guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: nsText.length)),
               match.numberOfRanges == 3,
@@ -1786,9 +1988,7 @@ private enum LCStaticLintAnalyzer {
     }
 
     private static func parseLineNumber(from text: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: #"line\s+(\d+)"#, options: .caseInsensitive) else {
-            return nil
-        }
+        guard let regex = lineNumberErrorRegex else { return nil }
         let nsText = text as NSString
         guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: nsText.length)),
               match.numberOfRanges == 2,
