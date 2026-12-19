@@ -20,7 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if __has_include(<mach/mach_vm.h>)
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE && __has_include(<mach/mach_vm.h>)
 #include <mach/mach_vm.h>
 #else
 extern kern_return_t mach_vm_read_overwrite(

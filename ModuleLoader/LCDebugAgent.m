@@ -25,8 +25,9 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <mach-o/dyld.h>
+#include <TargetConditionals.h>
 #include <mach/mach.h>
-#if __has_include(<mach/mach_vm.h>)
+#if !TARGET_OS_IPHONE && __has_include(<mach/mach_vm.h>)
 #include <mach/mach_vm.h>
 #else
 extern kern_return_t mach_vm_read_overwrite(
