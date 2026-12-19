@@ -166,6 +166,7 @@ struct LCDebugStudioView: View {
     @State private var drawerDetent: LCDebugDrawerDetent = .docked
     @State private var selectedTab: LCDebugInspectorTab = .network
     @State private var copiedBanner: String? = nil
+    @State private var showStopConfirmation = false
 
     var body: some View {
         @Bindable var networkStore = manager.networkStore
@@ -196,7 +197,7 @@ struct LCDebugStudioView: View {
                         isSideSplit: isLandscape,
                         viewportScale: $viewportScale,
                         drawerDetent: $drawerDetent,
-                        onStopAndDismiss: stopAndDismiss
+                        onStopAndDismiss: requestStopAndDismiss
                     )
                     .padding(.horizontal, 12)
                     .padding(.top, 4)
@@ -283,6 +284,18 @@ struct LCDebugStudioView: View {
         }
         .sheet(item: $inspectorStore.inspectedViewSheetItem) { sv in
             LCDebugViewDetailSheet(info: sv, onCopy: copyWithFeedback)
+        }
+        .confirmationDialog(
+            "Stop Debug Session?",
+            isPresented: $showStopConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Stop & Close", role: .destructive) {
+                stopAndDismiss()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(stopConfirmationMessage)
         }
         .overlay(alignment: .top) {
             if let copiedBanner {
@@ -478,6 +491,24 @@ struct LCDebugStudioView: View {
         readyRelativePath = relPath
     }
 
+    private var stopConfirmationMessage: String {
+        let logCount = manager.consoleStore.totalCount
+        let netCount = manager.networkStore.totalCount
+        if logCount > 0 || netCount > 0 {
+            return "Stopping will terminate \(appModel.displayName) and discard \(logCount) console log\(logCount == 1 ? "" : "s") and \(netCount) captured network request\(netCount == 1 ? "" : "s")."
+        }
+        return "Stopping will terminate \(appModel.displayName) and close Debug Studio."
+    }
+
+    private func requestStopAndDismiss() {
+        let hasCapturedData = manager.consoleStore.totalCount > 0 || manager.networkStore.totalCount > 0
+        if manager.isConnected || hasCapturedData {
+            showStopConfirmation = true
+        } else {
+            stopAndDismiss()
+        }
+    }
+
     private func stopAndDismiss() {
         terminateSignal = true
         manager.disconnect()
@@ -549,6 +580,8 @@ private struct LCDebugStudioHeaderBar: View {
                     }
                     .buttonStyle(.glass)
                     .controlSize(.mini)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
 
                 Button {
@@ -560,6 +593,8 @@ private struct LCDebugStudioHeaderBar: View {
                 .buttonStyle(.glassProminent)
                 .tint(telemetryStore.isMacLANEnabled ? .green : .gray)
                 .controlSize(.small)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
 
                 Menu {
                     Picker("Viewport Scale", selection: $viewportScale) {
@@ -589,6 +624,8 @@ private struct LCDebugStudioHeaderBar: View {
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
                 .accessibilityLabel("Debug Studio Options")
 
                 Button(action: onStopAndDismiss) {
@@ -598,10 +635,12 @@ private struct LCDebugStudioHeaderBar: View {
                 .buttonStyle(.glassProminent)
                 .tint(.red)
                 .controlSize(.small)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
                 .accessibilityLabel("Stop and Close Debug Studio")
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.vertical, 2)
             .glassEffect(.regular, in: .rect(cornerRadius: 18))
         }
     }
@@ -660,23 +699,31 @@ private struct LCDebugGuestViewportContainer: View {
                     .padding()
                     .frame(width: finalW, height: finalH)
                 } else if let relPath = readyRelativePath, let dataUUID = readyDataUUID {
-                    LCDebugGuestSceneRepresentable(
-                        relativeBundlePath: relPath,
-                        dataUUID: dataUUID,
-                        viewportSize: CGSize(width: finalW, height: finalH),
-                        viewportScale: viewportScale,
-                        terminateSignal: terminateSignal,
-                        onInitialized: onInitialized,
-                        onExit: onExit
-                    )
-                    .frame(width: finalW, height: finalH)
-                    .background { Color.black }
-                    .clipShape(.rect(cornerRadius: 28, style: .continuous))
-                    .overlay {
+                    ZStack {
+                        // Keep the drop shadow on a static backing shape so GPU never rasterizes
+                        // offscreen alpha shadows against the live guest scene every frame.
                         RoundedRectangle(cornerRadius: 28, style: .continuous)
-                            .stroke(borderColor, lineWidth: (telemetryStore.isTapInspectEnabled || telemetryStore.isXRayEnabled) ? 2.5 : 1.5)
+                            .fill(Color.black)
+                            .shadow(color: borderColor.opacity(0.25), radius: 16)
+                            .allowsHitTesting(false)
+
+                        LCDebugGuestSceneRepresentable(
+                            relativeBundlePath: relPath,
+                            dataUUID: dataUUID,
+                            viewportSize: CGSize(width: finalW, height: finalH),
+                            viewportScale: viewportScale,
+                            terminateSignal: terminateSignal,
+                            onInitialized: onInitialized,
+                            onExit: onExit
+                        )
+                        .clipShape(.rect(cornerRadius: 28, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                                .stroke(borderColor, lineWidth: (telemetryStore.isTapInspectEnabled || telemetryStore.isXRayEnabled) ? 2.5 : 1.5)
+                                .allowsHitTesting(false)
+                        }
                     }
-                    .shadow(color: borderColor.opacity(0.25), radius: 16)
+                    .frame(width: finalW, height: finalH)
                 } else {
                     VStack(spacing: 10) {
                         ProgressView()
@@ -790,8 +837,12 @@ private struct LCDebugSelectedViewPill: View {
             Button(action: onClear) {
                 Image(systemName: "xmark.circle.fill")
                     .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .padding(.vertical, -8)
+            .padding(.trailing, -8)
             .accessibilityLabel("Clear Selected View")
         }
         .padding(.horizontal, 12)
@@ -809,24 +860,73 @@ private struct LCDebugInspectorTrayView: View {
     let onCopyWithFeedback: (String, String) -> Void
     let onShowToast: (String) -> Void
 
+    @GestureState private var isDraggingGrabber = false
+
+    private func cycleDrawerDetent() {
+        withAnimation(.spring(duration: 0.25)) {
+            drawerDetent = (drawerDetent == .docked) ? .expanded : (drawerDetent == .expanded ? .collapsed : .docked)
+        }
+    }
+
+    private func snapDrawerDetent(translationHeight: CGFloat, predictedHeight: CGFloat) {
+        let effectiveDelta = abs(predictedHeight) > abs(translationHeight) ? predictedHeight : translationHeight
+        let nextDetent: LCDebugDrawerDetent
+        if effectiveDelta <= -32 {
+            switch drawerDetent {
+            case .collapsed:
+                nextDetent = effectiveDelta <= -160 ? .expanded : .docked
+            case .docked:
+                nextDetent = .expanded
+            case .expanded:
+                nextDetent = .expanded
+            }
+        } else if effectiveDelta >= 32 {
+            switch drawerDetent {
+            case .expanded:
+                nextDetent = effectiveDelta >= 160 ? .collapsed : .docked
+            case .docked:
+                nextDetent = .collapsed
+            case .collapsed:
+                nextDetent = .collapsed
+            }
+        } else {
+            return
+        }
+
+        guard nextDetent != drawerDetent else { return }
+        withAnimation(.spring(duration: 0.25)) {
+            drawerDetent = nextDetent
+        }
+    }
+
     var body: some View {
         VStack(spacing: 8) {
             if !isSideSplit {
-                Button {
-                    withAnimation(.spring(duration: 0.25)) {
-                        drawerDetent = (drawerDetent == .docked) ? .expanded : (drawerDetent == .expanded ? .collapsed : .docked)
+                Capsule()
+                    .fill(Color.white.opacity(isDraggingGrabber ? 0.55 : 0.28))
+                    .frame(width: isDraggingGrabber ? 46 : 38, height: 4)
+                    .frame(minWidth: 100, minHeight: 44)
+                    .contentShape(.rect)
+                    .onTapGesture {
+                        cycleDrawerDetent()
                     }
-                } label: {
-                    Capsule()
-                        .fill(Color.white.opacity(0.28))
-                        .frame(width: 38, height: 4)
-                        .frame(minWidth: 80, minHeight: 44)
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .padding(.vertical, -14)
-                .accessibilityLabel("Toggle Inspector Height")
-                .accessibilityHint("Cycles inspector drawer between docked, expanded, and collapsed")
+                    .gesture(
+                        DragGesture(minimumDistance: 12)
+                            .updating($isDraggingGrabber) { _, state, _ in
+                                state = true
+                            }
+                            .onEnded { value in
+                                snapDrawerDetent(
+                                    translationHeight: value.translation.height,
+                                    predictedHeight: value.predictedEndTranslation.height
+                                )
+                            }
+                    )
+                    .padding(.vertical, -14)
+                    .accessibilityElement()
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("Resize Inspector Drawer")
+                    .accessibilityHint("Tap to cycle height or drag vertically between collapsed, docked, and expanded")
             }
 
             HStack(spacing: 6) {
@@ -843,14 +943,17 @@ private struct LCDebugInspectorTrayView: View {
                                 }
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
+                                .padding(.vertical, 6)
                                 .background(isSelected ? Color.blue.opacity(0.72) : Color.white.opacity(0.08), in: .capsule)
                                 .foregroundStyle(.white)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
                     }
                 }
+                .padding(.vertical, -6)
 
                 if !isSideSplit && drawerDetent != .collapsed {
                     Button {
@@ -863,6 +966,9 @@ private struct LCDebugInspectorTrayView: View {
                     }
                     .buttonStyle(.glass)
                     .controlSize(.mini)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    .padding(.vertical, -6)
                     .accessibilityLabel(drawerDetent == .expanded ? "Dock Inspector" : "Expand Inspector")
                 }
             }

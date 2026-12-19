@@ -924,22 +924,21 @@ final class LCAgentOAuthAuthenticator: NSObject, ASWebAuthenticationPresentation
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         #if canImport(UIKit)
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        if let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) {
-            if let keyWindow = activeScene.windows.first(where: { $0.isKeyWindow }) {
+        let preferredScenes: [UIWindowScene] =
+            scenes.filter { $0.activationState == .foregroundActive }
+            + scenes.filter { $0.activationState == .foregroundInactive }
+            + scenes.filter { $0.activationState != .foregroundActive && $0.activationState != .foregroundInactive }
+
+        for scene in preferredScenes {
+            if let keyWindow = scene.windows.first(where: { $0.isKeyWindow }) {
                 return keyWindow
             }
-            if let window = activeScene.windows.first {
+            if let window = scene.windows.first {
                 return window
             }
-            return UIWindow(windowScene: activeScene)
+            return UIWindow(windowScene: scene)
         }
-        if let anyWindow = scenes.flatMap(\.windows).first {
-            return anyWindow
-        }
-        if let firstScene = scenes.first {
-            return UIWindow(windowScene: firstScene)
-        }
-        return ASPresentationAnchor()
+        preconditionFailure("No connected UIWindowScene available for ASWebAuthenticationSession presentation.")
         #elseif canImport(AppKit)
         if let window = NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first {
             return window
@@ -1001,6 +1000,12 @@ final class LCAgentOAuthAuthenticator: NSObject, ASWebAuthenticationPresentation
         url: URL,
         callback: ASWebAuthenticationSession.Callback
     ) async throws -> URL {
+        #if canImport(UIKit)
+        guard UIApplication.shared.connectedScenes.contains(where: { $0 is UIWindowScene }) else {
+            throw LCAgentError.oauthError("No active window scene is available to present sign-in.")
+        }
+        #endif
+
         cancel()
         defer { activeSession = nil }
 

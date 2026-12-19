@@ -51,22 +51,34 @@ struct LCTabView: View {
             if sharedModel.multiLCStatus != 2 {
                 Tab("lc.tabView.sources".loc, systemImage: "books.vertical", value: LCTabIdentifier.sources) {
                     LCSourcesView()
+                        .safeAreaInset(edge: .bottom, spacing: 0) {
+                            LCDownloadPillBar()
+                        }
                 }
             }
 
             Tab("lc.tabView.apps".loc, systemImage: "square.stack.3d.up.fill", value: LCTabIdentifier.apps) {
                 LCAppListView()
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        LCDownloadPillBar()
+                    }
             }
-            .badge(sourcesViewModel.availableUpdates.count)
+            .badge(sharedModel.multiLCStatus == 2 ? 0 : sourcesViewModel.availableUpdates.count)
 
             if sharedModel.multiLCStatus != 2 {
                 Tab("lc.tabView.tweaks".loc, systemImage: "wrench.and.screwdriver", value: LCTabIdentifier.tweaks) {
                     LCTweaksView()
+                        .safeAreaInset(edge: .bottom, spacing: 0) {
+                            LCDownloadPillBar()
+                        }
                 }
             }
 
             Tab("lc.tabView.settings".loc, systemImage: "gearshape.fill", value: LCTabIdentifier.settings) {
                 LCSettingsView()
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        LCDownloadPillBar()
+                    }
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
@@ -90,8 +102,11 @@ struct LCTabView: View {
                 }
         }
         .onChange(of: sharedModel.isStudioPresented) { _, isPresented in
-            if isPresented && (sharedModel.activeStudioSection != .agent || agentManager.statusSummary.hasPendingQuestions) {
-                studioDetent = .large
+            if isPresented {
+                agentManager.ensureLoaded()
+                if sharedModel.activeStudioSection != .agent || agentManager.statusSummary.hasPendingQuestions {
+                    studioDetent = .large
+                }
             }
         }
         .onChange(of: sharedModel.activeStudioSection) { _, newSection in
@@ -131,11 +146,6 @@ struct LCTabView: View {
                 lastPresentedDownloadRequest = request
             }
         }
-        .overlay(alignment: .bottom) {
-            LCDownloadPillBar()
-                .padding(.bottom, isAgentBottomAccessoryEnabled ? 136 : 76)
-                .animation(.snappy(duration: 0.24), value: isAgentBottomAccessoryEnabled)
-        }
         .sheet(isPresented: $downloadManager.isQueueSheetPresented) {
             LCDownloadQueueSheet()
                 .environmentObject(downloadManager)
@@ -143,11 +153,17 @@ struct LCTabView: View {
         .fullScreenCover(item: tabDebugAppBinding) { debugApp in
             LCDebugStudioView(appModel: debugApp)
         }
-        .alert("lc.common.error".loc, isPresented: Binding(
+        .alert(downloadManager.alertTitle, isPresented: Binding(
             get: { downloadManager.alertMessage != nil },
             set: { if !$0 { downloadManager.alertMessage = nil } }
         )) {
             Button("lc.common.ok".loc) {
+                downloadManager.alertMessage = nil
+            }
+            Button("lc.common.copy".loc) {
+                if let msg = downloadManager.alertMessage {
+                    UIPasteboard.general.string = msg
+                }
                 downloadManager.alertMessage = nil
             }
         } message: {

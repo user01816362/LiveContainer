@@ -26,6 +26,7 @@ struct LCAppBanner: UIViewControllerRepresentable {
 
     @AppStorage("dynamicColors", store: LCUtils.appGroupUserDefault) private var dynamicColors = true
     @AppStorage("darkModeIcon", store: LCUtils.appGroupUserDefault) private var darkModeIcon = false
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     init(appModel: LCAppModel, delegate: LCAppBannerDelegate, updateCandidate: LCAppUpdateCandidate? = nil) {
         _model = ObservedObject(wrappedValue: appModel)
@@ -52,6 +53,7 @@ struct LCAppBanner: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        _ = dynamicTypeSize
         guard let viewController = uiViewController as? LCAppBannerViewController else {
             return
         }
@@ -65,9 +67,16 @@ struct LCAppBanner: UIViewControllerRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: UIViewController, context: Context) -> CGSize? {
-        guard let width = proposal.width else {
+        guard let width = proposal.width, width.isFinite, width > 0 else {
             return nil
         }
-        return CGSize(width: width, height: LCAppBannerRootView.bannerHeight)
+        let targetSize = CGSize(width: width, height: UIView.layoutFittingCompressedSize.height)
+        let fittedSize = uiViewController.view.systemLayoutSizeFitting(
+            targetSize,
+            withHorizontalFittingPriority: .required,
+            verticalFittingPriority: .fittingSizeLevel
+        )
+        let clampedHeight = max(LCAppBannerRootView.bannerHeight, ceil(fittedSize.height))
+        return CGSize(width: width, height: clampedHeight)
     }
 }

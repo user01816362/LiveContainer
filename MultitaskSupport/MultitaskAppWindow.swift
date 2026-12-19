@@ -177,11 +177,13 @@ struct MultitaskAppWindow: View {
     @State var pid = 0
     @State var appInfo: MultitaskAppInfo?
     @State var errorMessage: String? = nil
+    @State private var launchGeneration: UInt64 = 0
     @State private var hasScheduledAutoClose = false
     @State private var didRequestManualClose = false
     @EnvironmentObject var sceneDelegate: SceneDelegate
     @Environment(\.openWindow) var openWindow
     @AppStorage("LCSkipTerminatedScreen", store: LCUtils.appGroupUserDefault) var skipTerminatedScreen = false
+    @AppStorage("LCRestartTerminatedApp", store: LCUtils.appGroupUserDefault) var restartTerminatedApp = false
     let pub = NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)
     init(id: String) {
         self.windowId = id
@@ -211,6 +213,7 @@ struct MultitaskAppWindow: View {
                             }
                         }
                     )
+                    .id(launchGeneration)
                     .background { Color.black }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -218,6 +221,7 @@ struct MultitaskAppWindow: View {
                 .navigationTitle(Text("\(appInfo.displayName) - \(String(pid))"))
                 .onReceive(pub) { out in
                     if let scene1 = sceneDelegate.window?.windowScene, let scene2 = out.object as? UIWindowScene, scene1 == scene2 {
+                        didRequestManualClose = true
                         show = false
                     }
                 }
@@ -225,12 +229,12 @@ struct MultitaskAppWindow: View {
                     resolvePendingLaunchIfNeeded(reason: "Multitask app window closed before initialization completed.")
                 }
                 
-            } else if skipTerminatedScreen, appInfo != nil {
+            } else if skipTerminatedScreen, let appInfo {
                 Color.clear
                     .ignoresSafeArea(.all, edges: .all)
                     .onAppear {
                         guard !didRequestManualClose else { return }
-                        if let appInfo {
+                        if restartTerminatedApp {
                             MultitaskRelaunchManager.scheduleRelaunchIfNeeded(bundleId: appInfo.bundleId, dataUUID: appInfo.dataUUID, isManualTermination: false)
                         }
                         if !hasScheduledAutoClose {
@@ -241,7 +245,7 @@ struct MultitaskAppWindow: View {
                         }
                     }
             } else {
-                VStack {
+                VStack(spacing: 12) {
                     Text("lc.multitaskAppWindow.appTerminated".loc)
                         .font(.largeTitle)
                     if let errorMessage {
@@ -253,10 +257,18 @@ struct MultitaskAppWindow: View {
                         }
                         .buttonStyle(.bordered)
                     }
-                    Button("lc.common.close".loc) {
-                        requestSceneDestruction(isManual: true)
+                    HStack(spacing: 12) {
+                        if let appInfo {
+                            Button("Relaunch") {
+                                relaunchInWindow(appInfo: appInfo)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        Button("lc.common.close".loc) {
+                            requestSceneDestruction(isManual: true)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
                 }.onAppear {
                     // appInfo == nil indicates this is the first scene opened in this launch. We don't want this so we open lc's main scene and close this view
                     // however lc's main view may already be starting in another scene so we wait a bit before opening the main view
@@ -294,6 +306,25 @@ struct MultitaskAppWindow: View {
         DataManager.shared.model.resolvePidCallback(for: key, pid: 0, error: error)
     }
     
+    private func relaunchInWindow(appInfo: MultitaskAppInfo) {
+        if let appModel = MultitaskRelaunchManager.lookupAppModel(bundleId: appInfo.bundleId),
+           appModel.appInfo.isJITNeeded || appModel.appInfo.is32bit {
+            requestSceneDestruction(isManual: true)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                try? await appModel.runApp(multitask: true, containerFolderName: appInfo.dataUUID)
+            }
+            return
+        }
+        errorMessage = nil
+        pid = 0
+        hasScheduledAutoClose = false
+        didRequestManualClose = false
+        MultitaskWindowManager.appDict[appInfo.dataUUID] = appInfo
+        launchGeneration &+= 1
+        show = true
+    }
+
     private func requestSceneDestruction(isManual: Bool = false) {
         if isManual {
             didRequestManualClose = true
@@ -354,7 +385,7 @@ final class MultitaskRelaunchManager: NSObject {
         }
     }
     
-    @MainActor private static func lookupAppModel(bundleId: String) -> LCAppModel? {
+    @MainActor static func lookupAppModel(bundleId: String) -> LCAppModel? {
         let sharedModel = DataManager.shared.model
         if let app = sharedModel.apps.first(where: { $0.appInfo.relativeBundlePath == bundleId }) {
             return app

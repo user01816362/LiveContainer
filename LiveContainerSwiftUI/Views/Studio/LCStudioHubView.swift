@@ -104,9 +104,10 @@ struct LCStudioHubView: View {
         }
         .task {
             manager.buildBridge = LCStudioBuildManager.shared
+            manager.ensureLoaded()
         }
         .onAppear {
-            manager.reloadAll()
+            manager.ensureLoaded()
         }
     }
 }
@@ -226,6 +227,7 @@ private struct LCStudioIDEWorkspaceView: View {
     @State private var pendingDelete: LCStudioPendingDelete?
     @State private var statusToast: String?
     @State private var errorMessage: String?
+    @State private var fileLoadGeneration = 0
 
     private var activeProject: LCStudioProjectInfo? {
         if let activeId = agentManager.activeProjectId,
@@ -538,7 +540,13 @@ private struct LCStudioIDEWorkspaceView: View {
         } message: { message in
             Text(message)
         }
+        .task {
+            await agentManager.waitUntilLoaded()
+            syncActiveProjectAndFiles()
+            openRequestedFileIfNeeded()
+        }
         .onAppear {
+            agentManager.ensureLoaded()
             sdkManager.reloadSDKs()
             buildManager.refreshToolchainAvailability()
             syncActiveProjectAndFiles()
@@ -671,60 +679,83 @@ private struct LCStudioIDEWorkspaceView: View {
         guard let projectId = activeProject?.id else { return }
 
         if let unsaved = dirtyBuffers[relativePath] {
-            let baseline: String
             if let existing = savedContentByFile[relativePath] {
-                baseline = existing
-            } else {
-                do {
-                    baseline = try readFileText(projectId: projectId, relativePath: relativePath)
-                } catch {
-                    statusToast = "Cannot edit \(LCAgentDisplayHelpers.fileDisplayName(for: relativePath)): binary or non-UTF-8 file"
-                    return
-                }
+                stashCurrentEditorBufferIfNeeded(switchingTo: relativePath)
+                savedContentByFile[relativePath] = existing
+                activeFilePath = relativePath
+                lastOpenFileByProject[projectId] = relativePath
+                editorContent = unsaved
+                return
             }
             stashCurrentEditorBufferIfNeeded(switchingTo: relativePath)
-            savedContentByFile[relativePath] = baseline
-            activeFilePath = relativePath
-            lastOpenFileByProject[projectId] = relativePath
-            editorContent = unsaved
+            fileLoadGeneration &+= 1
+            let generation = fileLoadGeneration
+            Task { @MainActor in
+                do {
+                    let baseline = try await readFileText(projectId: projectId, relativePath: relativePath)
+                    guard generation == fileLoadGeneration, activeProject?.id == projectId else { return }
+                    savedContentByFile[relativePath] = baseline
+                    activeFilePath = relativePath
+                    lastOpenFileByProject[projectId] = relativePath
+                    editorContent = dirtyBuffers[relativePath] ?? unsaved
+                } catch {
+                    guard generation == fileLoadGeneration else { return }
+                    statusToast = "Cannot edit \(LCAgentDisplayHelpers.fileDisplayName(for: relativePath)): binary or non-UTF-8 file"
+                }
+            }
             return
         }
 
         let needsDiskRead = forceReloadIfClean || savedContentByFile[relativePath] == nil
-        let loadedText: String
-        if needsDiskRead {
-            do {
-                loadedText = try readFileText(projectId: projectId, relativePath: relativePath)
-            } catch {
-                statusToast = "Cannot edit \(LCAgentDisplayHelpers.fileDisplayName(for: relativePath)): binary or non-UTF-8 file"
-                return
-            }
-        } else {
-            loadedText = savedContentByFile[relativePath] ?? ""
+        if !needsDiskRead {
+            let loadedText = savedContentByFile[relativePath] ?? ""
+            stashCurrentEditorBufferIfNeeded(switchingTo: relativePath)
+            dirtyBuffers.removeValue(forKey: relativePath)
+            activeFilePath = relativePath
+            lastOpenFileByProject[projectId] = relativePath
+            editorContent = loadedText
+            return
         }
 
         stashCurrentEditorBufferIfNeeded(switchingTo: relativePath)
-        savedContentByFile[relativePath] = loadedText
-        dirtyBuffers.removeValue(forKey: relativePath)
-        activeFilePath = relativePath
-        lastOpenFileByProject[projectId] = relativePath
-        editorContent = loadedText
-    }
-
-    private func loadFileFromDisk(relativePath: String, projectId: String) {
-        do {
-            let loaded = try readFileText(projectId: projectId, relativePath: relativePath)
-            savedContentByFile[relativePath] = loaded
-            dirtyBuffers.removeValue(forKey: relativePath)
-            if activeFilePath == relativePath {
-                editorContent = loaded
+        fileLoadGeneration &+= 1
+        let generation = fileLoadGeneration
+        Task { @MainActor in
+            do {
+                let loadedText = try await readFileText(projectId: projectId, relativePath: relativePath)
+                guard generation == fileLoadGeneration, activeProject?.id == projectId else { return }
+                savedContentByFile[relativePath] = loadedText
+                dirtyBuffers.removeValue(forKey: relativePath)
+                activeFilePath = relativePath
+                lastOpenFileByProject[projectId] = relativePath
+                editorContent = loadedText
+            } catch {
+                guard generation == fileLoadGeneration else { return }
+                statusToast = "Cannot edit \(LCAgentDisplayHelpers.fileDisplayName(for: relativePath)): binary or non-UTF-8 file"
             }
-        } catch {
-            statusToast = "Cannot read \(LCAgentDisplayHelpers.fileDisplayName(for: relativePath)): \(error.localizedDescription)"
         }
     }
 
-    private func readFileText(projectId: String, relativePath: String) throws -> String {
+    private func loadFileFromDisk(relativePath: String, projectId: String) {
+        fileLoadGeneration &+= 1
+        let generation = fileLoadGeneration
+        Task { @MainActor in
+            do {
+                let loaded = try await readFileText(projectId: projectId, relativePath: relativePath)
+                guard generation == fileLoadGeneration, activeProject?.id == projectId else { return }
+                savedContentByFile[relativePath] = loaded
+                dirtyBuffers.removeValue(forKey: relativePath)
+                if activeFilePath == relativePath {
+                    editorContent = loaded
+                }
+            } catch {
+                guard generation == fileLoadGeneration else { return }
+                statusToast = "Cannot read \(LCAgentDisplayHelpers.fileDisplayName(for: relativePath)): \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private nonisolated static func readFileTextOffMain(projectId: String, relativePath: String) throws -> String {
         let url = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: relativePath)
         let data = try Data(contentsOf: url)
         guard let decoded = String(data: data, encoding: .utf8), !decoded.contains("\0") else {
@@ -735,6 +766,12 @@ private struct LCStudioIDEWorkspaceView: View {
             )
         }
         return decoded
+    }
+
+    private func readFileText(projectId: String, relativePath: String) async throws -> String {
+        try await lcRunOffMain {
+            try Self.readFileTextOffMain(projectId: projectId, relativePath: relativePath)
+        }
     }
 
     private func saveFile(relativePath: String) {
@@ -748,15 +785,24 @@ private struct LCStudioIDEWorkspaceView: View {
             return
         }
 
-        do {
-            let url = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: relativePath)
-            try textToSave.write(to: url, atomically: true, encoding: .utf8)
-            savedContentByFile[relativePath] = textToSave
-            dirtyBuffers.removeValue(forKey: relativePath)
-            LCStudioProjectStore.touchProjectUpdatedAt(id: projectId)
-            statusToast = "Saved \(LCAgentDisplayHelpers.fileDisplayName(for: relativePath))"
-        } catch {
-            errorMessage = error.localizedDescription
+        Task { @MainActor in
+            do {
+                try await lcRunOffMain {
+                    let url = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: relativePath)
+                    try textToSave.write(to: url, atomically: true, encoding: .utf8)
+                    LCStudioProjectStore.touchProjectUpdatedAt(id: projectId)
+                }
+                if (loadedProjectId ?? activeProject?.id) == projectId {
+                    savedContentByFile[relativePath] = textToSave
+                    let currentValue = (relativePath == activeFilePath) ? editorContent : dirtyBuffers[relativePath]
+                    if currentValue == textToSave {
+                        dirtyBuffers.removeValue(forKey: relativePath)
+                    }
+                }
+                statusToast = "Saved \(LCAgentDisplayHelpers.fileDisplayName(for: relativePath))"
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -774,20 +820,65 @@ private struct LCStudioIDEWorkspaceView: View {
             toWrite[activeFilePath] = editorContent
         }
         guard !toWrite.isEmpty else { return }
+        let snapshot = toWrite
 
-        for (path, text) in toWrite {
-            do {
-                let url = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: path)
-                try text.write(to: url, atomically: true, encoding: .utf8)
+        Task { @MainActor in
+            await writeDirtySnapshotToDisk(snapshot, projectId: projectId, silent: silent)
+        }
+    }
+
+    private func flushAllDirtyBuffersToDiskAsync(forProjectId explicitProjectId: String? = nil, silent: Bool) async {
+        guard let projectId = explicitProjectId ?? loadedProjectId ?? activeProject?.id else { return }
+        var toWrite = dirtyBuffers
+        if let activeFilePath, isActiveFileDirty {
+            toWrite[activeFilePath] = editorContent
+        }
+        guard !toWrite.isEmpty else { return }
+        await writeDirtySnapshotToDisk(toWrite, projectId: projectId, silent: silent)
+    }
+
+    private func writeDirtySnapshotToDisk(
+        _ snapshot: [String: String],
+        projectId: String,
+        silent: Bool
+    ) async {
+        let failures = await Task.detached(priority: .userInitiated) {
+            Self.writeBuffersOffMain(snapshot, projectId: projectId)
+        }.value
+
+        if (loadedProjectId ?? activeProject?.id) == projectId {
+            for (path, text) in snapshot where failures[path] == nil {
                 savedContentByFile[path] = text
-                dirtyBuffers.removeValue(forKey: path)
-            } catch {
-                if !silent {
-                    errorMessage = "Could not save \(path): \(error.localizedDescription)"
+                let currentValue = (path == activeFilePath) ? editorContent : dirtyBuffers[path]
+                if currentValue == text {
+                    dirtyBuffers.removeValue(forKey: path)
                 }
             }
         }
-        LCStudioProjectStore.touchProjectUpdatedAt(id: projectId)
+        if !silent, let firstFailure = failures.first {
+            errorMessage = "Could not save \(firstFailure.key): \(firstFailure.value)"
+        }
+    }
+
+    private nonisolated static func writeBuffersOffMain(
+        _ buffers: [String: String],
+        projectId: String
+    ) -> [String: String] {
+        var failures: [String: String] = [:]
+        var wroteAny = false
+        for (path, text) in buffers {
+            do {
+                let url = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: path)
+                try text.write(to: url, atomically: true, encoding: .utf8)
+                wroteAny = true
+            } catch {
+                failures[path] = error.localizedDescription
+            }
+        }
+        if wroteAny {
+            LCStudioProjectStore.touchProjectUpdatedAt(id: projectId)
+        }
+        return failures
     }
 
     private func deleteFile(relativePath: String) {
@@ -834,7 +925,7 @@ private struct LCStudioIDEWorkspaceView: View {
 
     private func triggerBuild(launchMode: LCStudioLaunchMode) async {
         guard let project = activeProject, !buildManager.isBuilding else { return }
-        flushAllDirtyBuffersToDisk(silent: false)
+        await flushAllDirtyBuffersToDiskAsync(silent: false)
         activeBuildSettings = buildManager.loadSettings(for: project.id)
 
         let result = await buildManager.build(projectId: project.id, launchMode: launchMode)
@@ -851,7 +942,7 @@ private struct LCStudioIDEWorkspaceView: View {
 
     private func exportIPA() async {
         guard let project = activeProject, !isExporting else { return }
-        flushAllDirtyBuffersToDisk(silent: false)
+        await flushAllDirtyBuffersToDiskAsync(silent: false)
         isExporting = true
         defer { isExporting = false }
 
@@ -865,7 +956,7 @@ private struct LCStudioIDEWorkspaceView: View {
 
     private func exportProjectZip() async {
         guard let project = activeProject, !isExporting else { return }
-        flushAllDirtyBuffersToDisk(silent: false)
+        await flushAllDirtyBuffersToDiskAsync(silent: false)
         isExporting = true
         defer { isExporting = false }
 
@@ -889,7 +980,7 @@ private struct LCStudioIDEWorkspaceView: View {
                     if didAccess { sourceURL.stopAccessingSecurityScopedResource() }
                 }
                 do {
-                    flushAllDirtyBuffersToDisk(silent: true)
+                    await flushAllDirtyBuffersToDiskAsync(silent: true)
                     let imported = try await buildManager.importProjectZip(from: sourceURL)
                     agentManager.reloadAll()
                     agentManager.selectProject(id: imported.id)
@@ -1302,8 +1393,9 @@ private struct LCStudioIDEToolbarBar: View {
                             .accessibilityHidden(true)
                     }
                     .padding(.horizontal, 12)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                     .glassEffect(.regular.interactive(), in: .capsule)
+                    .contentShape(Capsule())
                 }
                 .accessibilityLabel("Active Studio Project: \(activeProject?.name ?? "None")")
 
@@ -1316,7 +1408,7 @@ private struct LCStudioIDEToolbarBar: View {
                                 Image(systemName: "stop.fill")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.red)
-                                    .frame(width: 40, height: 40)
+                                    .frame(minWidth: 44, minHeight: 44)
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel("Stop Build")
@@ -1326,7 +1418,7 @@ private struct LCStudioIDEToolbarBar: View {
                             } label: {
                                 Image(systemName: "hammer.fill")
                                     .font(.subheadline)
-                                    .frame(width: 40, height: 40)
+                                    .frame(minWidth: 44, minHeight: 44)
                                     .contentShape(Rectangle())
                             }
                             .accessibilityLabel(buildActionAccessibilityLabel)
@@ -1338,7 +1430,7 @@ private struct LCStudioIDEToolbarBar: View {
                                     Image(systemName: "play.fill")
                                         .font(.subheadline)
                                         .foregroundStyle(.green)
-                                        .frame(width: 40, height: 40)
+                                        .frame(minWidth: 44, minHeight: 44)
                                         .contentShape(Rectangle())
                                 }
                                 .accessibilityLabel("Build and Run in Multitask")
@@ -1349,7 +1441,7 @@ private struct LCStudioIDEToolbarBar: View {
                                     Image(systemName: "ladybug.fill")
                                         .font(.subheadline)
                                         .foregroundStyle(.orange)
-                                        .frame(width: 40, height: 40)
+                                        .frame(minWidth: 44, minHeight: 44)
                                         .contentShape(Rectangle())
                                 }
                                 .accessibilityLabel("Build and Launch in Debug Studio")
@@ -1394,7 +1486,7 @@ private struct LCStudioIDEToolbarBar: View {
                                     .font(.subheadline.weight(.medium))
                             }
                         }
-                        .frame(width: 40, height: 40)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .accessibilityLabel("More IDE Actions")
@@ -1498,13 +1590,14 @@ private struct LCStudioFileTabStrip: View {
                                 Circle()
                                     .strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 0.5)
                             }
-                            .contentShape(Circle())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("New Source File")
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 5)
+                .padding(.vertical, 2)
             }
             .onChange(of: activeFilePath) { _, newPath in
                 guard let newPath else { return }
@@ -1551,9 +1644,9 @@ private struct LCStudioFileTabPill: View {
                 }
 
                 if let diagnosticSeverity, diagnosticSeverity != .note {
-                    Circle()
-                        .fill(diagnosticSeverity == .error ? Color.red : Color.orange)
-                        .frame(width: 6, height: 6)
+                    Image(systemName: diagnosticSeverity == .error ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(diagnosticSeverity == .error ? Color.red : Color.orange)
                         .accessibilityLabel(diagnosticSeverity == .error ? "Has build errors" : "Has build warnings")
                 }
             }
@@ -1570,7 +1663,8 @@ private struct LCStudioFileTabPill: View {
                         lineWidth: isSelected ? 1 : 0.5
                     )
             }
-            .contentShape(Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -1622,7 +1716,7 @@ private struct LCStudioEditorMetaBar: View {
                     Button(action: onTapSDKBadge) {
                         LCAgentBadgePill("SDK \(sdkVersion) · iOS \(minimumIOSVersion)+", tint: .blue)
                             .fixedSize()
-                            .frame(minHeight: 36)
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1640,7 +1734,7 @@ private struct LCStudioEditorMetaBar: View {
                 Button("Revert", action: onRevert)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
-                    .frame(minHeight: 36)
+                    .frame(minHeight: 44)
                     .contentShape(Rectangle())
                     .fixedSize()
 
@@ -1648,6 +1742,8 @@ private struct LCStudioEditorMetaBar: View {
                     .font(.caption.weight(.semibold))
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                     .fixedSize()
             }
 
@@ -1660,14 +1756,15 @@ private struct LCStudioEditorMetaBar: View {
                         Circle()
                             .fill(Color.accentColor.opacity(0.14))
                     }
-                    .contentShape(Circle())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .fixedSize()
             .accessibilityLabel("Ask AI Agent about \(LCAgentDisplayHelpers.fileDisplayName(for: filePath))")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 4)
+        .padding(.vertical, 1)
         .background {
             Color(uiColor: .secondarySystemBackground).opacity(0.6)
         }
@@ -1814,7 +1911,7 @@ private struct LCStudioDiagnosticsTray: View {
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                     }
-                    .frame(minHeight: 32)
+                    .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

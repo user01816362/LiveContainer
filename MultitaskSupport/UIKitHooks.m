@@ -45,10 +45,33 @@ void hook_FBScene_performUpdateWithoutActivation(FBScene* self, SEL _cmd, void (
     id wrappedBlock = ^(UIMutableApplicationSceneSettings *settings, FBSSceneTransitionContext *context) {
         updateBlock(settings, context);
         CGAffineTransform transform = view.transform;
-        UIEdgeInsets orig = view.superview.safeAreaInsets;
+        UIView *superview = view.superview;
+        UIWindow *window = view.window;
+        UIEdgeInsets orig = superview.safeAreaInsets;
         if(LCHasRemoteSheetProviderSelector && UIInterfaceOrientationIsLandscape(settings.interfaceOrientation)) {
             // apps with glass has an extra top safe area space, so clear it (will it cause inconsistencies?)
             orig.top = 0;
+        }
+        if (superview && window) {
+            CGFloat topOverlap = 0.0;
+            CGFloat windowTopInset = window.safeAreaInsets.top;
+            if (windowTopInset > 0.0) {
+                CGRect windowTopBand = CGRectMake(window.bounds.origin.x, window.bounds.origin.y, window.bounds.size.width, windowTopInset);
+                CGRect topBandInSuperview = [superview convertRect:windowTopBand fromView:window];
+                CGRect intersection = CGRectIntersection(superview.bounds, topBandInSuperview);
+                if (!CGRectIsNull(intersection) && !CGRectIsEmpty(intersection)) {
+                    topOverlap = MAX(topOverlap, CGRectGetMaxY(intersection) - CGRectGetMinY(superview.bounds));
+                }
+            }
+            CGRect statusBarFrame = window.windowScene.statusBarManager.statusBarFrame;
+            if (!CGRectIsEmpty(statusBarFrame)) {
+                CGRect statusBarInSuperview = [superview convertRect:statusBarFrame fromView:window];
+                CGRect intersection = CGRectIntersection(superview.bounds, statusBarInSuperview);
+                if (!CGRectIsNull(intersection) && !CGRectIsEmpty(intersection)) {
+                    topOverlap = MAX(topOverlap, CGRectGetMaxY(intersection) - CGRectGetMinY(superview.bounds));
+                }
+            }
+            orig.top = MAX(orig.top, topOverlap);
         }
         CGFloat scaleX = fabs(transform.a) > 1e-6 ? transform.a : 1.0;
         CGFloat scaleY = fabs(transform.d) > 1e-6 ? transform.d : 1.0;

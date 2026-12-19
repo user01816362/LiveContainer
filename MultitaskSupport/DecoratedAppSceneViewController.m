@@ -100,6 +100,7 @@
 @property(nonatomic) bool isAppTerminationRequested;
 @property(nonatomic) BOOL isObservingDefaults;
 @property(nonatomic) BOOL isObservingKeyboard;
+@property(nonatomic) BOOL isMinimized;
 @property(nonatomic) BOOL didRemoveFromHierarchy;
 @property(nonatomic) BOOL didShowTerminatedLabel;
 @property(nonatomic) CGFloat keyboardShiftY;
@@ -128,7 +129,14 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
 - (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC {
     self = [super initWithNibName:nil bundle:nil];
     self.view = [[LCDecoratedWindowStackView alloc] initWithFrame:self.view.frame];
-    [MultitaskDockManager.shared ensureWindowHostingViewAttached];
+    UIView *preferredRootView = rootVC.view ?: MultitaskDockManager.shared.keyWindow.rootViewController.view;
+    [MultitaskDockManager.shared ensureWindowHostingViewAttachedTo:preferredRootView];
+    if (!MultitaskDockManager.shared.windowHostingView.superview && preferredRootView) {
+        UIView *fallbackHost = preferredRootView.subviews.firstObject ?: preferredRootView;
+        MultitaskDockManager.shared.windowHostingView.frame = fallbackHost.bounds;
+        MultitaskDockManager.shared.windowHostingView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [fallbackHost addSubview:MultitaskDockManager.shared.windowHostingView];
+    }
     [MultitaskDockManager.shared.windowHostingView addSubview:self.view];
     [rootVC addChildViewController:self];
     
@@ -336,6 +344,7 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
         self.isObservingDefaults = YES;
         [defaults addObserver:self forKeyPath:@"LCMultitaskBottomWindowBar" options:NSKeyValueObservingOptionNew context:NULL];
         [defaults addObserver:self forKeyPath:@"LCMultitaskEmulateSpoofViewport" options:NSKeyValueObservingOptionNew context:NULL];
+        [defaults addObserver:self forKeyPath:@"LCKeepMinimizedAppsActive" options:NSKeyValueObservingOptionNew context:NULL];
     }
     if (!self.isObservingKeyboard) {
         self.isObservingKeyboard = YES;
@@ -410,6 +419,7 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
         _isObservingDefaults = NO;
         [NSUserDefaults.lcSharedDefaults removeObserver:self forKeyPath:@"LCMultitaskBottomWindowBar"];
         [NSUserDefaults.lcSharedDefaults removeObserver:self forKeyPath:@"LCMultitaskEmulateSpoofViewport"];
+        [NSUserDefaults.lcSharedDefaults removeObserver:self forKeyPath:@"LCKeepMinimizedAppsActive"];
     }
     if (_isObservingKeyboard) {
         _isObservingKeyboard = NO;
@@ -519,17 +529,36 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
     }
 }
 
+- (BOOL)shouldPauseWhenMinimized {
+    BOOL keepMinimizedActive = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCKeepMinimizedAppsActive"];
+    BOOL isPiPActive = [PiPManager.sharedIfCreated isPiPWithVC:self.appSceneVC];
+    return !keepMinimizedActive && !isPiPActive;
+}
+
 - (void)minimizeWindow {
+    if (self.view.hidden && self.isMinimized) return;
+    self.isMinimized = YES;
+    if ([self shouldPauseWhenMinimized]) {
+        [self.appSceneVC setBackgroundNotificationEnabled:YES];
+    }
     if (self.view.hidden) return;
     [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         self.view.alpha = 0;
         self.view.transform = CGAffineTransformMakeScale(0.1, 0.1);
     } completion:^(BOOL finished) {
-        if (!finished) return;
+        if (!finished || !self.isMinimized) return;
         self.view.hidden = YES;
         self.view.transform = CGAffineTransformIdentity;
         [self.view.superview sendSubviewToBack:self.view];
     }];
+}
+
+- (void)restoreFromMinimize {
+    BOOL wasMinimized = self.isMinimized;
+    self.isMinimized = NO;
+    if (wasMinimized) {
+        [self.appSceneVC setBackgroundNotificationEnabled:NO];
+    }
 }
 
 - (void)minimizeWindowPiP {
@@ -541,6 +570,8 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
 }
 
 - (void)unminimizeWindowPiP {
+    self.isMinimized = NO;
+    [self.appSceneVC setBackgroundNotificationEnabled:NO];
     [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         self.view.hidden = NO;
         self.view.alpha = 1;
@@ -693,11 +724,14 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
 }
 
 - (void)appSceneVC:(AppSceneViewController*)vc didUpdateFromSettings:(UIMutableApplicationSceneSettings *)baseSettings transitionContext:(id)newContext lifecycleActionType:(uint32_t)actionType {
+    BOOL keepMinimizedActive = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCKeepMinimizedAppsActive"];
+    BOOL isPiPActive = [PiPManager.sharedIfCreated isPiPWithVC:self.appSceneVC];
+    BOOL shouldForeground = !self.isMinimized || keepMinimizedActive || isPiPActive;
     [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
         settings.userInterfaceStyle = baseSettings.userInterfaceStyle;
         settings.interfaceOrientation = baseSettings.interfaceOrientation;
         settings.deviceOrientation = baseSettings.deviceOrientation;
-        settings.foreground = YES;
+        settings.foreground = shouldForeground;
         
         if(self.isMaximized) {
             [self updateMaximizedFrameWithSettings:settings];
@@ -713,6 +747,9 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
             settings.frame = CGRectMake(0, 0, newFrame.size.width, newFrame.size.height);
         }
     }];
+    if (!shouldForeground) {
+        [self.appSceneVC setBackgroundNotificationEnabled:YES];
+    }
 }
 
 - (void)adjustNavigationBarButtonSpacingWithNegativeSpacing:(CGFloat)spacing rightMargin:(CGFloat)margin {
@@ -750,6 +787,23 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     id newValue = change[NSKeyValueChangeNewKey];
+    if ([keyPath isEqualToString:@"LCKeepMinimizedAppsActive"]) {
+        BOOL keepActive = [newValue respondsToSelector:@selector(boolValue)] ? [newValue boolValue] : NO;
+        __weak typeof(self) weakSelf = self;
+        dispatch_block_t applyBlock = ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.isMinimized) return;
+            BOOL isPiPActive = [PiPManager.sharedIfCreated isPiPWithVC:strongSelf.appSceneVC];
+            BOOL shouldPause = !keepActive && !isPiPActive;
+            [strongSelf.appSceneVC setBackgroundNotificationEnabled:shouldPause];
+        };
+        if (NSThread.isMainThread) {
+            applyBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), applyBlock);
+        }
+        return;
+    }
     if ([keyPath isEqualToString:@"LCMultitaskEmulateSpoofViewport"]) {
         BOOL enabled = [newValue respondsToSelector:@selector(boolValue)] ? [newValue boolValue] : NO;
         __weak typeof(self) weakSelf = self;
@@ -841,7 +895,22 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
     frame.size.width = MAX(50, frame.size.width + point.x);
     frame.size.height = MAX(50, frame.size.height + point.y);
     self.view.frame = frame;
+    [self updateShadowPath];
     [self updateOriginalFrame];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self updateShadowPath];
+}
+
+- (void)updateShadowPath {
+    if (self.view.layer.shadowOpacity > 0.0f && !CGRectIsEmpty(self.view.bounds)) {
+        CGFloat cornerRadius = self.view.layer.cornerRadius;
+        self.view.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.view.bounds cornerRadius:cornerRadius].CGPath;
+    } else {
+        self.view.layer.shadowPath = NULL;
+    }
 }
 
 - (void)updateWindowCornerStylingForMaximized:(BOOL)maximized {
@@ -857,6 +926,7 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
     self.view.layer.shadowOpacity = maximized ? 0.0f : 0.28f;
     self.view.layer.shadowRadius = 16.0;
     self.view.layer.shadowOffset = CGSizeMake(0, 8);
+    [self updateShadowPath];
 
     self.navigationBar.layer.cornerRadius = 0.0;
     self.navigationBar.layer.masksToBounds = NO;

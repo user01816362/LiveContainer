@@ -1450,6 +1450,10 @@ static NSString *LCDebugWebConsoleHTML(void) {
     _Atomic BOOL _notificationMonitorEnabledAtomic;
     _Atomic NSUInteger _errorLogCountAtomic;
     _Atomic uint64_t _dataRevisionAtomic;
+    _Atomic BOOL _appInBackgroundAtomic;
+    _Atomic NSUInteger _sseClientCountAtomic;
+    BOOL _telemetryTimerSuspended;
+    BOOL _osLogTimerSuspended;
 }
 @property (nonatomic, strong) dispatch_queue_t serverQueue;
 @property (nonatomic, strong) dispatch_queue_t pipeQueue;
@@ -1509,6 +1513,8 @@ static NSString *LCDebugWebConsoleHTML(void) {
 - (void)handleSceneOrWindowActivated:(NSNotification *)note;
 - (void)handleAppDidEnterBackground:(NSNotification *)note;
 - (void)handleAppWillEnterForeground:(NSNotification *)note;
+- (void)handleAppDidBecomeActive:(NSNotification *)note;
+- (void)updateSamplingTimersState;
 - (void)handleOverlayPillPan:(UIPanGestureRecognizer *)pan;
 - (void)handleOverlayPillTap;
 @end
@@ -1570,6 +1576,10 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
         atomic_init(&_notificationMonitorEnabledAtomic, NO);
         atomic_init(&_errorLogCountAtomic, 0);
         atomic_init(&_dataRevisionAtomic, 1);
+        atomic_init(&_appInBackgroundAtomic, NO);
+        atomic_init(&_sseClientCountAtomic, 0);
+        _telemetryTimerSuspended = YES;
+        _osLogTimerSuspended = YES;
         _serverQueue = dispatch_queue_create("com.kdt.livecontainer.debugserver", DISPATCH_QUEUE_SERIAL);
         _pipeQueue = dispatch_queue_create("com.kdt.livecontainer.debug.pipe", DISPATCH_QUEUE_SERIAL);
         _osLogQueue = dispatch_queue_create("com.kdt.livecontainer.debug.oslog", DISPATCH_QUEUE_SERIAL);
@@ -1636,6 +1646,9 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
     signal(SIGPIPE, SIG_IGN);
     atomic_store(&gLCDebugAgentActive, YES);
 
+    const char *studioHosted = getenv("LC_DEBUG_STUDIO_HOSTED");
+    self.shouldShowInAppOverlay = !(studioHosted && studioHosted[0] == '1');
+
     [self pruneDeadSessionFiles];
     [self installCrashHooks];
     [self installLogTee];
@@ -1658,8 +1671,6 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
         }
     }
 
-    const char *studioHosted = getenv("LC_DEBUG_STUDIO_HOSTED");
-    self.shouldShowInAppOverlay = !(studioHosted && studioHosted[0] == '1');
     if (self.shouldShowInAppOverlay) {
         [self observeScenesForOverlay];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1859,10 +1870,61 @@ static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len
     rebindGlobal(origNSLogvPtr, (void *)LCDebugHook_NSLogv);
 }
 
+- (BOOL)shouldRunActiveSampling {
+    if (atomic_load(&_appInBackgroundAtomic)) {
+        return NO;
+    }
+    return self.shouldShowInAppOverlay || atomic_load(&_sseClientCountAtomic) > 0;
+}
+
+- (void)updateSamplingTimersState {
+    BOOL active = [self shouldRunActiveSampling];
+    self.osLogPaused = !active;
+    self.telemetryPaused = !active;
+
+    dispatch_async(self.serverQueue, ^{
+        if (!self.telemetryTimer) return;
+        BOOL shouldRun = [self shouldRunActiveSampling];
+        if (shouldRun && self->_telemetryTimerSuspended) {
+            self->_telemetryTimerSuspended = NO;
+            dispatch_resume(self.telemetryTimer);
+        } else if (!shouldRun && !self->_telemetryTimerSuspended) {
+            self->_telemetryTimerSuspended = YES;
+            dispatch_suspend(self.telemetryTimer);
+        }
+    });
+
+    dispatch_async(self.osLogQueue, ^{
+        if (!self.osLogTimer) return;
+        BOOL shouldRun = [self shouldRunActiveSampling];
+        if (shouldRun && self->_osLogTimerSuspended) {
+            self->_osLogTimerSuspended = NO;
+            dispatch_resume(self.osLogTimer);
+        } else if (!shouldRun && !self->_osLogTimerSuspended) {
+            self->_osLogTimerSuspended = YES;
+            dispatch_suspend(self.osLogTimer);
+        }
+    });
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BOOL shouldRun = [self shouldRunActiveSampling];
+        if (shouldRun) {
+            if (self.displayLink.paused) {
+                self.lastFPSTimestamp = 0;
+                self.frameCounter = 0;
+                self.displayLink.paused = NO;
+            }
+        } else {
+            self.displayLink.paused = YES;
+        }
+    });
+}
+
 - (void)startOSLogPolling {
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(handleAppDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
     [nc addObserver:self selector:@selector(handleAppWillEnterForeground:) name:UIApplicationWillEnterForegroundNotification object:nil];
+    [nc addObserver:self selector:@selector(handleAppDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
 
     dispatch_async(self.osLogQueue, ^{
         NSError *err = nil;
@@ -1882,26 +1944,28 @@ static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len
                 [weakSelf pollOSLogStore];
             }
         });
-        dispatch_resume(self.osLogTimer);
+        BOOL shouldRun = [self shouldRunActiveSampling];
+        self.osLogPaused = !shouldRun;
+        self->_osLogTimerSuspended = !shouldRun;
+        if (shouldRun) {
+            dispatch_resume(self.osLogTimer);
+        }
     });
 }
 
 - (void)handleAppDidEnterBackground:(NSNotification *)note {
-    self.osLogPaused = YES;
-    self.telemetryPaused = YES;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.displayLink.paused = YES;
-    });
+    atomic_store(&_appInBackgroundAtomic, YES);
+    [self updateSamplingTimersState];
 }
 
 - (void)handleAppWillEnterForeground:(NSNotification *)note {
-    self.osLogPaused = NO;
-    self.telemetryPaused = NO;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.lastFPSTimestamp = 0;
-        self.frameCounter = 0;
-        self.displayLink.paused = NO;
-    });
+    atomic_store(&_appInBackgroundAtomic, NO);
+    [self updateSamplingTimersState];
+}
+
+- (void)handleAppDidBecomeActive:(NSNotification *)note {
+    atomic_store(&_appInBackgroundAtomic, NO);
+    [self updateSamplingTimersState];
 }
 
 - (void)pollOSLogStore {
@@ -2150,16 +2214,24 @@ static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len
 - (void)startTelemetry {
     dispatch_async(dispatch_get_main_queue(), ^{
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayLinkTick:)];
+        self.displayLink.paused = ![self shouldRunActiveSampling];
         [self.displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     });
 
-    self.telemetryTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.serverQueue);
-    dispatch_source_set_timer(self.telemetryTimer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 4);
-    __weak typeof(self) weakSelf = self;
-    dispatch_source_set_event_handler(self.telemetryTimer, ^{
-        [weakSelf sampleProcessMetrics];
+    dispatch_async(self.serverQueue, ^{
+        self.telemetryTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.serverQueue);
+        dispatch_source_set_timer(self.telemetryTimer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 4);
+        __weak typeof(self) weakSelf = self;
+        dispatch_source_set_event_handler(self.telemetryTimer, ^{
+            [weakSelf sampleProcessMetrics];
+        });
+        BOOL shouldRun = [self shouldRunActiveSampling];
+        self.telemetryPaused = !shouldRun;
+        self->_telemetryTimerSuspended = !shouldRun;
+        if (shouldRun) {
+            dispatch_resume(self.telemetryTimer);
+        }
     });
-    dispatch_resume(self.telemetryTimer);
 }
 
 - (void)onDisplayLinkTick:(CADisplayLink *)link {
@@ -2663,6 +2735,10 @@ static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len
     }
     if (deadIndices.count > 0) {
         [self.sseClientFDs removeObjectsAtIndexes:deadIndices];
+        atomic_store(&_sseClientCountAtomic, self.sseClientFDs.count);
+        if (self.sseClientFDs.count == 0) {
+            [self updateSamplingTimersState];
+        }
     }
 }
 
@@ -2694,6 +2770,8 @@ static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len
             ssize_t sent = send(clientFD, initData.bytes, initData.length, MSG_DONTWAIT);
             if (sent == (ssize_t)initData.length || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
                 [self.sseClientFDs addObject:@(clientFD)];
+                atomic_store(&self->_sseClientCountAtomic, self.sseClientFDs.count);
+                [self updateSamplingTimersState];
             } else {
                 close(clientFD);
             }
@@ -4581,6 +4659,7 @@ static NSDictionary *LCDebugDriveStepResultDict(NSUInteger idx, NSString *action
             self.overlayWindow.frame = scene.effectiveGeometry.coordinateSpace.bounds;
         }
         self.overlayWindow.hidden = NO;
+        [self updateSamplingTimersState];
         return;
     }
 
@@ -4636,6 +4715,7 @@ static NSDictionary *LCDebugDriveStepResultDict(NSUInteger idx, NSString *action
     win.hidden = NO;
     self.overlayWindow = win;
     [rootVC clampPillToSafeArea];
+    [self updateSamplingTimersState];
 }
 
 - (void)handleOverlayPillPan:(UIPanGestureRecognizer *)pan {

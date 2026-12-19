@@ -9,8 +9,41 @@ import UIKit
 final class LCAppBannerRootView: UIView {
     static let bannerHeight: CGFloat = 88
 
+    private struct RenderSignature: Equatable {
+        let relativeBundlePath: String
+        let metadataRevision: Int
+        let displayName: String
+        let version: String
+        let bundleId: String
+        let remark: String
+        let selectedContainerFolderName: String?
+        let selectedContainerName: String?
+        let containersCount: Int
+        let isShared: Bool
+        let isJITNeeded: Bool
+        let isLocked: Bool
+        let isHidden: Bool
+        let is32bit: Bool
+        let dynamicColors: Bool
+        let darkModeIcon: Bool
+        let hasUpdate: Bool
+        let updateVersion: String?
+        let isRunning: Bool
+        let isSigningInProgress: Bool
+        let signProgressBucket: Int
+        let activeDownloadId: UUID?
+        let downloadState: LCDownloadTaskItem.State?
+        let downloadProgressBucket: Int
+        let isSecondaryLC: Bool
+        let userInterfaceStyle: UIUserInterfaceStyle
+        let sizeCategory: UIContentSizeCategory
+    }
+
     let runControl = LCAppBannerRunControl()
-    let updateButton = UIButton(type: .system)
+    let updateButton: LCAppBannerActionButton = {
+        let button = LCAppBannerActionButton(configuration: LCAppBannerRootView.makeBaseUpdateConfiguration())
+        return button
+    }()
 
     private let visualBackgroundView = UIView()
     private let iconImageView = UIImageView()
@@ -25,11 +58,16 @@ final class LCAppBannerRootView: UIView {
     private let nameSpacer = UIView()
     private let nameStack = UIStackView()
     private let detailStack = UIStackView()
-    private let trailingControlsStack = UIStackView()
+    private let trailingControlsStack = LCAppBannerControlsStackView()
 
-    override var intrinsicContentSize: CGSize {
-        CGSize(width: UIView.noIntrinsicMetric, height: Self.bannerHeight)
-    }
+    private var normalLayoutConstraints: [NSLayoutConstraint] = []
+    private var accessibilityLayoutConstraints: [NSLayoutConstraint] = []
+    private var isAccessibilityLayout = false
+
+    private var lastRenderSignature: RenderSignature?
+    private var lastSizeModelKey: String?
+    private var lastSizeSnapshot: LCAppSizeSnapshot?
+    private var lastDisplayedDownloadPct: Int = -1
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -59,10 +97,34 @@ final class LCAppBannerRootView: UIView {
         iconImageView.clipsToBounds = true
         iconImageView.isAccessibilityElement = false
 
-        configureLabel(nameLabel, font: .systemFont(ofSize: 16, weight: .bold))
-        configureLabel(versionLabel, font: .systemFont(ofSize: 12))
-        configureLabel(remarkLabel, font: .systemFont(ofSize: 10))
-        configureLabel(containerLabel, font: .systemFont(ofSize: 8))
+        configureLabel(
+            nameLabel,
+            font: UIFontMetrics(forTextStyle: .headline).scaledFont(
+                for: .systemFont(ofSize: 16, weight: .bold),
+                maximumPointSize: 22
+            )
+        )
+        configureLabel(
+            versionLabel,
+            font: UIFontMetrics(forTextStyle: .caption1).scaledFont(
+                for: .systemFont(ofSize: 12),
+                maximumPointSize: 16
+            )
+        )
+        configureLabel(
+            remarkLabel,
+            font: UIFontMetrics(forTextStyle: .caption2).scaledFont(
+                for: .systemFont(ofSize: 11),
+                maximumPointSize: 15
+            )
+        )
+        configureLabel(
+            containerLabel,
+            font: UIFontMetrics(forTextStyle: .caption2).scaledFont(
+                for: .monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+                maximumPointSize: 15
+            )
+        )
 
         nameLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         nameLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -71,10 +133,11 @@ final class LCAppBannerRootView: UIView {
         containerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         nameSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         nameSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         nameStack.translatesAutoresizingMaskIntoConstraints = false
         nameStack.axis = .horizontal
         nameStack.alignment = .center
-        nameStack.spacing = 8
+        nameStack.spacing = 6
         nameStack.addArrangedSubview(nameLabel)
         nameStack.addArrangedSubview(sharedBadge)
         nameStack.addArrangedSubview(jitBadge)
@@ -86,26 +149,20 @@ final class LCAppBannerRootView: UIView {
         detailStack.axis = .vertical
         detailStack.alignment = .fill
         detailStack.distribution = .fill
-        detailStack.spacing = 1
+        detailStack.spacing = 2
         detailStack.addArrangedSubview(nameStack)
         detailStack.addArrangedSubview(versionLabel)
         detailStack.addArrangedSubview(remarkLabel)
         detailStack.addArrangedSubview(containerLabel)
         detailStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         detailStack.isAccessibilityElement = true
+        detailStack.accessibilityHint = "Double-tap to open app settings, or long-press for actions"
 
         runControl.translatesAutoresizingMaskIntoConstraints = false
         runControl.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         runControl.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         updateButton.translatesAutoresizingMaskIntoConstraints = false
-        var updateConfig = UIButton.Configuration.prominentGlass()
-        updateConfig.cornerStyle = .capsule
-        updateConfig.buttonSize = .small
-        updateConfig.titleLineBreakMode = .byTruncatingTail
-        updateConfig.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
-        updateConfig.titleTextAttributesTransformer = Self.updateTitleTransformer()
-        updateButton.configuration = updateConfig
         updateButton.maximumContentSizeCategory = .extraLarge
         updateButton.configurationUpdateHandler = { button in
             button.titleLabel?.numberOfLines = 1
@@ -120,7 +177,7 @@ final class LCAppBannerRootView: UIView {
         trailingControlsStack.axis = .vertical
         trailingControlsStack.alignment = .fill
         trailingControlsStack.distribution = .fill
-        trailingControlsStack.spacing = 6
+        trailingControlsStack.spacing = 8
         trailingControlsStack.addArrangedSubview(updateButton)
         trailingControlsStack.addArrangedSubview(runControl)
 
@@ -129,36 +186,116 @@ final class LCAppBannerRootView: UIView {
         addSubview(detailStack)
         addSubview(trailingControlsStack)
 
+        let minHeightConstraint = heightAnchor.constraint(greaterThanOrEqualToConstant: Self.bannerHeight)
+        minHeightConstraint.priority = UILayoutPriority(999)
+
         NSLayoutConstraint.activate([
+            minHeightConstraint,
+
             visualBackgroundView.leadingAnchor.constraint(equalTo: leadingAnchor),
             visualBackgroundView.trailingAnchor.constraint(equalTo: trailingAnchor),
             visualBackgroundView.topAnchor.constraint(equalTo: topAnchor),
             visualBackgroundView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
             iconImageView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            iconImageView.centerYAnchor.constraint(equalTo: centerYAnchor),
             iconImageView.widthAnchor.constraint(equalToConstant: 60),
             iconImageView.heightAnchor.constraint(equalToConstant: 60),
 
             detailStack.leadingAnchor.constraint(equalTo: iconImageView.trailingAnchor, constant: 10),
-            detailStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingControlsStack.leadingAnchor, constant: -10),
-            detailStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            runControl.widthAnchor.constraint(greaterThanOrEqualToConstant: 70),
+            runControl.heightAnchor.constraint(equalToConstant: 32),
+            updateButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 70),
+            updateButton.heightAnchor.constraint(equalToConstant: 32)
+        ])
+
+        let detailCenterY = detailStack.centerYAnchor.constraint(equalTo: centerYAnchor)
+        detailCenterY.priority = .defaultHigh
+        let controlsCenterY = trailingControlsStack.centerYAnchor.constraint(equalTo: centerYAnchor)
+        controlsCenterY.priority = .defaultHigh
+
+        normalLayoutConstraints = [
+            iconImageView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconImageView.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 12),
+            iconImageView.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -12),
+
+            detailStack.trailingAnchor.constraint(equalTo: trailingControlsStack.leadingAnchor, constant: -10),
+            detailCenterY,
+            detailStack.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 10),
+            detailStack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -10),
 
             trailingControlsStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            trailingControlsStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            trailingControlsStack.widthAnchor.constraint(lessThanOrEqualToConstant: 124),
-            runControl.widthAnchor.constraint(greaterThanOrEqualToConstant: 70),
-            runControl.heightAnchor.constraint(equalToConstant: 28),
-            updateButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 70),
-            updateButton.heightAnchor.constraint(equalToConstant: 28)
-        ])
+            controlsCenterY,
+            trailingControlsStack.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 8),
+            trailingControlsStack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -8),
+            trailingControlsStack.widthAnchor.constraint(lessThanOrEqualToConstant: 124)
+        ]
+
+        let controlsFollowDetail = trailingControlsStack.topAnchor.constraint(equalTo: detailStack.bottomAnchor, constant: 12)
+        controlsFollowDetail.priority = .defaultHigh
+
+        accessibilityLayoutConstraints = [
+            iconImageView.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+
+            detailStack.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            detailStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+
+            trailingControlsStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            trailingControlsStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            trailingControlsStack.topAnchor.constraint(greaterThanOrEqualTo: iconImageView.bottomAnchor, constant: 12),
+            trailingControlsStack.topAnchor.constraint(greaterThanOrEqualTo: detailStack.bottomAnchor, constant: 12),
+            controlsFollowDetail,
+            trailingControlsStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12)
+        ]
+
+        NSLayoutConstraint.activate(normalLayoutConstraints)
+        applyLayoutMode(isAccessibility: traitCollection.preferredContentSizeCategory.isAccessibilityCategory, force: true)
+        updateHitTargetExpansions()
     }
 
     private func configureLabel(_ label: UILabel, font: UIFont) {
         label.font = font
+        label.adjustsFontForContentSizeCategory = true
         label.numberOfLines = 1
         label.lineBreakMode = .byTruncatingTail
         label.isAccessibilityElement = false
+    }
+
+    private func applyLayoutMode(isAccessibility: Bool, force: Bool = false) {
+        guard force || isAccessibility != isAccessibilityLayout else {
+            return
+        }
+        isAccessibilityLayout = isAccessibility
+        if isAccessibility {
+            NSLayoutConstraint.deactivate(normalLayoutConstraints)
+            trailingControlsStack.axis = .horizontal
+            trailingControlsStack.distribution = .fillEqually
+            trailingControlsStack.spacing = 8
+            nameLabel.numberOfLines = 2
+            containerLabel.numberOfLines = 2
+            NSLayoutConstraint.activate(accessibilityLayoutConstraints)
+        } else {
+            NSLayoutConstraint.deactivate(accessibilityLayoutConstraints)
+            trailingControlsStack.axis = .vertical
+            trailingControlsStack.distribution = .fill
+            trailingControlsStack.spacing = 8
+            nameLabel.numberOfLines = 1
+            containerLabel.numberOfLines = 1
+            NSLayoutConstraint.activate(normalLayoutConstraints)
+        }
+        updateHitTargetExpansions()
+        invalidateIntrinsicContentSize()
+        setNeedsLayout()
+    }
+
+    private func updateHitTargetExpansions() {
+        if isAccessibilityLayout || updateButton.isHidden {
+            runControl.verticalHitExpansion = 6
+            updateButton.verticalHitExpansion = 6
+        } else {
+            runControl.verticalHitExpansion = 4
+            updateButton.verticalHitExpansion = 4
+        }
     }
 
     func update(
@@ -170,6 +307,55 @@ final class LCAppBannerRootView: UIView {
         activeDownload: LCDownloadTaskItem?,
         traitCollection: UITraitCollection
     ) {
+        let modelKey = appInfo.relativeBundlePath ?? model.bundleIdentifier
+        let isSecondaryLC = DataManager.shared.model.multiLCStatus == 2
+        let signature = RenderSignature(
+            relativeBundlePath: modelKey,
+            metadataRevision: model.metadataRevision,
+            displayName: model.displayName,
+            version: model.version,
+            bundleId: model.bundleIdentifier,
+            remark: model.uiRemark,
+            selectedContainerFolderName: model.uiSelectedContainer?.folderName,
+            selectedContainerName: model.uiSelectedContainer?.name,
+            containersCount: model.uiContainers.count,
+            isShared: model.uiIsShared,
+            isJITNeeded: model.uiIsJITNeeded,
+            isLocked: model.uiIsLocked,
+            isHidden: model.uiIsHidden,
+            is32bit: model.uiIs32bit,
+            dynamicColors: dynamicColors,
+            darkModeIcon: darkModeIcon,
+            hasUpdate: updateCandidate != nil,
+            updateVersion: updateCandidate?.latestDisplayVersion,
+            isRunning: model.isAppRunning,
+            isSigningInProgress: model.isSigningInProgress,
+            signProgressBucket: Int((model.signProgress * 100).rounded()),
+            activeDownloadId: activeDownload?.id,
+            downloadState: activeDownload?.state,
+            downloadProgressBucket: Int(((activeDownload?.progress ?? 0) * 100).rounded()),
+            isSecondaryLC: isSecondaryLC,
+            userInterfaceStyle: traitCollection.userInterfaceStyle,
+            sizeCategory: traitCollection.preferredContentSizeCategory
+        )
+
+        if signature == lastRenderSignature {
+            return
+        }
+        let previousSizeCategory = lastRenderSignature?.sizeCategory
+        lastRenderSignature = signature
+
+        applyLayoutMode(isAccessibility: traitCollection.preferredContentSizeCategory.isAccessibilityCategory)
+        if previousSizeCategory != nil && previousSizeCategory != signature.sizeCategory {
+            invalidateIntrinsicContentSize()
+            setNeedsLayout()
+        }
+
+        if lastSizeModelKey != modelKey {
+            lastSizeModelKey = modelKey
+            lastSizeSnapshot = LCAppStorageSizeStore.shared.snapshot(for: model)
+        }
+
         let icon = appInfo.iconIsDarkIcon(darkModeIcon) ?? UIImage()
         let mainColor = Self.extractMainHueColor(appInfo: appInfo, icon: icon, darkModeIcon: darkModeIcon)
         let accentColor = dynamicColors ? mainColor : (UIColor(named: "FontColor") ?? .systemBlue)
@@ -183,7 +369,10 @@ final class LCAppBannerRootView: UIView {
         remarkLabel.text = model.uiRemark
         remarkLabel.textColor = textColor.withAlphaComponent(0.8)
         remarkLabel.isHidden = model.uiRemark.isEmpty
-        containerLabel.text = model.uiSelectedContainer?.name ?? "lc.appBanner.noDataFolder".loc
+
+        let effectiveSnapshot = lastSizeSnapshot ?? LCAppStorageSizeStore.shared.snapshot(for: model)
+        let sizeLine = Self.formattedStorageAndContainerLine(snapshot: effectiveSnapshot, model: model)
+        containerLabel.text = sizeLine
         containerLabel.textColor = textColor
 
         sharedBadge.isHidden = !model.uiIsShared
@@ -206,7 +395,12 @@ final class LCAppBannerRootView: UIView {
         )
 
         if let activeDownload {
-            var config = updateButton.configuration ?? UIButton.Configuration.prominentGlass()
+            let liveProgress = LCDownloadManager.shared.progressStore.progress(for: activeDownload.id)
+            let effectiveProgress = liveProgress > 0 ? liveProgress : activeDownload.progress
+            let pct = Int((min(max(effectiveProgress, 0), 1) * 100).rounded())
+            lastDisplayedDownloadPct = pct
+
+            var config = updateButton.configuration ?? Self.makeBaseUpdateConfiguration()
             config.baseBackgroundColor = accentColor
             config.baseForegroundColor = .white
             config.image = UIImage(
@@ -214,7 +408,6 @@ final class LCAppBannerRootView: UIView {
                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .bold)
             )
             config.imagePadding = 4
-            let pct = Int((activeDownload.progress * 100).rounded())
             config.title = pct > 0 ? "\(pct)%" : "…"
             config.titleTextAttributesTransformer = Self.progressTitleTransformer()
             updateButton.configuration = config
@@ -223,7 +416,8 @@ final class LCAppBannerRootView: UIView {
                 : "lc.appBanner.update".loc
             updateButton.isHidden = false
         } else if updateCandidate != nil {
-            var config = updateButton.configuration ?? UIButton.Configuration.prominentGlass()
+            lastDisplayedDownloadPct = -1
+            var config = updateButton.configuration ?? Self.makeBaseUpdateConfiguration()
             config.baseBackgroundColor = .systemBlue
             config.baseForegroundColor = .white
             config.image = nil
@@ -234,15 +428,122 @@ final class LCAppBannerRootView: UIView {
             updateButton.accessibilityLabel = "lc.appBanner.update".loc
             updateButton.isHidden = false
         } else {
+            lastDisplayedDownloadPct = -1
             updateButton.isHidden = true
         }
 
+        updateHitTargetExpansions()
+        rebuildAccessibility(model: model, sizeLine: sizeLine)
+    }
+
+    func updateStorageSize(_ snapshot: LCAppSizeSnapshot?, model: LCAppModel) {
+        let modelKey = model.appInfo.relativeBundlePath ?? model.bundleIdentifier
+        lastSizeModelKey = modelKey
+        lastSizeSnapshot = snapshot
+
+        let sizeLine = Self.formattedStorageAndContainerLine(snapshot: snapshot, model: model)
+        if containerLabel.text != sizeLine {
+            containerLabel.text = sizeLine
+            if isAccessibilityLayout {
+                invalidateIntrinsicContentSize()
+                setNeedsLayout()
+            }
+        }
+        rebuildAccessibility(model: model, sizeLine: sizeLine)
+    }
+
+    func updateDownloadProgress(_ progress: Double) {
+        guard !updateButton.isHidden else {
+            return
+        }
+        let clamped = min(max(progress, 0), 1)
+        let pct = Int((clamped * 100).rounded())
+        guard pct != lastDisplayedDownloadPct else {
+            return
+        }
+        lastDisplayedDownloadPct = pct
+
+        var config = updateButton.configuration ?? Self.makeBaseUpdateConfiguration()
+        config.title = pct > 0 ? "\(pct)%" : "…"
+        updateButton.configuration = config
+        updateButton.accessibilityLabel = pct > 0
+            ? "\("lc.appBanner.update".loc), \(pct)%"
+            : "lc.appBanner.update".loc
+    }
+
+    private func rebuildAccessibility(model: LCAppModel, sizeLine: String) {
         var accessibilityParts = [model.displayName, "\(model.version) - \(model.bundleIdentifier)"]
         if !model.uiRemark.isEmpty {
             accessibilityParts.append(model.uiRemark)
         }
-        accessibilityParts.append(model.uiSelectedContainer?.name ?? "lc.appBanner.noDataFolder".loc)
+        let spokenSize = sizeLine.replacingOccurrences(of: " · ", with: ", ")
+        accessibilityParts.append(spokenSize)
         detailStack.accessibilityLabel = accessibilityParts.joined(separator: ", ")
+        detailStack.accessibilityHint = "Double-tap to open app settings, or long-press for actions"
+    }
+
+    static func displayContainerInfo(for container: LCContainer, in containers: [LCContainer]) -> (name: String, isDefaultUnnamed: Bool) {
+        let isUUIDName = (container.name == container.folderName) && (UUID(uuidString: container.folderName) != nil)
+        if isUUIDName {
+            if containers.count <= 1 {
+                return ("Default", true)
+            }
+            let index = containers.firstIndex(where: { $0.folderName == container.folderName }) ?? 0
+            return ("Container \(index + 1)", false)
+        }
+        let trimmed = container.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if containers.count <= 1 {
+                return ("Default", true)
+            }
+            let index = containers.firstIndex(where: { $0.folderName == container.folderName }) ?? 0
+            return ("Container \(index + 1)", false)
+        }
+        return (container.name, false)
+    }
+
+    static func formattedStorageAndContainerLine(snapshot: LCAppSizeSnapshot?, model: LCAppModel) -> String {
+        if model.appInfo is BuiltInSideStoreAppInfo {
+            if let snapshot {
+                let dataBytes: Int64
+                if let selected = model.uiSelectedContainer {
+                    dataBytes = snapshot.dataBytesByContainer[selected.folderName] ?? snapshot.totalDataBytes
+                } else {
+                    dataBytes = snapshot.totalDataBytes
+                }
+                return "Built-in · Data \(LCAppStorageSizeStore.formatBytes(dataBytes))"
+            }
+            return "Built-in"
+        }
+
+        if let snapshot {
+            let appStr = LCAppStorageSizeStore.formatBytes(snapshot.appBytes)
+            guard let selected = model.uiSelectedContainer else {
+                return "App \(appStr) · No Data"
+            }
+            let dataBytes = snapshot.dataBytesByContainer[selected.folderName] ?? snapshot.totalDataBytes
+            let dataStr = LCAppStorageSizeStore.formatBytes(dataBytes)
+            let containerInfo = displayContainerInfo(for: selected, in: model.uiContainers)
+            if model.uiContainers.count <= 1 && containerInfo.isDefaultUnnamed {
+                return "App \(appStr) · Data \(dataStr)"
+            }
+            return "\(containerInfo.name) · App \(appStr) · Data \(dataStr)"
+        }
+
+        if let selected = model.uiSelectedContainer {
+            return displayContainerInfo(for: selected, in: model.uiContainers).name
+        }
+        return "lc.appBanner.noDataFolder".loc
+    }
+
+    private static func makeBaseUpdateConfiguration() -> UIButton.Configuration {
+        var config = UIButton.Configuration.prominentGlass()
+        config.cornerStyle = .capsule
+        config.buttonSize = .small
+        config.titleLineBreakMode = .byTruncatingTail
+        config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
+        config.titleTextAttributesTransformer = Self.updateTitleTransformer()
+        return config
     }
 
     private static func updateTitleTransformer() -> UIConfigurationTextAttributesTransformer {
@@ -350,6 +651,20 @@ final class LCAppBannerRootView: UIView {
     }
 }
 
+private final class LCAppBannerControlsStackView: UIStackView {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: -6, dy: -6).contains(point)
+    }
+}
+
+final class LCAppBannerActionButton: UIButton {
+    var verticalHitExpansion: CGFloat = 4
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: -4, dy: -verticalHitExpansion).contains(point)
+    }
+}
+
 private final class LCAppBannerBadgeView: UIView {
     private let contentView: UIView
 
@@ -402,6 +717,8 @@ private final class LCAppBannerBadgeView: UIView {
 }
 
 final class LCAppBannerRunControl: UIControl {
+    var verticalHitExpansion: CGFloat = 6
+
     private let baseLayer = CALayer()
     private let progressCircleLayer = CALayer()
     private let titleLabel = UILabel()
@@ -409,7 +726,7 @@ final class LCAppBannerRunControl: UIControl {
     private var progress = 0.0
 
     override var intrinsicContentSize: CGSize {
-        CGSize(width: 70, height: 28)
+        CGSize(width: 70, height: 32)
     }
 
     override init(frame: CGRect) {
@@ -430,10 +747,14 @@ final class LCAppBannerRunControl: UIControl {
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.text = "lc.appBanner.run".loc
         titleLabel.textColor = .white
-        titleLabel.font = .systemFont(ofSize: 15, weight: .bold)
+        titleLabel.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(
+            for: .systemFont(ofSize: 15, weight: .bold),
+            maximumPointSize: 18
+        )
+        titleLabel.adjustsFontForContentSizeCategory = true
         titleLabel.textAlignment = .center
         titleLabel.adjustsFontSizeToFitWidth = true
-        titleLabel.minimumScaleFactor = 0.1
+        titleLabel.minimumScaleFactor = 0.6
         titleLabel.isUserInteractionEnabled = false
 
         activityIndicator.translatesAutoresizingMaskIntoConstraints = false
@@ -473,7 +794,7 @@ final class LCAppBannerRunControl: UIControl {
     }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        bounds.insetBy(dx: -4, dy: -2).contains(point)
+        bounds.insetBy(dx: -4, dy: -verticalHitExpansion).contains(point)
     }
 
     func update(color: UIColor, isSigning: Bool, progress: Double, isEnabled: Bool) {
@@ -495,4 +816,3 @@ final class LCAppBannerRunControl: UIControl {
         setNeedsLayout()
     }
 }
-

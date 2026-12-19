@@ -29,6 +29,120 @@ private struct LCAgentCachedModelCatalogEntry: Codable, Equatable, Sendable {
     let fetchedAt: Date
 }
 
+private struct LCAgentInitialHydrationSnapshot: Sendable {
+    let config: LCAgentProviderConfig
+    let catalogCache: [String: LCAgentCachedModelCatalogEntry]
+    let projects: [LCStudioProjectInfo]
+    let summaries: [LCAgentSessionSummary]
+    let latestThread: LCAgentSessionThread?
+    let credentialsMap: [LCAgentProviderKind: Bool]
+    let activeCredentialsConfigured: Bool
+}
+
+/// Dedicated background serial actor for debounced thread persistence and atomic disk I/O.
+private actor LCAgentDiskPersistenceActor {
+    private var pendingThreads: [UUID: LCAgentSessionThread] = [:]
+    private var pendingSummaries: [LCAgentSessionSummary]? = nil
+    private var debounceTask: Task<Void, Never>? = nil
+
+    private static let debounceNanoseconds: UInt64 = 250_000_000 // ~250 ms
+
+    func enqueueThread(
+        _ thread: LCAgentSessionThread,
+        summaries: [LCAgentSessionSummary],
+        immediate: Bool
+    ) {
+        pendingThreads[thread.id] = thread
+        pendingSummaries = summaries
+
+        if immediate {
+            debounceTask?.cancel()
+            debounceTask = nil
+            writePendingNow()
+        } else {
+            debounceTask?.cancel()
+            debounceTask = Task {
+                try? await Task.sleep(nanoseconds: Self.debounceNanoseconds)
+                guard !Task.isCancelled else { return }
+                self.flushFromDebounceTimer()
+            }
+        }
+    }
+
+    func saveSummaries(_ summaries: [LCAgentSessionSummary]) {
+        pendingSummaries = summaries
+        LCAgentSessionManager.saveSessionSummariesToDisk(summaries)
+        pendingSummaries = nil
+    }
+
+    func saveConfig(_ config: LCAgentProviderConfig) {
+        LCAgentSessionManager.saveConfigToDisk(config)
+    }
+
+    func saveModelCatalogCache(_ cache: [String: LCAgentCachedModelCatalogEntry]) {
+        LCAgentSessionManager.saveModelCatalogCacheToDisk(cache)
+    }
+
+    func deleteThreadFile(id: UUID) {
+        pendingThreads.removeValue(forKey: id)
+        let url = LCAgentSessionManager.threadFileURL(for: id)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) {
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    func loadThread(id: UUID) -> LCAgentSessionThread? {
+        if let pending = pendingThreads[id] {
+            return pending
+        }
+        return LCAgentSessionManager.loadThreadFromDisk(id: id)
+    }
+
+    func renameStoredSession(id: UUID, title: String, updatedAt: Date) -> LCAgentSessionSummary? {
+        if var pending = pendingThreads[id] {
+            pending.title = title
+            pending.updatedAt = updatedAt
+            pendingThreads[id] = pending
+            LCAgentSessionManager.saveThreadToDisk(pending)
+            pendingThreads.removeValue(forKey: id)
+            return pending.summary
+        }
+        if var loaded = LCAgentSessionManager.loadThreadFromDisk(id: id) {
+            loaded.title = title
+            loaded.updatedAt = updatedAt
+            LCAgentSessionManager.saveThreadToDisk(loaded)
+            return loaded.summary
+        }
+        return nil
+    }
+
+    func flushNow() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        writePendingNow()
+    }
+
+    private func flushFromDebounceTimer() {
+        debounceTask = nil
+        writePendingNow()
+    }
+
+    private func writePendingNow() {
+        if !pendingThreads.isEmpty {
+            let threads = pendingThreads
+            pendingThreads.removeAll(keepingCapacity: true)
+            for thread in threads.values {
+                LCAgentSessionManager.saveThreadToDisk(thread)
+            }
+        }
+        if let summaries = pendingSummaries {
+            pendingSummaries = nil
+            LCAgentSessionManager.saveSessionSummariesToDisk(summaries)
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class LCAgentSessionManager {
@@ -87,87 +201,220 @@ final class LCAgentSessionManager {
     @ObservationIgnored private var modelsFetchGeneration: Int = 0
     @ObservationIgnored private var modelCatalogCache: [String: LCAgentCachedModelCatalogEntry] = [:]
 
+    // Lazy startup hydration & off-main persistence coordination
+    @ObservationIgnored private var hasStartedInitialLoad = false
+    @ObservationIgnored private var hasCompletedInitialLoad = false
+    @ObservationIgnored private var initialLoadTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var reloadGeneration: Int = 0
+    @ObservationIgnored private var sessionSwitchGeneration: Int = 0
+    @ObservationIgnored private var credentialsRefreshGeneration: Int = 0
+    @ObservationIgnored private var didMutateConfigBeforeLoad = false
+    @ObservationIgnored private var didMutateSessionBeforeLoad = false
+    @ObservationIgnored private var didMutateProjectBeforeLoad = false
+    @ObservationIgnored private let persistenceActor = LCAgentDiskPersistenceActor()
+    @ObservationIgnored private var backgroundObserverTask: Task<Void, Never>? = nil
+
+    // Streaming delta coalescing (~60 ms)
+    @ObservationIgnored private var pendingTextDelta = ""
+    @ObservationIgnored private var pendingThinkingDelta = ""
+    @ObservationIgnored private var lastLiveFlushUptime: UInt64 = 0
+    @ObservationIgnored private var liveFlushTimerTask: Task<Void, Never>? = nil
+    private static let liveStreamingCoalesceIntervalNs: UInt64 = 60_000_000
+
     #if os(iOS) && canImport(BackgroundTasks)
     @ObservationIgnored private var registeredBGTaskIdentifier: String? = nil
     @ObservationIgnored private var submittedBGTaskIdentifier: String? = nil
     @ObservationIgnored private var activeContinuedTask: BGContinuedProcessingTask? = nil
     @ObservationIgnored private var bgProgressTickerTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var lastPublishedBGSubtitle: String = ""
     #endif
 
     // MARK: - Storage Paths
 
     private static let modelCatalogFreshnessInterval: TimeInterval = 5 * 60
 
-    private static var agentDataRootURL: URL {
+    nonisolated private static var agentDataRootURL: URL {
         LCPath.agentDataPath
     }
 
-    private static var configFileURL: URL {
+    nonisolated private static var configFileURL: URL {
         agentDataRootURL.appendingPathComponent("config.json")
     }
 
-    private static var modelCatalogCacheFileURL: URL {
+    nonisolated private static var modelCatalogCacheFileURL: URL {
         agentDataRootURL.appendingPathComponent("model-catalog-cache.json")
     }
 
-    private static var sessionsDirectoryURL: URL {
+    nonisolated private static var sessionsDirectoryURL: URL {
         agentDataRootURL.appendingPathComponent("sessions", isDirectory: true)
     }
 
-    private static var sessionsIndexFileURL: URL {
+    nonisolated private static var sessionsIndexFileURL: URL {
         sessionsDirectoryURL.appendingPathComponent("index.json")
     }
 
-    // MARK: - Initialization
+    // MARK: - Initialization (Zero-I/O Lazy Startup)
 
     private init() {
-        let loadedConfig = Self.loadConfigFromDisk()
-        self.config = loadedConfig
+        let defaultConfig = LCAgentProviderConfig()
+        self.config = defaultConfig
+        self.availableModels = defaultConfig.activeProvider.fallbackModels
+        self.isUsingFallbackModels = true
+        self.modelFetchError = nil
+        self.lastModelsFetchedAt = nil
+        self.projects = []
+        self.sessions = []
+        self.currentThread = LCAgentSessionThread(projectId: nil)
+        self.lastErrorKind = nil
+        self.activeProjectId = nil
+        self.hasConfiguredCredentials = false
+        self.providerCredentialsMap = [:]
+        refreshStatusSummary()
+    }
 
-        let loadedCatalogCache = Self.loadModelCatalogCacheFromDisk()
-        self.modelCatalogCache = loadedCatalogCache
-        if let cached = loadedCatalogCache[loadedConfig.modelCatalogCacheKey], !cached.models.isEmpty {
-            self.availableModels = cached.models
-            self.isUsingFallbackModels = false
-            self.modelFetchError = nil
-            self.lastModelsFetchedAt = cached.fetchedAt
-        } else {
-            self.availableModels = loadedConfig.activeProvider.fallbackModels
-            self.isUsingFallbackModels = true
-            self.modelFetchError = nil
-            self.lastModelsFetchedAt = nil
+    /// Idempotent off-main hydration of config, model catalog cache, projects,
+    /// sessions, latest thread, and Keychain credential presence.
+    func ensureLoaded() {
+        guard !hasStartedInitialLoad else { return }
+        hasStartedInitialLoad = true
+        startBackgroundFlushObserverIfNeeded()
+
+        let task = Task { @MainActor [weak self] in
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                Self.loadInitialHydrationSnapshot()
+            }.value
+            guard let self else { return }
+            self.applyInitialHydrationSnapshot(snapshot)
+            self.hasCompletedInitialLoad = true
+            self.initialLoadTask = nil
         }
+        initialLoadTask = task
+    }
 
+    /// Ensures initial hydration has started and suspends until it finishes.
+    func waitUntilLoaded() async {
+        ensureLoaded()
+        if let task = initialLoadTask {
+            await task.value
+        }
+    }
+
+    private func startBackgroundFlushObserverIfNeeded() {
+        #if os(iOS) && canImport(UIKit)
+        guard backgroundObserverTask == nil else { return }
+        let persistence = persistenceActor
+        backgroundObserverTask = Task { @MainActor [weak self] in
+            let stream = NotificationCenter.default.notifications(named: UIApplication.didEnterBackgroundNotification)
+            for await _ in stream {
+                guard !Task.isCancelled else { break }
+                if let self, !self.currentThread.messages.isEmpty {
+                    self.persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
+                }
+                await persistence.flushNow()
+            }
+        }
+        #endif
+    }
+
+    private nonisolated static func loadInitialHydrationSnapshot() -> LCAgentInitialHydrationSnapshot {
+        let loadedConfig = loadConfigFromDisk()
+        let loadedCatalogCache = loadModelCatalogCacheFromDisk()
         let loadedProjects = LCStudioProjectStore.listProjects()
-        self.projects = loadedProjects
+        let loadedSummaries = loadSessionSummariesFromDisk()
 
-        let loadedSummaries = Self.loadSessionSummariesFromDisk()
-        self.sessions = loadedSummaries
-
+        var latestThread: LCAgentSessionThread? = nil
         if let latestSummary = loadedSummaries.first,
-           var loadedThread = Self.loadThreadFromDisk(id: latestSummary.id) {
-            if Self.hasUnansweredToolCalls(in: loadedThread.messages) {
+           var loadedThread = loadThreadFromDisk(id: latestSummary.id) {
+            if hasUnansweredToolCalls(in: loadedThread.messages) {
                 loadedThread.wasInterrupted = true
             }
-            self.currentThread = loadedThread
-            self.lastErrorKind = loadedThread.lastError.map {
-                LCAgentError.classifyErrorKind(fromMessage: $0)
-            }
-            if let threadProjectId = loadedThread.projectId,
-               loadedProjects.contains(where: { $0.id == threadProjectId }) {
-                self.activeProjectId = threadProjectId
-            } else {
-                self.activeProjectId = loadedProjects.first?.id
-            }
-        } else {
-            let initialProjectId = loadedProjects.first?.id
-            let fresh = LCAgentSessionThread(projectId: initialProjectId)
-            self.currentThread = fresh
-            self.lastErrorKind = nil
-            self.activeProjectId = initialProjectId
+            latestThread = loadedThread
         }
 
-        notifyCredentialsChanged()
+        let (credMap, activeConfigured) = computeAllCredentialsSnapshot(for: loadedConfig)
+
+        return LCAgentInitialHydrationSnapshot(
+            config: loadedConfig,
+            catalogCache: loadedCatalogCache,
+            projects: loadedProjects,
+            summaries: loadedSummaries,
+            latestThread: latestThread,
+            credentialsMap: credMap,
+            activeCredentialsConfigured: activeConfigured
+        )
+    }
+
+    private func applyInitialHydrationSnapshot(_ snapshot: LCAgentInitialHydrationSnapshot) {
+        if !didMutateConfigBeforeLoad {
+            self.config = snapshot.config
+        }
+
+        for (key, entry) in snapshot.catalogCache {
+            if let existing = modelCatalogCache[key] {
+                if entry.fetchedAt > existing.fetchedAt {
+                    modelCatalogCache[key] = entry
+                }
+            } else {
+                modelCatalogCache[key] = entry
+            }
+        }
+        applyCachedOrFallbackModels(for: self.config)
+
+        self.projects = snapshot.projects
+
+        if !didMutateSessionBeforeLoad {
+            self.sessions = snapshot.summaries
+            if !isRunning {
+                if let loadedThread = snapshot.latestThread {
+                    self.currentThread = loadedThread
+                    self.lastErrorKind = loadedThread.lastError.map {
+                        LCAgentError.classifyErrorKind(fromMessage: $0)
+                    }
+                    if !didMutateProjectBeforeLoad {
+                        if let threadProjectId = loadedThread.projectId,
+                           snapshot.projects.contains(where: { $0.id == threadProjectId }) {
+                            self.activeProjectId = threadProjectId
+                        } else {
+                            self.activeProjectId = snapshot.projects.first?.id
+                        }
+                    }
+                } else if !didMutateProjectBeforeLoad {
+                    let initialProjectId = snapshot.projects.first?.id
+                    self.currentThread.projectId = initialProjectId
+                    self.activeProjectId = initialProjectId
+                }
+            }
+        } else {
+            // Merge loaded summaries with any newly created/updated session without clobbering currentThread.
+            var merged = snapshot.summaries
+            for existing in sessions where !merged.contains(where: { $0.id == existing.id }) {
+                merged.append(existing)
+            }
+            merged.sort { $0.updatedAt > $1.updatedAt }
+            self.sessions = merged
+
+            if !didMutateProjectBeforeLoad {
+                if let activeId = activeProjectId,
+                   !snapshot.projects.contains(where: { $0.id == activeId }) {
+                    self.activeProjectId = snapshot.projects.first?.id
+                } else if activeProjectId == nil {
+                    self.activeProjectId = snapshot.projects.first?.id
+                }
+            }
+        }
+
+        if didMutateConfigBeforeLoad {
+            notifyCredentialsChanged()
+        } else {
+            if providerCredentialsMap != snapshot.credentialsMap {
+                providerCredentialsMap = snapshot.credentialsMap
+            }
+            if hasConfiguredCredentials != snapshot.activeCredentialsConfigured {
+                hasConfiguredCredentials = snapshot.activeCredentialsConfigured
+            }
+            credentialsRevision &+= 1
+        }
+
         refreshStatusSummary()
     }
 
@@ -256,72 +503,119 @@ final class LCAgentSessionManager {
     }
 
     func notifyCredentialsChanged() {
-        var map: [LCAgentProviderKind: Bool] = [:]
-        map.reserveCapacity(LCAgentProviderKind.allCases.count)
-        for provider in LCAgentProviderKind.allCases {
-            map[provider] = Self.computeCredentialsConfigured(for: provider, config: config)
+        credentialsRefreshGeneration &+= 1
+        let generation = credentialsRefreshGeneration
+        let targetConfig = config
+        Task { @MainActor [weak self] in
+            let (map, activeConfigured) = await Task.detached(priority: .userInitiated) {
+                Self.computeAllCredentialsSnapshot(for: targetConfig)
+            }.value
+            guard let self, self.credentialsRefreshGeneration == generation else { return }
+            if self.providerCredentialsMap != map {
+                self.providerCredentialsMap = map
+            }
+            if self.hasConfiguredCredentials != activeConfigured {
+                self.hasConfiguredCredentials = activeConfigured
+            }
+            self.credentialsRevision &+= 1
         }
-        if providerCredentialsMap != map {
-            providerCredentialsMap = map
-        }
-
-        let activeConfigured = Self.computeActiveCredentialsConfigured(config: config, map: map)
-        if hasConfiguredCredentials != activeConfigured {
-            hasConfiguredCredentials = activeConfigured
-        }
-        credentialsRevision &+= 1
     }
 
     func reloadAll() {
-        let oldCacheKey = config.modelCatalogCacheKey
-        let loadedConfig = Self.loadConfigFromDisk()
-        self.config = loadedConfig
+        ensureLoaded()
+        reloadGeneration &+= 1
+        let generation = reloadGeneration
+        let currentThreadID = currentThread.id
+        let isCurrentlyRunning = isRunning
+        let persistence = persistenceActor
+        let priorInitialTask = initialLoadTask
 
-        let diskCache = Self.loadModelCatalogCacheFromDisk()
-        for (key, entry) in diskCache {
-            if let existing = modelCatalogCache[key] {
-                if entry.fetchedAt > existing.fetchedAt {
-                    modelCatalogCache[key] = entry
+        Task { @MainActor [weak self] in
+            if let priorInitialTask {
+                await priorInitialTask.value
+            }
+            await persistence.flushNow()
+            let reloaded = await Task.detached(priority: .userInitiated) { () -> (
+                config: LCAgentProviderConfig,
+                diskCache: [String: LCAgentCachedModelCatalogEntry],
+                projects: [LCStudioProjectInfo],
+                summaries: [LCAgentSessionSummary],
+                reloadedThread: LCAgentSessionThread?,
+                credentialsMap: [LCAgentProviderKind: Bool],
+                activeConfigured: Bool
+            ) in
+                let loadedConfig = Self.loadConfigFromDisk()
+                let diskCache = Self.loadModelCatalogCacheFromDisk()
+                let loadedProjects = LCStudioProjectStore.listProjects()
+                let loadedSummaries = Self.loadSessionSummariesFromDisk()
+                var reloadedThread: LCAgentSessionThread? = nil
+                if !isCurrentlyRunning, var thread = Self.loadThreadFromDisk(id: currentThreadID) {
+                    if Self.hasUnansweredToolCalls(in: thread.messages) {
+                        thread.wasInterrupted = true
+                    }
+                    reloadedThread = thread
                 }
-            } else {
-                modelCatalogCache[key] = entry
+                let (credMap, activeConfigured) = Self.computeAllCredentialsSnapshot(for: loadedConfig)
+                return (loadedConfig, diskCache, loadedProjects, loadedSummaries, reloadedThread, credMap, activeConfigured)
+            }.value
+
+            guard let self, self.reloadGeneration == generation else { return }
+
+            let oldCacheKey = self.config.modelCatalogCacheKey
+            self.config = reloaded.config
+
+            for (key, entry) in reloaded.diskCache {
+                if let existing = self.modelCatalogCache[key] {
+                    if entry.fetchedAt > existing.fetchedAt {
+                        self.modelCatalogCache[key] = entry
+                    }
+                } else {
+                    self.modelCatalogCache[key] = entry
+                }
             }
-        }
 
-        if loadedConfig.modelCatalogCacheKey != oldCacheKey || availableModels.isEmpty {
-            applyCachedOrFallbackModels(for: loadedConfig)
-        }
-
-        notifyCredentialsChanged()
-
-        let loadedProjects = LCStudioProjectStore.listProjects()
-        self.projects = loadedProjects
-        if let activeId = activeProjectId,
-           !loadedProjects.contains(where: { $0.id == activeId }) {
-            self.activeProjectId = loadedProjects.first?.id
-        } else if activeProjectId == nil {
-            self.activeProjectId = loadedProjects.first?.id
-        }
-
-        let loadedSummaries = Self.loadSessionSummariesFromDisk()
-        self.sessions = loadedSummaries
-
-        if !isRunning, var reloaded = Self.loadThreadFromDisk(id: currentThread.id) {
-            if Self.hasUnansweredToolCalls(in: reloaded.messages) {
-                reloaded.wasInterrupted = true
+            if reloaded.config.modelCatalogCacheKey != oldCacheKey || self.availableModels.isEmpty {
+                self.applyCachedOrFallbackModels(for: reloaded.config)
             }
-            self.currentThread = reloaded
-            self.lastErrorKind = reloaded.lastError.map {
-                LCAgentError.classifyErrorKind(fromMessage: $0)
+
+            if self.providerCredentialsMap != reloaded.credentialsMap {
+                self.providerCredentialsMap = reloaded.credentialsMap
             }
+            if self.hasConfiguredCredentials != reloaded.activeConfigured {
+                self.hasConfiguredCredentials = reloaded.activeConfigured
+            }
+            self.credentialsRevision &+= 1
+
+            self.projects = reloaded.projects
+            if let activeId = self.activeProjectId,
+               !reloaded.projects.contains(where: { $0.id == activeId }) {
+                self.activeProjectId = reloaded.projects.first?.id
+            } else if self.activeProjectId == nil {
+                self.activeProjectId = reloaded.projects.first?.id
+            }
+
+            self.sessions = reloaded.summaries
+
+            if !self.isRunning, let reloadedThread = reloaded.reloadedThread, reloadedThread.id == self.currentThread.id {
+                self.currentThread = reloadedThread
+                self.lastErrorKind = reloadedThread.lastError.map {
+                    LCAgentError.classifyErrorKind(fromMessage: $0)
+                }
+            }
+            self.hasCompletedInitialLoad = true
+            self.refreshStatusSummary()
         }
-        refreshStatusSummary()
     }
 
     func saveConfig(_ newConfig: LCAgentProviderConfig, refreshCatalogIfChanged: Bool = false) {
+        ensureLoaded()
+        didMutateConfigBeforeLoad = true
         let oldCacheKey = config.modelCatalogCacheKey
         self.config = newConfig
-        Self.saveConfigToDisk(newConfig)
+        let persistence = persistenceActor
+        Task {
+            await persistence.saveConfig(newConfig)
+        }
         notifyCredentialsChanged()
 
         let newCacheKey = newConfig.modelCatalogCacheKey
@@ -355,6 +649,7 @@ final class LCAgentSessionManager {
         credentialOverride: LCAgentCredentialOverride? = nil,
         force: Bool = false
     ) async {
+        await waitUntilLoaded()
         modelsFetchTask?.cancel()
         modelsFetchTask = nil
         modelsFetchGeneration &+= 1
@@ -393,7 +688,11 @@ final class LCAgentSessionManager {
                         fetchedAt: result.fetchedAt
                     )
                     self.modelCatalogCache[targetCacheKey] = entry
-                    Self.saveModelCatalogCacheToDisk(self.modelCatalogCache)
+                    let cacheSnapshot = self.modelCatalogCache
+                    let persistence = self.persistenceActor
+                    Task {
+                        await persistence.saveModelCatalogCache(cacheSnapshot)
+                    }
 
                     self.availableModels = result.models
                     self.isUsingFallbackModels = false
@@ -441,11 +740,16 @@ final class LCAgentSessionManager {
     }
 
     func applyFetchedModels(_ models: [LCAgentModelOption], for targetConfig: LCAgentProviderConfig) {
+        ensureLoaded()
         guard !models.isEmpty else { return }
         let now = Date()
         let cacheKey = targetConfig.modelCatalogCacheKey
         modelCatalogCache[cacheKey] = LCAgentCachedModelCatalogEntry(models: models, fetchedAt: now)
-        Self.saveModelCatalogCacheToDisk(modelCatalogCache)
+        let cacheSnapshot = modelCatalogCache
+        let persistence = persistenceActor
+        Task {
+            await persistence.saveModelCatalogCache(cacheSnapshot)
+        }
 
         if cacheKey == config.modelCatalogCacheKey || targetConfig.activeProvider == config.activeProvider {
             availableModels = models
@@ -476,7 +780,19 @@ final class LCAgentSessionManager {
         }
     }
 
-    private static func computeCredentialsConfigured(
+    nonisolated private static func computeAllCredentialsSnapshot(
+        for config: LCAgentProviderConfig
+    ) -> (map: [LCAgentProviderKind: Bool], activeConfigured: Bool) {
+        var map: [LCAgentProviderKind: Bool] = [:]
+        map.reserveCapacity(LCAgentProviderKind.allCases.count)
+        for provider in LCAgentProviderKind.allCases {
+            map[provider] = computeCredentialsConfigured(for: provider, config: config)
+        }
+        let activeConfigured = computeActiveCredentialsConfigured(config: config, map: map)
+        return (map, activeConfigured)
+    }
+
+    nonisolated private static func computeCredentialsConfigured(
         for provider: LCAgentProviderKind,
         config: LCAgentProviderConfig
     ) -> Bool {
@@ -508,7 +824,7 @@ final class LCAgentSessionManager {
         }
     }
 
-    private static func computeActiveCredentialsConfigured(
+    nonisolated private static func computeActiveCredentialsConfigured(
         config: LCAgentProviderConfig,
         map: [LCAgentProviderKind: Bool]
     ) -> Bool {
@@ -538,6 +854,12 @@ final class LCAgentSessionManager {
     // MARK: - Session Management
 
     func createNewSession(projectId: String? = nil) {
+        ensureLoaded()
+        didMutateSessionBeforeLoad = true
+        if projectId != nil {
+            didMutateProjectBeforeLoad = true
+        }
+        sessionSwitchGeneration &+= 1
         if isRunning {
             cancelRun()
         }
@@ -558,6 +880,7 @@ final class LCAgentSessionManager {
         }
         phaseText = "Ready"
         detailText = ""
+        resetLiveStreamingBuffers()
         liveText = ""
         liveThinking = ""
         liveWritePreview = nil
@@ -566,6 +889,8 @@ final class LCAgentSessionManager {
     }
 
     func switchSession(id: UUID) {
+        ensureLoaded()
+        didMutateSessionBeforeLoad = true
         guard id != currentThread.id else { return }
         if isRunning {
             cancelRun()
@@ -578,26 +903,34 @@ final class LCAgentSessionManager {
         runStartedAt = nil
         currentTurnIndex = 0
 
-        if let loaded = Self.loadThreadFromDisk(id: id) {
+        sessionSwitchGeneration &+= 1
+        let generation = sessionSwitchGeneration
+        let persistence = persistenceActor
+        Task { @MainActor [weak self] in
+            guard let loaded = await persistence.loadThread(id: id) else { return }
+            guard let self, self.sessionSwitchGeneration == generation, !self.isRunning else { return }
             var thread = loaded
             if Self.hasUnansweredToolCalls(in: thread.messages) {
                 thread.wasInterrupted = true
             }
-            currentThread = thread
-            lastErrorKind = thread.lastError.map { LCAgentError.classifyErrorKind(fromMessage: $0) }
-            if let pid = thread.projectId, projects.contains(where: { $0.id == pid }) {
-                activeProjectId = pid
+            self.currentThread = thread
+            self.lastErrorKind = thread.lastError.map { LCAgentError.classifyErrorKind(fromMessage: $0) }
+            if let pid = thread.projectId, self.projects.contains(where: { $0.id == pid }) {
+                self.activeProjectId = pid
             }
-            phaseText = thread.wasInterrupted ? "Interrupted" : "Ready"
-            detailText = thread.lastError ?? ""
-            liveText = ""
-            liveThinking = ""
-            liveWritePreview = nil
-            refreshStatusSummary()
+            self.phaseText = thread.wasInterrupted ? "Interrupted" : "Ready"
+            self.detailText = thread.lastError ?? ""
+            self.resetLiveStreamingBuffers()
+            self.liveText = ""
+            self.liveThinking = ""
+            self.liveWritePreview = nil
+            self.refreshStatusSummary()
         }
     }
 
     func deleteSession(id: UUID) {
+        ensureLoaded()
+        didMutateSessionBeforeLoad = true
         if id == currentThread.id && isRunning {
             cancelRun()
         }
@@ -605,48 +938,64 @@ final class LCAgentSessionManager {
             cancelActiveReview()
         }
 
-        let fm = FileManager.default
-        let threadURL = Self.threadFileURL(for: id)
-        if fm.fileExists(atPath: threadURL.path) {
-            try? fm.removeItem(at: threadURL)
+        sessions.removeAll { $0.id == id }
+        let updatedSummaries = sessions
+        let persistence = persistenceActor
+        Task {
+            await persistence.deleteThreadFile(id: id)
+            await persistence.saveSummaries(updatedSummaries)
         }
 
-        sessions.removeAll { $0.id == id }
-        Self.saveSessionSummariesToDisk(sessions)
-
         if id == currentThread.id {
+            sessionSwitchGeneration &+= 1
+            let generation = sessionSwitchGeneration
             clearPendingQuestionsState()
             reviewFindings = []
             queuedSteers = []
             runStartedAt = nil
             currentTurnIndex = 0
-            if let nextSummary = sessions.first,
-               var nextThread = Self.loadThreadFromDisk(id: nextSummary.id) {
-                if Self.hasUnansweredToolCalls(in: nextThread.messages) {
-                    nextThread.wasInterrupted = true
+            resetLiveStreamingBuffers()
+            liveText = ""
+            liveThinking = ""
+            liveWritePreview = nil
+
+            if let nextSummary = sessions.first {
+                let nextID = nextSummary.id
+                Task { @MainActor [weak self] in
+                    let loaded = await persistence.loadThread(id: nextID)
+                    guard let self, self.sessionSwitchGeneration == generation, !self.isRunning else { return }
+                    if var nextThread = loaded {
+                        if Self.hasUnansweredToolCalls(in: nextThread.messages) {
+                            nextThread.wasInterrupted = true
+                        }
+                        self.currentThread = nextThread
+                        self.lastErrorKind = nextThread.lastError.map { LCAgentError.classifyErrorKind(fromMessage: $0) }
+                        if let pid = nextThread.projectId, self.projects.contains(where: { $0.id == pid }) {
+                            self.activeProjectId = pid
+                        }
+                        self.phaseText = nextThread.wasInterrupted ? "Interrupted" : "Ready"
+                        self.detailText = nextThread.lastError ?? ""
+                    } else {
+                        self.currentThread = LCAgentSessionThread(projectId: self.activeProjectId)
+                        self.lastErrorKind = nil
+                        self.phaseText = "Ready"
+                        self.detailText = ""
+                    }
+                    self.refreshStatusSummary()
                 }
-                currentThread = nextThread
-                lastErrorKind = nextThread.lastError.map { LCAgentError.classifyErrorKind(fromMessage: $0) }
-                if let pid = nextThread.projectId, projects.contains(where: { $0.id == pid }) {
-                    activeProjectId = pid
-                }
-                phaseText = nextThread.wasInterrupted ? "Interrupted" : "Ready"
-                detailText = nextThread.lastError ?? ""
             } else {
                 currentThread = LCAgentSessionThread(projectId: activeProjectId)
                 lastErrorKind = nil
                 phaseText = "Ready"
                 detailText = ""
             }
-            liveText = ""
-            liveThinking = ""
-            liveWritePreview = nil
         }
 
         refreshStatusSummary()
     }
 
     func renameSession(id: UUID, title: String) {
+        ensureLoaded()
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -654,30 +1003,32 @@ final class LCAgentSessionManager {
             currentThread.title = trimmed
             currentThread.updatedAt = Date()
             let shouldSave = !currentThread.messages.isEmpty || sessions.contains(where: { $0.id == id })
-            persistCurrentThread(saveEvenIfEmpty: shouldSave)
+            persistCurrentThread(saveEvenIfEmpty: shouldSave, immediate: true)
             refreshStatusSummary()
             return
         }
 
-        if var loaded = Self.loadThreadFromDisk(id: id) {
-            loaded.title = trimmed
-            loaded.updatedAt = Date()
-            Self.saveThreadToDisk(loaded)
-
-            var updated = sessions
-            let summary = loaded.summary
-            updated.removeAll { $0.id == id }
-            updated.insert(summary, at: 0)
-            updated.sort { $0.updatedAt > $1.updatedAt }
-            sessions = updated
-            Self.saveSessionSummariesToDisk(updated)
-        } else if let idx = sessions.firstIndex(where: { $0.id == id }) {
+        let now = Date()
+        if let idx = sessions.firstIndex(where: { $0.id == id }) {
             var updated = sessions
             updated[idx].title = trimmed
-            updated[idx].updatedAt = Date()
+            updated[idx].updatedAt = now
             updated.sort { $0.updatedAt > $1.updatedAt }
             sessions = updated
-            Self.saveSessionSummariesToDisk(updated)
+        }
+        let persistence = persistenceActor
+        Task { @MainActor [weak self] in
+            let renamedSummary = await persistence.renameStoredSession(id: id, title: trimmed, updatedAt: now)
+            guard let self else { return }
+            if let summary = renamedSummary {
+                var updated = self.sessions
+                updated.removeAll { $0.id == id }
+                updated.insert(summary, at: 0)
+                updated.sort { $0.updatedAt > $1.updatedAt }
+                self.sessions = updated
+            }
+            await persistence.saveSummaries(self.sessions)
+            self.refreshStatusSummary()
         }
 
         refreshStatusSummary()
@@ -686,6 +1037,8 @@ final class LCAgentSessionManager {
     // MARK: - Project Management
 
     func selectProject(id: String?) {
+        ensureLoaded()
+        didMutateProjectBeforeLoad = true
         activeProjectId = id
         if !isRunning {
             currentThread.projectId = id
@@ -733,6 +1086,21 @@ final class LCAgentSessionManager {
         contextAttachments: [String] = [],
         imageAttachments: [LCAgentImageAttachment] = []
     ) {
+        if !hasCompletedInitialLoad {
+            ensureLoaded()
+            if let loadTask = initialLoadTask {
+                Task { @MainActor [weak self] in
+                    await loadTask.value
+                    self?.sendPrompt(
+                        rawPrompt,
+                        contextAttachments: contextAttachments,
+                        imageAttachments: imageAttachments
+                    )
+                }
+                return
+            }
+        }
+
         let trimmed = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedAttachments = contextAttachments
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -935,6 +1303,7 @@ final class LCAgentSessionManager {
         runStartedAt = nil
         currentTurnIndex = 0
         currentThread.wasInterrupted = false
+        resetLiveStreamingBuffers()
         liveText = ""
         liveThinking = ""
         liveWritePreview = nil
@@ -943,7 +1312,7 @@ final class LCAgentSessionManager {
 
         if !currentThread.messages.isEmpty {
             currentThread.updatedAt = Date()
-            persistCurrentThread(saveEvenIfEmpty: false)
+            persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
         }
 
         finishContinuedProcessingTask(success: false)
@@ -1180,13 +1549,18 @@ final class LCAgentSessionManager {
             currentThread.updatedAt = Date()
 
             let threadID = currentThread.id
-            let threadURL = Self.threadFileURL(for: threadID)
-            if FileManager.default.fileExists(atPath: threadURL.path) {
-                try? FileManager.default.removeItem(at: threadURL)
-            }
+            let persistence = persistenceActor
             if sessions.contains(where: { $0.id == threadID }) {
                 sessions.removeAll { $0.id == threadID }
-                Self.saveSessionSummariesToDisk(sessions)
+                let updatedSummaries = sessions
+                Task {
+                    await persistence.deleteThreadFile(id: threadID)
+                    await persistence.saveSummaries(updatedSummaries)
+                }
+            } else {
+                Task {
+                    await persistence.deleteThreadFile(id: threadID)
+                }
             }
             refreshStatusSummary()
             return
@@ -1667,6 +2041,61 @@ final class LCAgentSessionManager {
         return max(1, chars / 4)
     }
 
+    // MARK: - Streaming Token Coalescing (~60 ms)
+
+    private func appendLiveTextDelta(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        pendingTextDelta += delta
+        flushLiveStreamingBuffersIfDue()
+    }
+
+    private func appendLiveThinkingDelta(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        pendingThinkingDelta += delta
+        flushLiveStreamingBuffersIfDue()
+    }
+
+    private func flushLiveStreamingBuffersIfDue() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if lastLiveFlushUptime == 0 || (now &- lastLiveFlushUptime) >= Self.liveStreamingCoalesceIntervalNs {
+            flushLiveStreamingBuffers(force: true)
+        } else if liveFlushTimerTask == nil {
+            liveFlushTimerTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(60))
+                guard let self else { return }
+                self.liveFlushTimerTask = nil
+                guard !Task.isCancelled else { return }
+                self.flushLiveStreamingBuffers(force: true)
+            }
+        }
+    }
+
+    private func flushLiveStreamingBuffers(force: Bool) {
+        guard force || !pendingTextDelta.isEmpty || !pendingThinkingDelta.isEmpty else { return }
+        if force {
+            liveFlushTimerTask?.cancel()
+            liveFlushTimerTask = nil
+        }
+        guard !pendingTextDelta.isEmpty || !pendingThinkingDelta.isEmpty else { return }
+        if !pendingThinkingDelta.isEmpty {
+            liveThinking += pendingThinkingDelta
+            pendingThinkingDelta.removeAll(keepingCapacity: true)
+        }
+        if !pendingTextDelta.isEmpty {
+            liveText += pendingTextDelta
+            pendingTextDelta.removeAll(keepingCapacity: true)
+        }
+        lastLiveFlushUptime = DispatchTime.now().uptimeNanoseconds
+    }
+
+    private func resetLiveStreamingBuffers() {
+        liveFlushTimerTask?.cancel()
+        liveFlushTimerTask = nil
+        pendingTextDelta.removeAll(keepingCapacity: false)
+        pendingThinkingDelta.removeAll(keepingCapacity: false)
+        lastLiveFlushUptime = 0
+    }
+
     // MARK: - Core Agent Execution Loop
 
     private func startAgentLoop(
@@ -1684,6 +2113,7 @@ final class LCAgentSessionManager {
         currentThread.wasInterrupted = true
         currentThread.lastError = nil
         lastErrorKind = nil
+        resetLiveStreamingBuffers()
         liveText = ""
         liveThinking = ""
         liveWritePreview = nil
@@ -1785,6 +2215,7 @@ final class LCAgentSessionManager {
 
                 phaseText = turnIndex == 1 ? "Thinking…" : "Step \(turnIndex)…"
                 detailText = consecutiveEmptyReplies > 0 ? "Empty reply — retrying once…" : config.selectedModelID
+                resetLiveStreamingBuffers()
                 liveText = ""
                 liveThinking = ""
                 liveWritePreview = nil
@@ -1819,20 +2250,21 @@ final class LCAgentSessionManager {
                     try Task.checkCancellation()
                     switch event {
                     case .textDelta(let delta):
-                        liveText += delta
+                        appendLiveTextDelta(delta)
                         if phaseText != "Responding…" {
                             phaseText = "Responding…"
                             refreshStatusSummary()
                         }
 
                     case .thinkingDelta(let delta):
-                        liveThinking += delta
+                        appendLiveThinkingDelta(delta)
                         if phaseText != "Reasoning…" {
                             phaseText = "Reasoning…"
                             refreshStatusSummary()
                         }
 
                     case .toolInputDelta(let id, let name, let partialJSON):
+                        flushLiveStreamingBuffers(force: true)
                         let nextPhase = "Preparing \(name)…"
                         if phaseText != nextPhase {
                             phaseText = nextPhase
@@ -1849,6 +2281,7 @@ final class LCAgentSessionManager {
                         scannersByToolId[id] = scanner
 
                     case .retryStatus(let attempt, let delaySeconds, let reason):
+                        flushLiveStreamingBuffers(force: true)
                         if attempt <= 0 {
                             phaseText = "Using fallback…"
                             detailText = reason
@@ -1859,11 +2292,13 @@ final class LCAgentSessionManager {
                         refreshStatusSummary()
 
                     case .completedTurn(let blocks, let usage, _):
+                        flushLiveStreamingBuffers(force: true)
                         completedBlocks = blocks
                         completedUsage = usage
                     }
                 }
 
+                flushLiveStreamingBuffers(force: true)
                 try Task.checkCancellation()
 
                 var finalBlocks = completedBlocks ?? []
@@ -1876,6 +2311,7 @@ final class LCAgentSessionManager {
                     }
                 }
 
+                resetLiveStreamingBuffers()
                 liveText = ""
                 liveThinking = ""
                 liveWritePreview = nil
@@ -1947,12 +2383,13 @@ final class LCAgentSessionManager {
             activeRunTask = nil
             currentThread.wasInterrupted = false
             currentThread.updatedAt = Date()
+            resetLiveStreamingBuffers()
             liveText = ""
             liveThinking = ""
             liveWritePreview = nil
             phaseText = "Ready"
             detailText = ""
-            persistCurrentThread(saveEvenIfEmpty: false)
+            persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
             refreshStatusSummary()
             finishContinuedProcessingTask(success: true)
 
@@ -1962,6 +2399,7 @@ final class LCAgentSessionManager {
             )
         } catch is CancellationError {
             // Cancellation is finalized by cancelRun(); just ensure cleanup if cancelled externally.
+            resetLiveStreamingBuffers()
             if isRunning {
                 isRunning = false
                 activeRunProjectId = nil
@@ -1975,10 +2413,12 @@ final class LCAgentSessionManager {
                 liveWritePreview = nil
                 phaseText = "Stopped"
                 detailText = ""
+                persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
                 refreshStatusSummary()
                 finishContinuedProcessingTask(success: false)
             }
         } catch LCAgentError.cancelled {
+            resetLiveStreamingBuffers()
             if isRunning {
                 isRunning = false
                 activeRunProjectId = nil
@@ -1992,10 +2432,12 @@ final class LCAgentSessionManager {
                 liveWritePreview = nil
                 phaseText = "Stopped"
                 detailText = ""
+                persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
                 refreshStatusSummary()
                 finishContinuedProcessingTask(success: false)
             }
         } catch {
+            flushLiveStreamingBuffers(force: true)
             let scrubbed = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
             isRunning = false
             activeRunProjectId = nil
@@ -2007,12 +2449,13 @@ final class LCAgentSessionManager {
             currentThread.lastError = scrubbed
             lastErrorKind = LCAgentError.classifyErrorKind(from: error)
             currentThread.updatedAt = Date()
+            resetLiveStreamingBuffers()
             liveText = ""
             liveThinking = ""
             liveWritePreview = nil
             phaseText = "Error"
             detailText = scrubbed
-            persistCurrentThread(saveEvenIfEmpty: false)
+            persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
             refreshStatusSummary()
             finishContinuedProcessingTask(success: false)
 
@@ -2111,12 +2554,13 @@ final class LCAgentSessionManager {
                 activeRunTask = nil
                 currentThread.wasInterrupted = false
                 currentThread.updatedAt = Date()
+                resetLiveStreamingBuffers()
                 liveText = ""
                 liveThinking = ""
                 liveWritePreview = nil
                 phaseText = "Waiting for your answer"
                 detailText = "\(questions.count) question\(questions.count == 1 ? "" : "s")"
-                persistCurrentThread(saveEvenIfEmpty: true)
+                persistCurrentThread(saveEvenIfEmpty: true, immediate: true)
                 refreshStatusSummary()
                 finishContinuedProcessingTask(success: true)
 
@@ -2372,7 +2816,7 @@ final class LCAgentSessionManager {
         flushPartialAndRepairUnansweredToolCalls(partialResults: [], reason: reason)
     }
 
-    private static func unansweredToolCalls(in messages: [LCAgentMessage]) -> [LCAgentToolCall] {
+    nonisolated private static func unansweredToolCalls(in messages: [LCAgentMessage]) -> [LCAgentToolCall] {
         var answeredIds = Set<String>()
         for message in messages {
             for block in message.blocks {
@@ -2392,7 +2836,7 @@ final class LCAgentSessionManager {
         return unanswered
     }
 
-    private static func hasUnansweredToolCalls(in messages: [LCAgentMessage]) -> Bool {
+    nonisolated private static func hasUnansweredToolCalls(in messages: [LCAgentMessage]) -> Bool {
         !unansweredToolCalls(in: messages).isEmpty
     }
 
@@ -2604,7 +3048,7 @@ final class LCAgentSessionManager {
                 subtitle: subtitle
             )
             request.strategy = .fail
-            try BGTaskScheduler.shared.submit(request)
+            try await BGTaskScheduler.shared.submitTaskRequest(request)
         }.value
     }
 
@@ -2615,9 +3059,11 @@ final class LCAgentSessionManager {
         }
 
         activeContinuedTask = task
+        lastPublishedBGSubtitle = ""
         task.progress.totalUnitCount = 100
         task.progress.completedUnitCount = 1
-        task.updateTitle("LiveContainer Agent", subtitle: phaseText)
+        let initialSub = detailText.isEmpty ? phaseText : "\(phaseText) — \(detailText)"
+        updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: initialSub)
 
         task.expirationHandler = { [weak self] in
             Task { @MainActor [weak self] in
@@ -2629,14 +3075,14 @@ final class LCAgentSessionManager {
         bgProgressTickerTask = Task { @MainActor [weak self] in
             var ticks: Int64 = 1
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled, let self, self.isRunning, let activeTask = self.activeContinuedTask else {
                     break
                 }
-                ticks = min(ticks + 1, 95)
+                ticks = min(ticks + 5, 95)
                 activeTask.progress.completedUnitCount = ticks
                 let sub = self.detailText.isEmpty ? self.phaseText : "\(self.phaseText) — \(self.detailText)"
-                activeTask.updateTitle("LiveContainer Agent", subtitle: sub)
+                self.updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: sub)
             }
         }
     }
@@ -2644,13 +3090,14 @@ final class LCAgentSessionManager {
     private func handleContinuedProcessingExpired() {
         bgProgressTickerTask?.cancel()
         bgProgressTickerTask = nil
+        lastPublishedBGSubtitle = ""
         if let task = activeContinuedTask {
             activeContinuedTask = nil
             task.setTaskCompleted(success: false)
         }
         if isRunning {
             backgroundExecutionNote = "Background execution window expired. Open LiveContainer to continue."
-            persistCurrentThread(saveEvenIfEmpty: false)
+            persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
             postLocalNotificationIfBackgrounded(
                 title: "LiveContainer Agent Paused",
                 body: "Background time expired. Reopen LiveContainer to resume your session."
@@ -2679,7 +3126,10 @@ final class LCAgentSessionManager {
 
     private func updateContinuedTaskPresentation(title: String, subtitle: String) {
         #if os(iOS) && canImport(BackgroundTasks)
-        activeContinuedTask?.updateTitle(title, subtitle: subtitle)
+        guard let activeTask = activeContinuedTask else { return }
+        guard subtitle != lastPublishedBGSubtitle else { return }
+        lastPublishedBGSubtitle = subtitle
+        activeTask.updateTitle(title, subtitle: subtitle)
         #endif
     }
 
@@ -2687,6 +3137,7 @@ final class LCAgentSessionManager {
         #if os(iOS) && canImport(BackgroundTasks)
         bgProgressTickerTask?.cancel()
         bgProgressTickerTask = nil
+        lastPublishedBGSubtitle = ""
         if let task = activeContinuedTask {
             activeContinuedTask = nil
             if success {
@@ -2734,37 +3185,53 @@ final class LCAgentSessionManager {
 
     // MARK: - Disk Persistence
 
-    private func persistCurrentThread(saveEvenIfEmpty: Bool) {
+    private func persistCurrentThread(saveEvenIfEmpty: Bool, immediate: Bool = false) {
         guard saveEvenIfEmpty || !currentThread.messages.isEmpty else { return }
-        Self.saveThreadToDisk(currentThread)
 
-        let summary = currentThread.summary
+        let threadSnapshot = currentThread
+        let summary = threadSnapshot.summary
         var updated = sessions
         updated.removeAll { $0.id == summary.id }
         updated.insert(summary, at: 0)
         updated.sort { $0.updatedAt > $1.updatedAt }
         sessions = updated
-        Self.saveSessionSummariesToDisk(updated)
+
+        let summariesSnapshot = updated
+        let persistence = persistenceActor
+        Task {
+            await persistence.enqueueThread(
+                threadSnapshot,
+                summaries: summariesSnapshot,
+                immediate: immediate
+            )
+        }
     }
 
-    private static func threadFileURL(for id: UUID) -> URL {
+    nonisolated fileprivate static func threadFileURL(for id: UUID) -> URL {
         sessionsDirectoryURL.appendingPathComponent("\(id.uuidString).json")
     }
 
-    private static func makeEncoder() -> JSONEncoder {
+    nonisolated private static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         return encoder
     }
 
-    private static func makeDecoder() -> JSONDecoder {
+    nonisolated private static func makeCompactEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    nonisolated private static func makeDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
     }
 
-    private static func loadConfigFromDisk() -> LCAgentProviderConfig {
+    nonisolated private static func loadConfigFromDisk() -> LCAgentProviderConfig {
         guard let data = try? Data(contentsOf: configFileURL) else {
             return LCAgentProviderConfig()
         }
@@ -2774,7 +3241,7 @@ final class LCAgentSessionManager {
         return (try? JSONDecoder().decode(LCAgentProviderConfig.self, from: data)) ?? LCAgentProviderConfig()
     }
 
-    private static func saveConfigToDisk(_ config: LCAgentProviderConfig) {
+    nonisolated fileprivate static func saveConfigToDisk(_ config: LCAgentProviderConfig) {
         let fm = FileManager.default
         try? fm.createDirectory(at: agentDataRootURL, withIntermediateDirectories: true)
         if let data = try? makeEncoder().encode(config) {
@@ -2782,7 +3249,7 @@ final class LCAgentSessionManager {
         }
     }
 
-    private static func loadModelCatalogCacheFromDisk() -> [String: LCAgentCachedModelCatalogEntry] {
+    nonisolated private static func loadModelCatalogCacheFromDisk() -> [String: LCAgentCachedModelCatalogEntry] {
         guard let data = try? Data(contentsOf: modelCatalogCacheFileURL) else {
             return [:]
         }
@@ -2792,15 +3259,15 @@ final class LCAgentSessionManager {
         return (try? JSONDecoder().decode([String: LCAgentCachedModelCatalogEntry].self, from: data)) ?? [:]
     }
 
-    private static func saveModelCatalogCacheToDisk(_ cache: [String: LCAgentCachedModelCatalogEntry]) {
+    nonisolated fileprivate static func saveModelCatalogCacheToDisk(_ cache: [String: LCAgentCachedModelCatalogEntry]) {
         let fm = FileManager.default
         try? fm.createDirectory(at: agentDataRootURL, withIntermediateDirectories: true)
-        if let data = try? makeEncoder().encode(cache) {
+        if let data = try? makeCompactEncoder().encode(cache) {
             try? data.write(to: modelCatalogCacheFileURL, options: .atomic)
         }
     }
 
-    private static func loadSessionSummariesFromDisk() -> [LCAgentSessionSummary] {
+    nonisolated private static func loadSessionSummariesFromDisk() -> [LCAgentSessionSummary] {
         let fm = FileManager.default
         if let data = try? Data(contentsOf: sessionsIndexFileURL) {
             if let decoded = try? makeDecoder().decode([LCAgentSessionSummary].self, from: data) {
@@ -2835,15 +3302,15 @@ final class LCAgentSessionManager {
         return rebuilt
     }
 
-    private static func saveSessionSummariesToDisk(_ summaries: [LCAgentSessionSummary]) {
+    nonisolated fileprivate static func saveSessionSummariesToDisk(_ summaries: [LCAgentSessionSummary]) {
         let fm = FileManager.default
         try? fm.createDirectory(at: sessionsDirectoryURL, withIntermediateDirectories: true)
-        if let data = try? makeEncoder().encode(summaries) {
+        if let data = try? makeCompactEncoder().encode(summaries) {
             try? data.write(to: sessionsIndexFileURL, options: .atomic)
         }
     }
 
-    private static func loadThreadFromDisk(id: UUID) -> LCAgentSessionThread? {
+    nonisolated fileprivate static func loadThreadFromDisk(id: UUID) -> LCAgentSessionThread? {
         let url = threadFileURL(for: id)
         guard let data = try? Data(contentsOf: url) else { return nil }
         if let decoded = try? makeDecoder().decode(LCAgentSessionThread.self, from: data) {
@@ -2852,10 +3319,10 @@ final class LCAgentSessionManager {
         return try? JSONDecoder().decode(LCAgentSessionThread.self, from: data)
     }
 
-    private static func saveThreadToDisk(_ thread: LCAgentSessionThread) {
+    nonisolated fileprivate static func saveThreadToDisk(_ thread: LCAgentSessionThread) {
         let fm = FileManager.default
         try? fm.createDirectory(at: sessionsDirectoryURL, withIntermediateDirectories: true)
-        if let data = try? makeEncoder().encode(thread) {
+        if let data = try? makeCompactEncoder().encode(thread) {
             try? data.write(to: threadFileURL(for: thread.id), options: .atomic)
         }
     }

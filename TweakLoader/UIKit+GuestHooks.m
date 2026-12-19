@@ -1756,7 +1756,7 @@ static void UIKitGuestHooksInit(void) {
     swizzle(UIApplication.class, @selector(openURL:options:completionHandler:), @selector(hook_openURL:options:completionHandler:));
     swizzle(UIApplication.class, @selector(canOpenURL:), @selector(hook_canOpenURL:));
     swizzle(UIApplication.class, @selector(setDelegate:), @selector(hook_setDelegate:));
-    if (NSUserDefaults.isLiveProcess) {
+    if (NSUserDefaults.isLiveProcess && [NSUserDefaults.lcSharedDefaults integerForKey:@"LCMultitaskMode"] == 0) {
         swizzle(UIApplication.class, @selector(sendEvent:), @selector(hook_lc_sendEvent:));
     }
     swizzle(UIScene.class, @selector(scene:didReceiveActions:fromTransitionContext:), @selector(hook_scene:didReceiveActions:fromTransitionContext:));
@@ -2891,24 +2891,30 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
         return;
     }
     static CFAbsoluteTime sLastGuestTouchPostTime = 0;
-    BOOL hasTouchBegan = NO;
-    for (UITouch *touch in event.allTouches) {
-        if (touch.phase == UITouchPhaseBegan) {
-            hasTouchBegan = YES;
-            break;
-        }
-    }
+    static CFAbsoluteTime sLastPrefCheckTime = 0;
+    static BOOL sAutoHideDockVirtualWindow = NO;
+
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (hasTouchBegan || (now - sLastGuestTouchPostTime) >= 0.4) {
-        sLastGuestTouchPostTime = now;
-        CFNotificationCenterPostNotification(
-            CFNotificationCenterGetDarwinNotifyCenter(),
-            CFSTR("com.kdt.livecontainer.multitask.guestTouch"),
-            NULL,
-            NULL,
-            true
-        );
+    if ((now - sLastPrefCheckTime) >= 2.0) {
+        sLastPrefCheckTime = now;
+        NSUserDefaults *sharedDefaults = NSUserDefaults.lcSharedDefaults;
+        sAutoHideDockVirtualWindow = [sharedDefaults boolForKey:@"LCAutoHideMultitaskDock"] &&
+            ([sharedDefaults integerForKey:@"LCMultitaskMode"] == 0);
     }
+    if (!sAutoHideDockVirtualWindow) {
+        return;
+    }
+    if ((now - sLastGuestTouchPostTime) < 0.5) {
+        return;
+    }
+    sLastGuestTouchPostTime = now;
+    CFNotificationCenterPostNotification(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        CFSTR("com.kdt.livecontainer.multitask.guestTouch"),
+        NULL,
+        NULL,
+        true
+    );
 }
 
 + (BOOL)_wantsApplicationBehaviorAsExtension {

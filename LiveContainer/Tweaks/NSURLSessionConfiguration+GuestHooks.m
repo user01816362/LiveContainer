@@ -9,8 +9,11 @@
 
 @implementation NSURLSessionConfiguration(LiveContainerHook)
 - (void)hook_encodeWithCoder:(NSCoder *)coder {
-    // Fix background download failing in LiveProcess. We always overwrite sharedContainerIdentifier with ours.
-    self.sharedContainerIdentifier = LCSharedUtils.appGroupID;
+    // Fix background download failing in LiveProcess. Overwrite sharedContainerIdentifier only when a valid app group is available.
+    NSString *groupID = LCSharedUtils.appGroupID;
+    if (groupID.length > 0 && ![groupID isEqualToString:@"Unknown"]) {
+        self.sharedContainerIdentifier = groupID;
+    }
     [self hook_encodeWithCoder:coder];
 }
 @end

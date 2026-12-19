@@ -2613,15 +2613,6 @@ enum LCAgentLiveContainerTools {
 
     // MARK: - 11. app_clear_cache
 
-    private struct CacheCleanupAppSnap: Sendable {
-        let displayName: String
-        let bundlePath: String
-        let isBuiltInSideStore: Bool
-        let targets: [LCAppContainerTarget]
-        let stopAccessCallbacks: [@Sendable () -> Void]
-        let skippedExternalCount: Int
-    }
-
     private static func executeAppClearCache(
         args: [String: LCJSONValue],
         progressHandler: (@MainActor @Sendable (String, String) -> Void)?
@@ -2640,282 +2631,207 @@ enum LCAgentLiveContainerTools {
                 return errorOutcome("Provide 'bundle_id' or 'name' when scope='app'.")
             }
 
-            let prep: ToolResolution<(LCAppModel, CacheCleanupAppSnap)> = await MainActor.run {
+            let targetResult: ToolResolution<(app: LCAppModel, displayName: String, isBuiltIn: Bool)> = await MainActor.run {
                 let model = DataManager.shared.model
                 guard let app = LCAgentToolRegistry.findInstalledApp(in: model, bundleId: bundleId, name: name) else {
                     return .failure(appNotFoundOutcome(model: model, bundleId: bundleId, name: name))
                 }
-                guard let bundlePath = app.appInfo.bundlePath(), !bundlePath.isEmpty else {
-                    return .failure(errorOutcome("Cannot locate app bundle path for '\(app.displayName)'."))
-                }
-                let isBuiltIn = app.appInfo is BuiltInSideStoreAppInfo
-                var targets: [LCAppContainerTarget] = []
-                var stops: [@Sendable () -> Void] = []
-                var skippedExternal = 0
-                for c in app.uiContainers {
-                    if !c.folderName.isEmpty,
-                       (MultitaskManager.isUsing(container: c.folderName)
-                        || LCSharedUtils.getContainerUsingLCScheme(withFolderName: c.folderName) != nil) {
-                        continue
-                    }
-                    if let access = try? resolveAccessibleContainerURL(c) {
-                        targets.append(LCAppContainerTarget(url: access.url, needsSecurityScope: false))
-                        stops.append(access.stopAccess)
-                    } else if c.storageBookMark != nil {
-                        skippedExternal += 1
-                    }
-                }
-                return .success((app, CacheCleanupAppSnap(
-                    displayName: app.displayName,
-                    bundlePath: bundlePath,
-                    isBuiltInSideStore: isBuiltIn,
-                    targets: targets,
-                    stopAccessCallbacks: stops,
-                    skippedExternalCount: skippedExternal
-                )))
+                return .success((app, app.displayName, app.appInfo is BuiltInSideStoreAppInfo))
             }
 
-            let app: LCAppModel
-            let snap: CacheCleanupAppSnap
-            switch prep {
-            case .success(let pair):
-                app = pair.0
-                snap = pair.1
-            case .failure(let err):
-                return err
-            }
-            defer {
-                for stop in snap.stopAccessCallbacks { stop() }
+            let target: (app: LCAppModel, displayName: String, isBuiltIn: Bool)
+            switch targetResult {
+            case .success(let value): target = value
+            case .failure(let err): return err
             }
 
             await MainActor.run {
-                progressHandler?("Clearing cache…", snap.displayName)
+                progressHandler?("Clearing cache…", target.displayName)
             }
-            do {
-                let result = try await lcRunOffMain {
-                    try lcClearAppCacheAndTemp(bundlePath: snap.bundlePath, containerTargets: snap.targets)
-                }
 
-                await MainActor.run {
-                    app.appInfo.clearIconCache()
-                    if !snap.isBuiltInSideStore {
-                        if resetAutoCleanStats {
-                            app.appInfo.resetAutoCleanStats()
-                        } else if result.removedBytes > 0 {
-                            app.appInfo.recordAutoClean(withBytesSaved: result.removedBytes)
-                        }
+            let summary = await LCCacheCleaner.cleanApp(target.app, includeIconCache: false)
+
+            await MainActor.run {
+                if !target.isBuiltIn {
+                    if resetAutoCleanStats {
+                        target.app.appInfo.resetAutoCleanStats()
+                    } else if summary.bytesFreed > 0 {
+                        target.app.appInfo.recordAutoClean(withBytesSaved: summary.bytesFreed)
                     }
                 }
-                var notes: [String] = []
-                if snap.skippedExternalCount > 0 {
-                    notes.append("skipped \(snap.skippedExternalCount) unavailable external container(s)")
-                }
-                if resetAutoCleanStats && !snap.isBuiltInSideStore {
-                    notes.append("auto-clean stats reset")
-                }
-                let noteSuffix = notes.isEmpty ? "" : " (\(notes.joined(separator: "; ")))"
-                return LCAgentToolExecutionOutcome(
-                    content: result.removedItemCount > 0
-                        ? "Cleared \(result.removedItemCount) cache/temp item(s) for '\(snap.displayName)', freed \(formatBytes(result.removedBytes)) (\(formatMB(result.removedBytes)))\(noteSuffix)."
-                        : "No clearable cache or temp files were found for '\(snap.displayName)'\(noteSuffix)."
-                )
-            } catch {
-                return errorOutcome("Failed to clear cache for '\(snap.displayName)': \(error.localizedDescription)")
             }
 
+            var notes = formatCleanSummaryNotes(summary)
+            if resetAutoCleanStats && !target.isBuiltIn {
+                notes.append("auto-clean stats reset")
+            }
+            let noteSuffix = notes.isEmpty ? "" : " (\(notes.joined(separator: "; ")))"
+            return LCAgentToolExecutionOutcome(
+                content: summary.itemsRemoved > 0 || summary.bytesFreed > 0
+                    ? "Cleared \(summary.itemsRemoved) cache/temp item(s) for '\(target.displayName)', freed \(formatBytes(summary.bytesFreed)) (\(formatMB(summary.bytesFreed)))\(noteSuffix)."
+                    : "No clearable cache or temp files were found for '\(target.displayName)'\(noteSuffix)."
+            )
+
         case "icons":
-            let iconApps: [(app: LCAppModel, bundlePath: String?, isBuiltIn: Bool)] = await MainActor.run {
+            let (model, apps, appCount): (SharedModel, [LCAppModel], Int) = await MainActor.run {
                 let model = DataManager.shared.model
                 var seen = Set<ObjectIdentifier>()
                 var pool = model.isHiddenAppUnlocked ? (model.apps + model.hiddenApps) : model.apps
                 if UserDefaults.sideStoreExist() {
                     pool.append(LCAppModel(appInfo: BuiltInSideStoreAppInfo.shared))
                 }
-                var result: [(LCAppModel, String?, Bool)] = []
-                for app in pool where seen.insert(ObjectIdentifier(app)).inserted {
-                    result.append((app, app.appInfo.bundlePath(), app.appInfo is BuiltInSideStoreAppInfo))
-                }
-                return result
+                let unique = pool.filter { seen.insert(ObjectIdentifier($0)).inserted }
+                return (model, unique, unique.count)
             }
-            let includeSideStore = UserDefaults.sideStoreExist()
-            let bundlePaths = iconApps.compactMap(\.bundlePath)
-            let (beforeBytes, sideStoreResult): (Int64, LCCacheCleanupResult) = await Task.detached(priority: .userInitiated) {
-                var estimated: Int64 = 0
-                for bp in bundlePaths {
-                    let bundleURL = URL(fileURLWithPath: bp, isDirectory: true)
-                    estimated += (try? lcCalculateItemSize(at: bundleURL.appendingPathComponent("LCAppIconLight.png"))) ?? 0
-                    estimated += (try? lcCalculateItemSize(at: bundleURL.appendingPathComponent("LCAppIconDark.png"))) ?? 0
-                }
-                var sideStoreRemoved = LCCacheCleanupResult.empty
-                if includeSideStore {
-                    let sideStoreIconDir = LCPath.docPath
-                        .appendingPathComponent("SideStore/Library/Caches/BuiltInSideStoreIconCache", isDirectory: true)
-                    sideStoreRemoved = Self.clearDirectoryChildrenSafely(at: sideStoreIconDir, skipNames: [])
-                }
-                return (estimated, sideStoreRemoved)
-            }.value
-
             await MainActor.run {
-                for entry in iconApps {
-                    entry.app.appInfo.clearIconCache()
-                    if resetAutoCleanStats && !entry.isBuiltIn {
-                        entry.app.appInfo.resetAutoCleanStats()
+                progressHandler?("Clearing icon caches…", "\(appCount) app(s)")
+            }
+            let summary = await LCCacheCleaner.cleanDeep(
+                options: LCDeepCleanOptions(includeAppIconCaches: true),
+                sharedModel: model
+            )
+            if resetAutoCleanStats {
+                await MainActor.run {
+                    for app in apps where !(app.appInfo is BuiltInSideStoreAppInfo) {
+                        app.appInfo.resetAutoCleanStats()
                     }
                 }
             }
-            let freed = beforeBytes + sideStoreResult.removedBytes
-            let statsNote = resetAutoCleanStats ? " (auto-clean stats reset)" : ""
+            var notes = formatCleanSummaryNotes(summary)
+            if resetAutoCleanStats {
+                notes.append("auto-clean stats reset")
+            }
+            let noteSuffix = notes.isEmpty ? "" : " (\(notes.joined(separator: "; ")))"
             return LCAgentToolExecutionOutcome(
-                content: "Cleared icon caches for \(iconApps.count) app(s), freed ~\(formatBytes(freed))\(statsNote)."
+                content: "Cleared icon caches for \(appCount) app(s), removed \(summary.itemsRemoved) item(s), freed \(formatBytes(summary.bytesFreed)) (\(formatMB(summary.bytesFreed)))\(noteSuffix)."
             )
 
         case "host_caches":
-            let hasNonCompletedDownloads: Bool = await MainActor.run {
-                LCDownloadManager.shared.items.contains { $0.state != .completed }
-            }
             await MainActor.run {
                 progressHandler?("Clearing host caches…", "LiveContainer Library/Caches")
             }
-            let (result, skippedDownloads) = await Task.detached(priority: .userInitiated) {
-                Self.clearHostCachesDirectorySafely(skipDownloads: hasNonCompletedDownloads)
-            }.value
-            let dlNote = skippedDownloads ? " (preserved LCDownloads due to incomplete download item(s))" : ""
+            let summary = await LCCacheCleaner.cleanHostCachesSafe()
+            let notes = formatCleanSummaryNotes(summary)
+            let noteSuffix = notes.isEmpty ? "" : " (\(notes.joined(separator: "; ")))"
             return LCAgentToolExecutionOutcome(
-                content: result.removedItemCount > 0
-                    ? "Cleared \(result.removedItemCount) host cache item(s), freed \(formatBytes(result.removedBytes)) (\(formatMB(result.removedBytes)))\(dlNote)."
-                    : "Host Library/Caches is already clean\(dlNote)."
+                content: summary.itemsRemoved > 0 || summary.bytesFreed > 0
+                    ? "Cleared \(summary.itemsRemoved) host cache item(s), freed \(formatBytes(summary.bytesFreed)) (\(formatMB(summary.bytesFreed)))\(noteSuffix)."
+                    : "Host Library/Caches is already clean\(noteSuffix)."
             )
 
-        case "all_apps", "all":
-            let (appPairs, hasNonCompletedDownloads, activeContainers): ([(LCAppModel, CacheCleanupAppSnap)], Bool, Set<String>) = await MainActor.run {
+        case "all_apps":
+            let appEntries: [(app: LCAppModel, displayName: String, isBuiltIn: Bool)] = await MainActor.run {
                 let model = DataManager.shared.model
                 var seen = Set<ObjectIdentifier>()
                 var pool = model.isHiddenAppUnlocked ? (model.apps + model.hiddenApps) : model.apps
                 if UserDefaults.sideStoreExist() {
                     pool.append(LCAppModel(appInfo: BuiltInSideStoreAppInfo.shared))
                 }
-                var pairs: [(LCAppModel, CacheCleanupAppSnap)] = []
-                let runningContainers = collectActiveContainerFolderNames()
-
+                var entries: [(LCAppModel, String, Bool)] = []
                 for app in pool where seen.insert(ObjectIdentifier(app)).inserted {
-                    guard let bundlePath = app.appInfo.bundlePath(), !bundlePath.isEmpty else { continue }
-                    let isBuiltIn = app.appInfo is BuiltInSideStoreAppInfo
-                    var targets: [LCAppContainerTarget] = []
-                    var stops: [@Sendable () -> Void] = []
-                    var skippedExternal = 0
-                    for c in app.uiContainers {
-                        if !c.folderName.isEmpty && runningContainers.contains(c.folderName) {
-                            continue
-                        }
-                        if let access = try? resolveAccessibleContainerURL(c) {
-                            targets.append(LCAppContainerTarget(url: access.url, needsSecurityScope: false))
-                            stops.append(access.stopAccess)
-                        } else if c.storageBookMark != nil {
-                            skippedExternal += 1
-                        }
-                    }
-                    pairs.append((app, CacheCleanupAppSnap(
-                        displayName: app.displayName,
-                        bundlePath: bundlePath,
-                        isBuiltInSideStore: isBuiltIn,
-                        targets: targets,
-                        stopAccessCallbacks: stops,
-                        skippedExternalCount: skippedExternal
-                    )))
+                    entries.append((app, app.displayName, app.appInfo is BuiltInSideStoreAppInfo))
                 }
-                let incompleteDownloads = LCDownloadManager.shared.items.contains { $0.state != .completed }
-                return (pairs, incompleteDownloads, runningContainers)
-            }
-            defer {
-                for (_, snap) in appPairs {
-                    for stop in snap.stopAccessCallbacks { stop() }
-                }
+                return entries
             }
 
             var totalItems = 0
             var totalBytes: Int64 = 0
             var cleanedApps = 0
-            var totalSkippedExternal = 0
+            var skippedRunning: [String] = []
+            var warnings: [String] = []
 
-            for (index, pair) in appPairs.enumerated() {
-                let (app, snap) = pair
-                totalSkippedExternal += snap.skippedExternalCount
+            for (index, entry) in appEntries.enumerated() {
                 await MainActor.run {
-                    progressHandler?("Clearing app caches…", "\(index + 1)/\(appPairs.count) · \(snap.displayName)")
+                    progressHandler?("Clearing app caches…", "\(index + 1)/\(appEntries.count) · \(entry.displayName)")
                 }
-                if let res = try? await lcRunOffMain({
-                    try lcClearAppCacheAndTemp(bundlePath: snap.bundlePath, containerTargets: snap.targets)
-                }) {
-                    totalItems += res.removedItemCount
-                    totalBytes += res.removedBytes
-                    if res.removedItemCount > 0 { cleanedApps += 1 }
-                    await MainActor.run {
-                        app.appInfo.clearIconCache()
-                        if !snap.isBuiltInSideStore {
-                            if resetAutoCleanStats {
-                                app.appInfo.resetAutoCleanStats()
-                            } else if res.removedBytes > 0 {
-                                app.appInfo.recordAutoClean(withBytesSaved: res.removedBytes)
-                            }
+                let summary = await LCCacheCleaner.cleanApp(entry.app, includeIconCache: false)
+                totalItems += summary.itemsRemoved
+                totalBytes += summary.bytesFreed
+                if summary.itemsRemoved > 0 || summary.bytesFreed > 0 {
+                    cleanedApps += 1
+                }
+                skippedRunning.append(contentsOf: summary.skippedRunningContainers)
+                warnings.append(contentsOf: summary.warnings)
+
+                await MainActor.run {
+                    if !entry.isBuiltIn {
+                        if resetAutoCleanStats {
+                            entry.app.appInfo.resetAutoCleanStats()
+                        } else if summary.bytesFreed > 0 {
+                            entry.app.appInfo.recordAutoClean(withBytesSaved: summary.bytesFreed)
                         }
                     }
                 }
             }
 
-            var hostSummary = ""
-            if scope == "all" {
-                await MainActor.run {
-                    progressHandler?("Clearing LiveContainer caches & tmp…", "Scanning temporary and cache directories")
-                }
-                let hostCleanup = await Task.detached(priority: .userInitiated) {
-                    let tmpCleanup = Self.clearHostTempDirectorySafely(skipContainers: activeContainers)
-                    let (cacheCleanup, skippedDownloads) = Self.clearHostCachesDirectorySafely(skipDownloads: hasNonCompletedDownloads)
-                    return (
-                        items: tmpCleanup.removedItemCount + cacheCleanup.removedItemCount,
-                        bytes: tmpCleanup.removedBytes + cacheCleanup.removedBytes,
-                        skippedDownloads: skippedDownloads
-                    )
-                }.value
-
-                totalItems += hostCleanup.items
-                totalBytes += hostCleanup.bytes
-                let dlNote = hostCleanup.skippedDownloads ? "; preserved LCDownloads" : ""
-                hostSummary = " (including host Caches & tmp: \(hostCleanup.items) item(s), \(formatBytes(hostCleanup.bytes))\(dlNote))"
-            }
-
-            var extraNotes: [String] = []
-            if totalSkippedExternal > 0 {
-                extraNotes.append("skipped \(totalSkippedExternal) unavailable external container(s)")
-            }
+            let combined = LCCleanSummary(
+                bytesFreed: totalBytes,
+                itemsRemoved: totalItems,
+                skippedRunningContainers: skippedRunning,
+                warnings: warnings
+            )
+            var notes = formatCleanSummaryNotes(combined)
             if resetAutoCleanStats {
-                extraNotes.append("auto-clean stats reset")
+                notes.append("auto-clean stats reset")
             }
-            let extraSuffix = extraNotes.isEmpty ? "" : " [\(extraNotes.joined(separator: "; "))]"
+            let extraSuffix = notes.isEmpty ? "" : " [\(notes.joined(separator: "; "))]"
 
             return LCAgentToolExecutionOutcome(
-                content: "Cache cleanup (\(scope)) complete across \(appPairs.count) app(s) (\(cleanedApps) had clearable data): removed \(totalItems) item(s), freed \(formatBytes(totalBytes)) (\(formatMB(totalBytes)))\(hostSummary)\(extraSuffix)."
+                content: "Cache cleanup (all_apps) complete across \(appEntries.count) app(s) (\(cleanedApps) had clearable data): removed \(totalItems) item(s), freed \(formatBytes(totalBytes)) (\(formatMB(totalBytes)))\(extraSuffix)."
+            )
+
+        case "all":
+            let model = await MainActor.run { DataManager.shared.model }
+            await MainActor.run {
+                progressHandler?("Clearing caches & temp…", "All apps, App Groups, and host caches")
+            }
+            let summary = await LCCacheCleaner.cleanAllSafe(sharedModel: model)
+            if resetAutoCleanStats {
+                await MainActor.run {
+                    let model = DataManager.shared.model
+                    let pool = model.isHiddenAppUnlocked ? (model.apps + model.hiddenApps) : model.apps
+                    for app in pool where !(app.appInfo is BuiltInSideStoreAppInfo) {
+                        app.appInfo.resetAutoCleanStats()
+                    }
+                }
+            }
+            var notes = formatCleanSummaryNotes(summary)
+            if resetAutoCleanStats {
+                notes.append("auto-clean stats reset")
+            }
+            let extraSuffix = notes.isEmpty ? "" : " [\(notes.joined(separator: "; "))]"
+            return LCAgentToolExecutionOutcome(
+                content: "Cache cleanup (all) complete: removed \(summary.itemsRemoved) item(s), freed \(formatBytes(summary.bytesFreed)) (\(formatMB(summary.bytesFreed)))\(extraSuffix)."
             )
 
         case "temp":
-            let activeContainers: Set<String> = await MainActor.run {
-                collectActiveContainerFolderNames()
-            }
+            let model = await MainActor.run { DataManager.shared.model }
             await MainActor.run {
                 progressHandler?("Clearing temporary files…", "LiveContainer tmp/")
             }
-            let result = await Task.detached(priority: .userInitiated) {
-                Self.clearHostTempDirectorySafely(skipContainers: activeContainers)
-            }.value
-
+            let summary = await LCCacheCleaner.cleanHostTempSafe(sharedModel: model)
+            let notes = formatCleanSummaryNotes(summary)
+            let noteSuffix = notes.isEmpty ? "" : " (\(notes.joined(separator: "; ")))"
             return LCAgentToolExecutionOutcome(
-                content: result.removedItemCount > 0 || result.removedBytes > 0
-                    ? "Cleared \(result.removedItemCount) temporary item(s) (preserving active guest tmp & active LCStaging sessions), freed \(formatBytes(result.removedBytes)) (\(formatMB(result.removedBytes)))."
-                    : "Temporary directory is already clean (0 items removed; active guest tmp & active LCStaging sessions preserved)."
+                content: summary.itemsRemoved > 0 || summary.bytesFreed > 0
+                    ? "Cleared \(summary.itemsRemoved) temporary item(s), freed \(formatBytes(summary.bytesFreed)) (\(formatMB(summary.bytesFreed)))\(noteSuffix)."
+                    : "Temporary directory is already clean (0 items removed)\(noteSuffix)."
             )
 
         default:
             return errorOutcome("Unsupported cache scope '\(scope)'.")
         }
+    }
+
+    private static func formatCleanSummaryNotes(_ summary: LCCleanSummary) -> [String] {
+        var notes: [String] = []
+        if !summary.skippedRunningContainers.isEmpty {
+            notes.append("skipped \(summary.skippedRunningContainers.count) running container(s)")
+        }
+        if !summary.warnings.isEmpty {
+            notes.append("\(summary.warnings.count) warning(s): \(summary.warnings.prefix(2).joined(separator: "; "))")
+        }
+        return notes
     }
 
     // MARK: - 12. app_write_data_file
@@ -4692,55 +4608,6 @@ enum LCAgentLiveContainerTools {
             app.appInfo.dataUUID = nil
         }
         app.appInfo.containers = app.uiContainers
-    }
-
-    @MainActor
-    private static func collectActiveContainerFolderNames() -> Set<String> {
-        var running = Set<String>()
-        for a in DataManager.shared.model.apps + DataManager.shared.model.hiddenApps {
-            for c in a.uiContainers {
-                guard !c.folderName.isEmpty else { continue }
-                if MultitaskManager.isUsing(container: c.folderName)
-                    || LCSharedUtils.getContainerUsingLCScheme(withFolderName: c.folderName) != nil {
-                    running.insert(c.folderName)
-                }
-            }
-        }
-        return running
-    }
-
-    private static func clearHostTempDirectorySafely(skipContainers: Set<String>) -> LCCacheCleanupResult {
-        let fm = FileManager.default
-        let stagingDirURL = LCPackageStagingManager.stagingBaseDirectoryURL(fileManager: fm)
-        var skipNames = skipContainers
-        skipNames.insert(stagingDirURL.lastPathComponent)
-
-        var result = clearDirectoryChildrenSafely(at: fm.temporaryDirectory, skipNames: skipNames)
-
-        // Clean only stale staging sessions while preserving active LCPackageStagingManager sessions.
-        let beforeStagingCount = ((try? fm.contentsOfDirectory(atPath: stagingDirURL.path)) ?? []).count
-        let beforeStagingBytes = (try? lcCalculateItemSize(at: stagingDirURL)) ?? 0
-        LCPackageStagingManager.cleanupStaleStagingDirectories(fileManager: fm)
-        let afterStagingCount = ((try? fm.contentsOfDirectory(atPath: stagingDirURL.path)) ?? []).count
-        let afterStagingBytes = (try? lcCalculateItemSize(at: stagingDirURL)) ?? 0
-        let removedStagingItems = max(0, beforeStagingCount - afterStagingCount)
-        let removedStagingBytes = max(0, beforeStagingBytes - afterStagingBytes)
-        result = result + LCCacheCleanupResult(removedItemCount: removedStagingItems, removedBytes: removedStagingBytes)
-        return result
-    }
-
-    private static func clearHostCachesDirectorySafely(skipDownloads: Bool) -> (result: LCCacheCleanupResult, skippedDownloads: Bool) {
-        let fm = FileManager.default
-        guard let cachesDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-            return (.empty, false)
-        }
-        var skipCaches: Set<String> = ["StudioModuleCache"]
-        let downloadsExists = fm.fileExists(atPath: cachesDir.appendingPathComponent("LCDownloads").path)
-        if skipDownloads {
-            skipCaches.insert("LCDownloads")
-        }
-        let cleaned = clearDirectoryChildrenSafely(at: cachesDir, skipNames: skipCaches)
-        return (cleaned, skipDownloads && downloadsExists)
     }
 
     @MainActor

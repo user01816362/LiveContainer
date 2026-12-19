@@ -68,7 +68,13 @@ static BOOL LCEnsureExistingAncestorWithinRoot(NSString *candidateParentDir, NSS
     return LCIsResolvedPathWithinRoot(probe, canonicalRoot, rootPrefix);
 }
 
-static void LCUpdateProgressFromArchive(struct archive *a, NSProgress *progress, int64_t totalBytes) {
+static void LCUpdateProgressFromArchive(
+    struct archive *a,
+    NSProgress *progress,
+    int64_t totalBytes,
+    int64_t *lastReportedUnits,
+    CFAbsoluteTime *lastReportTime
+) {
     if (!progress || !a || totalBytes <= 0) {
         return;
     }
@@ -77,12 +83,39 @@ static void LCUpdateProgressFromArchive(struct archive *a, NSProgress *progress,
     if (clamped > totalBytes) {
         clamped = totalBytes;
     }
-    if (clamped > progress.completedUnitCount) {
+    int64_t prevUnits = lastReportedUnits ? *lastReportedUnits : progress.completedUnitCount;
+    if (clamped <= prevUnits) {
+        return;
+    }
+    int64_t minDelta = totalBytes / 100;
+    if (minDelta < 1) {
+        minDelta = 1;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL deltaReached = (clamped - prevUnits) >= minDelta;
+    BOOL timeReached = !lastReportTime || (now - *lastReportTime) >= 0.05;
+    BOOL isFinal = (clamped >= totalBytes);
+    if (deltaReached || timeReached || isFinal) {
         progress.completedUnitCount = clamped;
+        if (lastReportedUnits) {
+            *lastReportedUnits = clamped;
+        }
+        if (lastReportTime) {
+            *lastReportTime = now;
+        }
     }
 }
 
-static int copy_data(struct archive *ar, struct archive *aw, NSProgress *progress, int64_t totalBytes, BOOL *outCancelled, NSString **outErrorMessage) {
+static int copy_data(
+    struct archive *ar,
+    struct archive *aw,
+    NSProgress *progress,
+    int64_t totalBytes,
+    int64_t *lastReportedUnits,
+    CFAbsoluteTime *lastReportTime,
+    BOOL *outCancelled,
+    NSString **outErrorMessage
+) {
     int r;
     const void *buff;
     size_t size;
@@ -97,7 +130,7 @@ static int copy_data(struct archive *ar, struct archive *aw, NSProgress *progres
         }
         r = archive_read_data_block(ar, &buff, &size, &offset);
         if (r == ARCHIVE_EOF) {
-            LCUpdateProgressFromArchive(ar, progress, totalBytes);
+            LCUpdateProgressFromArchive(ar, progress, totalBytes, lastReportedUnits, lastReportTime);
             return ARCHIVE_OK;
         }
         if (r < ARCHIVE_OK) {
@@ -116,7 +149,7 @@ static int copy_data(struct archive *ar, struct archive *aw, NSProgress *progres
             }
             return (int)writeResult;
         }
-        LCUpdateProgressFromArchive(ar, progress, totalBytes);
+        LCUpdateProgressFromArchive(ar, progress, totalBytes, lastReportedUnits, lastReportTime);
     }
 }
 
@@ -181,7 +214,7 @@ NSString * _Nullable LCExtractArchiveAtPath(
     archive_write_disk_set_options(ext, flags);
     archive_write_disk_set_standard_lookup(ext);
 
-    int r = archive_read_open_filename(a, fileToExtract.fileSystemRepresentation, 10240);
+    int r = archive_read_open_filename(a, fileToExtract.fileSystemRepresentation, 131072);
     if (r != ARCHIVE_OK) {
         const char *openErr = archive_error_string(a);
         NSString *errorMessage = isZstdMagic
@@ -194,6 +227,8 @@ NSString * _Nullable LCExtractArchiveAtPath(
 
     NSString *errorMessage = nil;
     struct archive_entry *entry = NULL;
+    int64_t lastReportedUnits = 0;
+    CFAbsoluteTime lastReportTime = CFAbsoluteTimeGetCurrent();
 
     for (;;) {
         if (progress && progress.isCancelled) {
@@ -317,7 +352,7 @@ NSString * _Nullable LCExtractArchiveAtPath(
         if (archive_entry_size(entry) > 0) {
             BOOL cancelled = NO;
             NSString *copyErr = nil;
-            r = copy_data(a, ext, progress, totalBytes, &cancelled, &copyErr);
+            r = copy_data(a, ext, progress, totalBytes, &lastReportedUnits, &lastReportTime, &cancelled, &copyErr);
             if (cancelled) {
                 errorMessage = @"Extraction cancelled.";
                 break;
@@ -327,7 +362,7 @@ NSString * _Nullable LCExtractArchiveAtPath(
                 break;
             }
         } else {
-            LCUpdateProgressFromArchive(a, progress, totalBytes);
+            LCUpdateProgressFromArchive(a, progress, totalBytes, &lastReportedUnits, &lastReportTime);
         }
 
         r = archive_write_finish_entry(ext);

@@ -43,6 +43,7 @@ struct LCSettingsView: View {
     @StateObject private var certificateImportAlert = YesNoHelper()
     @StateObject private var certificateImportFromBuiltInSideStoreAlert = YesNoHelper()
     @StateObject private var certificateRemoveAlert = YesNoHelper()
+    @StateObject private var nukeSideStoreAlert = YesNoHelper()
     @StateObject private var certificateImportFileAlert = AlertHelper<URL>()
     @StateObject private var certificateImportPasswordAlert = InputHelper()
 
@@ -223,6 +224,64 @@ struct LCSettingsView: View {
                 }
 
                 Section {
+                    Toggle(isOn: $dynamicColors) {
+                        Text("lc.settings.dynamicColors".loc)
+                    }
+                    Toggle(isOn: $darkModeIcon) {
+                        Text("lc.settings.darkModeIcon".loc)
+                    }
+                    Toggle(isOn: $frameShortIcon) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("lc.settings.FrameIcon".loc)
+                            Text("lc.settings.FrameIconDesc".loc)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("lc.settings.interface".loc)
+                } footer: {
+                    Text("lc.settings.dynamicColors.desc".loc)
+                }
+
+                Section {
+                    Toggle(isOn: $dontSignApp) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("lc.settings.dontSign".loc)
+                            Text("lc.settings.dontSignDesc".loc)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Toggle(isOn: $editBeforeInstall) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("lc.settings.editBeforeInstall".loc)
+                            Text("lc.settings.editBeforeInstallDesc".loc)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("Signing & Installation")
+                }
+
+                Section {
+                    Toggle(isOn: $silentSwitchApp) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("lc.settings.silentSwitchApp".loc)
+                            Text("lc.settings.silentSwitchAppDesc".loc)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Toggle(isOn: $silentOpenWebPage) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("lc.settings.silentOpenWebPage".loc)
+                            Text("lc.settings.silentOpenWebPageDesc".loc)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Picker(selection: $selected32BitEmulator) {
                         Text("lc.common.none".loc).tag("")
                         ForEach(sharedModel.arm32EmuApps, id: \.self) { app in
@@ -231,82 +290,21 @@ struct LCSettingsView: View {
                     } label: {
                         Text("lc.settings.selected32BitEmulator".loc)
                     }
-                }
-
-                Section{
-                    Toggle(isOn: $dynamicColors) {
-                        Text("lc.settings.dynamicColors".loc)
-                    }
-                    Toggle(isOn: $darkModeIcon) {
-                        Text("lc.settings.darkModeIcon".loc)
-                    }
-
-                } header: {
-                    Text("lc.settings.interface".loc)
-                } footer: {
-                    Text("lc.settings.dynamicColors.desc".loc)
-                }
-                Section{
-                    Toggle(isOn: $frameShortIcon) {
-                        Text("lc.settings.FrameIcon".loc)
-                    }
-                } header: {
-                    Text("lc.common.miscellaneous".loc)
-                } footer: {
-                    Text("lc.settings.FrameIconDesc".loc)
-                }
-
-                Section {
-                    Toggle(isOn: $silentSwitchApp) {
-                        Text("lc.settings.silentSwitchApp".loc)
-                    }
-                } footer: {
-                    Text("lc.settings.silentSwitchAppDesc".loc)
-                }
-
-                Section {
-                    Toggle(isOn: $silentOpenWebPage) {
-                        Text("lc.settings.silentOpenWebPage".loc)
-                    }
-                } footer: {
-                    Text("lc.settings.silentOpenWebPageDesc".loc)
-                }
-
-                if sharedModel.isHiddenAppUnlocked {
-                    Section {
+                    if sharedModel.isHiddenAppUnlocked {
                         Toggle(isOn: $strictHiding) {
-                            Text("lc.settings.strictHiding".loc)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("lc.settings.strictHiding".loc)
+                                Text("lc.settings.strictHidingDesc".loc)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         .onChange(of: strictHiding) { _, _ in
                             LCLaunchCatalogSync.syncFromSharedModel()
                         }
-                    } footer: {
-                        Text("lc.settings.strictHidingDesc".loc)
                     }
-                }
-
-                Section {
-                    Toggle(isOn: $dontSignApp) {
-                        Text("lc.settings.dontSign".loc)
-                    }
-                } footer: {
-                    Text("lc.settings.dontSignDesc".loc)
-                }
-
-                Section {
-                    Toggle(isOn: $editBeforeInstall) {
-                        Text("lc.settings.editBeforeInstall".loc)
-                    }
-                } footer: {
-                    Text("lc.settings.editBeforeInstallDesc".loc)
-                }
-
-                Section {
-                    Button {
-                        clearNotifications()
-                    } label: {
-                        Text("lc.settings.clearNotifications".loc)
-                    }
+                } header: {
+                    Text("Launch Behavior")
                 }
 
                 Section {
@@ -322,6 +320,13 @@ struct LCSettingsView: View {
                     } label: {
                         Text("lc.settings.dataManagement".loc)
                     }
+                    Button {
+                        clearNotifications()
+                    } label: {
+                        Text("lc.settings.clearNotifications".loc)
+                    }
+                } header: {
+                    Text("Storage & Data")
                 }
 
                 Section {
@@ -362,7 +367,7 @@ struct LCSettingsView: View {
                         }
                 }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                    .background(Color(UIColor.systemGroupedBackground))
+                    .background { Color(UIColor.systemGroupedBackground) }
                     .listRowInsets(EdgeInsets())
 
                 if sharedModel.developerMode {
@@ -465,6 +470,19 @@ struct LCSettingsView: View {
                 }
             } message: {
                 Text("lc.settings.removeCertificateDesc".loc)
+            }
+            .alert("Nuke Built-in SideStore?", isPresented: $nukeSideStoreAlert.show) {
+                Button(role: .destructive) {
+                    nukeSideStoreAlert.close(result: true)
+                } label: {
+                    Text("lc.common.delete".loc)
+                }
+
+                Button("lc.common.cancel".loc, role: .cancel) {
+                    nukeSideStoreAlert.close(result: false)
+                }
+            } message: {
+                Text("This permanently deletes the Built-in SideStore database and installed SideStore app files from the App Group container. This action cannot be undone.")
             }
             .alert("lc.settings.importCertFromBuiltinSideStore".loc, isPresented: $certificateImportFromBuiltInSideStoreAlert.show) {
                 Button {
@@ -740,16 +758,26 @@ struct LCSettingsView: View {
     }
 
     func nukeSideStore() async {
-        guard let doRemove = await certificateRemoveAlert.open(), doRemove else {
+        guard let doRemove = await nukeSideStoreAlert.open(), doRemove else {
             return
         }
         do {
             let fm = FileManager.default
             let sidestoreAppGroupURL = LCPath.lcGroupDocPath.deletingLastPathComponent()
-            try fm.removeItem(at: sidestoreAppGroupURL.appendingPathComponent("Database"))
-            try fm.removeItem(at: sidestoreAppGroupURL.appendingPathComponent("Apps"))
+            let databaseURL = sidestoreAppGroupURL.appendingPathComponent("Database")
+            let appsURL = sidestoreAppGroupURL.appendingPathComponent("Apps")
+            if fm.fileExists(atPath: databaseURL.path) {
+                try fm.removeItem(at: databaseURL)
+            }
+            if fm.fileExists(atPath: appsURL.path) {
+                try fm.removeItem(at: appsURL)
+            }
+            LCAppStorageSizeStore.shared.invalidateAllData()
+            successInfo = "Built-in SideStore database and apps were removed."
+            successShow = true
         } catch {
-            print("wtf \(error)")
+            errorInfo = error.localizedDescription
+            errorShow = true
         }
     }
 

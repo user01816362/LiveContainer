@@ -3,6 +3,7 @@
 //  LiveContainerSwiftUI
 //
 
+import Combine
 import Foundation
 import os
 import SwiftUI
@@ -23,6 +24,10 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
     private let bannerView = LCAppBannerRootView()
     private(set) var configuration: LCAppBannerConfiguration
     private let exportTemporaryDirectoryLock = OSAllocatedUnfairLock<URL?>(initialState: nil)
+    private var sizeCancellable: AnyCancellable?
+    private var boundSizeModelKey: String?
+    private var downloadProgressCancellable: AnyCancellable?
+    private var boundDownloadTaskId: UUID?
 
     init(delegate: LCAppBannerDelegate, config: LCAppBannerConfiguration) {
         self.delegate = delegate
@@ -53,7 +58,18 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in
             self.refreshView()
+            self.bannerView.invalidateIntrinsicContentSize()
+            self.bannerView.setNeedsLayout()
         }
+
+        bindStorageSizeSubscription(for: configuration.model, forceRebind: true)
+        bindDownloadProgressSubscription(for: configuration.activeDownload)
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        bindStorageSizeSubscription(for: configuration.model)
+        LCAppStorageSizeStore.shared.requestScan(for: configuration.model, highPriority: true)
     }
 
     deinit {
@@ -76,6 +92,54 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
             activeDownload: activeDownload
         )
         refreshView()
+        let modelChanged = bindStorageSizeSubscription(for: model)
+        if modelChanged && viewIfLoaded?.window != nil {
+            LCAppStorageSizeStore.shared.requestScan(for: model, highPriority: true)
+        }
+        bindDownloadProgressSubscription(for: activeDownload)
+    }
+
+    @discardableResult
+    private func bindStorageSizeSubscription(for model: LCAppModel, forceRebind: Bool = false) -> Bool {
+        let modelKey = model.appInfo.relativeBundlePath ?? model.bundleIdentifier
+        guard forceRebind || boundSizeModelKey != modelKey || sizeCancellable == nil else {
+            return false
+        }
+        boundSizeModelKey = modelKey
+        sizeCancellable?.cancel()
+
+        let cachedSnapshot = LCAppStorageSizeStore.shared.snapshot(for: model)
+        bannerView.updateStorageSize(cachedSnapshot, model: model)
+
+        sizeCancellable = LCAppStorageSizeStore.shared.subscribe(for: model) { [weak self] snapshot in
+            guard let self else { return }
+            self.bannerView.updateStorageSize(snapshot, model: self.configuration.model)
+        }
+        return true
+    }
+
+    private func bindDownloadProgressSubscription(for activeDownload: LCDownloadTaskItem?) {
+        guard let task = activeDownload else {
+            boundDownloadTaskId = nil
+            downloadProgressCancellable?.cancel()
+            downloadProgressCancellable = nil
+            return
+        }
+        guard boundDownloadTaskId != task.id || downloadProgressCancellable == nil else {
+            return
+        }
+        boundDownloadTaskId = task.id
+        downloadProgressCancellable?.cancel()
+
+        let currentProgress = LCDownloadManager.shared.progressStore.progress(for: task.id)
+        bannerView.updateDownloadProgress(currentProgress > 0 ? currentProgress : task.progress)
+
+        downloadProgressCancellable = LCDownloadManager.shared.progressPublisher(for: task.id)
+            .sink { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    self?.bannerView.updateDownloadProgress(progress)
+                }
+            }
     }
 
     private func refreshView() {
@@ -93,8 +157,8 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
     @objc private func bannerDoubleTapped(_ gestureRecognizer: UITapGestureRecognizer) {
         let location = gestureRecognizer.location(in: bannerView.runControl)
         let updateLoc = gestureRecognizer.location(in: bannerView.updateButton)
-        guard !bannerView.runControl.bounds.contains(location),
-              !(!bannerView.updateButton.isHidden && bannerView.updateButton.bounds.contains(updateLoc)) else {
+        guard !bannerView.runControl.point(inside: location, with: nil),
+              !(!bannerView.updateButton.isHidden && bannerView.updateButton.point(inside: updateLoc, with: nil)) else {
             return
         }
         openSettings()
@@ -186,12 +250,14 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
         // 1. Containers Picker (Equivalent to a Menu with single selection)
         if model.uiContainers.count > 1 {
             let containerActions = model.uiContainers.map { [weak self] container in
-                UIAction(
-                    title: container.name,
+                let displayName = LCAppBannerRootView.displayContainerInfo(for: container, in: model.uiContainers).name
+                return UIAction(
+                    title: displayName,
                     state: container == model.uiSelectedContainer ? .on : .off
                 ) { _ in
                     model.uiSelectedContainer = container
                     self?.refreshView()
+                    self?.bannerView.updateStorageSize(LCAppStorageSizeStore.shared.snapshot(for: model), model: model)
                 }
             }
             menuChildren.append(UIMenu(title: "Containers", options: .displayInline, children: containerActions))
@@ -353,7 +419,22 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
             image: UIImage(systemName: "square.on.square")
         ) { [weak self] _ in
             Task { [weak self] in
-                await self?.cloneApp()
+                await self?.performCloneApp()
+            }
+        })
+
+        let isAnyContainerRunning = model.uiContainers.contains { container in
+            MultitaskManager.isUsing(container: container.folderName)
+                || LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) != nil
+        }
+        let clearCacheAttributes: UIMenuElement.Attributes = (model.isAppRunning || isAnyContainerRunning) ? [.disabled] : []
+        sectionChildren.append(UIAction(
+            title: "Clear Cache & Temp",
+            image: UIImage(systemName: "sparkles"),
+            attributes: clearCacheAttributes
+        ) { [weak self] _ in
+            Task { [weak self] in
+                await self?.clearCacheAndTemp()
             }
         })
 
@@ -561,9 +642,13 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
                 throw CocoaError(.fileNoSuchFile)
             }
 
+            let relativeBundlePath = appInfo.relativeBundlePath
             let fileManager = FileManager.default
             try fileManager.removeItem(atPath: bundlePath)
             delegate.removeApp(app: configuration.model)
+            if let relativeBundlePath {
+                LCAppStorageSizeStore.shared.invalidateApp(relativeBundlePath: relativeBundlePath, includeBundle: true)
+            }
 
             if shouldRemoveAppFolders {
                 for container in containers {
@@ -578,11 +663,64 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
                     LCSharedUtils.removeWebKitDataStore(forContainerUUID: dataUUID)
                     try? fileManager.removeItem(at: fileManager.temporaryDirectory.appendingPathComponent(dataUUID, isDirectory: true))
                     DataManager.shared.model.appDataFolderNames.removeAll { $0 == dataUUID }
+                    LCAppStorageSizeStore.shared.invalidateContainer(folderName: dataUUID)
                 }
             }
         } catch {
             showError(error.localizedDescription)
         }
+    }
+
+    private func performCloneApp() async {
+        let existingPaths = Set(DataManager.shared.model.apps.compactMap { $0.appInfo.relativeBundlePath })
+        await cloneApp()
+        if let sourcePath = configuration.model.appInfo.relativeBundlePath {
+            LCAppStorageSizeStore.shared.invalidateApp(relativeBundlePath: sourcePath, includeBundle: true)
+        }
+        for app in DataManager.shared.model.apps {
+            if let newPath = app.appInfo.relativeBundlePath, !existingPaths.contains(newPath) {
+                LCAppStorageSizeStore.shared.invalidateApp(relativeBundlePath: newPath, includeBundle: true)
+                LCAppStorageSizeStore.shared.requestScan(for: app, highPriority: true)
+            }
+        }
+    }
+
+    private func clearCacheAndTemp() async {
+        let model = configuration.model
+        let summary = await LCCacheCleaner.cleanApp(model)
+        if let snapshot = LCAppStorageSizeStore.shared.snapshot(for: model) {
+            bannerView.updateStorageSize(snapshot, model: model)
+        }
+        LCAppStorageSizeStore.shared.requestScan(for: model, highPriority: true)
+
+        let message: String
+        if summary.bytesFreed > 0 {
+            let formatted = LCAppStorageSizeStore.formatBytes(summary.bytesFreed)
+            if !summary.skippedRunningContainers.isEmpty {
+                message = "Freed \(formatted) (\(summary.skippedRunningContainers.count) running container(s) skipped)."
+            } else {
+                message = "Freed \(formatted)"
+            }
+        } else if !summary.skippedRunningContainers.isEmpty {
+            message = "Skipped running container(s); stop the app first to clear its cache."
+        } else if let firstWarning = summary.warnings.first {
+            message = firstWarning
+        } else {
+            message = "Already clean — no cache or temp files found."
+        }
+        showCleanResultAlert(title: "Cache & Temp Cleared", message: message)
+    }
+
+    private func showCleanResultAlert(title: String, message: String) {
+        guard let window = viewIfLoaded?.window,
+              let presenter = UIApplication.shared.lcTopmostViewController(in: window),
+              !presenter.isBeingDismissed,
+              presenter.presentedViewController == nil else {
+            return
+        }
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "lc.common.ok".loc, style: .default))
+        presenter.present(alert, animated: true)
     }
 
 

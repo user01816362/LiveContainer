@@ -72,6 +72,7 @@ final class RefreshHandler: NSObject, RefreshServer, @unchecked Sendable {
         var refreshContinuation: CheckedContinuation<Void, any Error>? = nil
         var launchContinuation: CheckedContinuation<Void, any Error>? = nil
         var launchTimeoutTask: Task<Void, Never>? = nil
+        var hasFinishedLaunching: Bool = false
         var progress: Progress? = nil
         var listener: NSXPCListener? = nil
         var sideStorePid: Int32 = 0
@@ -160,7 +161,10 @@ final class RefreshHandler: NSObject, RefreshServer, @unchecked Sendable {
             guard let ext else {
                 return
             }
-            state.withLockUnchecked { $0.ext = ext }
+            state.withLockUnchecked { s in
+                s.ext = ext
+                s.hasFinishedLaunching = false
+            }
             
             ext.setRequestInterruptionBlock { [weak self] _ in
                 guard let self else { return }
@@ -172,6 +176,7 @@ final class RefreshHandler: NSObject, RefreshServer, @unchecked Sendable {
                     s.launchContinuation = nil
                     s.refreshContinuation = nil
                     s.launchTimeoutTask = nil
+                    s.hasFinishedLaunching = false
                     s.sideStorePid = 0
                     s.client = nil
                     return (launch, refresh, task)
@@ -186,6 +191,11 @@ final class RefreshHandler: NSObject, RefreshServer, @unchecked Sendable {
             state.withLockUnchecked { $0.sideStorePid = pid }
             
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                let earlyLaunch = state.withLockUnchecked { $0.hasFinishedLaunching }
+                if earlyLaunch {
+                    continuation.resume()
+                    return
+                }
                 let timeoutTask = Task { [weak self] in
                     do {
                         try await Task.sleep(for: .seconds(300))
@@ -204,9 +214,17 @@ final class RefreshHandler: NSObject, RefreshServer, @unchecked Sendable {
                         self.terminateSideStoreIfNeeded(pid: currentPid)
                     }
                 }
-                state.withLockUnchecked { s in
+                let alreadyLaunched = state.withLockUnchecked { s -> Bool in
+                    if s.hasFinishedLaunching {
+                        return true
+                    }
                     s.launchContinuation = continuation
                     s.launchTimeoutTask = timeoutTask
+                    return false
+                }
+                if alreadyLaunched {
+                    timeoutTask.cancel()
+                    continuation.resume()
                 }
             }
         }
@@ -256,6 +274,7 @@ final class RefreshHandler: NSObject, RefreshServer, @unchecked Sendable {
     
     func finishedLaunching() {
         let (continuation, timeoutTask) = state.withLockUnchecked { s -> (CheckedContinuation<Void, any Error>?, Task<Void, Never>?) in
+            s.hasFinishedLaunching = true
             let cont = s.launchContinuation
             let task = s.launchTimeoutTask
             s.launchContinuation = nil

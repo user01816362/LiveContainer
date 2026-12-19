@@ -21,6 +21,8 @@
 #include <ptrauth.h>
 #endif
 
+extern void LCRecoverOrphanedJitlessMmapFiles(void);
+
 extern char **environ;
 static int (*appMain)(int, char**, char**);
 static NSURL *sActiveContainerBookmarkURL;
@@ -194,8 +196,18 @@ void overwriteMainNSBundle(NSBundle *newBundle) {
     // Overwrite NSBundle.mainBundle (Clang offsets _MergedGlobals+4 on ARM64, addressed via ldur)
 
     NSString *oldPath = NSBundle.mainBundle.executablePath;
-    uint32_t *mainBundleImpl = (uint32_t *)method_getImplementation(class_getClassMethod(NSBundle.class, @selector(mainBundle)));
+    void *rawImpl = (void *)method_getImplementation(class_getClassMethod(NSBundle.class, @selector(mainBundle)));
+    if (!rawImpl) {
+        return;
+    }
+#if __has_feature(ptrauth_calls)
+    rawImpl = ptrauth_strip(rawImpl, ptrauth_key_function_pointer);
+#endif
+    uint32_t *mainBundleImpl = (uint32_t *)rawImpl;
     for (int i = 0; i < 20; i++) {
+        if (lcIsAArch64Ret(mainBundleImpl[i])) {
+            break;
+        }
         void **_MergedGlobals = (void **)aarch64_emulate_adrp_add(mainBundleImpl[i], mainBundleImpl[i+1], (uint64_t)&mainBundleImpl[i]);
         if (!_MergedGlobals) continue;
 
@@ -274,8 +286,12 @@ int hook__NSGetExecutablePath_overwriteExecPath(DyldAPI* dyldApiInstancePtr, cha
 
 void overwriteExecPath(const char *newExecPath) {
     // Update dyld4 ProcessConfig mainExecutablePath in place
-    int (*orig__NSGetExecutablePath)(void* dyldPtr, char* buf, uint32_t* bufsize);
-    performHookDyldApi("_NSGetExecutablePath", 2, (void**)&orig__NSGetExecutablePath, hook__NSGetExecutablePath_overwriteExecPath);
+    int (*orig__NSGetExecutablePath)(void* dyldPtr, char* buf, uint32_t* bufsize) = NULL;
+    bool hooked = performHookDyldApi("_NSGetExecutablePath", 2, (void**)&orig__NSGetExecutablePath, hook__NSGetExecutablePath_overwriteExecPath);
+    if (!hooked || !orig__NSGetExecutablePath) {
+        NSLog(@"[LCBootstrap] Warning: performHookDyldApi(\"_NSGetExecutablePath\") failed; skipping exec path overwrite.");
+        return;
+    }
     _NSGetExecutablePath((char*)newExecPath, NULL);
     // put the original function back
     performHookDyldApi("_NSGetExecutablePath", 2, (void**)&orig__NSGetExecutablePath, orig__NSGetExecutablePath);
@@ -345,6 +361,7 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
     setenv("CFFIXED_USER_HOME", homePath.fileSystemRepresentation, 1);
     setenv("TMPDIR", [[homePath stringByAppendingPathComponent:@"tmp"] stringByAppendingString:@"/"].fileSystemRepresentation, 1);
     [LCSharedUtils cacheProcessEnvironmentPaths];
+    LCRecoverOrphanedJitlessMmapFiles();
     overwriteMainNSBundle(bundle);
     overwriteMainCFBundle();
     const char *executablePath = strdup(bundle.executablePath.fileSystemRepresentation);
@@ -891,6 +908,7 @@ int LiveContainerMain(int argc, char *argv[]) {
         setenv("LC_HOME_PATH", homeEnv, 0);
     }
     [LCSharedUtils cacheProcessEnvironmentPaths];
+    LCRecoverOrphanedJitlessMmapFiles();
 
     NSString *selectedApp = [lcUserDefaults stringForKey:@"selected"];
     NSString *selectedContainer = [lcUserDefaults stringForKey:@"selectedContainer"];

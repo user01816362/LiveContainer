@@ -15,6 +15,7 @@ enum AppSortType: String, CaseIterable, Sendable {
     case reverseAlphabetical = "reverse_alphabetical"
     case lastLaunched = "last_launched"
     case installationDate = "installationDate"
+    case size = "size"
     case custom = "custom"
     
     var displayName: String {
@@ -29,6 +30,8 @@ enum AppSortType: String, CaseIterable, Sendable {
             return "lc.appList.sort.lastLaunched".loc
         case .installationDate:
             return "lc.appList.sort.installationDate".loc
+        case .size:
+            return "Size"
         case .custom:
             return "lc.appList.sort.custom".loc
         }
@@ -46,6 +49,8 @@ enum AppSortType: String, CaseIterable, Sendable {
             return "clock"
         case .installationDate:
             return "square.and.arrow.down.badge.clock"
+        case .size:
+            return "internaldrive"
         case .custom:
             return "list.bullet"
         }
@@ -64,6 +69,7 @@ class LCAppSortManager: ObservableObject {
             if DataManager.shared.model.isHiddenAppUnlocked {
                 self.sortedHiddenApps = self.getSortedApps(DataManager.shared.model.hiddenApps, sortType: self.appSortType, customSortOrder: self.customSortOrder)
             }
+            self.updateSizeSortSubscriptions()
         }
     }
 
@@ -77,6 +83,8 @@ class LCAppSortManager: ObservableObject {
     @Published var sortedHiddenApps : [LCAppModel] = []
     
     private var cancellables = Set<AnyCancellable>()
+    private var sizeSortCancellables: [AnyCancellable] = []
+    private var pendingSizeSortTask: Task<Void, Never>?
     // MARK: - Initialization
     
     init() {
@@ -85,12 +93,18 @@ class LCAppSortManager: ObservableObject {
         DataManager.shared.model.$apps
             .sink { newValue in
                 self.sortedApps = self.getSortedApps(newValue, sortType: self.appSortType, customSortOrder: self.customSortOrder)
+                if self.appSortType == .size {
+                    self.updateSizeSortSubscriptions()
+                }
             }
             .store(in: &cancellables)
         
         DataManager.shared.model.$hiddenApps
             .sink { newValue in
                 self.sortedHiddenApps = self.getSortedApps(newValue, sortType: self.appSortType, customSortOrder: self.customSortOrder)
+                if self.appSortType == .size && DataManager.shared.model.isHiddenAppUnlocked {
+                    self.updateSizeSortSubscriptions()
+                }
             }
             .store(in: &cancellables)
         
@@ -107,11 +121,19 @@ class LCAppSortManager: ObservableObject {
         DataManager.shared.model.$isHiddenAppUnlocked
             .sink { newValue in
                 if(!newValue) {
+                    if self.appSortType == .size {
+                        self.updateSizeSortSubscriptions()
+                    }
                     return
                 }
                 self.sortedHiddenApps = self.getSortedApps(DataManager.shared.model.hiddenApps, sortType: self.appSortType, customSortOrder: self.customSortOrder)
+                if self.appSortType == .size {
+                    self.updateSizeSortSubscriptions()
+                }
             }
             .store(in: &cancellables)
+
+        updateSizeSortSubscriptions()
     }
     
     // MARK: - Internal Logic
@@ -168,8 +190,51 @@ class LCAppSortManager: ObservableObject {
             }
             
             return appsWithinstallationDate + appsWithoutInstallationDate
+        case .size:
+            return appList.sorted { lhs, rhs in
+                let lhsTotal = LCAppStorageSizeStore.shared.totalBytes(for: lhs)
+                let rhsTotal = LCAppStorageSizeStore.shared.totalBytes(for: rhs)
+                if lhsTotal != rhsTotal {
+                    return lhsTotal > rhsTotal
+                }
+                return lhs.appInfo.displayName().localizedStandardCompare(rhs.appInfo.displayName()) == .orderedAscending
+            }
         case .custom:
             return sortByCustomOrder(appList, customSortOrder: customSortOrder)
+        }
+    }
+
+    private func updateSizeSortSubscriptions() {
+        sizeSortCancellables.forEach { $0.cancel() }
+        sizeSortCancellables.removeAll()
+        pendingSizeSortTask?.cancel()
+        pendingSizeSortTask = nil
+
+        guard appSortType == .size else {
+            return
+        }
+
+        let appsToWatch = DataManager.shared.model.apps
+            + (DataManager.shared.model.isHiddenAppUnlocked ? DataManager.shared.model.hiddenApps : [])
+        for app in appsToWatch {
+            if LCAppStorageSizeStore.shared.snapshot(for: app) == nil {
+                LCAppStorageSizeStore.shared.requestScan(for: app, highPriority: false)
+            }
+            let cancellable = LCAppStorageSizeStore.shared.subscribe(for: app) { [weak self] _ in
+                self?.scheduleSizeResort()
+            }
+            sizeSortCancellables.append(cancellable)
+        }
+    }
+
+    private func scheduleSizeResort() {
+        pendingSizeSortTask?.cancel()
+        pendingSizeSortTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self, self.appSortType == .size else {
+                return
+            }
+            self.refreshSort()
         }
     }
     

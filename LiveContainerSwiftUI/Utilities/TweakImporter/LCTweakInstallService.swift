@@ -111,7 +111,7 @@ enum LCTweakInstallService {
         if !installOutcome.installedURLs.isEmpty {
             progressHandler?(LCTweakImportProgress(fraction: 0.82, status: "Code signing tweaks…"))
             do {
-                try await LCUtils.signTweaks(tweakFolderUrl: destinationFolder, force: false) { _ in }
+                try await signInstalledPayloads(at: installOutcome.installedURLs)
             } catch {
                 signingWarning = "Tweaks were imported, but code signing failed: \(error.localizedDescription)"
             }
@@ -175,14 +175,70 @@ enum LCTweakInstallService {
         at copiedURLs: [URL],
         in destinationFolder: URL
     ) async throws -> [String] {
+        _ = destinationFolder
         let warnings = try await lcRunOffMain {
             try patchInstalledMachOs(at: copiedURLs)
         }
-        try await LCUtils.signTweaks(tweakFolderUrl: destinationFolder, force: false) { _ in }
+        try await signInstalledPayloads(at: copiedURLs)
         await MainActor.run {
             NotificationCenter.default.post(name: tweaksNotificationName, object: nil)
         }
         return warnings
+    }
+
+    /// Signs only the newly installed `.dylib` / `.framework` executables via `LCUtils.signFiles(with:)`
+    /// without re-scanning unrelated tweaks already present in the destination folder.
+    private static func signInstalledPayloads(at installedURLs: [URL]) async throws {
+        guard LCSharedUtils.certificatePassword() != nil, !installedURLs.isEmpty else {
+            return
+        }
+
+        let filesToSign: [URL] = try await lcRunOffMain {
+            var targets: [URL] = []
+            var seenPaths = Set<String>()
+
+            for url in installedURLs {
+                try Task.checkCancellation()
+                let ext = url.pathExtension.lowercased()
+                let execURL: URL?
+                if ext == "framework" {
+                    execURL = LCBoundedFileReader.resolveMachOExecutableURL(for: url) ?? Bundle(url: url)?.executableURL
+                } else if ext == "dylib" {
+                    execURL = url
+                } else {
+                    execURL = nil
+                }
+
+                guard let execURL else { continue }
+                let resolvedPath = execURL.standardizedFileURL.path
+                if seenPaths.insert(resolvedPath).inserted &&
+                   !checkCodeSignature((resolvedPath as NSString).utf8String) {
+                    targets.append(execURL)
+                }
+            }
+
+            for fileURL in targets {
+                try Task.checkCancellation()
+                LCPatchMachOFixupARM64eSlice((fileURL.path as NSString).utf8String)
+            }
+            return targets
+        }
+
+        guard !filesToSign.isEmpty else {
+            return
+        }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            _ = LCUtils.signFiles(with: filesToSign) { success, error in
+                if success {
+                    continuation.resume()
+                } else if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
     }
 
     // MARK: - Mach-O Patching Helpers

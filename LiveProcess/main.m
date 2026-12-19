@@ -125,12 +125,14 @@ int UIApplicationMain(int argc, char * argv[], NSString * principalClassName, NS
 }
 
 // NSExtensionMain will load UIKit and call UIApplicationMain, so we need to redirect it to our fake one
-static void* (*orig_dlopen)(void* dyldApiInstancePtr, const char* path, int mode);
+static void* (*orig_dlopen)(void* dyldApiInstancePtr, const char* path, int mode) = NULL;
 static void* hook_dlopen(void* dyldApiInstancePtr, const char* path, int mode) {
     const char *UIKitFrameworkPath = "/System/Library/Frameworks/UIKit.framework/UIKit";
     if(path && !strncmp(path, UIKitFrameworkPath, strlen(UIKitFrameworkPath))) {
         // switch back to original dlopen
-        performHookDyldApi("dlopen", 2, (void**)&orig_dlopen, orig_dlopen);
+        if (orig_dlopen) {
+            performHookDyldApi("dlopen", 2, (void**)&orig_dlopen, orig_dlopen);
+        }
         // FIXME: may be incompatible with jailbreak tweaks?
         return RTLD_MAIN_ONLY;
     } else {
@@ -158,12 +160,19 @@ int NSExtensionMain(int argc, char *argv[], char *envp[], char *apple[]) {
         }
     }
     
+    // Keep _validateAllowedClass:forKey:allowingInvocations: bypassed so NSExtensionItem.userInfo
+    // can transport NSXPCListenerEndpoint and custom launch payload entries across XPC on iOS 27.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wundeclared-selector"
-    method_setImplementation(class_getInstanceMethod(NSClassFromString(@"NSXPCDecoder"), @selector(_validateAllowedClass:forKey:allowingInvocations:)), (IMP)hook_do_nothing);
+    Method validateMethod = class_getInstanceMethod(NSClassFromString(@"NSXPCDecoder"), @selector(_validateAllowedClass:forKey:allowingInvocations:));
+    if (validateMethod) {
+        method_setImplementation(validateMethod, (IMP)hook_do_nothing);
+    }
 #pragma clang diagnostic pop
     // hook dlopen UIKit
-    performHookDyldApi("dlopen", 2, (void**)&orig_dlopen, hook_dlopen);
+    if (!performHookDyldApi("dlopen", 2, (void**)&orig_dlopen, hook_dlopen)) {
+        NSLog(@"[LiveProcess] Warning: performHookDyldApi(\"dlopen\") failed; UIKit dlopen redirect was not installed.");
+    }
     // call the real one
     _envp = envp;
     _apple = apple;

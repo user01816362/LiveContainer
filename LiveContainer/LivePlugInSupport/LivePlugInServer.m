@@ -22,6 +22,7 @@
 @end
 
 static os_unfair_lock launchesLock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock pendingLock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSUUID *, LCLivePlugIn *> *launches;
 static NSMutableDictionary<NSNumber *, xpc_connection_t> *pendingConnections;
 static NSMutableDictionary<NSNumber *, xpc_object_t> *pendingRequests;
@@ -55,6 +56,8 @@ static NSError *LCProcessError(NSString *description) {
 }
 
 + (void)resolvePendingRequests {
+    NSMutableArray<LCLivePlugIn *> *readyProcesses = [NSMutableArray array];
+    os_unfair_lock_lock(&pendingLock);
     for (NSNumber *pid in pendingRequests.allKeys) {
         LCLivePlugIn *process = [self processWithPID:pid.intValue];
         xpc_connection_t peer = pendingConnections[pid];
@@ -62,13 +65,15 @@ static NSError *LCProcessError(NSString *description) {
         if (process && !process.connection) {
             process.connection = peer;
             process.configurationRequest = request;
-            [process deliverConfiguration];
-        } else {
-            // readyPlugIns can return the PID after the child's first request.
-            continue;
+            [pendingConnections removeObjectForKey:pid];
+            [pendingRequests removeObjectForKey:pid];
+            [readyProcesses addObject:process];
         }
-        [pendingConnections removeObjectForKey:pid];
-        [pendingRequests removeObjectForKey:pid];
+        // Otherwise readyPlugIns can return the PID after the child's first request.
+    }
+    os_unfair_lock_unlock(&pendingLock);
+    for (LCLivePlugIn *process in readyProcesses) {
+        [process deliverConfiguration];
     }
 }
 
@@ -80,8 +85,10 @@ static NSError *LCProcessError(NSString *description) {
             launches = [NSMutableDictionary new];
         }
         os_unfair_lock_unlock(&launchesLock);
+        os_unfair_lock_lock(&pendingLock);
         pendingConnections = [NSMutableDictionary new];
         pendingRequests = [NSMutableDictionary new];
+        os_unfair_lock_unlock(&pendingLock);
         NSString *appGroup = LCSharedUtils.appGroupID;
         if (!appGroup.length) {
             listenerError = LCProcessError(@"Missing app group for LivePlugIn communication");
@@ -108,9 +115,12 @@ static NSError *LCProcessError(NSString *description) {
             if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) {
                 listenerError = LCProcessError(@"The LivePlugIn XPC listener was invalidated");
                 if (bootstrapSource) dispatch_source_cancel(bootstrapSource);
-                for (xpc_connection_t connection in pendingConnections.allValues) xpc_connection_cancel(connection);
+                os_unfair_lock_lock(&pendingLock);
+                NSArray<xpc_connection_t> *pendingSnapshot = pendingConnections.allValues;
                 [pendingConnections removeAllObjects];
                 [pendingRequests removeAllObjects];
+                os_unfair_lock_unlock(&pendingLock);
+                for (xpc_connection_t connection in pendingSnapshot) xpc_connection_cancel(connection);
                 os_unfair_lock_lock(&launchesLock);
                 NSArray<LCLivePlugIn *> *snapshot = launches.allValues;
                 [launches removeAllObjects];
@@ -129,10 +139,12 @@ static NSError *LCProcessError(NSString *description) {
                 NSNumber *pid = @(LCXPCConnectionGetPID(peer));
                 LCLivePlugIn *process = [LCLivePlugIn processWithPID:pid.intValue];
                 if (xpc_get_type(event) == XPC_TYPE_ERROR) {
+                    os_unfair_lock_lock(&pendingLock);
                     if (pendingConnections[pid] == peer) {
                         [pendingConnections removeObjectForKey:pid];
                         [pendingRequests removeObjectForKey:pid];
                     }
+                    os_unfair_lock_unlock(&pendingLock);
                     if (process && process.connection == peer) {
                         process.finished = YES;
                         [LCLivePlugIn removeLaunch:process.identifier];
@@ -142,12 +154,19 @@ static NSError *LCProcessError(NSString *description) {
                 if (xpc_get_type(event) != XPC_TYPE_DICTIONARY) return;
                 int64_t command = xpc_dictionary_get_int64(event, "cmd");
                 if (command == LCLivePlugInCommandLaunchConfiguration) {
+                    BOOL shouldCancel = NO;
+                    os_unfair_lock_lock(&pendingLock);
                     if (pid.intValue <= 0 || process.connection || pendingConnections[pid]) {
+                        shouldCancel = YES;
+                    } else {
+                        pendingConnections[pid] = peer;
+                        pendingRequests[pid] = event;
+                    }
+                    os_unfair_lock_unlock(&pendingLock);
+                    if (shouldCancel) {
                         xpc_connection_cancel(peer);
                         return;
                     }
-                    pendingConnections[pid] = peer;
-                    pendingRequests[pid] = event;
                     [LCLivePlugIn resolvePendingRequests];
                 } else if (command == LCLivePlugInCommandError && process.connection == peer) {
                     const char *message = xpc_dictionary_get_string(event, "error");
@@ -203,8 +222,11 @@ static NSError *LCProcessError(NSString *description) {
 
 - (instancetype)initWithUUID:(NSUUID*)identifier configuration:(NSDictionary *)configuration {
     _identifier = identifier;
-    NSError* error;
-    _configurationData = [NSKeyedArchiver archivedDataWithRootObject:configuration requiringSecureCoding:NO error:&error];
+    NSError* error = nil;
+    _configurationData = [NSKeyedArchiver archivedDataWithRootObject:configuration requiringSecureCoding:YES error:&error];
+    if (!_configurationData && error) {
+        NSLog(@"[LivePlugIn] Failed to archive configuration with secure coding: %@", error);
+    }
     _finished = NO;
     
     os_unfair_lock_lock(&launchesLock);

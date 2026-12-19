@@ -92,12 +92,23 @@ static NSSet<NSString *> *disabledItemsForFolder(NSURL *folderURL) {
     if (!folderURL || !folderURL.isFileURL) {
         return [NSSet set];
     }
-    NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:[folderURL URLByAppendingPathComponent:@"TweakInfo.plist"]];
-    NSArray<NSString *> *disabled = info[kDisabledTweaksKey];
-    if (![disabled isKindOfClass:NSArray.class]) {
+    static NSMutableDictionary<NSString *, NSSet<NSString *> *> *disabledItemsCache = nil;
+    if (!disabledItemsCache) {
+        disabledItemsCache = [NSMutableDictionary dictionary];
+    }
+    NSString *folderPath = [folderURL.path stringByStandardizingPath];
+    if (folderPath.length == 0) {
         return [NSSet set];
     }
-    return [NSSet setWithArray:disabled];
+    NSSet<NSString *> *cached = disabledItemsCache[folderPath];
+    if (cached) {
+        return cached;
+    }
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:[folderURL URLByAppendingPathComponent:@"TweakInfo.plist"]];
+    NSArray<NSString *> *disabled = info[kDisabledTweaksKey];
+    NSSet<NSString *> *result = [disabled isKindOfClass:NSArray.class] ? [NSSet setWithArray:disabled] : [NSSet set];
+    disabledItemsCache[folderPath] = result;
+    return result;
 }
 
 static BOOL isTweakURLDisabled(NSURL *url, NSURL *rootFolderURL) {
@@ -217,7 +228,18 @@ static void loadTweaksRecursively(NSURL *folderURL, NSURL *rootFolderURL, NSMuta
 }
 
 static void showDlerrAlert(NSString *error) {
-    UIWindowScene *scene = (UIWindowScene *)UIApplication.sharedApplication.connectedScenes.anyObject;
+    UIWindowScene *scene = nil;
+    for (UIScene *connectedScene in UIApplication.sharedApplication.connectedScenes) {
+        if (![connectedScene isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *candidate = (UIWindowScene *)connectedScene;
+        if (candidate.activationState == UISceneActivationStateForegroundActive) {
+            scene = candidate;
+            break;
+        }
+        if (!scene) {
+            scene = candidate;
+        }
+    }
     if (!scene) return;
     UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Failed to load tweaks" message:error preferredStyle:UIAlertControllerStyleAlert];

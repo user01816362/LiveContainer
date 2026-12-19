@@ -146,6 +146,10 @@ final class AppInfoProvider {
     private var isUserInteracting: Bool = false
     private var lastActivityResetTime: CFTimeInterval = 0
     private var isObservingGuestTouches: Bool = false
+    private var cachedDockWidth: Double
+    private var cachedAutoHideEnabled: Bool
+    private var cachedAutoHideDelay: Double
+    private var cachedHideCollapsedDock: Bool
 
     private static let guestTouchNotificationName = "com.kdt.livecontainer.multitask.guestTouch"
 
@@ -355,7 +359,12 @@ final class AppInfoProvider {
     }
 
     @objc public func ensureWindowHostingViewAttached() {
-        guard let rootView = keyWindow?.rootViewController?.view else { return }
+        ensureWindowHostingViewAttached(to: nil)
+    }
+
+    @objc(ensureWindowHostingViewAttachedTo:)
+    public func ensureWindowHostingViewAttached(to preferredRootView: UIView?) {
+        guard let rootView = preferredRootView ?? keyWindow?.rootViewController?.view else { return }
         if windowHostingView.superview !== rootView {
             windowHostingView.frame = rootView.bounds
             windowHostingView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -367,6 +376,11 @@ final class AppInfoProvider {
     }
     
     override init() {
+        let defaults = LCUtils.appGroupUserDefault
+        self.cachedDockWidth = defaults.double(forKey: "LCDockWidth")
+        self.cachedAutoHideEnabled = defaults.bool(forKey: "LCAutoHideMultitaskDock")
+        self.cachedAutoHideDelay = defaults.double(forKey: "LCAutoHideMultitaskDockDelay")
+        self.cachedHideCollapsedDock = defaults.bool(forKey: "LCHideCollapsedDock")
         super.init()
         ensureWindowHostingViewAttached()
         setupDockView()
@@ -382,7 +396,7 @@ final class AppInfoProvider {
             name: UIDevice.orientationDidChangeNotification,
             object: nil
         )
-        registerGuestTouchObserver()
+        updateGuestTouchObserverRegistration()
     }
     
     deinit {
@@ -392,8 +406,23 @@ final class AppInfoProvider {
         CFNotificationCenterRemoveObserver(center, Unmanaged.passUnretained(self).toOpaque(), nil, nil)
     }
 
+    private func updateGuestTouchObserverRegistration() {
+        if isAutoHideEnabled {
+            registerGuestTouchObserver()
+        } else if isObservingGuestTouches {
+            isObservingGuestTouches = false
+            let center = CFNotificationCenterGetDarwinNotifyCenter()
+            CFNotificationCenterRemoveObserver(
+                center,
+                Unmanaged.passUnretained(self).toOpaque(),
+                CFNotificationName(Self.guestTouchNotificationName as CFString),
+                nil
+            )
+        }
+    }
+
     private func registerGuestTouchObserver() {
-        guard !isObservingGuestTouches else { return }
+        guard isAutoHideEnabled, !isObservingGuestTouches else { return }
         isObservingGuestTouches = true
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         CFNotificationCenterAddObserver(
@@ -420,6 +449,25 @@ final class AppInfoProvider {
     @objc nonisolated private func userDefaultsDidChange() {
         Task { @MainActor [weak self] in
             guard let self else { return }
+            let defaults = LCUtils.appGroupUserDefault
+            let newDockWidth = defaults.double(forKey: "LCDockWidth")
+            let newAutoHideEnabled = defaults.bool(forKey: "LCAutoHideMultitaskDock")
+            let newAutoHideDelay = defaults.double(forKey: "LCAutoHideMultitaskDockDelay")
+            let newHideCollapsedDock = defaults.bool(forKey: "LCHideCollapsedDock")
+
+            guard newDockWidth != self.cachedDockWidth
+                || newAutoHideEnabled != self.cachedAutoHideEnabled
+                || newAutoHideDelay != self.cachedAutoHideDelay
+                || newHideCollapsedDock != self.cachedHideCollapsedDock else {
+                return
+            }
+
+            self.cachedDockWidth = newDockWidth
+            self.cachedAutoHideEnabled = newAutoHideEnabled
+            self.cachedAutoHideDelay = newAutoHideDelay
+            self.cachedHideCollapsedDock = newHideCollapsedDock
+
+            self.updateGuestTouchObserverRegistration()
             self.settingsChanged.toggle()
             if !self.isAutoHideEnabled || self.isHideCollapsedDockEnabled {
                 self.cancelAutoHideTimer()
@@ -680,7 +728,7 @@ final class AppInfoProvider {
     }
 
     @objc public func noteGuestTouchActivity() {
-        guard isVisible else { return }
+        guard isVisible, isAutoHideEnabled else { return }
         noteHostTouchActivity()
     }
 
@@ -824,6 +872,13 @@ final class AppInfoProvider {
         let isHidden = view.isHidden || view.alpha < 0.1
         let decoratedVC = view._viewDelegate() as? DecoratedAppSceneViewController
         let isMaximized = decoratedVC?.isMaximized ?? false
+
+        if let decoratedVC {
+            let restoreSelector = NSSelectorFromString("restoreFromMinimize")
+            if decoratedVC.responds(to: restoreSelector) {
+                _ = decoratedVC.perform(restoreSelector)
+            }
+        }
         
         // when a fullscreen multitask app is brought to front, optionally hide other windows
         if UserDefaults.lcShared().bool(forKey: "LCMaxOneAppOnStage") && isMaximized {
@@ -916,6 +971,32 @@ final class AppInfoProvider {
                 app.view?.layer.removeAllAnimations()
                 vc.minimizeWindow()
             }
+        }
+    }
+
+    func minimizeWindow(uuid: String) {
+        self.noteUserActivity(wakeDock: true)
+        guard let targetView = findMultitaskView(withUUID: uuid),
+              let decoratedVC = targetView._viewDelegate() as? DecoratedAppSceneViewController else {
+            return
+        }
+        targetView.layer.removeAllAnimations()
+        decoratedVC.minimizeWindow()
+    }
+
+    func closeWindow(uuid: String) {
+        self.noteUserActivity(wakeDock: true)
+        if let targetView = findMultitaskView(withUUID: uuid),
+           let decoratedVC = targetView._viewDelegate() as? DecoratedAppSceneViewController {
+            let closeSelector = NSSelectorFromString("closeWindow")
+            if decoratedVC.responds(to: closeSelector) {
+                _ = decoratedVC.perform(closeSelector)
+            } else {
+                decoratedVC.appSceneVC?.terminate()
+                removeRunningApp(uuid)
+            }
+        } else {
+            removeRunningApp(uuid)
         }
     }
     
@@ -1207,6 +1288,8 @@ struct CollapsedDockView: View {
             .scaleEffect(isHidden ? 0.92 : 1.0)
             .animation(.easeInOut(duration: 0.2), value: isHidden)
             .animation(.spring(response: MultitaskDockManager.Constants.longAnimationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping), value: dockManager.adaptiveIconSize)
+            .accessibilityLabel(isHidden ? "Show Multitask Dock" : "Expand Multitask Dock")
+            .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -1224,6 +1307,8 @@ struct CollapseButtonView: View {
             .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
             .animation(.spring(response: MultitaskDockManager.Constants.longAnimationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping), value: dockManager.adaptiveIconSize)
+            .accessibilityLabel("Collapse Multitask Dock")
+            .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -1240,6 +1325,8 @@ struct MinimizeAllButtonView: View {
             .frame(width: dockManager.adaptiveIconSize, height: dockManager.adaptiveIconSize)
             .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .accessibilityLabel("Minimize All Windows")
+            .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -1247,7 +1334,12 @@ struct MinimizeAllButtonView: View {
 @MainActor
 final class IconCacheManager {
     static let shared = IconCacheManager()
-    private let cache = NSCache<NSString, UIImage>()
+    private let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 40
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
     
     private init() {}
     
@@ -1256,7 +1348,9 @@ final class IconCacheManager {
     }
     
     func setIcon(_ icon: UIImage, for key: String) {
-        cache.setObject(icon, forKey: key as NSString)
+        let bytesPerPixel = 4
+        let cost = Int(icon.size.width * icon.scale) * Int(icon.size.height * icon.scale) * bytesPerPixel
+        cache.setObject(icon, forKey: key as NSString, cost: max(cost, 1))
     }
     
     func clearCache() {
@@ -1304,8 +1398,35 @@ struct AppIconView: View {
                 let impactFeedback = UIImpactFeedbackGenerator(style: .medium)
                 impactFeedback.impactOccurred()
                 let _ = dockManager.bringMultitaskViewToFront(uuid: app.appUUID, from: location)
+            },
+            onCancel: {
+                isPressed = false
             }
         )
+        .contextMenu {
+            Button {
+                isPressed = false
+                _ = dockManager.bringMultitaskViewToFront(uuid: app.appUUID)
+            } label: {
+                Label("Bring to Front", systemImage: "macwindow.on.rectangle")
+            }
+
+            Button {
+                isPressed = false
+                dockManager.minimizeWindow(uuid: app.appUUID)
+            } label: {
+                Label("Minimize", systemImage: "minus.circle")
+            }
+
+            Button(role: .destructive) {
+                isPressed = false
+                dockManager.closeWindow(uuid: app.appUUID)
+            } label: {
+                Label("Close App", systemImage: "xmark.circle")
+            }
+        }
+        .accessibilityLabel(app.appName)
+        .accessibilityAddTraits(.isButton)
         .contentShape(Rectangle())
     }
     
@@ -1335,16 +1456,26 @@ struct AppIconView: View {
 
 // MARK: - Press Gesture Helper
 extension View {
-    func onPressGesture(onPress: @escaping () -> Void, onRelease: @escaping (_ location: CGPoint) -> Void) -> some View {
+    func onPressGesture(
+        onPress: @escaping () -> Void,
+        onRelease: @escaping (_ location: CGPoint) -> Void,
+        onCancel: (() -> Void)? = nil
+    ) -> some View {
         self.simultaneousGesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .global)
                 .onChanged { value in
                     if value.translation == CGSize.zero {
                         onPress()
+                    } else if abs(value.translation.width) >= 12 || abs(value.translation.height) >= 12 {
+                        onCancel?()
                     }
                 }
                 .onEnded { value in
-                    onRelease(value.startLocation)
+                    if abs(value.translation.width) < 12 && abs(value.translation.height) < 12 {
+                        onRelease(value.startLocation)
+                    } else {
+                        onCancel?()
+                    }
                 }
         )
     }

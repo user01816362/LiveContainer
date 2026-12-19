@@ -63,21 +63,32 @@ static PiPManager* sharedInstance = nil;
     }
 }
 
+- (void)deactivateAudioSession {
+    [[AVAudioSession sharedInstance] setActive:NO
+                                   withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                         error:nil];
+}
+
 - (void)dealloc {
     [self removeBoundsObserver];
+    if (_displayingVC) {
+        _displayingVC = nil;
+        [self deactivateAudioSession];
+    }
 }
 
 - (void)startPiPWithVC:(AppSceneViewController*)vc {
-    NSError* error = nil;
-    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&error];
-    [[AVAudioSession sharedInstance] setActive:YES withOptions:1 error:&error];
-
+    BOOL wasPiPActive = [self.pipController isPictureInPictureActive];
     [self.pipController stopPictureInPicture];
     if(self.displayingVC) {
         [self.displayingDecoratedVC unminimizeWindowPiP];
         [self pictureInPictureControllerDidStopPictureInPicture:self.pipController];
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([self.pipController isPictureInPictureActive] * 0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wasPiPActive * 0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NSError* error = nil;
+        [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&error];
+        [[AVAudioSession sharedInstance] setActive:YES withOptions:1 error:&error];
+
         self.displayingVC = vc;
         self.pipVideoCallViewController = [AVPictureInPictureVideoCallViewController new];
         self.pipVideoCallViewController.preferredContentSize = vc.view.bounds.size;
@@ -90,8 +101,11 @@ static PiPManager* sharedInstance = nil;
         self.pipController.canStartPictureInPictureAutomaticallyFromInline = YES;
         self.pipController.delegate = self;
         [self.pipController setValue:@1 forKey:@"controlsStyle"];
+        AVPictureInPictureController *targetController = self.pipController;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self.pipController startPictureInPicture];
+            if (self.pipController == targetController) {
+                [targetController startPictureInPicture];
+            }
         });
     });
 
@@ -131,13 +145,26 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    if (pictureInPictureController != nil && self.pipController != nil && pictureInPictureController != self.pipController) {
+        return;
+    }
     [self removeBoundsObserver];
-    [self.displayingVC.view insertSubview:self.displayingVC.contentView atIndex:0];
-    [self.displayingVC setBackgroundNotificationEnabled:true];
-    // resize if needed (eg orientation differs)
-    [self.displayingDecoratedVC updateVerticalConstraints];
+    AppSceneViewController *vc = self.displayingVC;
+    DecoratedAppSceneViewController *decoratedVC = self.displayingDecoratedVC;
+    if (vc) {
+        vc.shouldIgnoreSceneUpdates = NO;
+        if (vc.contentView && vc.view) {
+            [vc.view insertSubview:vc.contentView atIndex:0];
+        }
+        BOOL shouldBackground = (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) || (decoratedVC && decoratedVC.view.hidden);
+        [vc setBackgroundNotificationEnabled:shouldBackground];
+        // resize if needed (eg orientation differs)
+        [decoratedVC updateVerticalConstraints];
+    }
     
     self.pipVideoCallContentView.transform = CGAffineTransformIdentity;
+    self.displayingVC = nil;
+    [self deactivateAudioSession];
     if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCAutoEndPiP"]) {
         self.pipController = nil;
         self.pipVideoCallViewController = nil;
@@ -146,7 +173,22 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (void)pictureInPictureController:(AVPictureInPictureController *)pictureInPictureController failedToStartPictureInPictureWithError:(NSError *)error {
+    if (pictureInPictureController != nil && self.pipController != nil && pictureInPictureController != self.pipController) {
+        return;
+    }
     [self removeBoundsObserver];
+    AppSceneViewController *vc = self.displayingVC;
+    DecoratedAppSceneViewController *decoratedVC = self.displayingDecoratedVC;
+    if (vc) {
+        vc.shouldIgnoreSceneUpdates = NO;
+        if (vc.contentView && vc.view && vc.contentView.superview != vc.view) {
+            [vc.view insertSubview:vc.contentView atIndex:0];
+        }
+        [decoratedVC unminimizeWindowPiP];
+    }
+    self.pipVideoCallContentView.transform = CGAffineTransformIdentity;
+    self.displayingVC = nil;
+    [self deactivateAudioSession];
     NSLog(@"%@", error.description);
 }
 

@@ -281,7 +281,12 @@ struct LCAgentChatView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+        .task {
+            await manager.waitUntilLoaded()
+            consumeInitialPromptIfNeeded()
+        }
         .onAppear {
+            manager.ensureLoaded()
             consumeInitialPromptIfNeeded()
         }
         .onDisappear {
@@ -1364,6 +1369,7 @@ private struct LCAgentTranscriptScrollView<HeaderContent: View, ComposerContent:
     @State private var isFollowingBottom = true
     @State private var isNearBottom = true
     @State private var isUserInteracting = false
+    @State private var lastAutoScrollAt: Date = .distantPast
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -1397,7 +1403,7 @@ private struct LCAgentTranscriptScrollView<HeaderContent: View, ComposerContent:
                         isFollowingBottom: isFollowingBottom,
                         onAutoFollowTick: {
                             if isFollowingBottom {
-                                scrollToBottom(proxy, animated: false)
+                                scrollToBottom(proxy, animated: false, throttle: true)
                             }
                         }
                     )
@@ -1498,6 +1504,11 @@ private struct LCAgentTranscriptScrollView<HeaderContent: View, ComposerContent:
                     scrollToBottom(proxy, animated: !reduceMotion)
                 }
             }
+            .onChange(of: isRunning) { wasRunning, isNowRunning in
+                if wasRunning && !isNowRunning && isFollowingBottom {
+                    scrollToBottom(proxy, animated: !reduceMotion)
+                }
+            }
             .onChange(of: pendingQuestions.count) { _, count in
                 if count > 0 {
                     isFollowingBottom = true
@@ -1507,7 +1518,13 @@ private struct LCAgentTranscriptScrollView<HeaderContent: View, ComposerContent:
         }
     }
 
-    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool, throttle: Bool = false) {
+        let now = Date()
+        if throttle {
+            guard now.timeIntervalSince(lastAutoScrollAt) >= 0.08 else { return }
+        }
+        lastAutoScrollAt = now
+
         if animated {
             withAnimation(.easeOut(duration: 0.2)) {
                 proxy.scrollTo("agent-transcript-bottom", anchor: .bottom)

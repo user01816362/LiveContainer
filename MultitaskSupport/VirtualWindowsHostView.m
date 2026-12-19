@@ -10,8 +10,34 @@
 
 @implementation VirtualWindowsHostView
 - (instancetype)init {
-    CGRect frame = ((UIWindowScene *)UIApplication.sharedApplication.connectedScenes.anyObject).keyWindow.bounds;
+    CGRect frame = CGRectZero;
+    UIWindowScene *fallbackScene = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) {
+            continue;
+        }
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (windowScene.activationState == UISceneActivationStateForegroundActive) {
+            UIWindow *window = windowScene.keyWindow ?: windowScene.windows.firstObject;
+            if (window) {
+                frame = window.bounds;
+                break;
+            }
+        }
+        if (!fallbackScene) {
+            fallbackScene = windowScene;
+        }
+    }
+    if (CGRectIsEmpty(frame) && fallbackScene) {
+        UIWindow *window = fallbackScene.keyWindow ?: fallbackScene.windows.firstObject;
+        if (window) {
+            frame = window.bounds;
+        }
+    }
     self = [super initWithFrame:frame];
+    if (!self) {
+        return nil;
+    }
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.shouldForwardTapAction = YES;
     return self;

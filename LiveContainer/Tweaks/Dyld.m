@@ -4,9 +4,16 @@
 //
 //  Created by s s on 2025/2/7.
 //
+#include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdatomic.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <os/lock.h>
 #include <pthread.h>
 #if __has_include(<ptrauth.h>)
@@ -568,23 +575,41 @@ void* getGuestAppHeader(void) {
 #else
 #define HOOK_LOCK_1ST_ARG
 #endif
-static void *lockPtrToIgnore;
-static mach_port_t tidToIgnore;
+static os_unfair_lock sDlopenNolockMutex = OS_UNFAIR_LOCK_INIT;
+static _Atomic(void *) lockPtrToIgnore = NULL;
+static _Atomic mach_port_t tidToIgnore = MACH_PORT_NULL;
 void hook_libdyld_os_unfair_recursive_lock_lock_with_options(HOOK_LOCK_1ST_ARG void* lock, uint32_t options) {
-    if(!lockPtrToIgnore) lockPtrToIgnore = lock;
-    if(lock != lockPtrToIgnore || tidToIgnore != pthread_mach_thread_np(pthread_self())) {
+    mach_port_t selfTid = pthread_mach_thread_np(pthread_self());
+    mach_port_t ignoredTid = atomic_load_explicit(&tidToIgnore, memory_order_acquire);
+    void *ignoredLock = atomic_load_explicit(&lockPtrToIgnore, memory_order_acquire);
+    if (!ignoredLock && selfTid == ignoredTid) {
+        void *expected = NULL;
+        atomic_compare_exchange_strong_explicit(&lockPtrToIgnore, &expected, lock, memory_order_acq_rel, memory_order_acquire);
+        ignoredLock = atomic_load_explicit(&lockPtrToIgnore, memory_order_acquire);
+    }
+    if (lock != ignoredLock || ignoredTid != selfTid) {
         os_unfair_recursive_lock_lock_with_options(lock, options);
     }
 }
 void hook_libdyld_os_unfair_recursive_lock_unlock(HOOK_LOCK_1ST_ARG void* lock) {
-    if(lock != lockPtrToIgnore || tidToIgnore != pthread_mach_thread_np(pthread_self())) {
+    mach_port_t selfTid = pthread_mach_thread_np(pthread_self());
+    mach_port_t ignoredTid = atomic_load_explicit(&tidToIgnore, memory_order_acquire);
+    void *ignoredLock = atomic_load_explicit(&lockPtrToIgnore, memory_order_acquire);
+    if (lock != ignoredLock || ignoredTid != selfTid) {
         os_unfair_recursive_lock_unlock(lock);
     }
 }
 
 bool hook_libdyld_os_unfair_recursive_lock_trylock(HOOK_LOCK_1ST_ARG void* lock) {
-    if(!lockPtrToIgnore) lockPtrToIgnore = lock;
-    if(lock != lockPtrToIgnore || tidToIgnore != pthread_mach_thread_np(pthread_self())) {
+    mach_port_t selfTid = pthread_mach_thread_np(pthread_self());
+    mach_port_t ignoredTid = atomic_load_explicit(&tidToIgnore, memory_order_acquire);
+    void *ignoredLock = atomic_load_explicit(&lockPtrToIgnore, memory_order_acquire);
+    if (!ignoredLock && selfTid == ignoredTid) {
+        void *expected = NULL;
+        atomic_compare_exchange_strong_explicit(&lockPtrToIgnore, &expected, lock, memory_order_acq_rel, memory_order_acquire);
+        ignoredLock = atomic_load_explicit(&lockPtrToIgnore, memory_order_acquire);
+    }
+    if (lock != ignoredLock || ignoredTid != selfTid) {
         return os_unfair_recursive_lock_trylock(lock);
     }
     return true;
@@ -627,12 +652,14 @@ int searchVtable(void** vtable, void *func) {
 }
 
 void *dlopen_nolock(const char *path, int mode) {
-    mach_port_t prevTidToIgnore = tidToIgnore;
-    tidToIgnore = pthread_mach_thread_np(pthread_self());
+    os_unfair_lock_lock(&sDlopenNolockMutex);
+    mach_port_t prevTidToIgnore = atomic_load_explicit(&tidToIgnore, memory_order_relaxed);
+    atomic_store_explicit(&tidToIgnore, pthread_mach_thread_np(pthread_self()), memory_order_release);
     const char *libdyldPath = "/usr/lib/system/libdyld.dylib";
     struct mach_header_64 *libdyldHeader = LCGetLoadedImageHeader(0, libdyldPath);
     if (!libdyldHeader) {
-        tidToIgnore = prevTidToIgnore;
+        atomic_store_explicit(&tidToIgnore, prevTidToIgnore, memory_order_release);
+        os_unfair_lock_unlock(&sDlopenNolockMutex);
         return hookedDlopen ? jitless_hook_dlopen(path, mode) : dlopen(path, mode);
     }
 #if !TARGET_OS_SIMULATOR
@@ -681,7 +708,8 @@ void *dlopen_nolock(const char *path, int mode) {
     }
 
     if (!lockPtr || !unlockPtr) {
-        tidToIgnore = prevTidToIgnore;
+        atomic_store_explicit(&tidToIgnore, prevTidToIgnore, memory_order_release);
+        os_unfair_lock_unlock(&sDlopenNolockMutex);
         return hookedDlopen ? jitless_hook_dlopen(path, mode) : dlopen(path, mode);
     }
     if (!trylockPtr) {
@@ -755,7 +783,8 @@ void *dlopen_nolock(const char *path, int mode) {
     litehook_rebind_symbol(libdyldHeader, hook_libdyld_os_unfair_recursive_lock_lock_with_options, os_unfair_recursive_lock_lock_with_options, nil);
     litehook_rebind_symbol(libdyldHeader, hook_libdyld_os_unfair_recursive_lock_unlock, os_unfair_recursive_lock_unlock, nil);
 #endif
-    tidToIgnore = prevTidToIgnore;
+    atomic_store_explicit(&tidToIgnore, prevTidToIgnore, memory_order_release);
+    os_unfair_lock_unlock(&sDlopenNolockMutex);
     return result;
 }
 
@@ -809,6 +838,129 @@ void *jitless_hook_dlopen(const char *path, int mode) {
 
 static os_unfair_lock sJitlessMmapLock = OS_UNFAIR_LOCK_INIT;
 
+static int lcAcquireJitlessMmapFlock(const char *lpHomeCStr) {
+    if (!lpHomeCStr || lpHomeCStr[0] == '\0') return -1;
+    char lockPath[PATH_MAX];
+    int n = snprintf(lockPath, sizeof(lockPath), "%s/Documents/.jitless_mmap.lock", lpHomeCStr);
+    if (n <= 0 || (size_t)n >= sizeof(lockPath)) return -1;
+    int lockFd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lockFd < 0) return -1;
+    while (flock(lockFd, LOCK_EX) != 0) {
+        if (errno != EINTR) {
+            close(lockFd);
+            return -1;
+        }
+    }
+    return lockFd;
+}
+
+static void lcReleaseJitlessMmapFlock(int lockFd) {
+    if (lockFd >= 0) {
+        flock(lockFd, LOCK_UN);
+        close(lockFd);
+    }
+}
+
+void LCRecoverOrphanedJitlessMmapFiles(void) {
+    NSString *lpHome = [LCSharedUtils cachedLpHomePath];
+    if (lpHome.length == 0) return;
+    const char *lpHomeCStr = lpHome.fileSystemRepresentation;
+    if (!lpHomeCStr || lpHomeCStr[0] == '\0') return;
+
+    char docsDirPath[PATH_MAX];
+    int docsLen = snprintf(docsDirPath, sizeof(docsDirPath), "%s/Documents", lpHomeCStr);
+    if (docsLen <= 0 || (size_t)docsLen >= sizeof(docsDirPath)) return;
+
+    // Acquire inter-process flock first so we never race with an active jitless_hook_mmap rename window.
+    int flockFd = lcAcquireJitlessMmapFlock(lpHomeCStr);
+    os_unfair_lock_lock(&sJitlessMmapLock);
+
+    DIR *dir = opendir(docsDirPath);
+    if (dir) {
+        static const char *kOriginSuffix = ".dylib.origin";
+        const size_t suffixLen = strlen(kOriginSuffix);
+        const size_t originExtLen = strlen(".origin");
+        struct dirent *entry = NULL;
+        while ((entry = readdir(dir)) != NULL) {
+            const char *name = entry->d_name;
+            size_t nameLen = strlen(name);
+            if (nameLen <= 3 + suffixLen || strncmp(name, ".fd", 3) != 0) {
+                continue;
+            }
+            if (strcmp(name + (nameLen - suffixLen), kOriginSuffix) != 0) {
+                continue;
+            }
+
+            char originFilePath[PATH_MAX];
+            int origFileLen = snprintf(originFilePath, sizeof(originFilePath), "%s/%s", docsDirPath, name);
+            if (origFileLen <= 0 || (size_t)origFileLen >= sizeof(originFilePath)) {
+                continue;
+            }
+
+            char dylibPath[PATH_MAX];
+            size_t dylibNameLen = nameLen - originExtLen;
+            int dylibLen = snprintf(dylibPath, sizeof(dylibPath), "%s/%.*s", docsDirPath, (int)dylibNameLen, name);
+            if (dylibLen <= 0 || (size_t)dylibLen >= sizeof(dylibPath)) {
+                continue;
+            }
+
+            char origDestPath[PATH_MAX];
+            int originFd = open(originFilePath, O_RDONLY | O_CLOEXEC);
+            if (originFd < 0) {
+                continue;
+            }
+            ssize_t nRead = read(originFd, origDestPath, sizeof(origDestPath) - 1);
+            close(originFd);
+            if (nRead <= 0) {
+                unlink(originFilePath);
+                continue;
+            }
+            origDestPath[nRead] = '\0';
+            while (nRead > 0 && (origDestPath[nRead - 1] == '\n' || origDestPath[nRead - 1] == '\r')) {
+                origDestPath[--nRead] = '\0';
+            }
+            if (origDestPath[0] != '/') {
+                unlink(originFilePath);
+                continue;
+            }
+
+            struct stat dylibSt;
+            if (lstat(dylibPath, &dylibSt) != 0) {
+                if (errno == ENOENT) {
+                    unlink(originFilePath);
+                }
+                continue;
+            }
+
+            struct stat destSt;
+            if (lstat(origDestPath, &destSt) == 0) {
+                // Destination already exists (e.g. app was reinstalled); do not clobber it.
+                NSLog(@"[DyldLVBypass] Destination %s already exists; removing stale orphan %s", origDestPath, dylibPath);
+                unlink(dylibPath);
+                unlink(originFilePath);
+                continue;
+            }
+
+            if (rename(dylibPath, origDestPath) == 0) {
+                NSLog(@"[DyldLVBypass] Recovered orphaned mmap dylib %s -> %s", dylibPath, origDestPath);
+                unlink(originFilePath);
+            } else {
+                int err = errno;
+                NSLog(@"[DyldLVBypass] Failed to recover orphaned dylib %s -> %s: %s", dylibPath, origDestPath, strerror(err));
+                if (err == ENOENT) {
+                    // Original parent directory no longer exists; clean up orphaned record.
+                    unlink(dylibPath);
+                    unlink(originFilePath);
+                }
+            }
+        }
+        closedir(dir);
+    }
+
+    os_unfair_lock_unlock(&sJitlessMmapLock);
+    lcReleaseJitlessMmapFlock(flockFd);
+}
+
 void* jitless_hook_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset) {
     void *map = __mmap(addr, len, prot, flags, fd, offset);
     // only handle mapping __TEXT segment from fd outside of permitted path
@@ -819,11 +971,34 @@ void* jitless_hook_mmap(void *addr, size_t len, int prot, int flags, int fd, off
     if (fcntl(fd, F_GETPATH, filePath) != 0) return map;
     NSString *lpHome = [LCSharedUtils cachedLpHomePath];
     if (lpHome.length == 0) return map;
+    const char *lpHomeCStr = lpHome.fileSystemRepresentation;
+    if (!lpHomeCStr || lpHomeCStr[0] == '\0') return map;
 
     char newTmpPath[PATH_MAX];
-    snprintf(newTmpPath, sizeof(newTmpPath), "%s/Documents/.fd%d.%d.dylib", lpHome.fileSystemRepresentation, getpid(), fd);
+    int tmpLen = snprintf(newTmpPath, sizeof(newTmpPath), "%s/Documents/.fd%d.%d.dylib", lpHomeCStr, getpid(), fd);
+    if (tmpLen <= 0 || (size_t)tmpLen >= sizeof(newTmpPath)) return map;
 
+    char originPath[PATH_MAX];
+    int originLen = snprintf(originPath, sizeof(originPath), "%s.origin", newTmpPath);
+
+    int flockFd = lcAcquireJitlessMmapFlock(lpHomeCStr);
     os_unfair_lock_lock(&sJitlessMmapLock);
+
+    BOOL wroteOrigin = NO;
+    if (originLen > 0 && (size_t)originLen < sizeof(originPath)) {
+        int originFd = open(originPath, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+        if (originFd >= 0) {
+            size_t filePathLen = strlen(filePath);
+            ssize_t written = write(originFd, filePath, filePathLen);
+            close(originFd);
+            if (written == (ssize_t)filePathLen) {
+                wroteOrigin = YES;
+            } else {
+                unlink(originPath);
+            }
+        }
+    }
+
     if (rename(filePath, newTmpPath) == 0) {
         int savedErrno = 0;
         map = __mmap(addr, len, prot, flags, fd, offset);
@@ -832,12 +1007,18 @@ void* jitless_hook_mmap(void *addr, size_t len, int prot, int flags, int fd, off
         }
         if (rename(newTmpPath, filePath) != 0) {
             NSLog(@"[DyldLVBypass] Failed to restore %s from %s: %s", filePath, newTmpPath, strerror(errno));
+        } else if (wroteOrigin) {
+            unlink(originPath);
         }
         if (map == MAP_FAILED && savedErrno != 0) {
             errno = savedErrno;
         }
+    } else if (wroteOrigin) {
+        unlink(originPath);
     }
+
     os_unfair_lock_unlock(&sJitlessMmapLock);
+    lcReleaseJitlessMmapFlock(flockFd);
     
     return map;
 }

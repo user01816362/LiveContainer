@@ -192,15 +192,14 @@ enum LCDumpDisplayHelpers {
         }
     }
 
+    private nonisolated static let iso8601FractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private nonisolated static let iso8601StandardStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
     nonisolated private static func parseISO8601(_ value: String) -> Date? {
-        let withFractional = ISO8601DateFormatter()
-        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let parsed = withFractional.date(from: value) {
+        if let parsed = try? iso8601FractionalStyle.parse(value) {
             return parsed
         }
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: value)
+        return try? iso8601StandardStyle.parse(value)
     }
 }
 

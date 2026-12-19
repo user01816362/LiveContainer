@@ -95,6 +95,9 @@ private struct LCManagedTweakFolderView: View {
     @State private var inspectedTweakTarget: LCTweakInspectTarget?
     @State private var browsedFolderTarget: LCTweakBrowseTarget?
     @State private var sharedTweakURL: URL?
+    @State private var searchText = ""
+    @State private var pendingDeleteItems: [LCManagedTweakItem] = []
+    @State private var showDeleteConfirmation = false
 
     @StateObject private var newFolderInput = InputHelper()
     @StateObject private var renameFileInput = InputHelper()
@@ -111,19 +114,99 @@ private struct LCManagedTweakFolderView: View {
         destinationMode != nil
     }
 
+    private var trimmedSearchText: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var filteredTweakItems: [LCManagedTweakItem] {
+        guard !trimmedSearchText.isEmpty else {
+            return tweakItems
+        }
+        return tweakItems.filter { item in
+            item.displayName.localizedCaseInsensitiveContains(trimmedSearchText)
+        }
+    }
+
+    private var deleteConfirmationTitle: String {
+        if pendingDeleteItems.count > 1 {
+            return "Delete \(pendingDeleteItems.count) Items?"
+        }
+        if let item = pendingDeleteItems.first {
+            if item.isFolder && !item.isFramework {
+                return "Delete Folder \"\(item.displayName)\"?"
+            }
+            return "Delete \"\(item.displayName)\"?"
+        }
+        return "Confirm Delete"
+    }
+
+    private var deleteConfirmationMessage: String {
+        if pendingDeleteItems.count > 1 {
+            let folderCount = pendingDeleteItems.filter { $0.isFolder && !$0.isFramework }.count
+            if folderCount > 0 {
+                return "This permanently deletes \(pendingDeleteItems.count) selected items, including \(folderCount) folder(s) and all tweaks inside them."
+            }
+            return "This permanently deletes \(pendingDeleteItems.count) selected tweak items."
+        }
+        if let item = pendingDeleteItems.first {
+            if item.isFolder && !item.isFramework {
+                return "This permanently deletes the folder \"\(item.displayName)\" and all tweaks or files inside it. This action cannot be undone."
+            }
+            return "This permanently removes \"\(item.displayName)\" from LiveContainer. This action cannot be undone."
+        }
+        return "This action cannot be undone."
+    }
+
     var body: some View {
         List {
-            Section {
-                ForEach(tweakItems, id: \.self) { tweakItem in
-                    row(for: tweakItem)
+            if !filteredTweakItems.isEmpty {
+                Section {
+                    ForEach(filteredTweakItems, id: \.self) { tweakItem in
+                        row(for: tweakItem)
+                    }
+                    .onDelete(perform: requestDeleteTweakItems)
+                } footer: {
+                    Text(isRoot ? "lc.tweakView.globalFolderDesc".loc : "lc.tweakView.appFolderDesc".loc)
+                        .foregroundStyle(.gray)
+                        .font(.system(size: 12))
                 }
-                .onDelete(perform: deleteTweakItems)
-            } footer: {
-                Text(isRoot ? "lc.tweakView.globalFolderDesc".loc : "lc.tweakView.appFolderDesc".loc)
-                    .foregroundStyle(.gray)
-                    .font(.system(size: 12))
             }
         }
+        .overlay {
+            if tweakItems.isEmpty {
+                ContentUnavailableView {
+                    Label(
+                        isRoot ? "No Tweaks Yet" : "Empty Folder",
+                        systemImage: isRoot ? "puzzlepiece.extension" : "folder"
+                    )
+                } description: {
+                    Text(
+                        isRoot
+                            ? "Import a .dylib, .framework, or .deb tweak, or organize tweaks into folders."
+                            : "Import tweaks into this folder or create a subfolder."
+                    )
+                } actions: {
+                    if !isDestinationMode {
+                        Button {
+                            choosingTweak = true
+                        } label: {
+                            Label("lc.tweakView.importTweak".loc, systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button {
+                            Task { await createNewFolder() }
+                        } label: {
+                            Label("lc.tweakView.newFolder".loc, systemImage: "folder.badge.plus")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            } else if filteredTweakItems.isEmpty {
+                ContentUnavailableView.search(text: searchText)
+            }
+        }
+        .searchable(text: $searchText, prompt: "Search tweaks & folders")
         .onAppear {
             reloadTweakItems()
             syncRootTweakFoldersIfNeeded()
@@ -188,6 +271,16 @@ private struct LCManagedTweakFolderView: View {
             Button("lc.common.ok".loc) {}
         } message: {
             Text(errorInfo)
+        }
+        .alert(deleteConfirmationTitle, isPresented: $showDeleteConfirmation) {
+            Button("lc.common.delete".loc, role: .destructive) {
+                confirmDeletePendingItems()
+            }
+            Button("lc.common.cancel".loc, role: .cancel) {
+                pendingDeleteItems = []
+            }
+        } message: {
+            Text(deleteConfirmationMessage)
         }
         .textFieldAlert(
             isPresented: $newFolderInput.show,
@@ -295,26 +388,15 @@ private struct LCManagedTweakFolderView: View {
         HStack {
             Group {
                 if tweakItem.isFolder && !tweakItem.isFramework {
-                    ZStack {
-                        NavigationLink {
-                            LCManagedTweakFolderView(
-                                baseURL: tweakItem.fileURL,
-                                isRoot: false,
-                                destinationMode: destinationMode
-                            )
-                            .environmentObject(managementContext)
-                        } label: {
-                            EmptyView()
-                        }
-                        .opacity(0)
-
-                        HStack {
-                            Label(tweakItem.displayName, systemImage: "folder.fill")
-                            Spacer()
-                            Image(systemName: "chevron.forward")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundColor(.secondary)
-                        }
+                    NavigationLink {
+                        LCManagedTweakFolderView(
+                            baseURL: tweakItem.fileURL,
+                            isRoot: false,
+                            destinationMode: destinationMode
+                        )
+                        .environmentObject(managementContext)
+                    } label: {
+                        Label(tweakItem.displayName, systemImage: "folder.fill")
                     }
                 } else if tweakItem.isFramework {
                     Button {
@@ -352,7 +434,7 @@ private struct LCManagedTweakFolderView: View {
             .opacity(tweakItem.isEnabled ? 1 : 0.4)
 
             if !isDestinationMode && tweakItem.displayName != "TweakLoader.dylib" {
-                Toggle("", isOn: Binding(
+                Toggle("Enable \(tweakItem.displayName)", isOn: Binding(
                     get: { tweakItem.isEnabled },
                     set: { setTweakEnabled(tweakItem, enabled: $0) }
                 ))
@@ -391,7 +473,7 @@ private struct LCManagedTweakFolderView: View {
                     Button {
                         Task { await signAllTweaks() }
                     } label: {
-                        Label("Re-sign", systemImage: "signature")
+                        Label("Re-sign Folder", systemImage: "signature")
                     }
                 }
 
@@ -425,7 +507,7 @@ private struct LCManagedTweakFolderView: View {
             }
 
             Button(role: .destructive) {
-                deleteTweakItem(tweakItem)
+                requestDeleteTweakItem(tweakItem)
             } label: {
                 Label("lc.common.delete".loc, systemImage: "trash")
             }
@@ -480,26 +562,36 @@ private struct LCManagedTweakFolderView: View {
         }
     }
 
-    private func deleteTweakItems(at offsets: IndexSet) {
+    private func requestDeleteTweakItems(at offsets: IndexSet) {
+        let items = offsets.compactMap { index -> LCManagedTweakItem? in
+            filteredTweakItems.indices.contains(index) ? filteredTweakItems[index] : nil
+        }
+        guard !items.isEmpty else { return }
+        pendingDeleteItems = items
+        showDeleteConfirmation = true
+    }
+
+    private func requestDeleteTweakItem(_ tweakItem: LCManagedTweakItem) {
+        pendingDeleteItems = [tweakItem]
+        showDeleteConfirmation = true
+    }
+
+    private func confirmDeletePendingItems() {
+        let itemsToDelete = pendingDeleteItems
+        pendingDeleteItems = []
+        guard !itemsToDelete.isEmpty else { return }
+
         do {
-            for index in offsets {
-                try FileManager.default.removeItem(at: tweakItems[index].fileURL)
+            for item in itemsToDelete {
+                try FileManager.default.removeItem(at: item.fileURL)
             }
             reloadTweakItems()
             syncRootTweakFoldersIfNeeded()
             postChange()
         } catch {
-            show(error)
-        }
-    }
-
-    private func deleteTweakItem(_ tweakItem: LCManagedTweakItem) {
-        do {
-            try FileManager.default.removeItem(at: tweakItem.fileURL)
             reloadTweakItems()
             syncRootTweakFoldersIfNeeded()
             postChange()
-        } catch {
             show(error)
         }
     }

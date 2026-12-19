@@ -33,9 +33,10 @@ import Intents
             LCUtils.appGroupUserDefault.setValue(UIDevice.current.buildVersion, forKey: "LCLastIOSBuildVersion")
         }
 
-        // Reconnect persistent background URLSession downloads on launch.
+        // Reconnect persistent background URLSession downloads synchronously on launch
+        // so cold background-wake session events always see hydrated task metadata.
+        _ = LCDownloadManager.shared
         Task { @MainActor in
-            _ = LCDownloadManager.shared
             AltStoreSourcesViewModel.shared.loadSourcesIfNeeded()
         }
         
@@ -104,9 +105,12 @@ class SceneDelegate: NSObject, UIWindowSceneDelegate, ObservableObject { // Make
         if newOptions == nil {
             newOptions = UIScene.ActivationRequestOptions()
         }
-        if let keyWindow = lcActiveKeyWindow {
-            let screenBounds = keyWindow.windowScene?.screen.bounds ?? keyWindow.bounds
-            newOptions?._setRequestFullscreen(screenBounds == keyWindow.bounds)
+        if let keyWindow = lcActiveKeyWindow, let windowScene = keyWindow.windowScene {
+            // Compare the scene's effective geometry against its display bounds to detect
+            // fullscreen vs Split View / Stage Manager windowed scenes accurately on iOS 27.
+            let screenBounds = windowScene.screen.bounds
+            let sceneBounds = windowScene.effectiveGeometry.coordinateSpace.bounds
+            newOptions?._setRequestFullscreen(screenBounds.size == sceneBounds.size)
         }
         self.hook_requestSceneSessionActivation(sceneSession, userActivity: userActivity, options: newOptions, errorHandler: errorHandler)
     }

@@ -6,8 +6,12 @@
 //  and non-blocking Liquid Glass download UI.
 //
 
+import Combine
+import Observation
+import os
 import SwiftUI
 import UIKit
+import UserNotifications
 
 public enum LCDownloadKind: Codable, Hashable, Sendable {
     case ipa(
@@ -102,6 +106,16 @@ public struct LCDownloadTaskItem: Identifiable, Codable, Hashable, Sendable {
                 return false
             }
         }
+
+        var isInstalling: Bool {
+            if case .installing = self { return true }
+            return false
+        }
+
+        var failedMessage: String? {
+            if case .failed(let message) = self { return message }
+            return nil
+        }
     }
 
     public let id: UUID
@@ -142,6 +156,9 @@ public struct LCDownloadTaskItem: Identifiable, Codable, Hashable, Sendable {
             }
             return "lc.download.downloading".loc
         case .paused:
+            if totalBytes > 0 {
+                return "Paused · \(ByteCountFormatter.string(fromByteCount: receivedBytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))"
+            }
             return "Paused"
         case .installing(let phase):
             return phase
@@ -158,6 +175,119 @@ public struct LCAppInstallOutcome: Sendable {
     let warningMessage: String?
 }
 
+/// High-frequency download/install progress isolated from `LCDownloadManager`'s `@Published` queue
+/// so byte ticks never invalidate root SwiftUI view trees.
+@MainActor
+@Observable
+public final class LCDownloadProgressStore {
+    @MainActor
+    @Observable
+    final class Entry {
+        var progress: Double = 0
+        var detail: String = ""
+        var speedText: String = ""
+    }
+
+    @ObservationIgnored
+    private var entries: [UUID: Entry] = [:]
+
+    public init() {}
+
+    private func entry(for id: UUID) -> Entry {
+        if let existing = entries[id] {
+            return existing
+        }
+        let created = Entry()
+        entries[id] = created
+        return created
+    }
+
+    public func progress(for id: UUID) -> Double {
+        entry(for: id).progress
+    }
+
+    public func detail(for id: UUID) -> String {
+        entry(for: id).detail
+    }
+
+    public func speedText(for id: UUID) -> String {
+        entry(for: id).speedText
+    }
+
+    func update(id: UUID, progress: Double, detail: String, speedText: String) {
+        let clamped = min(max(progress, 0), 1)
+        let target = entry(for: id)
+        target.progress = clamped
+        target.detail = detail
+        target.speedText = speedText
+    }
+
+    func updateStage(id: UUID, progress: Double, detail: String) {
+        let clamped = min(max(progress, 0), 1)
+        let target = entry(for: id)
+        target.progress = clamped
+        target.detail = detail
+        target.speedText = ""
+    }
+
+    func clear(id: UUID) {
+        if let removed = entries.removeValue(forKey: id) {
+            removed.progress = 0
+            removed.detail = ""
+            removed.speedText = ""
+        }
+    }
+
+    func prune(keeping validIds: Set<UUID>) {
+        for key in Array(entries.keys) where !validIds.contains(key) {
+            entries.removeValue(forKey: key)
+        }
+    }
+}
+
+/// Thread-safe RAII wrapper ensuring `beginBackgroundTask` always supplies an `expirationHandler`
+/// and `endBackgroundTask` is called at most once.
+private final class LCBackgroundTaskGuard: @unchecked Sendable {
+    private struct State {
+        var taskId: UIBackgroundTaskIdentifier = .invalid
+        var didEnd = false
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    @MainActor
+    init(name: String, onExpire: (@Sendable () -> Void)? = nil) {
+        let id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            onExpire?()
+            self?.end()
+        }
+        let shouldEndImmediately = state.withLock { s -> Bool in
+            if s.didEnd {
+                return true
+            }
+            s.taskId = id
+            return false
+        }
+        if shouldEndImmediately && id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    func end() {
+        let idToEnd = state.withLock { s -> UIBackgroundTaskIdentifier in
+            guard !s.didEnd else { return .invalid }
+            s.didEnd = true
+            let id = s.taskId
+            s.taskId = .invalid
+            return id
+        }
+        guard idToEnd != .invalid else { return }
+        Task { @MainActor in
+            UIApplication.shared.endBackgroundTask(idToEnd)
+        }
+    }
+}
+
 @MainActor
 private final class InstallProgressRelay {
     let handler: (@MainActor (Double, String) -> Void)?
@@ -170,6 +300,41 @@ private final class InstallProgressRelay {
 final class LCAppInstaller {
     private static var installLockQueue: [CheckedContinuation<Void, Never>] = []
     private static var isInstallingSerial = false
+
+    private static let minimumUnknownDiskSpaceBytes: Int64 = 150 * 1024 * 1024
+    private static let minimumKnownDiskSpaceBytes: Int64 = 100 * 1024 * 1024
+
+    nonisolated static func requiredDiskSpaceBytes(forExpectedSize expectedBytes: Int64?) -> Int64 {
+        if let expectedBytes, expectedBytes > 0 {
+            let scaled = Int64(Double(expectedBytes) * 2.5)
+            return max(minimumKnownDiskSpaceBytes, scaled)
+        }
+        return minimumUnknownDiskSpaceBytes
+    }
+
+    nonisolated static func checkAvailableDiskSpace(
+        expectedBytes: Int64?,
+        at directoryURL: URL = LCPath.bundlePath
+    ) throws {
+        let required = requiredDiskSpaceBytes(forExpectedSize: expectedBytes)
+        let probeURL: URL = FileManager.default.fileExists(atPath: directoryURL.path)
+            ? directoryURL
+            : FileManager.default.temporaryDirectory
+        let values = try? probeURL.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ])
+        let available: Int64? = values?.volumeAvailableCapacityForImportantUsage
+            ?? values?.volumeAvailableCapacity.map(Int64.init)
+        guard let available else {
+            return
+        }
+        if available < required {
+            let reqStr = ByteCountFormatter.string(fromByteCount: required, countStyle: .file)
+            let availStr = ByteCountFormatter.string(fromByteCount: available, countStyle: .file)
+            throw "Not enough storage space. Required: \(reqStr), Available: \(availStr)."
+        }
+    }
 
     private static func acquireSerialInstallSlot() async {
         if !isInstallingSerial {
@@ -198,21 +363,23 @@ final class LCAppInstaller {
         await acquireSerialInstallSlot()
         defer { releaseSerialInstallSlot() }
 
-        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "LCAppStageIPA")
-        defer {
-            if bgTask != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTask)
-            }
+        let archiveBytes = (try? ipaFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+        try checkAvailableDiskSpace(expectedBytes: archiveBytes, at: LCPath.bundlePath)
+
+        let installProgress = Progress.discreteProgress(totalUnitCount: 100)
+        let decompressProgress = Progress.discreteProgress(totalUnitCount: 100)
+        installProgress.addChild(decompressProgress, withPendingUnitCount: 100)
+
+        let bgTaskGuard = LCBackgroundTaskGuard(name: "LCAppStageIPA") {
+            installProgress.cancel()
+            decompressProgress.cancel()
         }
+        defer { bgTaskGuard.end() }
 
         let fm = FileManager.default
         let stagingDir = try LCPackageStagingManager.makeSessionDirectory(fileManager: fm)
 
         do {
-            let installProgress = Progress.discreteProgress(totalUnitCount: 100)
-            let decompressProgress = Progress.discreteProgress(totalUnitCount: 100)
-            installProgress.addChild(decompressProgress, withPendingUnitCount: 100)
-
             let relay = InstallProgressRelay(progressHandler)
             let observer = installProgress.observe(\.fractionCompleted) { p, _ in
                 let fraction = p.fractionCompleted * 0.70
@@ -342,6 +509,7 @@ final class LCAppInstaller {
         allowReplaceExisting: Bool = true,
         progressHandler: (@MainActor (Double, String) -> Void)? = nil
     ) async throws -> LCAppModel {
+        try checkAvailableDiskSpace(expectedBytes: nil, at: LCPath.bundlePath)
         progressHandler?(0.05, "Staging app bundle…")
         let sourceBundleURL = appBundleURL
 
@@ -433,17 +601,15 @@ final class LCAppInstaller {
         await acquireSerialInstallSlot()
         defer { releaseSerialInstallSlot() }
 
-        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "LCAppInstall")
-        defer {
-            if bgTask != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTask)
-            }
+        let installProgress = Progress.discreteProgress(totalUnitCount: 100)
+        let bgTaskGuard = LCBackgroundTaskGuard(name: "LCAppInstall") {
+            installProgress.cancel()
         }
+        defer { bgTaskGuard.end() }
 
         let fm = FileManager.default
         let stagedBundleURL = session.stagedAppURL
         let importedDataURL = session.importedDataURL
-        let installProgress = Progress.discreteProgress(totalUnitCount: 100)
         let relay = InstallProgressRelay(progressHandler)
         let observer = installProgress.observe(\.fractionCompleted) { p, _ in
             let fraction = 0.75 + p.fractionCompleted * 0.20
@@ -458,8 +624,13 @@ final class LCAppInstaller {
         }
 
         let bundleId = stagedAppInfo.bundleIdentifier() ?? "Unknown"
-        let sharedModel = DataManager.shared.model
+        let incomingMarketing = sourceVersion ?? stagedAppInfo.shortVersion() ?? stagedAppInfo.version() ?? ""
+        let incomingBuild = sourceBuildVersion ?? stagedAppInfo.buildVersion()
+        let incomingDisplayVersion: String? = incomingMarketing.isEmpty
+            ? nil
+            : LCVersionComparator.formatDisplayVersion(version: incomingMarketing, build: incomingBuild)
 
+        let sharedModel = DataManager.shared.model
         let allInstalled = sharedModel.apps + sharedModel.hiddenApps
         var appRelativePath = "\(bundleId.sanitizeNonACSII()).app"
         var appToReplace: LCAppModel? = nil
@@ -489,9 +660,39 @@ final class LCAppInstaller {
             if fm.fileExists(atPath: LCPath.bundlePath.appendingPathComponent(appRelativePath).path) || !sameBundleIdApps.isEmpty {
                 let uniqueNewName = "\(bundleId.sanitizeNonACSII())_\(Int(CFAbsoluteTimeGetCurrent())).app"
                 if let chooseAppToReplace {
-                    var options = [AppReplaceOption(isReplace: false, nameOfFolderToInstall: uniqueNewName, appToReplace: nil)]
+                    var options = [
+                        AppReplaceOption(
+                            isReplace: false,
+                            nameOfFolderToInstall: uniqueNewName,
+                            appToReplace: nil,
+                            existingVersion: nil,
+                            incomingVersion: incomingDisplayVersion,
+                            isDowngrade: false
+                        )
+                    ]
                     for existing in sameBundleIdApps {
-                        options.append(AppReplaceOption(isReplace: true, nameOfFolderToInstall: existing.appInfo.relativeBundlePath ?? uniqueNewName, appToReplace: existing))
+                        let existingDisplay = existing.appInfo.lcInstalledDisplayVersion
+                        let isDowngrade: Bool
+                        if !incomingMarketing.isEmpty {
+                            isDowngrade = LCVersionComparator.compare(
+                                incomingMarketing,
+                                build: incomingBuild,
+                                to: existing.appInfo.lcInstalledMarketingVersion,
+                                build: existing.appInfo.lcInstalledBuildVersion
+                            ) == .orderedAscending
+                        } else {
+                            isDowngrade = false
+                        }
+                        options.append(
+                            AppReplaceOption(
+                                isReplace: true,
+                                nameOfFolderToInstall: existing.appInfo.relativeBundlePath ?? uniqueNewName,
+                                appToReplace: existing,
+                                existingVersion: existingDisplay.isEmpty ? nil : existingDisplay,
+                                incomingVersion: incomingDisplayVersion,
+                                isDowngrade: isDowngrade
+                            )
+                        )
                     }
                     guard let chosen = await chooseAppToReplace(options) else {
                         return LCAppInstallOutcome(installedApp: nil, warningMessage: nil)
@@ -569,53 +770,96 @@ final class LCAppInstaller {
         try fm.createDirectory(at: baseFolder, withIntermediateDirectories: true)
         let destinationURL = baseFolder.appendingPathComponent(appRelativePath, isDirectory: true)
 
-        if isReplace, fm.fileExists(atPath: destinationURL.path) {
-            _ = try fm.replaceItemAt(destinationURL, withItemAt: stagedBundleURL, backupItemName: nil, options: [.usingNewMetadataOnly])
-        } else {
+        // Stage inside the destination container's itemReplacementDirectory for same-volume
+        // atomic swap (cross-container safe for shared apps) with rollback if post-install fails.
+        let replacementDir = try fm.url(
+            for: .itemReplacementDirectory,
+            in: .userDomainMask,
+            appropriateFor: destinationURL,
+            create: true
+        )
+        defer { try? fm.removeItem(at: replacementDir) }
+
+        let sameVolumeStagedURL = replacementDir.appendingPathComponent("staged-\(UUID().uuidString).app", isDirectory: true)
+        let backupURL = replacementDir.appendingPathComponent("backup-\(UUID().uuidString).app", isDirectory: true)
+
+        try await lcRunOffMain {
+            let localFM = FileManager.default
+            do {
+                try localFM.moveItem(at: stagedBundleURL, to: sameVolumeStagedURL)
+            } catch {
+                // Cross-volume/container move fallback: copy into same-container replacement directory.
+                try localFM.copyItem(at: stagedBundleURL, to: sameVolumeStagedURL)
+                try? localFM.removeItem(at: stagedBundleURL)
+            }
+        }
+
+        var didMoveExistingToBackup = false
+        var didInstallIntoDestination = false
+
+        let finalNewApp: LCAppInfo
+        do {
             if fm.fileExists(atPath: destinationURL.path) {
-                try fm.removeItem(at: destinationURL)
-            }
-            try fm.moveItem(at: stagedBundleURL, to: destinationURL)
-        }
-
-        guard let finalNewApp = LCAppInfo(bundlePath: destinationURL.path) else {
-            throw "lc.appList.appInfoInitError".loc
-        }
-        finalNewApp.relativeBundlePath = appRelativePath
-        finalNewApp.isShared = isSharedTarget
-        finalNewApp.clearIconCache()
-
-        if !finalNewApp.is32bit,
-           let bundleId = finalNewApp.bundleIdentifier(), !bundleId.isEmpty {
-            if let importedDataURL {
-                if let importWarning = try await restoreImportedContainerData(
-                    from: importedDataURL,
-                    for: finalNewApp,
-                    bundleId: bundleId,
-                    isReplace: isReplace,
-                    isSharedTarget: isSharedTarget,
-                    sharedModel: sharedModel
-                ) {
-                    warningMessage = warningMessage.map { "\($0)\n\n\(importWarning)" } ?? importWarning
-                }
-            } else if !isReplace {
-                let folderName = UUID().uuidString
-                let initialContainer = LCContainer.makeNewContainer(
-                    folderName: folderName,
-                    name: folderName,
-                    isShared: isSharedTarget
-                )
-                initialContainer.makeLCContainerInfoPlist(
-                    appIdentifier: bundleId,
-                    keychainGroupId: LCContainer.allocateKeychainGroupId()
-                )
-                finalNewApp.containers = [initialContainer]
-                finalNewApp.dataUUID = folderName
-                finalNewApp.save()
-                if !isSharedTarget && !sharedModel.appDataFolderNames.contains(folderName) {
-                    sharedModel.appDataFolderNames.append(folderName)
+                if isReplace {
+                    try fm.moveItem(at: destinationURL, to: backupURL)
+                    didMoveExistingToBackup = true
+                } else {
+                    try fm.removeItem(at: destinationURL)
                 }
             }
+            try fm.moveItem(at: sameVolumeStagedURL, to: destinationURL)
+            didInstallIntoDestination = true
+
+            guard let initializedApp = LCAppInfo(bundlePath: destinationURL.path) else {
+                throw "lc.appList.appInfoInitError".loc
+            }
+            initializedApp.relativeBundlePath = appRelativePath
+            initializedApp.isShared = isSharedTarget
+            initializedApp.clearIconCache()
+
+            if !initializedApp.is32bit,
+               let resolvedBundleId = initializedApp.bundleIdentifier(), !resolvedBundleId.isEmpty {
+                if let importedDataURL {
+                    if let importWarning = try await restoreImportedContainerData(
+                        from: importedDataURL,
+                        for: initializedApp,
+                        bundleId: resolvedBundleId,
+                        isReplace: isReplace,
+                        isSharedTarget: isSharedTarget,
+                        sharedModel: sharedModel
+                    ) {
+                        warningMessage = warningMessage.map { "\($0)\n\n\(importWarning)" } ?? importWarning
+                    }
+                } else if !isReplace {
+                    let folderName = UUID().uuidString
+                    let initialContainer = LCContainer.makeNewContainer(
+                        folderName: folderName,
+                        name: folderName,
+                        isShared: isSharedTarget
+                    )
+                    initialContainer.makeLCContainerInfoPlist(
+                        appIdentifier: resolvedBundleId,
+                        keychainGroupId: LCContainer.allocateKeychainGroupId()
+                    )
+                    initializedApp.containers = [initialContainer]
+                    initializedApp.dataUUID = folderName
+                    initializedApp.save()
+                    if !isSharedTarget && !sharedModel.appDataFolderNames.contains(folderName) {
+                        sharedModel.appDataFolderNames.append(folderName)
+                    }
+                }
+            }
+
+            finalNewApp = initializedApp
+        } catch {
+            // Roll back destination from temporary backup if post-install initialization or restore failed.
+            if didInstallIntoDestination, fm.fileExists(atPath: destinationURL.path) {
+                try? fm.removeItem(at: destinationURL)
+            }
+            if didMoveExistingToBackup, fm.fileExists(atPath: backupURL.path) {
+                try? fm.moveItem(at: backupURL, to: destinationURL)
+            }
+            throw error
         }
 
         let delegateToAssign = appToReplace?.delegate ?? sharedModel.appModelDelegate
@@ -651,6 +895,7 @@ final class LCAppInstaller {
         }
 
         AltStoreSourcesViewModel.shared.recomputeAvailableUpdates()
+        LCAppStorageSizeStore.shared.invalidateApp(relativeBundlePath: appRelativePath, includeBundle: true)
         progressHandler?(1.0, "Installed")
 
         return LCAppInstallOutcome(installedApp: newAppModel, warningMessage: warningMessage)
@@ -764,6 +1009,7 @@ final class LCPendingDownloadPreInstallRequest: Identifiable, @unchecked Sendabl
     let sourceBuildVersion: String?
     let targetRelPath: String?
     let ignoreUpdateKeyAfterInstall: String?
+    let chooseAppToReplace: (@MainActor ([AppReplaceOption]) async -> AppReplaceOption?)?
 
     init(
         downloadItemId: UUID,
@@ -773,7 +1019,8 @@ final class LCPendingDownloadPreInstallRequest: Identifiable, @unchecked Sendabl
         sourceVersion: String?,
         sourceBuildVersion: String?,
         targetRelPath: String?,
-        ignoreUpdateKeyAfterInstall: String?
+        ignoreUpdateKeyAfterInstall: String?,
+        chooseAppToReplace: (@MainActor ([AppReplaceOption]) async -> AppReplaceOption?)? = nil
     ) {
         self.downloadItemId = downloadItemId
         self.session = session
@@ -783,6 +1030,7 @@ final class LCPendingDownloadPreInstallRequest: Identifiable, @unchecked Sendabl
         self.sourceBuildVersion = sourceBuildVersion
         self.targetRelPath = targetRelPath
         self.ignoreUpdateKeyAfterInstall = ignoreUpdateKeyAfterInstall
+        self.chooseAppToReplace = chooseAppToReplace
     }
 }
 
@@ -793,15 +1041,36 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
     @MainActor @Published public private(set) var items: [LCDownloadTaskItem] = []
     @MainActor @Published public var isQueueSheetPresented = false
     @MainActor @Published public var isPillDismissed = false
+    @MainActor @Published public var alertTitle: String = "lc.common.error".loc
     @MainActor @Published public var alertMessage: String? = nil
     @MainActor @Published var pendingPreInstallRequest: LCPendingDownloadPreInstallRequest? = nil
 
-    private let lock = NSLock()
-    private var backgroundSession: URLSession!
+    @MainActor public let progressStore = LCDownloadProgressStore()
+    private let progressSubject = PassthroughSubject<(UUID, Double), Never>()
+
+    @MainActor private var pendingPreInstallQueue: [LCPendingDownloadPreInstallRequest] = []
     @MainActor private var bgCompletionHandler: (() -> Void)?
+    @MainActor private var hasHydratedItems = false
+    @MainActor private var didCheckNotificationAuth = false
+    @MainActor private var latestByteCounts: [UUID: (received: Int64, total: Int64)] = [:]
+
+    private struct ThroughputSample {
+        var timestamp: CFAbsoluteTime
+        var totalBytes: Int64
+        var ewmaBytesPerSecond: Double
+    }
+
+    private let lock = NSLock()
+    private let persistSerialQueue = DispatchQueue(label: "com.kdt.livecontainer.downloads.persist", qos: .utility)
+    private var backgroundSession: URLSession!
+    private var preloadedItemsSnapshot: [LCDownloadTaskItem] = []
     private var taskIdToItemId: [Int: UUID] = [:]
     private var resumeDataByItemId: [UUID: Data] = [:]
     private var lastProgressPublish: [UUID: CFAbsoluteTime] = [:]
+    private var throughputByItemId: [UUID: ThroughputSample] = [:]
+    private var pendingBackgroundDeliveries = 0
+    private var didReceiveBackgroundEventsFinish = false
+    private var inFlightDeliveryItemIds: Set<UUID> = []
 
     private static var storeDirectory: URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -817,7 +1086,11 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         storeDirectory.appendingPathComponent("tasks.json")
     }
 
-    /// Removes orphaned `.download` files in `Caches/LCDownloads` whose task IDs no longer appear in persisted tasks.
+    private static func resumeFileURL(for itemId: UUID) -> URL {
+        storeDirectory.appendingPathComponent("\(itemId.uuidString).resume")
+    }
+
+    /// Removes orphaned `.download` and `.resume` files in `Caches/LCDownloads` whose task IDs no longer appear in persisted tasks.
     nonisolated static func cleanupOrphanedDownloads(fileManager fm: FileManager = .default) {
         let dir = storeDirectory
         let persistedIDs: Set<String> = {
@@ -831,7 +1104,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
             return
         }
-        for fileURL in entries where fileURL.pathExtension == "download" {
+        for fileURL in entries where fileURL.pathExtension == "download" || fileURL.pathExtension == "resume" {
             let stem = fileURL.deletingPathExtension().lastPathComponent
             if !persistedIDs.contains(stem) {
                 try? fm.removeItem(at: fileURL)
@@ -847,11 +1120,23 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
            let decoded = try? JSONDecoder().decode([LCDownloadTaskItem].self, from: data) {
             preloadedItems = decoded
             lock.withLock {
+                self.preloadedItemsSnapshot = decoded
                 for item in decoded {
                     if let tid = item.taskIdentifier {
                         taskIdToItemId[tid] = item.id
                     }
                 }
+            }
+        }
+
+        // Hydrate `items` synchronously before creating URLSession so cold background-wake
+        // deliveries (`didFinishDownloadingTo:`) always find their persisted task records.
+        if Thread.isMainThread {
+            let initialItems = preloadedItems
+            MainActor.assumeIsolated {
+                self.items = initialItems
+                self.hasHydratedItems = true
+                self.seedProgressStore(from: initialItems)
             }
         }
 
@@ -869,19 +1154,71 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         delegateQueue.name = "com.kdt.livecontainer.downloads.delegate"
         self.backgroundSession = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
 
-        let initialItems = preloadedItems
         Task { @MainActor in
-            self.loadPersistedQueueAndReconnect(preloadedItems: initialItems)
+            self.ensureItemsHydrated()
+            self.reconnectBackgroundSessionTasks()
+        }
+    }
+
+    public func progressPublisher(for itemId: UUID) -> AnyPublisher<Double, Never> {
+        progressSubject
+            .filter { $0.0 == itemId }
+            .map(\.1)
+            .eraseToAnyPublisher()
+    }
+
+    @MainActor
+    private func ensureItemsHydrated() {
+        guard !hasHydratedItems else { return }
+        let snapshot = lock.withLock { preloadedItemsSnapshot }
+        items = snapshot
+        hasHydratedItems = true
+        seedProgressStore(from: snapshot)
+    }
+
+    @MainActor
+    private func seedProgressStore(from list: [LCDownloadTaskItem]) {
+        for item in list {
+            latestByteCounts[item.id] = (item.receivedBytes, item.totalBytes)
+            let detail = Self.formatByteProgress(received: item.receivedBytes, total: item.totalBytes)
+            progressStore.update(id: item.id, progress: item.progress, detail: detail, speedText: "")
         }
     }
 
     @MainActor
     public func handleEventsForBackgroundSession(identifier: String, completionHandler: @escaping () -> Void) {
+        ensureItemsHydrated()
         guard identifier == Self.sessionIdentifier else {
             completionHandler()
             return
         }
         bgCompletionHandler = completionHandler
+        completeBackgroundSessionIfReady()
+    }
+
+    @MainActor
+    private func completeBackgroundSessionIfReady() {
+        let shouldFinish = lock.withLock { () -> Bool in
+            guard didReceiveBackgroundEventsFinish && pendingBackgroundDeliveries == 0 else {
+                return false
+            }
+            didReceiveBackgroundEventsFinish = false
+            return true
+        }
+        guard shouldFinish, let handler = bgCompletionHandler else { return }
+        bgCompletionHandler = nil
+        handler()
+    }
+
+    @MainActor
+    private func finishBackgroundDelivery(itemId: UUID?) {
+        lock.withLock {
+            pendingBackgroundDeliveries = max(0, pendingBackgroundDeliveries - 1)
+            if let itemId {
+                inFlightDeliveryItemIds.remove(itemId)
+            }
+        }
+        completeBackgroundSessionIfReady()
     }
 
     @MainActor
@@ -913,6 +1250,40 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
     }
 
     @MainActor
+    private func showAlert(title: String, message: String) {
+        alertTitle = title
+        alertMessage = message
+    }
+
+    @MainActor
+    private func requestNotificationPermissionLazilyIfNeeded() {
+        guard !didCheckNotificationAuth else { return }
+        didCheckNotificationAuth = true
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            if settings.authorizationStatus == .notDetermined {
+                _ = try? await center.requestAuthorization(options: [.alert, .sound])
+            }
+        }
+    }
+
+    @MainActor
+    private func postBackgroundNotificationIfNeeded(title: String, body: String, itemId: UUID) {
+        guard UIApplication.shared.applicationState != .active else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: "lc.download.\(itemId.uuidString)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request)
+    }
+
+    @MainActor
     @discardableResult
     public func enqueueAppDownload(
         url: URL,
@@ -923,8 +1294,12 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         buildVersion: String? = nil,
         targetAppBundleId: String? = nil,
         targetRelativePath: String? = nil,
-        ignoreUpdateKeyAfterInstall: String? = nil
+        ignoreUpdateKeyAfterInstall: String? = nil,
+        expectedBytes: Int64? = nil
     ) -> LCDownloadTaskItem {
+        ensureItemsHydrated()
+        requestNotificationPermissionLazilyIfNeeded()
+
         let targetId = targetRelativePath ?? targetAppBundleId
         let matchingKeys = Set([targetRelativePath, targetAppBundleId].compactMap { value -> String? in
             guard let value, !value.isEmpty else { return nil }
@@ -982,16 +1357,19 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
             state: .downloading,
             progress: 0,
             receivedBytes: 0,
-            totalBytes: 0,
+            totalBytes: expectedBytes ?? 0,
             taskIdentifier: nil,
             createdAt: Date()
         )
-        return startTask(for: item)
+        return startTask(for: item, expectedBytes: expectedBytes)
     }
 
     @MainActor
     @discardableResult
     public func enqueueTweakDownload(url: URL, displayName: String? = nil, destinationFolder: URL) -> LCDownloadTaskItem {
+        ensureItemsHydrated()
+        requestNotificationPermissionLazilyIfNeeded()
+
         let targetKind = LCDownloadKind.tweak(destinationFolderPath: destinationFolder.path)
         if let existing = items.first(where: { $0.url == url && $0.kind == targetKind && $0.state.isActive }) {
             isPillDismissed = false
@@ -1010,14 +1388,186 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
             taskIdentifier: nil,
             createdAt: Date()
         )
-        return startTask(for: item)
+        return startTask(for: item, expectedBytes: nil)
+    }
+
+    /// Routes local `.ipa` / `.tipa` imports through the unified download/install queue so they
+    /// appear in `LCDownloadPillBar` and `LCDownloadQueueSheet` with stage progress.
+    @MainActor
+    @discardableResult
+    func enqueueLocalIPAInstall(
+        url: URL,
+        displayName: String? = nil,
+        deleteSourceOnFinish: Bool = false,
+        forceEdit: Bool = false,
+        chooseAppToReplace: (@MainActor ([AppReplaceOption]) async -> AppReplaceOption?)? = nil
+    ) -> LCDownloadTaskItem {
+        ensureItemsHydrated()
+
+        let resolvedTitle: String = {
+            if let displayName, !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return displayName
+            }
+            let stem = url.deletingPathExtension().lastPathComponent
+            return stem.isEmpty ? url.lastPathComponent : stem
+        }()
+
+        let item = LCDownloadTaskItem(
+            id: UUID(),
+            url: url,
+            displayName: resolvedTitle,
+            iconURL: nil,
+            kind: .ipa(
+                sourceURL: nil,
+                version: nil,
+                buildVersion: nil,
+                targetAppBundleId: nil,
+                ignoreUpdateKeyAfterInstall: nil
+            ),
+            state: .installing("Preparing…"),
+            progress: 0,
+            receivedBytes: 0,
+            totalBytes: 0,
+            taskIdentifier: nil,
+            createdAt: Date()
+        )
+        items.insert(item, at: 0)
+        progressStore.updateStage(id: item.id, progress: 0.02, detail: "Preparing…")
+        isPillDismissed = false
+        persistQueue()
+
+        let itemId = item.id
+        let shouldEdit = forceEdit || LCUtils.appGroupUserDefault.bool(forKey: "LCEditBeforeInstall")
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.lock.withLock { _ = self.inFlightDeliveryItemIds.insert(itemId) }
+            defer {
+                self.lock.withLock { _ = self.inFlightDeliveryItemIds.remove(itemId) }
+            }
+
+            do {
+                if shouldEdit {
+                    let stagedSession = try await LCAppInstaller.stageIPA(
+                        at: url,
+                        sourceIPAURLToDeleteOnFinish: deleteSourceOnFinish ? url : nil,
+                        progressHandler: { [weak self] fraction, label in
+                            guard let self else { return }
+                            self.updateInstallProgress(itemId: itemId, fraction: fraction, phase: label)
+                        }
+                    )
+                    if deleteSourceOnFinish {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                    let originalBundleId = LCAppInfo(bundlePath: stagedSession.stagedAppURL.path)?.bundleIdentifier()
+                    let request = LCPendingDownloadPreInstallRequest(
+                        downloadItemId: itemId,
+                        session: stagedSession,
+                        originalBundleId: originalBundleId,
+                        sourceURL: nil,
+                        sourceVersion: nil,
+                        sourceBuildVersion: nil,
+                        targetRelPath: nil,
+                        ignoreUpdateKeyAfterInstall: nil,
+                        chooseAppToReplace: chooseAppToReplace
+                    )
+                    await self.enqueuePreInstallRequest(request)
+                    return
+                }
+
+                defer {
+                    if deleteSourceOnFinish {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                }
+
+                let outcome = try await LCAppInstaller.installIPA(
+                    at: url,
+                    chooseAppToReplace: chooseAppToReplace,
+                    progressHandler: { [weak self] fraction, label in
+                        guard let self else { return }
+                        self.updateInstallProgress(itemId: itemId, fraction: fraction, phase: label)
+                    }
+                )
+
+                if outcome.installedApp == nil && outcome.warningMessage == nil {
+                    // User cancelled installation or authentication.
+                    self.items.removeAll { $0.id == itemId }
+                    self.progressStore.clear(id: itemId)
+                    self.persistQueue()
+                    return
+                }
+
+                if let liveIdx = self.items.firstIndex(where: { $0.id == itemId }) {
+                    self.items[liveIdx].progress = 1.0
+                    self.items[liveIdx].state = .completed
+                    self.progressStore.updateStage(id: itemId, progress: 1.0, detail: "Installed")
+                    self.progressSubject.send((itemId, 1.0))
+                    self.persistQueue()
+                    self.postBackgroundNotificationIfNeeded(
+                        title: "Installed \(self.items[liveIdx].displayName)",
+                        body: "Finished installing in LiveContainer.",
+                        itemId: itemId
+                    )
+                }
+
+                if let warning = outcome.warningMessage {
+                    self.showAlert(
+                        title: outcome.installedApp != nil ? "Warning" : "lc.common.error".loc,
+                        message: warning
+                    )
+                }
+            } catch {
+                if deleteSourceOnFinish {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                if let liveIdx = self.items.firstIndex(where: { $0.id == itemId }) {
+                    self.items[liveIdx].state = .failed(error.localizedDescription)
+                    self.progressStore.updateStage(id: itemId, progress: 0, detail: error.localizedDescription)
+                    self.persistQueue()
+                    self.postBackgroundNotificationIfNeeded(
+                        title: "Download Failed: \(self.items[liveIdx].displayName)",
+                        body: error.localizedDescription,
+                        itemId: itemId
+                    )
+                }
+                self.showAlert(title: "lc.common.error".loc, message: error.localizedDescription)
+            }
+        }
+
+        return item
     }
 
     @MainActor
-    private func startTask(for item: LCDownloadTaskItem) -> LCDownloadTaskItem {
+    private func startTask(for item: LCDownloadTaskItem, expectedBytes: Int64?) -> LCDownloadTaskItem {
         var newItem = item
+
+        // Disk-space pre-flight check before starting a download.
+        let estimatedBytes: Int64? = {
+            if let expectedBytes, expectedBytes > 0 { return expectedBytes }
+            if item.totalBytes > 0 { return item.totalBytes }
+            return nil
+        }()
+        do {
+            try LCAppInstaller.checkAvailableDiskSpace(expectedBytes: estimatedBytes, at: LCPath.bundlePath)
+        } catch {
+            newItem.state = .failed(error.localizedDescription)
+            newItem.taskIdentifier = nil
+            if let index = items.firstIndex(where: { $0.id == newItem.id }) {
+                items[index] = newItem
+            } else {
+                items.insert(newItem, at: 0)
+            }
+            progressStore.updateStage(id: newItem.id, progress: 0, detail: error.localizedDescription)
+            isPillDismissed = false
+            persistQueue()
+            showAlert(title: "lc.common.error".loc, message: error.localizedDescription)
+            return newItem
+        }
+
+        let resumeData = consumeResumeData(for: item.id)
         let task: URLSessionDownloadTask
-        if let resumeData = lock.withLock({ resumeDataByItemId.removeValue(forKey: item.id) }) {
+        if let resumeData {
             task = backgroundSession.downloadTask(withResumeData: resumeData)
         } else {
             task = backgroundSession.downloadTask(with: item.url)
@@ -1027,6 +1577,8 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
 
         lock.withLock {
             taskIdToItemId[task.taskIdentifier] = newItem.id
+            throughputByItemId.removeValue(forKey: newItem.id)
+            lastProgressPublish.removeValue(forKey: newItem.id)
         }
 
         if let index = items.firstIndex(where: { $0.id == newItem.id }) {
@@ -1034,10 +1586,45 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         } else {
             items.insert(newItem, at: 0)
         }
+        let initialDetail = Self.formatByteProgress(received: newItem.receivedBytes, total: newItem.totalBytes)
+        progressStore.update(id: newItem.id, progress: newItem.progress, detail: initialDetail, speedText: "")
+        progressSubject.send((newItem.id, newItem.progress))
         isPillDismissed = false
         persistQueue()
         task.resume()
         return newItem
+    }
+
+    private func storeResumeData(_ data: Data, for itemId: UUID) {
+        lock.withLock {
+            resumeDataByItemId[itemId] = data
+        }
+        let fileURL = Self.resumeFileURL(for: itemId)
+        persistSerialQueue.async {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    private func consumeResumeData(for itemId: UUID) -> Data? {
+        let inMemory = lock.withLock {
+            resumeDataByItemId.removeValue(forKey: itemId)
+        }
+        let fileURL = Self.resumeFileURL(for: itemId)
+        let resolved = inMemory ?? (try? Data(contentsOf: fileURL))
+        persistSerialQueue.async {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        return resolved
+    }
+
+    private func removePersistedResumeData(for itemId: UUID) {
+        lock.withLock {
+            _ = resumeDataByItemId.removeValue(forKey: itemId)
+        }
+        let fileURL = Self.resumeFileURL(for: itemId)
+        persistSerialQueue.async {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
     }
 
     @MainActor
@@ -1048,15 +1635,29 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                 return
             }
             dlTask.cancel { resumeData in
+                if let resumeData {
+                    self.storeResumeData(resumeData, for: item.id)
+                }
                 Task { @MainActor in
-                    if let resumeData {
-                        self.lock.withLock {
-                            self.resumeDataByItemId[item.id] = resumeData
-                        }
+                    self.lock.withLock {
+                        _ = self.taskIdToItemId.removeValue(forKey: taskId)
+                        self.throughputByItemId.removeValue(forKey: item.id)
                     }
                     if let index = self.items.firstIndex(where: { $0.id == item.id }) {
+                        if let counts = self.latestByteCounts[item.id] {
+                            self.items[index].receivedBytes = counts.received
+                            self.items[index].totalBytes = counts.total
+                            if counts.total > 0 {
+                                self.items[index].progress = min(max(Double(counts.received) / Double(counts.total), 0), 1)
+                            }
+                        }
                         self.items[index].state = .paused
                         self.items[index].taskIdentifier = nil
+                        let detail = Self.formatByteProgress(
+                            received: self.items[index].receivedBytes,
+                            total: self.items[index].totalBytes
+                        )
+                        self.progressStore.update(id: item.id, progress: self.items[index].progress, detail: detail, speedText: "")
                         self.persistQueue()
                     }
                 }
@@ -1068,16 +1669,35 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
     public func resume(_ item: LCDownloadTaskItem) {
         var copy = item
         copy.state = .downloading
-        _ = startTask(for: copy)
+        _ = startTask(for: copy, expectedBytes: copy.totalBytes > 0 ? copy.totalBytes : nil)
     }
 
     @MainActor
     public func retry(_ item: LCDownloadTaskItem) {
+        removePersistedResumeData(for: item.id)
         var copy = item
         copy.progress = 0
         copy.receivedBytes = 0
         copy.state = .downloading
-        _ = startTask(for: copy)
+        latestByteCounts[item.id] = (0, copy.totalBytes)
+        if copy.url.isFileURL {
+            // Re-run local IPA install if the source file still exists.
+            items.removeAll { $0.id == item.id }
+            _ = enqueueLocalIPAInstall(url: copy.url, displayName: copy.displayName)
+            return
+        }
+        _ = startTask(for: copy, expectedBytes: copy.totalBytes > 0 ? copy.totalBytes : nil)
+    }
+
+    @MainActor
+    public func retryAllFailed() {
+        let failedItems = items.filter {
+            if case .failed = $0.state { return true }
+            return false
+        }
+        for item in failedItems {
+            retry(item)
+        }
     }
 
     @MainActor
@@ -1095,53 +1715,163 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
             }
         }
         lock.withLock {
-            _ = resumeDataByItemId.removeValue(forKey: item.id)
+            throughputByItemId.removeValue(forKey: item.id)
+            lastProgressPublish.removeValue(forKey: item.id)
         }
+        removePersistedResumeData(for: item.id)
+        latestByteCounts.removeValue(forKey: item.id)
+        progressStore.clear(id: item.id)
         items.removeAll { $0.id == item.id }
         persistQueue()
     }
 
     @MainActor
+    public func removeFinishedItem(_ item: LCDownloadTaskItem) {
+        guard item.state.isFinished || item.state == .paused else { return }
+        cancel(item)
+    }
+
+    @MainActor
     public func clearCompleted() {
+        let finishedIds = items.filter { $0.state.isFinished }.map(\.id)
+        for id in finishedIds {
+            removePersistedResumeData(for: id)
+            latestByteCounts.removeValue(forKey: id)
+            progressStore.clear(id: id)
+        }
         items.removeAll { $0.state.isFinished }
         persistQueue()
     }
 
     @MainActor
-    private func loadPersistedQueueAndReconnect(preloadedItems: [LCDownloadTaskItem]) {
-        self.items = preloadedItems
-
+    private func reconnectBackgroundSessionTasks() {
+        ensureItemsHydrated()
         backgroundSession.getAllTasks { [weak self] activeTasks in
             guard let self else { return }
             let taskStatesById = Dictionary(uniqueKeysWithValues: activeTasks.map { ($0.taskIdentifier, $0.state) })
             Task { @MainActor in
+                let inFlightIds = self.lock.withLock { self.inFlightDeliveryItemIds }
+                let queuedEditIds = Set(
+                    ([self.pendingPreInstallRequest].compactMap { $0?.downloadItemId })
+                    + self.pendingPreInstallQueue.map(\.downloadItemId)
+                )
+                var didMutate = false
+
                 for index in self.items.indices {
+                    let itemId = self.items[index].id
+                    if inFlightIds.contains(itemId) || queuedEditIds.contains(itemId) {
+                        continue
+                    }
                     if let tid = self.items[index].taskIdentifier, let runningState = taskStatesById[tid] {
                         self.lock.withLock {
-                            self.taskIdToItemId[tid] = self.items[index].id
+                            self.taskIdToItemId[tid] = itemId
                         }
                         if runningState == .running {
-                            self.items[index].state = .downloading
+                            if self.items[index].state != .downloading {
+                                self.items[index].state = .downloading
+                                didMutate = true
+                            }
                         } else if runningState == .suspended {
-                            self.items[index].state = .paused
+                            if self.items[index].state != .paused {
+                                self.items[index].state = .paused
+                                didMutate = true
+                            }
                         }
                     } else if case .downloading = self.items[index].state {
                         self.items[index].state = .failed("Download interrupted before completion.")
+                        self.items[index].taskIdentifier = nil
+                        didMutate = true
                     } else if case .installing = self.items[index].state {
                         self.items[index].state = .failed("Installation interrupted before completion.")
+                        self.items[index].taskIdentifier = nil
+                        didMutate = true
                     }
                 }
-                self.persistQueue()
+                if didMutate {
+                    self.persistQueue()
+                }
             }
         }
     }
 
     @MainActor
     private func persistQueue() {
-        let itemsToSave = Array(items.prefix(40))
-        if let data = try? JSONEncoder().encode(itemsToSave) {
-            try? data.write(to: Self.metadataFileURL, options: .atomic)
+        // Snapshot latest byte counts into persisted copies without mutating `@Published var items`.
+        var snapshot = items.map { item -> LCDownloadTaskItem in
+            var copy = item
+            if let counts = latestByteCounts[item.id] {
+                copy.receivedBytes = counts.received
+                copy.totalBytes = counts.total
+                if copy.state == .downloading || copy.state == .paused {
+                    if counts.total > 0 {
+                        copy.progress = min(max(Double(counts.received) / Double(counts.total), 0), 1)
+                    }
+                }
+            }
+            return copy
         }
+
+        // Prioritize active/paused items over finished history when capping at 40 items.
+        if snapshot.count > 40 {
+            let liveItems = snapshot.filter { !$0.state.isFinished }
+            let finishedItems = snapshot.filter { $0.state.isFinished }
+            let remainingSlots = max(0, 40 - liveItems.count)
+            snapshot = liveItems + Array(finishedItems.prefix(remainingSlots))
+        }
+
+        let validIds = Set(items.map(\.id))
+        progressStore.prune(keeping: validIds)
+
+        let destinationURL = Self.metadataFileURL
+        let snapshotToPersist = snapshot
+        persistSerialQueue.async {
+            if let data = try? JSONEncoder().encode(snapshotToPersist) {
+                try? data.write(to: destinationURL, options: .atomic)
+            }
+        }
+    }
+
+    @MainActor
+    private func updateInstallProgress(itemId: UUID, fraction: Double, phase: String) {
+        let clamped = min(max(fraction, 0), 1)
+        progressStore.updateStage(id: itemId, progress: clamped, detail: phase)
+        progressSubject.send((itemId, clamped))
+        // Only mutate `@Published var items` when the phase label transitions (never on fraction ticks).
+        if let liveIdx = items.firstIndex(where: { $0.id == itemId }) {
+            if case .installing(let currentPhase) = items[liveIdx].state, currentPhase == phase {
+                return
+            }
+            items[liveIdx].state = .installing(phase)
+        }
+    }
+
+    nonisolated private static func formatByteProgress(received: Int64, total: Int64) -> String {
+        if total > 0 {
+            return "\(ByteCountFormatter.string(fromByteCount: received, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))"
+        } else if received > 0 {
+            return ByteCountFormatter.string(fromByteCount: received, countStyle: .file)
+        }
+        return "lc.download.downloading".loc
+    }
+
+    nonisolated private static func formatSpeedAndETA(bytesPerSecond: Double, remainingBytes: Int64) -> String {
+        guard bytesPerSecond >= 1024 else { return "" }
+        let speedStr = "\(ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond), countStyle: .file))/s"
+        if remainingBytes > 0 {
+            let seconds = Int((Double(remainingBytes) / bytesPerSecond).rounded())
+            if seconds >= 3600 {
+                let h = seconds / 3600
+                let m = (seconds % 3600) / 60
+                return "\(speedStr) · \(h)h \(m)m"
+            } else if seconds >= 60 {
+                let m = seconds / 60
+                let s = seconds % 60
+                return "\(speedStr) · \(m)m \(s)s"
+            } else if seconds > 0 {
+                return "\(speedStr) · \(seconds)s"
+            }
+        }
+        return speedStr
     }
 
     // MARK: - URLSessionDownloadDelegate
@@ -1154,23 +1884,54 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         totalBytesExpectedToWrite: Int64
     ) {
         let now = CFAbsoluteTimeGetCurrent()
-        let itemId: UUID? = lock.withLock {
+        let update: (id: UUID, speed: Double)? = lock.withLock {
             guard let id = taskIdToItemId[downloadTask.taskIdentifier] else { return nil }
-            let prev = lastProgressPublish[id] ?? 0
-            if now - prev < 0.1 && totalBytesWritten != totalBytesExpectedToWrite {
+            let prevPublish = lastProgressPublish[id] ?? 0
+            if now - prevPublish < 0.1 && totalBytesWritten != totalBytesExpectedToWrite {
                 return nil
             }
             lastProgressPublish[id] = now
-            return id
-        }
-        guard let itemId else { return }
-        let ratio = totalBytesExpectedToWrite > 0 ? Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) : 0
-        Task { @MainActor in
-            if let index = self.items.firstIndex(where: { $0.id == itemId }) {
-                self.items[index].receivedBytes = totalBytesWritten
-                self.items[index].totalBytes = totalBytesExpectedToWrite
-                self.items[index].progress = min(max(ratio * 0.7, 0), 0.7)
+
+            var ewma: Double = 0
+            if let prevSample = throughputByItemId[id] {
+                let dt = now - prevSample.timestamp
+                let dBytes = totalBytesWritten - prevSample.totalBytes
+                if dt > 0.05 && dBytes >= 0 {
+                    let instant = Double(dBytes) / dt
+                    ewma = prevSample.ewmaBytesPerSecond > 0
+                        ? (0.3 * instant + 0.7 * prevSample.ewmaBytesPerSecond)
+                        : instant
+                    throughputByItemId[id] = ThroughputSample(
+                        timestamp: now,
+                        totalBytes: totalBytesWritten,
+                        ewmaBytesPerSecond: ewma
+                    )
+                } else {
+                    ewma = prevSample.ewmaBytesPerSecond
+                }
+            } else {
+                throughputByItemId[id] = ThroughputSample(
+                    timestamp: now,
+                    totalBytes: totalBytesWritten,
+                    ewmaBytesPerSecond: 0
+                )
             }
+            return (id, ewma)
+        }
+
+        guard let update else { return }
+        let ratio = totalBytesExpectedToWrite > 0
+            ? min(max(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 0), 1)
+            : 0
+        let detail = Self.formatByteProgress(received: totalBytesWritten, total: totalBytesExpectedToWrite)
+        let remaining = totalBytesExpectedToWrite > totalBytesWritten ? (totalBytesExpectedToWrite - totalBytesWritten) : 0
+        let speedText = Self.formatSpeedAndETA(bytesPerSecond: update.speed, remainingBytes: remaining)
+
+        // Update isolated @Observable progressStore + Combine subject ONLY — zero @Published items mutation!
+        Task { @MainActor in
+            self.latestByteCounts[update.id] = (totalBytesWritten, totalBytesExpectedToWrite)
+            self.progressStore.update(id: update.id, progress: ratio, detail: detail, speedText: speedText)
+            self.progressSubject.send((update.id, ratio))
         }
     }
 
@@ -1180,12 +1941,21 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         didFinishDownloadingTo location: URL
     ) {
         let taskId = downloadTask.taskIdentifier
-        let itemId = lock.withLock { taskIdToItemId[taskId] }
+        let itemId: UUID? = lock.withLock {
+            pendingBackgroundDeliveries += 1
+            let resolved = taskIdToItemId[taskId]
+            if let resolved {
+                inFlightDeliveryItemIds.insert(resolved)
+            }
+            return resolved
+        }
 
         if let httpResponse = downloadTask.response as? HTTPURLResponse,
            !(200...299).contains(httpResponse.statusCode) {
             let errMsg = "HTTP \(httpResponse.statusCode)"
             Task { @MainActor in
+                defer { self.finishBackgroundDelivery(itemId: itemId) }
+                self.ensureItemsHydrated()
                 self.markDownloadFailed(itemId: itemId, taskId: taskId, message: errMsg)
             }
             return
@@ -1203,6 +1973,8 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         } catch {
             let msg = error.localizedDescription
             Task { @MainActor in
+                defer { self.finishBackgroundDelivery(itemId: itemId) }
+                self.ensureItemsHydrated()
                 self.markDownloadFailed(itemId: itemId, taskId: taskId, message: msg)
             }
             return
@@ -1214,6 +1986,8 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
             localFileURL: savedURL
         )
         Task { @MainActor in
+            defer { self.finishBackgroundDelivery(itemId: itemId) }
+            self.ensureItemsHydrated()
             await self.handleDownloadedFile(itemId: itemId, taskId: taskId, localFileURL: savedURL, suggestedFileName: resolvedName)
         }
     }
@@ -1222,27 +1996,34 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         guard let error else { return }
         let nsError = error as NSError
         let taskId = task.taskIdentifier
-        let itemId = lock.withLock { taskIdToItemId.removeValue(forKey: taskId) }
+        let itemId = lock.withLock {
+            let id = taskIdToItemId.removeValue(forKey: taskId)
+            if let id {
+                throughputByItemId.removeValue(forKey: id)
+            }
+            return id
+        }
 
         if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
             return
         }
         if let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data, let itemId {
-            lock.withLock {
-                resumeDataByItemId[itemId] = resumeData
-            }
+            storeResumeData(resumeData, for: itemId)
         }
         let msg = error.localizedDescription
         Task { @MainActor in
+            self.ensureItemsHydrated()
             self.markDownloadFailed(itemId: itemId, taskId: taskId, message: msg)
         }
     }
 
     nonisolated public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        lock.withLock {
+            didReceiveBackgroundEventsFinish = true
+        }
         Task { @MainActor in
-            let handler = self.bgCompletionHandler
-            self.bgCompletionHandler = nil
-            handler?()
+            self.ensureItemsHydrated()
+            self.completeBackgroundSessionIfReady()
         }
     }
 
@@ -1250,14 +2031,74 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
     private func markDownloadFailed(itemId: UUID?, taskId: Int, message: String) {
         lock.withLock {
             _ = taskIdToItemId.removeValue(forKey: taskId)
+            if let itemId {
+                throughputByItemId.removeValue(forKey: itemId)
+            }
         }
         let idx = itemId.flatMap { id in items.firstIndex { $0.id == id } }
             ?? items.firstIndex { $0.taskIdentifier == taskId }
         guard let idx else { return }
         if case .paused = items[idx].state { return }
+        let targetId = items[idx].id
+        if let counts = latestByteCounts[targetId] {
+            items[idx].receivedBytes = counts.received
+            items[idx].totalBytes = counts.total
+        }
         items[idx].state = .failed(message)
         items[idx].taskIdentifier = nil
+        progressStore.updateStage(id: targetId, progress: 0, detail: message)
         persistQueue()
+        postBackgroundNotificationIfNeeded(
+            title: "Download Failed: \(items[idx].displayName)",
+            body: message,
+            itemId: targetId
+        )
+    }
+
+    @MainActor
+    private func enqueuePreInstallRequest(_ request: LCPendingDownloadPreInstallRequest) async {
+        if pendingPreInstallRequest == nil {
+            if let liveIdx = items.firstIndex(where: { $0.id == request.downloadItemId }) {
+                items[liveIdx].state = .installing("Ready to edit…")
+                progressStore.updateStage(id: request.downloadItemId, progress: 0.75, detail: "Ready to edit…")
+                persistQueue()
+            }
+            if isQueueSheetPresented {
+                isQueueSheetPresented = false
+                try? await Task.sleep(for: .milliseconds(350))
+            }
+            pendingPreInstallRequest = request
+        } else {
+            pendingPreInstallQueue.append(request)
+            if let liveIdx = items.firstIndex(where: { $0.id == request.downloadItemId }) {
+                items[liveIdx].state = .installing("Waiting to edit…")
+                progressStore.updateStage(id: request.downloadItemId, progress: 0.75, detail: "Waiting to edit…")
+                persistQueue()
+            }
+        }
+    }
+
+    @MainActor
+    private func presentNextPendingPreInstallIfNeeded() {
+        guard pendingPreInstallRequest == nil, !pendingPreInstallQueue.isEmpty else { return }
+        let next = pendingPreInstallQueue.removeFirst()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, self.pendingPreInstallRequest == nil else {
+                self?.pendingPreInstallQueue.insert(next, at: 0)
+                return
+            }
+            if let liveIdx = self.items.firstIndex(where: { $0.id == next.downloadItemId }) {
+                self.items[liveIdx].state = .installing("Ready to edit…")
+                self.progressStore.updateStage(id: next.downloadItemId, progress: 0.75, detail: "Ready to edit…")
+                self.persistQueue()
+            }
+            if self.isQueueSheetPresented {
+                self.isQueueSheetPresented = false
+                try? await Task.sleep(for: .milliseconds(350))
+            }
+            self.pendingPreInstallRequest = next
+        }
     }
 
     @MainActor
@@ -1265,14 +2106,24 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         defer { try? FileManager.default.removeItem(at: localFileURL) }
         lock.withLock {
             _ = taskIdToItemId.removeValue(forKey: taskId)
+            if let itemId {
+                throughputByItemId.removeValue(forKey: itemId)
+            }
         }
         guard let idx = (itemId.flatMap { id in items.firstIndex { $0.id == id } } ?? items.firstIndex { $0.taskIdentifier == taskId }) else {
             return
         }
         let item = items[idx]
+        removePersistedResumeData(for: item.id)
+
+        if let counts = latestByteCounts[item.id] {
+            items[idx].receivedBytes = counts.received
+            items[idx].totalBytes = counts.total
+        }
         items[idx].taskIdentifier = nil
         items[idx].state = .installing("Unpacking…")
-        items[idx].progress = max(items[idx].progress, 0.70)
+        progressStore.updateStage(id: item.id, progress: 0.05, detail: "Unpacking…")
+        progressSubject.send((item.id, 0.05))
         persistQueue()
 
         do {
@@ -1284,21 +2135,15 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                 }?.appInfo.relativeBundlePath ?? targetAppId
 
                 let shouldEditBeforeInstall = LCUtils.appGroupUserDefault.bool(forKey: "LCEditBeforeInstall")
-                if shouldEditBeforeInstall && pendingPreInstallRequest == nil {
+                if shouldEditBeforeInstall {
                     let stagedSession = try await LCAppInstaller.stageIPA(
                         at: localFileURL,
                         sourceIPAURLToDeleteOnFinish: nil,
                         progressHandler: { [weak self] fraction, label in
-                            guard let self, let liveIdx = self.items.firstIndex(where: { $0.id == item.id }) else { return }
-                            self.items[liveIdx].progress = max(self.items[liveIdx].progress, 0.70 + (fraction * 0.15))
-                            self.items[liveIdx].state = .installing(label)
+                            guard let self else { return }
+                            self.updateInstallProgress(itemId: item.id, fraction: fraction, phase: label)
                         }
                     )
-                    if let liveIdx = items.firstIndex(where: { $0.id == item.id }) {
-                        items[liveIdx].progress = max(items[liveIdx].progress, 0.85)
-                        items[liveIdx].state = .installing("Ready to edit…")
-                        persistQueue()
-                    }
                     let originalBundleId = LCAppInfo(bundlePath: stagedSession.stagedAppURL.path)?.bundleIdentifier()
                     let request = LCPendingDownloadPreInstallRequest(
                         downloadItemId: item.id,
@@ -1310,11 +2155,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                         targetRelPath: targetRelPath,
                         ignoreUpdateKeyAfterInstall: ignoreUpdateKeyAfterInstall
                     )
-                    if isQueueSheetPresented {
-                        isQueueSheetPresented = false
-                        try? await Task.sleep(for: .milliseconds(350))
-                    }
-                    pendingPreInstallRequest = request
+                    await enqueuePreInstallRequest(request)
                     return
                 }
 
@@ -1326,56 +2167,77 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                     preferredTargetRelativePath: targetRelPath,
                     ignoreUpdateKeyAfterInstall: ignoreUpdateKeyAfterInstall,
                     progressHandler: { [weak self] fraction, label in
-                        guard let self, let liveIdx = self.items.firstIndex(where: { $0.id == item.id }) else { return }
-                        self.items[liveIdx].progress = max(self.items[liveIdx].progress, 0.70 + (fraction * 0.30))
-                        self.items[liveIdx].state = .installing(label)
+                        guard let self else { return }
+                        self.updateInstallProgress(itemId: item.id, fraction: fraction, phase: label)
                     }
                 )
                 if let liveIdx = items.firstIndex(where: { $0.id == item.id }) {
                     items[liveIdx].progress = 1.0
                     items[liveIdx].state = .completed
+                    progressStore.updateStage(id: item.id, progress: 1.0, detail: "Installed")
+                    progressSubject.send((item.id, 1.0))
                     persistQueue()
+                    postBackgroundNotificationIfNeeded(
+                        title: "Installed \(items[liveIdx].displayName)",
+                        body: "Finished installing in LiveContainer.",
+                        itemId: item.id
+                    )
                 }
                 if let warning = outcome.warningMessage {
-                    alertMessage = warning
+                    showAlert(
+                        title: outcome.installedApp != nil ? "Warning" : "lc.common.error".loc,
+                        message: warning
+                    )
                 }
             case let .tweak(destinationFolderPath):
-                if let liveIdx = items.firstIndex(where: { $0.id == item.id }) {
-                    items[liveIdx].state = .installing("Unpacking tweak…")
-                    items[liveIdx].progress = max(items[liveIdx].progress, 0.70)
-                }
+                updateInstallProgress(itemId: item.id, fraction: 0.1, phase: "Unpacking tweak…")
                 let result = try await LCTweakInstallService.installDownloadedTweak(
                     at: localFileURL,
                     resolvedFileName: suggestedFileName,
                     destinationFolder: URL(fileURLWithPath: destinationFolderPath, isDirectory: true),
                     progressHandler: { [weak self] prog in
                         Task { @MainActor [weak self] in
-                            guard let self, let liveIdx = self.items.firstIndex(where: { $0.id == item.id }) else { return }
-                            self.items[liveIdx].progress = max(self.items[liveIdx].progress, 0.70 + (prog.fraction * 0.30))
-                            self.items[liveIdx].state = .installing(prog.status)
+                            guard let self else { return }
+                            self.updateInstallProgress(itemId: item.id, fraction: prog.fraction, phase: prog.status)
                         }
                     }
                 )
                 if let liveIdx = items.firstIndex(where: { $0.id == item.id }) {
                     items[liveIdx].progress = 1.0
                     items[liveIdx].state = .completed
+                    progressStore.updateStage(id: item.id, progress: 1.0, detail: "Installed")
+                    progressSubject.send((item.id, 1.0))
                     persistQueue()
+                    postBackgroundNotificationIfNeeded(
+                        title: "Installed \(items[liveIdx].displayName)",
+                        body: "Finished installing tweak.",
+                        itemId: item.id
+                    )
                 }
                 if let signingWarning = result.signingWarning {
-                    alertMessage = signingWarning
+                    showAlert(title: "Warning", message: signingWarning)
                 }
             }
         } catch {
             if let liveIdx = items.firstIndex(where: { $0.id == item.id }) {
                 items[liveIdx].state = .failed(error.localizedDescription)
+                progressStore.updateStage(id: item.id, progress: 0, detail: error.localizedDescription)
                 persistQueue()
+                postBackgroundNotificationIfNeeded(
+                    title: "Download Failed: \(items[liveIdx].displayName)",
+                    body: error.localizedDescription,
+                    itemId: item.id
+                )
             }
         }
     }
 
     @MainActor
     func finalizePendingPreInstall(_ request: LCPendingDownloadPreInstallRequest) async {
-        defer { request.session.cleanup(deleteSourceIPA: false) }
+        defer {
+            request.session.cleanup(deleteSourceIPA: false)
+            presentNextPendingPreInstallIfNeeded()
+        }
         do {
             let finalBundleId = LCAppInfo(bundlePath: request.session.stagedAppURL.path)?.bundleIdentifier()
             let didChangeBundleId: Bool = {
@@ -1391,27 +2253,50 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                 sourceBuildVersion: request.sourceBuildVersion,
                 preferredTargetRelativePath: effectiveTargetRelPath,
                 ignoreUpdateKeyAfterInstall: request.ignoreUpdateKeyAfterInstall,
+                chooseAppToReplace: request.chooseAppToReplace,
                 progressHandler: { [weak self] fraction, label in
-                    guard let self, let liveIdx = self.items.firstIndex(where: { $0.id == request.downloadItemId }) else { return }
-                    let scaled = max(self.items[liveIdx].progress, 0.85 + (fraction * 0.15))
-                    self.items[liveIdx].progress = min(scaled, 0.99)
-                    self.items[liveIdx].state = .installing(label)
+                    guard let self else { return }
+                    self.updateInstallProgress(itemId: request.downloadItemId, fraction: fraction, phase: label)
                 }
             )
+
+            if outcome.installedApp == nil && outcome.warningMessage == nil {
+                items.removeAll { $0.id == request.downloadItemId }
+                progressStore.clear(id: request.downloadItemId)
+                persistQueue()
+                return
+            }
+
             if let liveIdx = items.firstIndex(where: { $0.id == request.downloadItemId }) {
                 items[liveIdx].progress = 1.0
                 items[liveIdx].state = .completed
+                progressStore.updateStage(id: request.downloadItemId, progress: 1.0, detail: "Installed")
+                progressSubject.send((request.downloadItemId, 1.0))
                 persistQueue()
+                postBackgroundNotificationIfNeeded(
+                    title: "Installed \(items[liveIdx].displayName)",
+                    body: "Finished installing in LiveContainer.",
+                    itemId: request.downloadItemId
+                )
             }
             if let warning = outcome.warningMessage {
-                alertMessage = warning
+                showAlert(
+                    title: outcome.installedApp != nil ? "Warning" : "lc.common.error".loc,
+                    message: warning
+                )
             }
         } catch {
             if let liveIdx = items.firstIndex(where: { $0.id == request.downloadItemId }) {
                 items[liveIdx].state = .failed(error.localizedDescription)
+                progressStore.updateStage(id: request.downloadItemId, progress: 0, detail: error.localizedDescription)
                 persistQueue()
+                postBackgroundNotificationIfNeeded(
+                    title: "Download Failed: \(items[liveIdx].displayName)",
+                    body: error.localizedDescription,
+                    itemId: request.downloadItemId
+                )
             }
-            alertMessage = error.localizedDescription
+            showAlert(title: "lc.common.error".loc, message: error.localizedDescription)
         }
     }
 
@@ -1420,12 +2305,15 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         if pendingPreInstallRequest?.id == request.id {
             pendingPreInstallRequest = nil
         }
-        request.session.cleanup(deleteSourceIPA: false)
+        pendingPreInstallQueue.removeAll { $0.id == request.id }
+        request.session.cleanup(deleteSourceIPA: true)
         if let liveIdx = items.firstIndex(where: { $0.id == request.downloadItemId }),
            case .installing = items[liveIdx].state {
             items[liveIdx].state = .failed("Installation cancelled.")
+            progressStore.updateStage(id: request.downloadItemId, progress: 0, detail: "Installation cancelled.")
             persistQueue()
         }
+        presentNextPendingPreInstallIfNeeded()
     }
 }
 
@@ -1433,83 +2321,155 @@ public struct LCDownloadPillBar: View {
     @EnvironmentObject private var downloadManager: LCDownloadManager
 
     private var summaryItem: LCDownloadTaskItem? {
-        downloadManager.items.first(where: { $0.state.isActive }) ?? downloadManager.items.first
+        downloadManager.items.first(where: { $0.state.isActive })
+            ?? downloadManager.items.first(where: { $0.state == .paused })
+            ?? downloadManager.items.first
     }
 
     public var body: some View {
         if !downloadManager.isPillDismissed, let item = summaryItem {
-            GlassEffectContainer(spacing: 12) {
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle()
-                            .stroke(.secondary.opacity(0.25), lineWidth: 3)
-                        if case .failed = item.state {
-                            Image(systemName: "exclamationmark.circle.fill")
-                                .foregroundStyle(.red)
-                        } else if case .completed = item.state {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                        } else {
-                            Circle()
-                                .trim(from: 0, to: max(item.progress, 0.05))
-                                .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                                .rotationEffect(.degrees(-90))
-                            Image(systemName: "arrow.down")
-                                .font(.caption2.bold())
-                        }
-                    }
+            LCDownloadPillContent(item: item, totalCount: downloadManager.items.count)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
+private struct LCDownloadPillContent: View {
+    @EnvironmentObject private var downloadManager: LCDownloadManager
+    let item: LCDownloadTaskItem
+    let totalCount: Int
+
+    private var liveProgress: Double {
+        downloadManager.progressStore.progress(for: item.id)
+    }
+
+    private var subtitleText: String {
+        switch item.state {
+        case .downloading:
+            let detail = downloadManager.progressStore.detail(for: item.id)
+            let speed = downloadManager.progressStore.speedText(for: item.id)
+            let base = detail.isEmpty ? item.statusText : detail
+            if !speed.isEmpty {
+                return "\(base) · \(speed)"
+            }
+            return base
+        case .installing(let phase):
+            let detail = downloadManager.progressStore.detail(for: item.id)
+            return detail.isEmpty ? phase : detail
+        default:
+            return item.statusText
+        }
+    }
+
+    var body: some View {
+        GlassEffectContainer(spacing: 12) {
+            HStack(spacing: 12) {
+                leadingIndicator
                     .frame(width: 28, height: 28)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(item.displayName)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            if downloadManager.items.count > 1 {
-                                Text("+\(downloadManager.items.count - 1)")
-                                    .font(.caption2.bold())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(.secondary.opacity(0.2), in: .capsule)
-                            }
-                        }
-                        Text(item.statusText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(item.displayName)
+                            .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 8)
-
-                    if item.state.isActive {
-                        Button {
-                            downloadManager.cancel(item)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+                        if totalCount > 1 {
+                            Text("+\(totalCount - 1)")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.secondary.opacity(0.2), in: .capsule)
                         }
-                        .buttonStyle(.plain)
-                    } else {
-                        Button {
-                            downloadManager.clearCompleted()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption.bold())
-                                .padding(6)
-                        }
-                        .buttonStyle(.glass)
                     }
+                    Text(subtitleText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .monospacedDigit()
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .contentShape(Capsule())
-                .onTapGesture {
-                    downloadManager.isQueueSheetPresented = true
-                }
-                .glassEffect(.regular.interactive(), in: .capsule)
+
+                Spacer(minLength: 8)
+
+                trailingControl
             }
-            .padding(.horizontal, 16)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .contentShape(Capsule())
+            .onTapGesture {
+                downloadManager.isQueueSheetPresented = true
+            }
+            .glassEffect(.regular.interactive(), in: .capsule)
+        }
+    }
+
+    @ViewBuilder
+    private var leadingIndicator: some View {
+        switch item.state {
+        case .failed:
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.red)
+        case .completed:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.green)
+        case .installing, .queued:
+            ProgressView()
+                .controlSize(.small)
+        case .downloading, .paused:
+            ZStack {
+                Circle()
+                    .stroke(.secondary.opacity(0.25), lineWidth: 3)
+                Circle()
+                    .trim(from: 0, to: max(liveProgress, 0.04))
+                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                Image(systemName: item.state == .paused ? "pause" : "arrow.down")
+                    .font(.caption2.bold())
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var trailingControl: some View {
+        switch item.state {
+        case .downloading:
+            Button {
+                downloadManager.pause(item)
+            } label: {
+                Image(systemName: "pause.fill")
+                    .font(.caption.bold())
+                    .padding(6)
+            }
+            .buttonStyle(.glass)
+            .accessibilityLabel("Pause download")
+        case .paused:
+            Button {
+                downloadManager.resume(item)
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.caption.bold())
+                    .padding(6)
+            }
+            .buttonStyle(.glassProminent)
+            .accessibilityLabel("Resume download")
+        case .queued, .installing:
+            ProgressView()
+                .controlSize(.small)
+                .allowsHitTesting(false)
+                .padding(.horizontal, 4)
+        case .completed, .failed:
+            Button {
+                downloadManager.clearCompleted()
+                downloadManager.isPillDismissed = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.bold())
+                    .padding(6)
+            }
+            .buttonStyle(.glass)
+            .accessibilityLabel("Dismiss")
         }
     }
 }
@@ -1517,6 +2477,14 @@ public struct LCDownloadPillBar: View {
 public struct LCDownloadQueueSheet: View {
     @EnvironmentObject private var downloadManager: LCDownloadManager
     @Environment(\.dismiss) private var dismiss
+
+    private var hasFailedItems: Bool {
+        downloadManager.items.contains { $0.state.failedMessage != nil }
+    }
+
+    private var hasFinishedItems: Bool {
+        downloadManager.items.contains { $0.state.isFinished }
+    }
 
     public var body: some View {
         NavigationStack {
@@ -1529,33 +2497,31 @@ public struct LCDownloadQueueSheet: View {
                     )
                 } else {
                     ForEach(downloadManager.items) { item in
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(item.displayName)
-                                    .font(.headline)
-                                    .lineLimit(1)
-                                Text(item.statusText)
-                                    .font(.caption)
-                                    .foregroundStyle(isFailed(item) ? .red : .secondary)
-                                    .lineLimit(2)
-                                if item.state.isActive || item.state == .paused {
-                                    ProgressView(value: min(max(item.progress, 0), 1))
+                        LCDownloadQueueRowView(item: item)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: item.state.isFinished) {
+                                if item.state.isFinished || item.state == .paused {
+                                    Button(role: .destructive) {
+                                        downloadManager.removeFinishedItem(item)
+                                    } label: {
+                                        Label("Delete", systemImage: "trash")
+                                    }
                                 }
                             }
-                            Spacer()
-                            actionButtons(for: item)
-                        }
-                        .padding(.vertical, 4)
                     }
                 }
             }
             .navigationTitle("Downloads")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if downloadManager.items.contains(where: { $0.state.isFinished }) {
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    if hasFinishedItems {
                         Button("Clear Finished") {
                             downloadManager.clearCompleted()
+                        }
+                    }
+                    if hasFailedItems {
+                        Button("Retry Failed") {
+                            downloadManager.retryAllFailed()
                         }
                     }
                 }
@@ -1567,14 +2533,78 @@ public struct LCDownloadQueueSheet: View {
             }
         }
     }
+}
 
-    private func isFailed(_ item: LCDownloadTaskItem) -> Bool {
-        if case .failed = item.state { return true }
-        return false
+private struct LCDownloadQueueRowView: View {
+    @EnvironmentObject private var downloadManager: LCDownloadManager
+    let item: LCDownloadTaskItem
+
+    private var liveProgress: Double {
+        downloadManager.progressStore.progress(for: item.id)
+    }
+
+    private var liveDetailText: String {
+        switch item.state {
+        case .downloading:
+            let detail = downloadManager.progressStore.detail(for: item.id)
+            let speed = downloadManager.progressStore.speedText(for: item.id)
+            let base = detail.isEmpty ? item.statusText : detail
+            if !speed.isEmpty {
+                return "\(base) · \(speed)"
+            }
+            return base
+        case .installing(let phase):
+            let detail = downloadManager.progressStore.detail(for: item.id)
+            return detail.isEmpty ? phase : detail
+        default:
+            return item.statusText
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.displayName)
+                    .font(.headline)
+                    .lineLimit(1)
+                Text(liveDetailText)
+                    .font(.caption)
+                    .foregroundStyle(item.state.failedMessage != nil ? .red : .secondary)
+                    .lineLimit(2)
+                    .monospacedDigit()
+                switch item.state {
+                case .downloading, .paused:
+                    ProgressView(value: min(max(liveProgress, 0), 1))
+                case .installing, .queued:
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                case .completed, .failed:
+                    EmptyView()
+                }
+            }
+            Spacer()
+            actionButtons
+        }
+        .padding(.vertical, 4)
+        .contextMenu {
+            if let errorMsg = item.state.failedMessage {
+                Button("Copy Error", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = errorMsg
+                }
+                Button("Retry", systemImage: "arrow.clockwise") {
+                    downloadManager.retry(item)
+                }
+            }
+            if item.state.isFinished || item.state == .paused {
+                Button("Delete", systemImage: "trash", role: .destructive) {
+                    downloadManager.removeFinishedItem(item)
+                }
+            }
+        }
     }
 
     @ViewBuilder
-    private func actionButtons(for item: LCDownloadTaskItem) -> some View {
+    private var actionButtons: some View {
         switch item.state {
         case .downloading:
             HStack(spacing: 6) {
@@ -1606,12 +2636,21 @@ public struct LCDownloadQueueSheet: View {
                 }
                 .buttonStyle(.glass)
             }
-        case .failed:
-            Button("Retry") {
-                downloadManager.retry(item)
+        case .failed(let errorMsg):
+            HStack(spacing: 6) {
+                Button {
+                    UIPasteboard.general.string = errorMsg
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .buttonStyle(.glass)
+                .accessibilityLabel("Copy Error")
+                Button("Retry") {
+                    downloadManager.retry(item)
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.small)
             }
-            .buttonStyle(.glassProminent)
-            .controlSize(.small)
         case .completed:
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.green)

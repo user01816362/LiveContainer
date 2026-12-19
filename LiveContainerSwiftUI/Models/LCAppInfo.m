@@ -7,6 +7,10 @@
 #import "LCUtils.h"
 #import "../../LiveContainer/LCSharedUtils.h"
 
+@interface LCUtils (LCPrivateForceSign)
++ (nullable NSProgress *)signAppBundleWithURL:(nonnull NSURL *)url forceSign:(BOOL)forceSign completionHandler:(void (^)(BOOL success, NSError * _Nullable error))completionHandler;
+@end
+
 
 @implementation LCAppInfo {
     UIColor *_memCachedColor;
@@ -338,10 +342,27 @@
     if (needPatch || forceSign) {
         // copy-delete-move to avoid EXC_BAD_ACCESS (SIGKILL - CODESIGNING)
         NSString *backupPath = [NSString stringWithFormat:@"%@/%@_LiveContainerPatchBackUp", appPath, _infoPlist[@"CFBundleExecutable"]];
-        NSError *err;
-        [fm copyItemAtPath:execPath toPath:backupPath error:&err];
-        [fm removeItemAtPath:execPath error:&err];
-        [fm moveItemAtPath:backupPath toPath:execPath error:&err];
+        [fm removeItemAtPath:backupPath error:nil];
+        NSError *copyErr = nil;
+        BOOL copied = [fm copyItemAtPath:execPath toPath:backupPath error:&copyErr];
+        if (!copied) {
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:@"SigningInProgress"];
+            completetionHandler(NO, copyErr.localizedDescription ?: @"Failed to create executable backup before patching/signing.");
+            return;
+        }
+        NSError *removeErr = nil;
+        if (![fm removeItemAtPath:execPath error:&removeErr]) {
+            [fm removeItemAtPath:backupPath error:nil];
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:@"SigningInProgress"];
+            completetionHandler(NO, removeErr.localizedDescription ?: @"Failed to replace executable before patching/signing.");
+            return;
+        }
+        NSError *moveErr = nil;
+        if (![fm moveItemAtPath:backupPath toPath:execPath error:&moveErr]) {
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:@"SigningInProgress"];
+            completetionHandler(NO, moveErr.localizedDescription ?: @"Failed to restore executable backup before patching/signing.");
+            return;
+        }
     }
     
     bool is32bit = false;
@@ -434,7 +455,7 @@
                 });
             };
             
-            __block NSProgress *progress = [LCUtils signAppBundleWithURL:appPathURL completionHandler:signCompletionHandler];
+            __block NSProgress *progress = [LCUtils signAppBundleWithURL:appPathURL forceSign:forceSign completionHandler:signCompletionHandler];
 
             if (progress && progressHandler) {
                 progressHandler(progress);

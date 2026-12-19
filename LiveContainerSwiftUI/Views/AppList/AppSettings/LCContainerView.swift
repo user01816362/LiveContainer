@@ -951,6 +951,7 @@ struct LCContainerView: View {
         LCSharedUtils.removeWebKitDataStore(forContainerUUID: container.folderName)
         let tmpSubdir = FileManager.default.temporaryDirectory.appendingPathComponent(container.folderName, isDirectory: true)
         try? FileManager.default.removeItem(at: tmpSubdir)
+        LCAppStorageSizeStore.shared.invalidateContainer(folderName: container.folderName)
 
         dismiss()
         delegate.unbindContainer(container: container)
@@ -999,6 +1000,7 @@ struct LCContainerView: View {
             LCSharedUtils.removeWebKitDataStore(forContainerUUID: container.folderName)
             let tmpSubdir = fm.temporaryDirectory.appendingPathComponent(container.folderName, isDirectory: true)
             try? fm.removeItem(at: tmpSubdir)
+            LCAppStorageSizeStore.shared.invalidateContainer(folderName: container.folderName)
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true

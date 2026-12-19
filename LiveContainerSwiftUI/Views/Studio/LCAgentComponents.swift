@@ -392,6 +392,27 @@ enum LCAgentMarkdownBlock: Identifiable, Equatable, Sendable {
             return id
         }
     }
+
+    nonisolated func withID(_ newID: Int) -> LCAgentMarkdownBlock {
+        switch self {
+        case .heading(_, let level, let text):
+            return .heading(id: newID, level: level, text: text)
+        case .paragraph(_, let text):
+            return .paragraph(id: newID, text: text)
+        case .codeBlock(_, let language, let code, let isClosed):
+            return .codeBlock(id: newID, language: language, code: code, isClosed: isClosed)
+        case .bulletItem(_, let indent, let text):
+            return .bulletItem(id: newID, indent: indent, text: text)
+        case .numberedItem(_, let number, let indent, let text):
+            return .numberedItem(id: newID, number: number, indent: indent, text: text)
+        case .blockquote(_, let text):
+            return .blockquote(id: newID, text: text)
+        case .table(_, let headers, let rows):
+            return .table(id: newID, headers: headers, rows: rows)
+        case .thematicBreak:
+            return .thematicBreak(id: newID)
+        }
+    }
 }
 
 enum LCAgentMarkdownParser {
@@ -1054,11 +1075,205 @@ private struct LCAgentMarkdownTableView: View {
     }
 }
 
+@MainActor
+private enum LCAgentMarkdownRenderCache {
+    private final class BlocksBox: NSObject {
+        let blocks: [LCAgentMarkdownBlock]
+        init(_ blocks: [LCAgentMarkdownBlock]) {
+            self.blocks = blocks
+        }
+    }
+
+    private final class AttributedBox: NSObject {
+        let value: AttributedString
+        init(_ value: AttributedString) {
+            self.value = value
+        }
+    }
+
+    private static let fullMessageCache: NSCache<NSString, BlocksBox> = {
+        let cache = NSCache<NSString, BlocksBox>()
+        cache.countLimit = 128
+        cache.totalCostLimit = 6 * 1024 * 1024
+        return cache
+    }()
+
+    private static let chunkCache: NSCache<NSString, BlocksBox> = {
+        let cache = NSCache<NSString, BlocksBox>()
+        cache.countLimit = 512
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
+
+    private static let inlineCache: NSCache<NSString, AttributedBox> = {
+        let cache = NSCache<NSString, AttributedBox>()
+        cache.countLimit = 1024
+        cache.totalCostLimit = 2 * 1024 * 1024
+        return cache
+    }()
+
+    // Fast-path incremental prefix memo for monotonic streaming text updates.
+    private static var lastStreamingPrefixText: String = ""
+    private static var lastStreamingPrefixBlocks: [LCAgentMarkdownBlock] = []
+
+    static func parseBlocks(_ raw: String) -> [LCAgentMarkdownBlock] {
+        guard !raw.isEmpty else { return [] }
+
+        let fullKey = raw as NSString
+        if let cached = fullMessageCache.object(forKey: fullKey) {
+            return cached.blocks
+        }
+
+        let normalized: String
+        if raw.contains("\r") {
+            normalized = raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        } else {
+            normalized = raw
+        }
+
+        var prefixBlocks: [LCAgentMarkdownBlock]
+        let tailText: String
+
+        if !lastStreamingPrefixText.isEmpty && normalized.hasPrefix(lastStreamingPrefixText) {
+            let suffix = String(normalized.dropFirst(lastStreamingPrefixText.count))
+            let split = splitCompletedPrefixAndTail(suffix)
+            prefixBlocks = lastStreamingPrefixBlocks
+            if !split.completedChunks.isEmpty {
+                var nextID = prefixBlocks.count
+                for chunk in split.completedChunks {
+                    let parsed = cachedChunkBlocks(chunk)
+                    for block in parsed {
+                        prefixBlocks.append(block.withID(nextID))
+                        nextID += 1
+                    }
+                }
+                lastStreamingPrefixText += split.completedPrefix
+                lastStreamingPrefixBlocks = prefixBlocks
+            } else if !split.completedPrefix.isEmpty {
+                lastStreamingPrefixText += split.completedPrefix
+            }
+            tailText = split.tail
+        } else {
+            let split = splitCompletedPrefixAndTail(normalized)
+            prefixBlocks = []
+            var nextID = 0
+            for chunk in split.completedChunks {
+                let parsed = cachedChunkBlocks(chunk)
+                for block in parsed {
+                    prefixBlocks.append(block.withID(nextID))
+                    nextID += 1
+                }
+            }
+            if !split.completedPrefix.isEmpty {
+                lastStreamingPrefixText = split.completedPrefix
+                lastStreamingPrefixBlocks = prefixBlocks
+            }
+            tailText = split.tail
+        }
+
+        var result = prefixBlocks
+        if !tailText.isEmpty {
+            let tailBlocks = cachedChunkBlocks(tailText, storeInCache: false)
+            var nextID = result.count
+            result.reserveCapacity(result.count + tailBlocks.count)
+            for block in tailBlocks {
+                result.append(block.withID(nextID))
+                nextID += 1
+            }
+        }
+
+        if raw.utf8.count <= 256_000 {
+            fullMessageCache.setObject(BlocksBox(result), forKey: fullKey, cost: raw.utf8.count)
+        }
+        return result
+    }
+
+    static func inlineAttributedString(_ raw: String) -> AttributedString? {
+        let key = raw as NSString
+        if let cached = inlineCache.object(forKey: key) {
+            return cached.value
+        }
+        guard let parsed = try? AttributedString(
+            markdown: raw,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) else {
+            return nil
+        }
+        if raw.utf8.count <= 32_768 {
+            inlineCache.setObject(AttributedBox(parsed), forKey: key, cost: raw.utf8.count)
+        }
+        return parsed
+    }
+
+    private static func cachedChunkBlocks(_ chunk: String, storeInCache: Bool = true) -> [LCAgentMarkdownBlock] {
+        let key = chunk as NSString
+        if let cached = chunkCache.object(forKey: key) {
+            return cached.blocks
+        }
+        let parsed = LCAgentMarkdownParser.parse(chunk)
+        if storeInCache && chunk.utf8.count <= 65_536 {
+            chunkCache.setObject(BlocksBox(parsed), forKey: key, cost: chunk.utf8.count)
+        }
+        return parsed
+    }
+
+    /// Splits normalized markdown on newline-terminated blank lines strictly outside
+    /// fenced code blocks so completed prefix chunks are independent and cacheable.
+    private static func splitCompletedPrefixAndTail(
+        _ normalized: String
+    ) -> (completedPrefix: String, completedChunks: [String], tail: String) {
+        var inCodeFence = false
+        var completedChunks: [String] = []
+        var chunkStart: String.Index? = nil
+        var completedPrefixEnd = normalized.startIndex
+        var cursor = normalized.startIndex
+
+        while cursor < normalized.endIndex {
+            let lineStart = cursor
+            let newlineIndex = normalized[cursor...].firstIndex(of: "\n")
+            let lineEnd = newlineIndex ?? normalized.endIndex
+            let hasNewline = newlineIndex != nil
+            let nextCursor = hasNewline ? normalized.index(after: lineEnd) : normalized.endIndex
+
+            let trimmed = normalized[lineStart..<lineEnd].trimmingCharacters(in: .whitespaces)
+
+            if trimmed.hasPrefix("```") {
+                if chunkStart == nil {
+                    chunkStart = lineStart
+                }
+                inCodeFence.toggle()
+            } else if !inCodeFence && hasNewline && trimmed.isEmpty {
+                if let start = chunkStart {
+                    completedChunks.append(String(normalized[start..<lineStart]))
+                    chunkStart = nil
+                }
+                completedPrefixEnd = nextCursor
+            } else if !trimmed.isEmpty {
+                if chunkStart == nil {
+                    chunkStart = lineStart
+                }
+            }
+
+            cursor = nextCursor
+        }
+
+        let completedPrefix = completedPrefixEnd > normalized.startIndex
+            ? String(normalized[..<completedPrefixEnd])
+            : ""
+        let tail = completedPrefixEnd < normalized.endIndex
+            ? String(normalized[completedPrefixEnd...])
+            : ""
+        return (completedPrefix, completedChunks, tail)
+    }
+}
+
 struct LCAgentMarkdownView: View {
     let text: String
 
     var body: some View {
-        let blocks = LCAgentMarkdownParser.parse(text)
+        let blocks = LCAgentMarkdownRenderCache.parseBlocks(text)
 
         VStack(alignment: .leading, spacing: 8) {
             ForEach(blocks) { block in
@@ -1131,10 +1346,7 @@ struct LCAgentMarkdownView: View {
     }
 
     fileprivate static func inlineMarkdownText(_ raw: String) -> Text {
-        if let parsed = try? AttributedString(
-            markdown: raw,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
+        if let parsed = LCAgentMarkdownRenderCache.inlineAttributedString(raw) {
             return Text(parsed)
         }
         return Text(raw)

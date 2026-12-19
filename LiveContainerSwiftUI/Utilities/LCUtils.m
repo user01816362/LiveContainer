@@ -6,11 +6,16 @@
 #import <IOKit/IOKitLib.h>
 
 #import "LCUtils.h"
+#import "unarchive.h"
 #import "../../LiveContainer/LCSharedUtils.h"
 #import "LCAppInfo.h"
 #import "../../MultitaskSupport/DecoratedAppSceneViewController.h"
 #import "../codesign/CodeSigner.h"
 #import "LiveContainerSwiftUI-Swift.h"
+
+@interface SecuritySigner (LCPrivateForceSign)
++ (NSProgress *)signWithAppURL:(NSURL *)appURL key:(nullable NSData *)key pass:(nullable NSString *)pass forceSign:(BOOL)forceSign completionHandler:(void (^)(BOOL success, NSError * _Nullable error))completionHandler;
+@end
 
 // make SFSafariView happy and open data: URLs
 @implementation NSURL(hack)
@@ -79,7 +84,19 @@
             return;
         }
         
-        UIViewController *rootVC = ((UIWindowScene *)UIApplication.sharedApplication.connectedScenes.anyObject).keyWindow.rootViewController;
+        UIWindowScene *windowScene = nil;
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *candidate = (UIWindowScene *)scene;
+            if (candidate.activationState == UISceneActivationStateForegroundActive) {
+                windowScene = candidate;
+                break;
+            }
+            if (!windowScene) {
+                windowScene = candidate;
+            }
+        }
+        UIViewController *rootVC = windowScene.keyWindow.rootViewController ?: windowScene.windows.firstObject.rootViewController;
         DecoratedAppSceneViewController *launcherView = [[DecoratedAppSceneViewController alloc] initWindowName:displayName bundleId:bundleId dataUUID:dataUUID rootVC:rootVC];
         // Wire PID callback
         launcherView.pidAvailableHandler = completionHandler;
@@ -107,8 +124,12 @@
     }
 }
 
++ (nullable NSProgress *)signAppBundleWithURL:(nonnull NSURL *)url forceSign:(BOOL)forceSign completionHandler:(void (^)(BOOL success, NSError * _Nullable error))completionHandler {
+    return [SecuritySigner signWithAppURL:url key:self.certificateData pass:LCSharedUtils.certificatePassword forceSign:forceSign completionHandler:completionHandler];
+}
+
 + (nullable NSProgress *)signAppBundleWithURL:(nonnull NSURL *)url completionHandler:(void (^)(BOOL success, NSError * _Nullable error))completionHandler {
-    return [SecuritySigner signWithAppURL:url key:self.certificateData pass:LCSharedUtils.certificatePassword completionHandler:completionHandler];
+    return [self signAppBundleWithURL:url forceSign:YES completionHandler:completionHandler];
 }
 
 + (nullable NSProgress *)signFilesWithURLs:(nonnull NSArray<NSURL*>*)urls completionHandler:(void (^)(BOOL success, NSError * _Nullable error))completionHandler {
@@ -372,22 +393,35 @@
     [infoDict removeObjectForKey:@"INIntentsSupported"];
     [infoDict removeObjectForKey:@"NSUserActivityTypes"];
     
-    [infoDict writeToURL:infoPath error:error];
-    
-    dlopen("/System/Library/PrivateFrameworks/PassKitCore.framework/PassKitCore", RTLD_GLOBAL);
-    NSData *zipData = [[NSClassFromString(@"PKZipArchiver") new] zippedDataForURL:tmpPayloadPath.URLByDeletingLastPathComponent];
-    if (!zipData) return nil;
-
-    [manager removeItemAtURL:tmpPayloadPath error:error];
-    if (*error) return nil;
-    
-    if([manager fileExistsAtPath:tmpIPAPath.path]) {
-        [manager removeItemAtURL:tmpIPAPath error:error];
-        if (*error) return nil;
+    if (![infoDict writeToURL:infoPath error:error]) {
+        [manager removeItemAtURL:tmpPayloadPath.URLByDeletingLastPathComponent error:nil];
+        return nil;
     }
 
-    [zipData writeToURL:tmpIPAPath options:0 error:error];
-    if (*error) return nil;
+    if ([manager fileExistsAtPath:tmpIPAPath.path]) {
+        NSError *removeError = nil;
+        if (![manager removeItemAtURL:tmpIPAPath error:&removeError]) {
+            if (error) *error = removeError;
+            [manager removeItemAtURL:tmpPayloadPath.URLByDeletingLastPathComponent error:nil];
+            return nil;
+        }
+    }
+
+    NSString *zipError = LCCreateZipArchive(tmpIPAPath.path, @[
+        @{
+            @"sourcePath": tmpPayloadPath.path,
+            @"archivePrefix": @"Payload"
+        }
+    ]);
+    [manager removeItemAtURL:tmpPayloadPath.URLByDeletingLastPathComponent error:nil];
+    if (zipError) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"archiveIPAWithBundleName"
+                                         code:-1
+                                     userInfo:@{NSLocalizedDescriptionKey: zipError}];
+        }
+        return nil;
+    }
 
     return tmpIPAPath;
 }

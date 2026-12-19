@@ -14,6 +14,8 @@
 #import <mach-o/fat.h>
 #import <mach-o/loader.h>
 #import <errno.h>
+#import <os/lock.h>
+#import <stdatomic.h>
 #import <stdio.h>
 #import "AppleCerts.h"
 #import "LCMachOUtils.h"
@@ -27,7 +29,7 @@ static NSError *securityError(OSStatus status, NSString *operation) {
     return [NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:@{NSLocalizedDescriptionKey: description}];
 }
 
-static bool appleG3Installed = false;
+static _Atomic bool appleG3Installed = false;
 static void installAppleDevelopmentIntermediate(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -47,7 +49,7 @@ static void installAppleDevelopmentIntermediate(void) {
                 NSLog(@"[LC] %@", securityError(status, @"Could not import the Apple development intermediate"));
             }
         }
-        appleG3Installed = true;
+        atomic_store(&appleG3Installed, true);
     });
 }
 
@@ -79,19 +81,44 @@ static BOOL isMachOExecutable(NSURL *url) {
     size_t len = fread(&header, 1, sizeof(header), file);
     fclose(file);
 
-    if (len >= sizeof(uint32_t) && header.magic == FAT_CIGAM) {
-        return true;
+    if (len >= sizeof(struct fat_header)) {
+        // Distinguish Universal Mach-O binaries from Java .class files, which share 0xCAFEBABE magic
+        // but encode minor/major bytecode version (>= 45) in the second 32-bit word.
+        if (header.magic == FAT_CIGAM) {
+            uint32_t nfatArch = OSSwapBigToHostInt32(((const struct fat_header *)&header)->nfat_arch);
+            return nfatArch >= 1 && nfatArch <= 32;
+        }
+        if (header.magic == FAT_MAGIC) {
+            uint32_t nfatArch = ((const struct fat_header *)&header)->nfat_arch;
+            return nfatArch >= 1 && nfatArch <= 32;
+        }
     }
     // thin 64-bit Mach-O for the CPU only: GPU binaries such as Metal archives (cputype applegpu, 0x01000013) are data, not code, and have no room for a code signature
     return len == sizeof(header) && header.magic == MH_MAGIC_64 && header.cputype == CPU_TYPE_ARM64;
+}
 
+static NSSet<NSString *> *nonCodeFileExtensions(void) {
+    static NSSet<NSString *> *extensions = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        extensions = [NSSet setWithArray:@[
+            @"png", @"jpg", @"jpeg", @"webp", @"gif", @"svg", @"car", @"nib",
+            @"storyboardc", @"strings", @"stringsdict", @"plist", @"json", @"xml",
+            @"html", @"css", @"js", @"ttf", @"otf", @"woff", @"woff2", @"mp3",
+            @"mp4", @"m4a", @"wav", @"caf", @"aac", @"mov", @"pdf", @"txt", @"md",
+            @"lproj", @"momd", @"mom", @"omo", @"mlmodelc", @"metallib", @"icns",
+            @"ico", @"db", @"sqlite", @"gz", @"zip", @"bin", @"dat"
+        ]];
+    });
+    return extensions;
 }
 
 static NSArray<NSURL *> *nestedMachOFiles(NSURL *bundleURL, NSError **error) {
     NSFileManager *fm = NSFileManager.defaultManager;
+    NSSet<NSString *> *skipExtensions = nonCodeFileExtensions();
     __block NSError *enumerationError;
     NSDirectoryEnumerator<NSURL *> *enumerator = [fm enumeratorAtURL:bundleURL
-                                        includingPropertiesForKeys:@[NSURLIsRegularFileKey]
+                                        includingPropertiesForKeys:@[NSURLIsRegularFileKey, NSURLFileSizeKey]
                                                            options:NSDirectoryEnumerationSkipsHiddenFiles
                                                       errorHandler:^BOOL(__unused NSURL *url, NSError *directoryError) {
         enumerationError = directoryError;
@@ -99,9 +126,21 @@ static NSArray<NSURL *> *nestedMachOFiles(NSURL *bundleURL, NSError **error) {
     }];
     NSMutableArray<NSURL *> *files = [NSMutableArray array];
     for (NSURL *url in enumerator) {
-        NSNumber *isRegularFile;
+        NSNumber *isRegularFile = nil;
         if (![url getResourceValue:&isRegularFile forKey:NSURLIsRegularFileKey error:error]) return nil;
-        if (isRegularFile.boolValue && isMachOExecutable(url)) [files addObject:url];
+        if (!isRegularFile.boolValue) continue;
+
+        NSString *ext = url.pathExtension.lowercaseString;
+        if (ext.length > 0 && [skipExtensions containsObject:ext]) continue;
+
+        NSNumber *fileSize = nil;
+        if ([url getResourceValue:&fileSize forKey:NSURLFileSizeKey error:nil] &&
+            fileSize != nil &&
+            fileSize.unsignedLongLongValue < sizeof(struct mach_header_64)) {
+            continue;
+        }
+
+        if (isMachOExecutable(url)) [files addObject:url];
     }
     if (enumerationError) {
         if (error) *error = enumerationError;
@@ -115,21 +154,16 @@ static NSArray<NSURL *> *nestedMachOFiles(NSURL *bundleURL, NSError **error) {
     return files;
 }
 
-static NSError *applySignature(NSURL *url, NSDictionary *parameters) {
-    SecCodeSignerRef signer = NULL;
-    OSStatus status = SecCodeSignerCreate((__bridge CFDictionaryRef)parameters, kSecCSDefaultFlags, &signer);
-    if (status != errSecSuccess) return securityError(status, @"Could not create the code signer");
-
+static NSError *applySignatureWithSigner(NSURL *url, SecCodeSignerRef signer) {
     SecStaticCodeRef code = NULL;
-    status = SecStaticCodeCreateWithPathAndAttributes((__bridge CFURLRef)url, kSecCSDefaultFlags, (__bridge CFDictionaryRef)@{}, &code);
+    OSStatus status = SecStaticCodeCreateWithPathAndAttributes((__bridge CFURLRef)url, kSecCSDefaultFlags, (__bridge CFDictionaryRef)@{}, &code);
     if (status != errSecSuccess) {
-        CFRelease(signer);
         return securityError(status, @"Could not open the executable for signing");
     }
 
     CFErrorRef signingError = NULL;
     status = SecCodeSignerAddSignatureWithErrors(signer, code, kSecCSDefaultFlags, &signingError);
-    if(status == errSecInternalComponent && !appleG3Installed) {
+    if (status == errSecInternalComponent && !atomic_load(&appleG3Installed)) {
         installAppleDevelopmentIntermediate();
         if (signingError) CFRelease(signingError);
         signingError = NULL;
@@ -137,11 +171,20 @@ static NSError *applySignature(NSURL *url, NSDictionary *parameters) {
     }
     NSError *error = CFBridgingRelease(signingError);
     CFRelease(code);
-    CFRelease(signer);
     return status == errSecSuccess ? nil : (error ?: securityError(status, @"Could not sign the executable"));
 }
 
-static NSError *signFile(NSURL *url, NSDictionary *parameters) {
+static NSError *applySignature(NSURL *url, NSDictionary *parameters) {
+    SecCodeSignerRef signer = NULL;
+    OSStatus status = SecCodeSignerCreate((__bridge CFDictionaryRef)parameters, kSecCSDefaultFlags, &signer);
+    if (status != errSecSuccess) return securityError(status, @"Could not create the code signer");
+
+    NSError *error = applySignatureWithSigner(url, signer);
+    CFRelease(signer);
+    return error;
+}
+
+static NSError *signFileWithSigner(NSURL *url, SecCodeSignerRef signer) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *directory = [url.URLByDeletingLastPathComponent URLByAppendingPathComponent:
                         [@".lc-sign-" stringByAppendingString:NSUUID.UUID.UUIDString] isDirectory:YES];
@@ -152,7 +195,7 @@ static NSError *signFile(NSURL *url, NSDictionary *parameters) {
     NSURL *copy = [directory URLByAppendingPathComponent:url.lastPathComponent isDirectory:NO];
     if ([fm copyItemAtURL:url toURL:copy error:&error]) {
         LCFixMachOCodeSignatureForSigning(copy.fileSystemRepresentation);
-        error = applySignature(copy, parameters);
+        error = applySignatureWithSigner(copy, signer);
         if (!error && rename(copy.fileSystemRepresentation, url.fileSystemRepresentation) != 0) {
             error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
         }
@@ -163,6 +206,13 @@ static NSError *signFile(NSURL *url, NSDictionary *parameters) {
 
 static void signFiles(NSArray<NSURL *> *files, NSData *data, NSString *password, NSProgress *progress,
                       void (^completion)(BOOL, NSError *)) {
+    if (!files.count) {
+        progress.totalUnitCount = 1;
+        progress.completedUnitCount = 1;
+        completion(YES, nil);
+        return;
+    }
+
     NSError *error;
     SecIdentityRef identity = copyPKCS12Identity(data, password, &error);
     if (!identity) {
@@ -174,16 +224,66 @@ static void signFiles(NSArray<NSURL *> *files, NSData *data, NSString *password,
         (__bridge id)kSecCodeSignerIdentity: CFBridgingRelease(identity),
         (__bridge id)kSecCodeSignerIdentifier: NSBundle.mainBundle.bundleIdentifier
     };
-    progress.totalUnitCount = files.count;
+    progress.totalUnitCount = (int64_t)files.count;
+
+    NSUInteger fileCount = files.count;
+    NSUInteger workerCount = MIN((NSUInteger)3, fileCount);
     NSMutableArray<NSString *> *failures = [NSMutableArray array];
-    for (NSURL *url in files) {
+
+    if (workerCount == 1) {
+        SecCodeSignerRef signer = NULL;
+        OSStatus status = SecCodeSignerCreate((__bridge CFDictionaryRef)parameters, kSecCSDefaultFlags, &signer);
+        if (status != errSecSuccess) {
+            completion(NO, securityError(status, @"Could not create the code signer"));
+            return;
+        }
         @autoreleasepool {
-            NSError *fileError = signFile(url, parameters);
+            NSURL *url = files.firstObject;
+            NSError *fileError = signFileWithSigner(url, signer);
             if (fileError) {
                 [failures addObject:[NSString stringWithFormat:@"%@: %@", url.path, fileError.localizedDescription]];
             }
-            progress.completedUnitCount++;
+            progress.completedUnitCount = 1;
         }
+        CFRelease(signer);
+    } else {
+        _Atomic NSUInteger nextIndex = 0;
+        _Atomic NSUInteger *nextIndexPtr = &nextIndex;
+        os_unfair_lock stateLock = OS_UNFAIR_LOCK_INIT;
+        os_unfair_lock *stateLockPtr = &stateLock;
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+
+        for (NSUInteger w = 0; w < workerCount; w++) {
+            dispatch_group_async(group, queue, ^{
+                SecCodeSignerRef signer = NULL;
+                OSStatus status = SecCodeSignerCreate((__bridge CFDictionaryRef)parameters, kSecCSDefaultFlags, &signer);
+                if (status != errSecSuccess) {
+                    NSError *signerError = securityError(status, @"Could not create the code signer");
+                    os_unfair_lock_lock(stateLockPtr);
+                    [failures addObject:signerError.localizedDescription];
+                    os_unfair_lock_unlock(stateLockPtr);
+                    return;
+                }
+
+                for (;;) {
+                    NSUInteger idx = atomic_fetch_add(nextIndexPtr, 1);
+                    if (idx >= fileCount) break;
+                    @autoreleasepool {
+                        NSURL *url = files[idx];
+                        NSError *fileError = signFileWithSigner(url, signer);
+                        os_unfair_lock_lock(stateLockPtr);
+                        if (fileError) {
+                            [failures addObject:[NSString stringWithFormat:@"%@: %@", url.path, fileError.localizedDescription]];
+                        }
+                        progress.completedUnitCount += 1;
+                        os_unfair_lock_unlock(stateLockPtr);
+                    }
+                }
+                CFRelease(signer);
+            });
+        }
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
     }
 
     if (failures.count) {
@@ -196,7 +296,7 @@ static void signFiles(NSArray<NSURL *> *files, NSData *data, NSString *password,
 
 @implementation SecuritySigner
 
-+ (NSProgress *)signWithAppURL:(NSURL *)appURL key:(NSData *)key pass:(NSString *)pass completionHandler:(void (^)(BOOL, NSError *))completionHandler {
++ (NSProgress *)signWithAppURL:(NSURL *)appURL key:(NSData *)key pass:(NSString *)pass forceSign:(BOOL)forceSign completionHandler:(void (^)(BOOL, NSError *))completionHandler {
     NSProgress *progress = [NSProgress progressWithTotalUnitCount:1];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error;
@@ -205,9 +305,22 @@ static void signFiles(NSArray<NSURL *> *files, NSData *data, NSString *password,
             completionHandler(NO, error ?: securityError(errSecCSNoMainExecutable, @"No Mach-O executables found"));
             return;
         }
+        if (!forceSign) {
+            NSMutableArray<NSURL *> *unsignedFiles = [NSMutableArray arrayWithCapacity:files.count];
+            for (NSURL *url in files) {
+                if (!checkCodeSignature(url.fileSystemRepresentation)) {
+                    [unsignedFiles addObject:url];
+                }
+            }
+            files = unsignedFiles;
+        }
         signFiles(files, key, pass, progress, completionHandler);
     });
     return progress;
+}
+
++ (NSProgress *)signWithAppURL:(NSURL *)appURL key:(NSData *)key pass:(NSString *)pass completionHandler:(void (^)(BOOL, NSError *))completionHandler {
+    return [self signWithAppURL:appURL key:key pass:pass forceSign:YES completionHandler:completionHandler];
 }
 
 + (NSProgress *)signWithFileURLs:(NSArray<NSURL *> *)fileURLs key:(NSData *)key pass:(NSString *)pass completionHandler:(void (^)(BOOL, NSError *))completionHandler {
@@ -289,7 +402,25 @@ static void signFiles(NSArray<NSURL *> *files, NSData *data, NSString *password,
     BOOL valid = SecTrustEvaluateWithError(trust, &trustError);
     NSError *evaluationError = CFBridgingRelease(trustError);
     CFRelease(trust);
-    if (!valid && error) *error = evaluationError;
+    if (!valid && error) {
+        OSStatus evalCode = (OSStatus)evaluationError.code;
+        BOOL isNetworkOffline = (evalCode == errSecNetworkFailure ||
+                                 evalCode == errSecIncompleteCertRevocationCheck ||
+                                 evalCode == errSecOCSPUnavailable ||
+                                 [evaluationError.domain isEqualToString:NSURLErrorDomain]);
+        if (isNetworkOffline && evaluationError) {
+            NSString *origMessage = evaluationError.localizedDescription ?: @"Network unavailable";
+            NSString *offlineDescription = [NSString stringWithFormat:@"Offline: unable to verify certificate revocation online (%@). Connect to the internet to confirm status.", origMessage];
+            *error = [NSError errorWithDomain:evaluationError.domain
+                                         code:evaluationError.code
+                                     userInfo:@{
+                                         NSLocalizedDescriptionKey: offlineDescription,
+                                         NSUnderlyingErrorKey: evaluationError
+                                     }];
+        } else {
+            *error = evaluationError;
+        }
+    }
     return valid;
 }
 

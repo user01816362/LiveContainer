@@ -593,11 +593,16 @@ static UIScreen *LCFallbackActiveScreen(void) {
 }
 
 - (void)setBackgroundNotificationEnabled:(bool)enabled {
-    (void)enabled;
-    // Keep the hosted scene foregrounded so FBSSceneObserver does not push unwanted resign-active transitions
+    if (!self.presenter.scene) {
+        return;
+    }
     [self.presenter.scene updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
-        settings.foreground = YES;
-        settings.deactivationReasons = 0;
+        if (enabled) {
+            settings.foreground = NO;
+        } else {
+            settings.foreground = YES;
+            settings.deactivationReasons = 0;
+        }
     }];
 }
 

@@ -15,6 +15,18 @@ __attribute__((constructor))
 static void UNHooksInit(void) {
     if(!NSUserDefaults.lcGuestAppId) return;
     if([NSUserDefaults.guestAppInfo[@"fixLocalNotification"] boolValue] || NSUserDefaults.isSideStore) {
-        [UNUserNotificationCenter.currentNotificationCenter setBundleIdentifier:[NSUserDefaults.lcMainBundle bundleIdentifier]];
+        NSBundle *hostBundle = NSUserDefaults.lcMainBundle;
+        if (NSUserDefaults.isLiveProcess) {
+            // Use the root application's bundle identifier rather than LiveProcess.appex's ID.
+            NSString *hostBundlePath = hostBundle.bundlePath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+            NSBundle *resolvedHostBundle = [NSBundle bundleWithPath:hostBundlePath];
+            if (resolvedHostBundle.bundleIdentifier.length > 0) {
+                hostBundle = resolvedHostBundle;
+            }
+        }
+        NSString *hostBundleId = hostBundle.bundleIdentifier;
+        if (hostBundleId.length > 0) {
+            [UNUserNotificationCenter.currentNotificationCenter setBundleIdentifier:hostBundleId];
+        }
     }
 }

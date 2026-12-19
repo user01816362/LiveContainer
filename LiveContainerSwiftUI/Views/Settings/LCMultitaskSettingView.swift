@@ -22,6 +22,7 @@ struct LCMultitaskSettingView: View {
     @AppStorage("LCAutoHideMultitaskDockDelay", store: LCUtils.appGroupUserDefault) var autoHideDockDelay: Double = 3.0
     @AppStorage("LCRedirectURLToHost", store: LCUtils.appGroupUserDefault) var redirectURLToHost = false
     @AppStorage("LCMultitaskEmulateSpoofViewport", store: LCUtils.appGroupUserDefault) var emulateSpoofViewport = false
+    @AppStorage("LCKeepMinimizedAppsActive", store: LCUtils.appGroupUserDefault) var keepMinimizedAppsActive = false
     
     var body: some View {
         List {
@@ -73,6 +74,16 @@ struct LCMultitaskSettingView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                }
+            }
+
+            if multitaskMode == .virtualWindow {
+                Section {
+                    Toggle(isOn: $keepMinimizedAppsActive) {
+                        Text("Keep Minimized Apps Active")
+                    }
+                } footer: {
+                    Text("When off, minimized virtual windows pause rendering to save battery (Picture in Picture stays active).")
                 }
             }
             
