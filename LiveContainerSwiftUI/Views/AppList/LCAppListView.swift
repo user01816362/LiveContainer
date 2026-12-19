@@ -232,12 +232,12 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                     LCAppBanner(appModel: app, delegate: self, updateCandidate: sourcesVM.updateCandidate(for: app))
                 } else {
                     LCAppSkeletonBanner()
+                        .onTapGesture {
+                            Task { await authenticateUser() }
+                        }
                 }
             }
             .animation(.easeInOut, value: sharedModel.isHiddenAppUnlocked)
-            .onTapGesture {
-                Task { await authenticateUser() }
-            }
         }
         .padding()
         .animation(searchContext.isTyping ? nil : .easeInOut, value: filteredHiddenApps)
