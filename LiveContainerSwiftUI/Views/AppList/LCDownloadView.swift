@@ -191,7 +191,7 @@ public final class LCDownloadProgressStore {
     @ObservationIgnored
     private var entries: [UUID: Entry] = [:]
 
-    public init() {}
+    public nonisolated init() {}
 
     private func entry(for id: UUID) -> Entry {
         if let existing = entries[id] {
@@ -1045,7 +1045,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
     @MainActor @Published public var alertMessage: String? = nil
     @MainActor @Published var pendingPreInstallRequest: LCPendingDownloadPreInstallRequest? = nil
 
-    @MainActor public let progressStore = LCDownloadProgressStore()
+    public let progressStore = LCDownloadProgressStore()
     private let progressSubject = PassthroughSubject<(UUID, Double), Never>()
 
     @MainActor private var pendingPreInstallQueue: [LCPendingDownloadPreInstallRequest] = []

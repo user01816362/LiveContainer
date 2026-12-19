@@ -76,7 +76,6 @@ enum LCCacheCleaner {
         [
             WKWebsiteDataTypeDiskCache,
             WKWebsiteDataTypeFetchCache,
-            WKWebsiteDataTypeOfflineWebApplicationCache,
             WKWebsiteDataTypeMemoryCache
         ]
     }
