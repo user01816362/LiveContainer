@@ -1087,7 +1087,7 @@ nonisolated private final class LCAgentSVGXMLDelegate: NSObject, XMLParserDelega
             let y2 = LCAgentSVGParser.parseLength(attributeDict["y2"]) ?? 0
             if LCAgentSVGParser.isValidPoint(CGPoint(x: x1, y: y1)),
                LCAgentSVGParser.isValidPoint(CGPoint(x: x2, y: y2)) {
-                appendNode(.line(x1: x1, y: y1, x2: x2, y2: y2, style: style, transform: transform))
+                appendNode(.line(x1: x1, y1: y1, x2: x2, y2: y2, style: style, transform: transform))
             }
 
         case "polyline", "polygon":

@@ -606,71 +606,79 @@ enum LCAgentSlashMentionEngine {
         let maxEntries = Self.maxFolderEntries
 
         let listing: String = await Task.detached(priority: .userInitiated) {
-            do {
-                let folderURL = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: relPath)
-                let fm = FileManager.default
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: folderURL.path, isDirectory: &isDir), isDir.boolValue else {
-                    return "[Folder not found: \(relPath)]"
-                }
-
-                let canonicalFolder = folderURL.resolvingSymlinksInPath().standardizedFileURL.path
-                let folderPrefix = canonicalFolder.hasSuffix("/") ? canonicalFolder : canonicalFolder + "/"
-
-                guard let enumerator = fm.enumerator(
-                    at: folderURL,
-                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
-                ) else {
-                    return "[Unable to enumerate folder: \(relPath)]"
-                }
-
-                let skippedNames: Set<String> = [
-                    ".build", ".git", ".DS_Store", ".venv", "node_modules", ".next", "__pycache__", "dist"
-                ]
-
-                var entries: [String] = []
-                var totalCount = 0
-
-                for case let itemURL as URL in enumerator {
-                    let name = itemURL.lastPathComponent
-                    if skippedNames.contains(name) {
-                        if let vals = try? itemURL.resourceValues(forKeys: [.isDirectoryKey]), vals.isDirectory == true {
-                            enumerator.skipDescendants()
-                        }
-                        continue
-                    }
-                    guard let vals = try? itemURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-                          vals.isSymbolicLink != true else {
-                        continue
-                    }
-                    let resolvedPath = itemURL.resolvingSymlinksInPath().standardizedFileURL.path
-                    guard resolvedPath.hasPrefix(folderPrefix) else { continue }
-                    let childRel = String(resolvedPath.dropFirst(folderPrefix.count))
-                    guard !childRel.isEmpty else { continue }
-
-                    totalCount += 1
-                    if entries.count < maxEntries {
-                        let suffix = vals.isDirectory == true ? "/" : ""
-                        entries.append("- \(childRel)\(suffix)")
-                    }
-                }
-
-                entries.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-                if entries.isEmpty {
-                    return "(empty folder)"
-                }
-                var output = entries.joined(separator: "\n")
-                if totalCount > maxEntries {
-                    output += "\n...(\(totalCount - maxEntries) more entries omitted)"
-                }
-                return output
-            } catch {
-                return "[Unable to list folder '\(relPath)': \(error.localizedDescription)]"
-            }
+            Self.enumerateFolderSync(projectId: projectId, relPath: relPath, maxEntries: maxEntries)
         }.value
 
         return "<mention kind=\"folder\" project=\"\(project.name)\" path=\"\(relPath)\">\n\(listing)\n</mention>"
+    }
+
+    nonisolated private static func enumerateFolderSync(
+        projectId: String,
+        relPath: String,
+        maxEntries: Int
+    ) -> String {
+        do {
+            let folderURL = try LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: relPath)
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: folderURL.path, isDirectory: &isDir), isDir.boolValue else {
+                return "[Folder not found: \(relPath)]"
+            }
+
+            let canonicalFolder = folderURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let folderPrefix = canonicalFolder.hasSuffix("/") ? canonicalFolder : canonicalFolder + "/"
+
+            guard let enumerator = fm.enumerator(
+                at: folderURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else {
+                return "[Unable to enumerate folder: \(relPath)]"
+            }
+
+            let skippedNames: Set<String> = [
+                ".build", ".git", ".DS_Store", ".venv", "node_modules", ".next", "__pycache__", "dist"
+            ]
+
+            var entries: [String] = []
+            var totalCount = 0
+
+            for case let itemURL as URL in enumerator {
+                let name = itemURL.lastPathComponent
+                if skippedNames.contains(name) {
+                    if let vals = try? itemURL.resourceValues(forKeys: [.isDirectoryKey]), vals.isDirectory == true {
+                        enumerator.skipDescendants()
+                    }
+                    continue
+                }
+                guard let vals = try? itemURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                      vals.isSymbolicLink != true else {
+                    continue
+                }
+                let resolvedPath = itemURL.resolvingSymlinksInPath().standardizedFileURL.path
+                guard resolvedPath.hasPrefix(folderPrefix) else { continue }
+                let childRel = String(resolvedPath.dropFirst(folderPrefix.count))
+                guard !childRel.isEmpty else { continue }
+
+                totalCount += 1
+                if entries.count < maxEntries {
+                    let suffix = vals.isDirectory == true ? "/" : ""
+                    entries.append("- \(childRel)\(suffix)")
+                }
+            }
+
+            entries.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+            if entries.isEmpty {
+                return "(empty folder)"
+            }
+            var output = entries.joined(separator: "\n")
+            if totalCount > maxEntries {
+                output += "\n...(\(totalCount - maxEntries) more entries omitted)"
+            }
+            return output
+        } catch {
+            return "[Unable to list folder '\(relPath)': \(error.localizedDescription)]"
+        }
     }
 
     private static func resolveAppMention(_ mention: LCAgentContextMention) -> String {
