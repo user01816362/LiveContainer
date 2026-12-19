@@ -2016,8 +2016,10 @@ enum LCAgentBinaryPatchTools {
 
             if isDir.boolValue {
                 let binURL = try resolveBinaryInsideBundle(bundleURL: resolvedURL, relativePath: normalizedRelPath)
-                let matchingInstalledApp = await findInstalledAppContaining(url: binURL)
-                    ?? (await findInstalledAppContaining(url: resolvedURL))
+                var matchingInstalledApp = await findInstalledAppContaining(url: binURL)
+                if matchingInstalledApp == nil {
+                    matchingInstalledApp = await findInstalledAppContaining(url: resolvedURL)
+                }
                 if matchingInstalledApp != nil {
                     try await requireUnlockedIfPathInsideInstalledApp(binURL)
                 }

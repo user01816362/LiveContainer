@@ -564,7 +564,8 @@ enum LCAgentFileManagerTools {
                 includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey],
                 options: [.skipsPackageDescendants]
             ) {
-                for case let itemURL as URL in enumerator {
+                while let nextObj = enumerator.nextObject() {
+                    guard let itemURL = nextObj as? URL else { continue }
                     if results.count >= maxResults || visitedCount >= Self.maxSearchVisitedFiles {
                         truncated = true
                         break
