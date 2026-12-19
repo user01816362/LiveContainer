@@ -1,6 +1,23 @@
 {
-  "originHash" : "feea1df358239d89db2a6299d8075eb59f31070248bd5808bb859af7411458bd",
   "pins" : [
+    {
+      "identity" : "displaylink",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Lakr233/DisplayLink.git",
+      "state" : {
+        "revision" : "41bea2661e04bebcb1c4f15fc0b6197850100fdd",
+        "version" : "3.0.1"
+      }
+    },
+    {
+      "identity" : "libghostty-spm",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Lakr233/libghostty-spm",
+      "state" : {
+        "revision" : "acf74c66c945c029ccd3bc3901742a9a32329828",
+        "version" : "2.2.2026121401"
+      }
+    },
     {
       "identity" : "swift-asn1",
       "kind" : "remoteSourceControl",
@@ -9,7 +26,16 @@
         "revision" : "9f542610331815e29cc3821d3b6f488db8715517",
         "version" : "1.6.0"
       }
+    },
+    {
+      "identity" : "swiptermkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/swipt-automation/SwiptermKit",
+      "state" : {
+        "revision" : "12384d711b95fce50da5ec43acba78e3be45c0b6",
+        "version" : "0.2.2026120804"
+      }
     }
   ],
-  "version" : 3
+  "version" : 2
 }

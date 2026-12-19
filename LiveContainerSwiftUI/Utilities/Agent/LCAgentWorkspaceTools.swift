@@ -1706,6 +1706,7 @@ enum LCAgentToolRegistry {
       + LCAgentARM64RETools.toolDefinitions
       + LCAgentForensicsTools.toolDefinitions
       + LCAgentWebTools.toolDefinitions
+      + LCAgentLinuxTools.toolDefinitions
     ).map(LCAgentToolMetadata.classify(tool:))
 
     // MARK: - Execution Dispatcher
@@ -1802,6 +1803,17 @@ enum LCAgentToolRegistry {
             }
             return LCAgentToolExecutionOutcome(
                 content: "Unknown web tool '\(call.name)'.",
+                isError: true
+            )
+        case "linux_os_manage", "linux_exec", "linux_fs", "github_manage":
+            if let linuxOutcome = await LCAgentLinuxTools.execute(
+                toolCall: call,
+                progressHandler: progressHandler
+            ) {
+                return linuxOutcome
+            }
+            return LCAgentToolExecutionOutcome(
+                content: "Unknown Linux/GitHub tool '\(call.name)'.",
                 isError: true
             )
 

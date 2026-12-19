@@ -31,6 +31,8 @@ struct LCFileExplorerView: View {
     @State private var renameText = ""
     @State private var showNewFolderAlert = false
     @State private var newFolderName = ""
+    @State private var showNewFileAlert = false
+    @State private var newFileName = ""
     @State private var shareURL: URL?
     @State private var inspectedBinaryItem: LCInspectedBinaryItem?
     @State private var pathCopiedToast = false
@@ -165,6 +167,10 @@ struct LCFileExplorerView: View {
                     Toggle("Show Hidden Files", isOn: $showHiddenFiles)
                     Divider()
                     if !root.isReadOnly {
+                        Button("New File…", systemImage: "doc.badge.plus") {
+                            newFileName = ""
+                            showNewFileAlert = true
+                        }
                         Button("New Folder", systemImage: "folder.badge.plus") {
                             newFolderName = ""
                             showNewFolderAlert = true
@@ -178,6 +184,15 @@ struct LCFileExplorerView: View {
                     Image(systemName: "ellipsis.circle")
                 }
             }
+        }
+        .alert("New File", isPresented: $showNewFileAlert) {
+            TextField("File name (e.g. script.sh)", text: $newFileName)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            Button("Create") {
+                Task { await createFile() }
+            }
+            Button("lc.common.cancel".loc, role: .cancel) {}
         }
         .alert("New Folder", isPresented: $showNewFolderAlert) {
             TextField("Folder name", text: $newFolderName)
@@ -327,6 +342,21 @@ struct LCFileExplorerView: View {
                 errorMessage = error.localizedDescription
                 isLoading = false
             }
+        }
+    }
+
+    private func createFile() async {
+        let name = newFileName
+        let dir = directoryURL
+        let rootURL = root.rootURL
+        let scope = root.needsSecurityScope
+        do {
+            _ = try await lcRunOffMain {
+                try LCFileExplorerService.createFile(named: name, in: dir, rootURL: rootURL, needsSecurityScope: scope)
+            }
+            await reload()
+        } catch {
+            actionErrorMessage = error.localizedDescription
         }
     }
 

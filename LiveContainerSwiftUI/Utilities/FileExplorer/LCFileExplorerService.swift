@@ -68,7 +68,12 @@ enum LCFileExplorerService {
     private static let textExtensions: Set<String> = [
         "txt", "log", "xml", "md", "markdown", "h", "hpp", "c", "m", "mm", "cpp", "swift",
         "js", "ts", "css", "html", "htm", "yml", "yaml", "toml", "ini", "cfg", "conf",
-        "sh", "zsh", "py", "rb", "csv", "tsv", "svg", "entitlements", "modulemap", "xcconfig", "metal"
+        "sh", "bash", "zsh", "ash", "env", "profile", "py", "rb", "csv", "tsv", "svg",
+        "entitlements", "modulemap", "xcconfig", "metal", "dockerfile", "diff", "patch"
+    ]
+    private static let textFilenames: Set<String> = [
+        "dockerfile", "makefile", ".env", ".profile", ".bashrc", ".zshrc", ".ashrc",
+        ".bash_profile", ".zprofile", ".gitignore", ".dockerignore"
     ]
 
     /// Runs `body` while holding security-scoped access on `rootURL` when needed.
@@ -214,7 +219,10 @@ enum LCFileExplorerService {
         if sqliteExtensions.contains(ext) { return (.sqlite, nil) }
         if imageExtensions.contains(ext) { return (.image, nil) }
         if archiveExtensions.contains(ext) { return (.archive, nil) }
-        if textExtensions.contains(ext) || inspectableResourceExtensions.contains(ext)
+        let lowerFilename = url.lastPathComponent.lowercased()
+        if textExtensions.contains(ext) || textFilenames.contains(lowerFilename)
+            || lowerFilename.hasPrefix("dockerfile.") || lowerFilename.hasPrefix(".env.")
+            || inspectableResourceExtensions.contains(ext)
             || url.lastPathComponent == "global-metadata.dat" {
             return (.text, nil)
         }
@@ -730,6 +738,57 @@ enum LCFileExplorerService {
     }
 
     // MARK: - Safe Mutations (Guarded When Writable)
+
+    @discardableResult
+    static func createFile(
+        named rawName: String,
+        contents: String = "",
+        in directoryURL: URL,
+        rootURL: URL,
+        needsSecurityScope: Bool
+    ) throws -> URL {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\0"), trimmed != ".", trimmed != ".." else {
+            throw NSError(domain: "LCFileExplorer", code: 5, userInfo: [NSLocalizedDescriptionKey: "Invalid file name."])
+        }
+        return try withSecurityScope(rootURL: rootURL, needsSecurityScope: needsSecurityScope) {
+            let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let resolvedDir = directoryURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let rootPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
+            guard resolvedDir == resolvedRoot || resolvedDir.hasPrefix(rootPrefix) else {
+                throw NSError(domain: "LCFileExplorer", code: 6, userInfo: [NSLocalizedDescriptionKey: "Target directory is outside the allowed root."])
+            }
+            let dest = directoryURL.appendingPathComponent(trimmed, isDirectory: false)
+            let standardizedDest = dest.standardizedFileURL.path
+            let standardizedDir = directoryURL.standardizedFileURL.path
+            let dirPrefix = standardizedDir.hasSuffix("/") ? standardizedDir : standardizedDir + "/"
+            guard standardizedDest.hasPrefix(dirPrefix) else {
+                throw NSError(domain: "LCFileExplorer", code: 6, userInfo: [NSLocalizedDescriptionKey: "Invalid file path."])
+            }
+            if FileManager.default.fileExists(atPath: dest.path) {
+                throw NSError(domain: "LCFileExplorer", code: 7, userInfo: [NSLocalizedDescriptionKey: "An item named \"\(trimmed)\" already exists."])
+            }
+            try Data(contents.utf8).write(to: dest, options: .atomic)
+            return dest
+        }
+    }
+
+    static func saveTextFile(
+        _ text: String,
+        to url: URL,
+        rootURL: URL,
+        needsSecurityScope: Bool
+    ) throws {
+        try withSecurityScope(rootURL: rootURL, needsSecurityScope: needsSecurityScope) {
+            let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let resolvedTarget = url.resolvingSymlinksInPath().standardizedFileURL.path
+            let rootPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
+            guard resolvedTarget == resolvedRoot || resolvedTarget.hasPrefix(rootPrefix) else {
+                throw NSError(domain: "LCFileExplorer", code: 6, userInfo: [NSLocalizedDescriptionKey: "Target file is outside the allowed root."])
+            }
+            try Data(text.utf8).write(to: url, options: .atomic)
+        }
+    }
 
     static func createFolder(named name: String, in directoryURL: URL, rootURL: URL, needsSecurityScope: Bool) throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -80,10 +80,27 @@ private enum LCCodeSyntaxLanguage: Equatable {
     case json
     case xml
     case markdown
+    case shell
+    case python
+    case yaml
+    case dockerfile
+    case diff
     case plainText
 
     static func detect(from filePath: String) -> LCCodeSyntaxLanguage {
+        let filename = (filePath as NSString).lastPathComponent.lowercased()
         let ext = (filePath as NSString).pathExtension.lowercased()
+
+        if filename == "dockerfile" || filename.hasPrefix("dockerfile.") {
+            return .dockerfile
+        }
+        if filename == ".env" || filename.hasPrefix(".env.")
+            || filename == ".profile" || filename == ".bashrc"
+            || filename == ".zshrc" || filename == ".ashrc"
+            || filename == ".bash_profile" || filename == ".zprofile" {
+            return .shell
+        }
+
         switch ext {
         case "swift":
             return .swift
@@ -95,6 +112,16 @@ private enum LCCodeSyntaxLanguage: Equatable {
             return .xml
         case "md", "markdown":
             return .markdown
+        case "sh", "bash", "zsh", "ash", "env", "profile":
+            return .shell
+        case "py":
+            return .python
+        case "yml", "yaml", "toml", "conf", "ini":
+            return .yaml
+        case "dockerfile":
+            return .dockerfile
+        case "diff", "patch":
+            return .diff
         default:
             return .plainText
         }
@@ -113,6 +140,8 @@ private struct LCCodeSyntaxPalette {
     let number: UIColor
     let jsonKey: UIColor
     let markdownHeading: UIColor
+    let diffAdded: UIColor
+    let diffRemoved: UIColor
     let errorLineTint: UIColor
     let warningLineTint: UIColor
     let noteLineTint: UIColor
@@ -159,6 +188,14 @@ private struct LCCodeSyntaxPalette {
         markdownHeading: dynamic(
             light: UIColor(red: 0.08, green: 0.34, blue: 0.68, alpha: 1.0),
             dark: UIColor(red: 0.45, green: 0.76, blue: 1.00, alpha: 1.0)
+        ),
+        diffAdded: dynamic(
+            light: UIColor(red: 0.09, green: 0.48, blue: 0.21, alpha: 1.0),
+            dark: UIColor(red: 0.38, green: 0.87, blue: 0.50, alpha: 1.0)
+        ),
+        diffRemoved: dynamic(
+            light: UIColor(red: 0.75, green: 0.12, blue: 0.14, alpha: 1.0),
+            dark: UIColor(red: 0.99, green: 0.44, blue: 0.42, alpha: 1.0)
         ),
         errorLineTint: dynamic(
             light: UIColor.systemRed.withAlphaComponent(0.11),
@@ -282,6 +319,118 @@ private enum LCCodeSyntaxRules {
         LCCodeSyntaxRule(#"\[[^\]\n]+\]\([^\)\n]+\)"#, color: \.typeName)
     ]
 
+    static let shellRules: [LCCodeSyntaxRule] = [
+        // Numeric literals
+        LCCodeSyntaxRule(#"\b\d+(?:\.\d+)?\b"#, color: \.number),
+        // Variables ($VAR, ${VAR}, $1, $@, $?)
+        LCCodeSyntaxRule(#"\$(?:\{[A-Za-z0-9_@#?*!.:-]+\}|[A-Za-z_][A-Za-z0-9_]*|[0-9@#?*!$])"#, color: \.typeName),
+        // Variable assignments / .env keys
+        LCCodeSyntaxRule(#"^[ \t]*(?:(?:export|local|readonly|declare)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)(?==)"#, options: [.anchorsMatchLines], color: \.jsonKey, group: 1),
+        // CLI flags (-f, --verbose)
+        LCCodeSyntaxRule(#"(?:^|[ \t])(--?[A-Za-z0-9][A-Za-z0-9_-]*)"#, options: [.anchorsMatchLines], color: \.attribute, group: 1),
+        // Shell keywords & builtins
+        LCCodeSyntaxRule(
+            #"\b(?:if|then|else|elif|fi|for|in|do|done|while|until|case|esac|function|select|return|exit|break|continue|export|local|readonly|declare|typeset|unset|shift|source|eval|exec|trap|set|shopt|true|false)\b"#,
+            color: \.keyword
+        ),
+        // Shebang line
+        LCCodeSyntaxRule(#"^#![^\n]*"#, options: [.anchorsMatchLines], color: \.directive)
+    ]
+
+    static let shellStringOrCommentRegex: NSRegularExpression = {
+        (try? NSRegularExpression(
+            pattern: #"(\"(?:\\.|[^\"\\\n])*\"|'[^'\n]*')|((?:^|[ \t])#(?!!)[^\n]*)"#,
+            options: [.anchorsMatchLines]
+        )) ?? NSRegularExpression()
+    }()
+
+    static let pythonRules: [LCCodeSyntaxRule] = [
+        // Class / type names
+        LCCodeSyntaxRule(#"\b[A-Z][A-Za-z0-9_]*\b"#, color: \.typeName),
+        // Numeric literals
+        LCCodeSyntaxRule(#"\b(?:0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?[\d_]+)?[jJ]?)\b"#, color: \.number),
+        // Python keywords
+        LCCodeSyntaxRule(
+            #"\b(?:False|None|True|and|as|assert|async|await|break|case|class|continue|def|del|elif|else|except|finally|for|from|global|if|import|in|is|lambda|match|nonlocal|not|or|pass|raise|return|try|while|with|yield|self|cls)\b"#,
+            color: \.keyword
+        ),
+        // Builtins & dunder identifiers
+        LCCodeSyntaxRule(
+            #"\b(?:__[A-Za-z0-9_]+__|print|len|range|int|str|float|bool|list|dict|set|tuple|open|type|isinstance|issubclass|enumerate|zip|map|filter|sorted|reversed|sum|min|max|abs|any|all|super|property|staticmethod|classmethod)\b"#,
+            color: \.directive
+        ),
+        // Decorators (@dataclass, @property)
+        LCCodeSyntaxRule(#"^[ \t]*@[A-Za-z_][A-Za-z0-9_.]*"#, options: [.anchorsMatchLines], color: \.attribute)
+    ]
+
+    static let pythonStringOrCommentRegex: NSRegularExpression = {
+        (try? NSRegularExpression(
+            pattern: #"([rRuUbBfF]{0,2}(?:\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'))|(#[^\n]*)"#,
+            options: []
+        )) ?? NSRegularExpression()
+    }()
+
+    static let yamlRules: [LCCodeSyntaxRule] = [
+        // TOML / INI section headers ([section], [[table]])
+        LCCodeSyntaxRule(#"^[ \t]*\[{1,2}[^\]\n]+\]{1,2}"#, options: [.anchorsMatchLines], color: \.markdownHeading),
+        // YAML document markers (---, ...)
+        LCCodeSyntaxRule(#"^(?:---|\.\.\.)[ \t]*$"#, options: [.anchorsMatchLines], color: \.directive),
+        // YAML anchors & aliases (&anchor, *alias)
+        LCCodeSyntaxRule(#"(?:^|[ \t])([&*][A-Za-z0-9_-]+)"#, options: [.anchorsMatchLines], color: \.attribute, group: 1),
+        // Booleans & null literals
+        LCCodeSyntaxRule(#"\b(?:true|false|yes|no|null|on|off)\b"#, options: [.caseInsensitive], color: \.keyword),
+        // Numeric values
+        LCCodeSyntaxRule(#"(?:^|[:=\s\[,])(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b"#, options: [.anchorsMatchLines], color: \.number, group: 1),
+        // YAML mapping keys (key:)
+        LCCodeSyntaxRule(#"^[ \t]*(?:-[ \t]+)?([A-Za-z0-9_.-]+)(?=[ \t]*:(?:[ \t]|$))"#, options: [.anchorsMatchLines], color: \.jsonKey, group: 1),
+        // TOML / INI / conf assignment keys (key =)
+        LCCodeSyntaxRule(#"^[ \t]*([A-Za-z0-9_.-]+)(?=[ \t]*=)"#, options: [.anchorsMatchLines], color: \.jsonKey, group: 1)
+    ]
+
+    static let yamlStringOrCommentRegex: NSRegularExpression = {
+        (try? NSRegularExpression(
+            pattern: #"(\"(?:\\.|[^\"\\\n])*\"|'[^'\n]*')|((?:^|[ \t])(?:#|;)[^\n]*)"#,
+            options: [.anchorsMatchLines]
+        )) ?? NSRegularExpression()
+    }()
+
+    static let dockerfileRules: [LCCodeSyntaxRule] = [
+        // Dockerfile instructions
+        LCCodeSyntaxRule(
+            #"^[ \t]*(?:FROM|RUN|CMD|LABEL|EXPOSE|ENV|ADD|COPY|ENTRYPOINT|VOLUME|USER|WORKDIR|ARG|ONBUILD|STOPSIGNAL|HEALTHCHECK|SHELL|MAINTAINER)\b"#,
+            options: [.anchorsMatchLines, .caseInsensitive],
+            color: \.keyword
+        ),
+        // Multi-stage build alias keyword
+        LCCodeSyntaxRule(#"\bAS\b"#, color: \.directive),
+        // Flags (--from=, --chown=, --platform=)
+        LCCodeSyntaxRule(#"(?:^|[ \t])(--[A-Za-z0-9_-]+=?)"#, options: [.anchorsMatchLines], color: \.attribute, group: 1),
+        // Build args & env vars ($VAR, ${VAR})
+        LCCodeSyntaxRule(#"\$(?:\{[A-Za-z0-9_:-]+\}|[A-Za-z_][A-Za-z0-9_]*)"#, color: \.typeName),
+        // Port numbers & numeric literals
+        LCCodeSyntaxRule(#"\b\d+\b"#, color: \.number)
+    ]
+
+    static let dockerfileStringOrCommentRegex: NSRegularExpression = {
+        (try? NSRegularExpression(
+            pattern: #"(\"(?:\\.|[^\"\\\n])*\"|'[^'\n]*')|(^[ \t]*#[^\n]*)"#,
+            options: [.anchorsMatchLines]
+        )) ?? NSRegularExpression()
+    }()
+
+    static let diffRules: [LCCodeSyntaxRule] = [
+        // Patch metadata headers
+        LCCodeSyntaxRule(#"^(?:diff --git|index |new file mode|deleted file mode|similarity index|rename from|rename to)[^\n]*"#, options: [.anchorsMatchLines], color: \.directive),
+        // File headers (--- a/..., +++ b/...)
+        LCCodeSyntaxRule(#"^(?:---|\+\+\+)[ \t][^\n]*"#, options: [.anchorsMatchLines], color: \.markdownHeading),
+        // Hunk headers (@@ -1,5 +1,6 @@)
+        LCCodeSyntaxRule(#"^@@[^\n]*@@[^\n]*"#, options: [.anchorsMatchLines], color: \.attribute),
+        // Added lines (+)
+        LCCodeSyntaxRule(#"^\+(?!\+\+ )[^\n]*"#, options: [.anchorsMatchLines], color: \.diffAdded),
+        // Removed lines (-)
+        LCCodeSyntaxRule(#"^-(?!-- )[^\n]*"#, options: [.anchorsMatchLines], color: \.diffRemoved)
+    ]
+
     static func rules(for language: LCCodeSyntaxLanguage) -> [LCCodeSyntaxRule] {
         switch language {
         case .swift: return swiftRules
@@ -289,6 +438,11 @@ private enum LCCodeSyntaxRules {
         case .json: return jsonRules
         case .xml: return xmlRules
         case .markdown: return markdownRules
+        case .shell: return shellRules
+        case .python: return pythonRules
+        case .yaml: return yamlRules
+        case .dockerfile: return dockerfileRules
+        case .diff: return diffRules
         case .plainText: return []
         }
     }
@@ -1102,12 +1256,16 @@ final class LCCodeTextView: UITextView {
                 }
             }
 
-            // Combined left-to-right pass for strings & comments in Swift and C/Obj-C so URLs in
-            // strings (`"https://..."`) never turn into comments and quotes inside comments don't leak.
+            // Combined left-to-right pass for strings & comments so comment markers inside
+            // strings never turn into comments and quotes inside comments don't leak.
             let combinedStringCommentRegex: NSRegularExpression?
             switch language {
             case .swift: combinedStringCommentRegex = LCCodeSyntaxRules.swiftStringOrCommentRegex
             case .cFamily: combinedStringCommentRegex = LCCodeSyntaxRules.cFamilyStringOrCommentRegex
+            case .shell: combinedStringCommentRegex = LCCodeSyntaxRules.shellStringOrCommentRegex
+            case .python: combinedStringCommentRegex = LCCodeSyntaxRules.pythonStringOrCommentRegex
+            case .yaml: combinedStringCommentRegex = LCCodeSyntaxRules.yamlStringOrCommentRegex
+            case .dockerfile: combinedStringCommentRegex = LCCodeSyntaxRules.dockerfileStringOrCommentRegex
             default: combinedStringCommentRegex = nil
             }
             if let combinedStringCommentRegex {

@@ -244,6 +244,7 @@ struct LCAgentChatView: View {
                 }
             )
         }
+        .environment(\.lcAgentOpenFileInBuilder, onOpenFileInIDE)
         .photosPicker(
             isPresented: $showPhotosPicker,
             selection: $selectedPhotoItems,

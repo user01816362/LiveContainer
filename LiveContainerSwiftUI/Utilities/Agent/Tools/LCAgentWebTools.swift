@@ -305,6 +305,12 @@ enum LCAgentWebTools {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue(agentUserAgent, forHTTPHeaderField: "User-Agent")
+        if url.scheme?.lowercased() == "https",
+           url.host?.lowercased() == "api.github.com",
+           let token = LCAgentKeychain.loadGitHubToken(),
+           !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
 
         let fetched = try await performCappedFetch(request: request, maxBytes: maxWebFetchBytes)
         return (fetched.data, fetched.httpResponse)
@@ -850,7 +856,11 @@ enum LCAgentWebTools {
             }
             do {
                 _ = try LCAgentWebTools.validateSafeExternalURL(targetURL.absoluteString)
-                completionHandler(request)
+                var sanitizedRequest = request
+                if targetURL.host?.lowercased() != response.url?.host?.lowercased() {
+                    sanitizedRequest.setValue(nil, forHTTPHeaderField: "Authorization")
+                }
+                completionHandler(sanitizedRequest)
             } catch {
                 lock.lock()
                 customError = error
@@ -1039,7 +1049,11 @@ enum LCAgentWebTools {
             }
             do {
                 _ = try LCAgentWebTools.validateSafeExternalURL(targetURL.absoluteString)
-                completionHandler(request)
+                var sanitizedRequest = request
+                if targetURL.host?.lowercased() != response.url?.host?.lowercased() {
+                    sanitizedRequest.setValue(nil, forHTTPHeaderField: "Authorization")
+                }
+                completionHandler(sanitizedRequest)
             } catch {
                 lock.lock()
                 customError = error

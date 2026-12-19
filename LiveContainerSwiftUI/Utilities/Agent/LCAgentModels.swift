@@ -15,6 +15,11 @@ enum LCBuilderTab: String, CaseIterable, Identifiable, Hashable, Codable, Sendab
     var id: String { rawValue }
 }
 
+enum LCLinuxTab: String, CaseIterable, Identifiable, Hashable, Codable, Sendable {
+    case terminal, files, systems, settings
+    var id: String { rawValue }
+}
+
 enum LCStudioSection: String, CaseIterable, Identifiable, Codable, Sendable {
     case agent
     case dumps
@@ -1870,6 +1875,7 @@ enum LCAgentToolGroup: String, CaseIterable, Codable, Equatable, Hashable, Senda
     case debugRuntime = "debug_runtime"
     case appOpsContainers = "app_ops_containers"
     case studioIDE = "studio_ide"
+    case linuxCLI = "linux_cli"
 }
 
 struct LCAgentToolDefinition: Sendable {

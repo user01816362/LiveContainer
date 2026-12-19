@@ -756,29 +756,58 @@ enum LCAgentCodeSyntaxHighlighter {
             return AttributedString(code)
         }
 
-        let lowerLang = (language ?? "").lowercased()
+        let lowerLang = (language ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let hashComments = ["py", "python", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "ruby", "rb", "makefile"].contains(lowerLang)
+        let jsonMode = ["json", "jsonc", "chart", "charts", "ui", "json-ui", "jsonui"].contains(lowerLang)
         let lines = code.split(separator: "\n", omittingEmptySubsequences: false)
         var result = AttributedString()
+        var inBlockComment = false
 
         for (lineIndex, rawLine) in lines.enumerated() {
             if lineIndex > 0 {
                 result.append(AttributedString("\n"))
             }
             let line = String(rawLine)
-            result.append(highlightLine(line, hashComments: hashComments))
+            result.append(highlightLine(
+                line,
+                hashComments: hashComments,
+                jsonMode: jsonMode,
+                inBlockComment: &inBlockComment
+            ))
         }
         return result
     }
 
-    private nonisolated static func highlightLine(_ line: String, hashComments: Bool) -> AttributedString {
+    private nonisolated static func highlightLine(
+        _ line: String,
+        hashComments: Bool,
+        jsonMode: Bool,
+        inBlockComment: inout Bool
+    ) -> AttributedString {
         var output = AttributedString()
         var idx = line.startIndex
 
         while idx < line.endIndex {
+            // Continue an open /* ... */ block comment across lines.
+            if inBlockComment {
+                if let endRange = line.range(of: "*/", range: idx..<line.endIndex) {
+                    var comment = AttributedString(String(line[idx..<endRange.upperBound]))
+                    comment[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.secondary
+                    output.append(comment)
+                    idx = endRange.upperBound
+                    inBlockComment = false
+                    continue
+                } else {
+                    var comment = AttributedString(String(line[idx...]))
+                    comment[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.secondary
+                    output.append(comment)
+                    break
+                }
+            }
+
             let ch = line[idx]
 
-            // Line comments: // ... or # ...
+            // Line comments (// ...) and block comments (/* ... */)
             if ch == "/" {
                 let next = line.index(after: idx)
                 if next < line.endIndex && line[next] == "/" {
@@ -786,6 +815,23 @@ enum LCAgentCodeSyntaxHighlighter {
                     comment[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.secondary
                     output.append(comment)
                     break
+                }
+                if next < line.endIndex && line[next] == "*" {
+                    let searchStart = line.index(after: next)
+                    if searchStart < line.endIndex,
+                       let endRange = line.range(of: "*/", range: searchStart..<line.endIndex) {
+                        var comment = AttributedString(String(line[idx..<endRange.upperBound]))
+                        comment[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.secondary
+                        output.append(comment)
+                        idx = endRange.upperBound
+                        continue
+                    } else {
+                        var comment = AttributedString(String(line[idx...]))
+                        comment[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.secondary
+                        output.append(comment)
+                        inBlockComment = true
+                        break
+                    }
                 }
             }
             if hashComments && ch == "#" {
@@ -795,8 +841,9 @@ enum LCAgentCodeSyntaxHighlighter {
                 break
             }
 
-            // Double-quoted strings
-            if ch == "\"" {
+            // Double-quoted & single-quoted strings (plus JSON property key detection)
+            if ch == "\"" || ch == "'" {
+                let quoteChar = ch
                 var cursor = line.index(after: idx)
                 var escaped = false
                 while cursor < line.endIndex {
@@ -806,12 +853,24 @@ enum LCAgentCodeSyntaxHighlighter {
                         escaped = false
                     } else if cur == "\\" {
                         escaped = true
-                    } else if cur == "\"" {
+                    } else if cur == quoteChar {
                         break
                     }
                 }
+
+                var isJSONKey = false
+                if quoteChar == "\"" && jsonMode {
+                    var lookahead = cursor
+                    while lookahead < line.endIndex && (line[lookahead] == " " || line[lookahead] == "\t") {
+                        lookahead = line.index(after: lookahead)
+                    }
+                    if lookahead < line.endIndex && line[lookahead] == ":" {
+                        isJSONKey = true
+                    }
+                }
+
                 var literal = AttributedString(String(line[idx..<cursor]))
-                literal[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color.red
+                literal[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = isJSONKey ? Color.teal : Color.red
                 output.append(literal)
                 idx = cursor
                 continue
@@ -872,7 +931,7 @@ enum LCAgentCodeSyntaxHighlighter {
             var cursor = line.index(after: idx)
             while cursor < line.endIndex {
                 let c = line[cursor]
-                if c == "/" || c == "\"" || c == "@" || c == "#" || c.isLetter || c == "_" || (c.isASCII && c.isNumber) {
+                if c == "/" || c == "\"" || c == "'" || c == "@" || c == "#" || c.isLetter || c == "_" || (c.isASCII && c.isNumber) {
                     break
                 }
                 cursor = line.index(after: cursor)
@@ -892,6 +951,7 @@ struct LCAgentCodeBlockView: View {
 
     @State private var copyTick = 0
     @State private var showCopied = false
+    @State private var showLineNumbers = false
     @State private var highlightedCode: AttributedString? = nil
     @State private var highlightedSource: String = ""
 
@@ -902,30 +962,69 @@ struct LCAgentCodeBlockView: View {
         return "CODE"
     }
 
+    private var lineCount: Int {
+        code.isEmpty ? 0 : code.split(separator: "\n", omittingEmptySubsequences: false).count
+    }
+
     private var highlightTaskID: String {
         "\(language ?? "")|\(code.count)|\(isClosed)"
     }
 
     var body: some View {
+        let totalLines = lineCount
+
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "chevron.left.forwardslash.chevron.right")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                     Text(languageTitle)
                         .font(.caption2.monospaced().weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary.opacity(0.82))
                         .lineLimit(1)
-                    if !isClosed {
-                        ProgressView()
-                            .controlSize(.mini)
-                    }
                 }
-                .padding(.leading, 12)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.06))
+                }
+                .padding(.leading, 10)
 
-                Spacer(minLength: 8)
+                if totalLines > 0 {
+                    Text("\(totalLines) \(totalLines == 1 ? "line" : "lines")")
+                        .font(.caption2.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background {
+                            Capsule()
+                                .fill(Color.primary.opacity(0.04))
+                        }
+                }
+
+                if !isClosed {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+
+                Spacer(minLength: 6)
+
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        showLineNumbers.toggle()
+                    }
+                } label: {
+                    Image(systemName: "list.number")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(showLineNumbers ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                        .frame(minWidth: 36, minHeight: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showLineNumbers ? "Hide line numbers" : "Show line numbers")
 
                 Button {
                     UIPasteboard.general.string = code
@@ -939,8 +1038,8 @@ struct LCAgentCodeBlockView: View {
                             .font(.caption.weight(.medium))
                     }
                     .foregroundStyle(showCopied ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
-                    .padding(.horizontal, 12)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 44, minHeight: 40)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -954,18 +1053,35 @@ struct LCAgentCodeBlockView: View {
             Divider()
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Group {
-                    if let highlightedCode, highlightedSource == code {
-                        Text(highlightedCode)
-                    } else {
-                        Text(code)
+                HStack(alignment: .top, spacing: 0) {
+                    if showLineNumbers && totalLines > 0 {
+                        let gutterText = (1...totalLines).map(String.init).joined(separator: "\n")
+                        Text(gutterText)
+                            .font(.footnote.monospaced().monospacedDigit())
+                            .foregroundStyle(.secondary.opacity(0.65))
+                            .multilineTextAlignment(.trailing)
+                            .padding(.vertical, 12)
+                            .padding(.leading, 10)
+                            .padding(.trailing, 8)
+                            .background(Color.primary.opacity(0.03))
+                            .accessibilityHidden(true)
+
+                        Divider()
                     }
+
+                    Group {
+                        if let highlightedCode, highlightedSource == code {
+                            Text(highlightedCode)
+                        } else {
+                            Text(code)
+                        }
+                    }
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
                 }
-                .font(.footnote.monospaced())
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -1076,7 +1192,7 @@ private struct LCAgentMarkdownTableView: View {
 }
 
 @MainActor
-private enum LCAgentMarkdownRenderCache {
+enum LCAgentMarkdownRenderCache {
     private final class BlocksBox: NSObject {
         let blocks: [LCAgentMarkdownBlock]
         init(_ blocks: [LCAgentMarkdownBlock]) {
@@ -1288,7 +1404,7 @@ struct LCAgentMarkdownView: View {
                         .font(.body)
                         .foregroundStyle(.primary)
                 case .codeBlock(_, let language, let code, let isClosed):
-                    LCAgentCodeBlockView(language: language, code: code, isClosed: isClosed)
+                    codeBlockView(language: language, code: code, isClosed: isClosed)
                 case .bulletItem(_, let indent, let itemText):
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("•")
@@ -1342,6 +1458,26 @@ struct LCAgentMarkdownView: View {
             return .headline.weight(.semibold)
         default:
             return .subheadline.weight(.semibold)
+        }
+    }
+
+    @ViewBuilder
+    private func codeBlockView(language: String?, code: String, isClosed: Bool) -> some View {
+        let normalized = (language ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        switch normalized {
+        case "chart", "charts":
+            LCAgentChartBlockView(rawJSON: code, isClosed: isClosed)
+        case "ui", "json-ui", "jsonui":
+            LCAgentGenerativeUIBlockView(rawJSON: code, isClosed: isClosed)
+        case "svg":
+            LCAgentSVGBlockView(svgSource: code, isClosed: isClosed)
+        case "diff", "patch":
+            LCAgentRichDiffView(unifiedDiff: code, isClosed: isClosed)
+        default:
+            LCAgentCodeBlockView(language: language, code: code, isClosed: isClosed)
         }
     }
 
@@ -1700,9 +1836,12 @@ struct LCAgentDiffCard: View {
     var onOpenInIDE: (() -> Void)? = nil
 
     @State private var isExpanded = false
+    @State private var copyTick = 0
+    @State private var copiedDiff = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.lcAgentOpenFileInBuilder) private var envOpenFileInBuilder
 
     private var additionForeground: Color {
         LCAgentDisplayHelpers.adaptiveBadgeForeground(for: .green, colorScheme: colorScheme)
@@ -1835,18 +1974,44 @@ struct LCAgentDiffCard: View {
             .accessibilityHint(isExpanded ? "Collapses diff preview." : "Expands unified diff preview.")
 
             if isExpanded {
-                LCAgentDiffHunkBody(unifiedDiff: unifiedDiff)
+                let openBuilderAction: (() -> Void)? = onOpenInIDE ?? envOpenFileInBuilder.map { open in
+                    { open(filePath) }
+                }
 
-                if let onOpenInIDE {
-                    HStack {
-                        Spacer()
+                LCAgentRichDiffView(
+                    unifiedDiff: unifiedDiff,
+                    filePath: filePath,
+                    isClosed: true,
+                    showsHeader: false
+                )
+
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+
+                    Button {
+                        UIPasteboard.general.string = unifiedDiff
+                        copiedDiff = true
+                        copyTick += 1
+                    } label: {
+                        Label(copiedDiff ? "Copied" : "Copy Diff", systemImage: copiedDiff ? "checkmark" : "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(copiedDiff ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 40)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .sensoryFeedback(.success, trigger: copyTick)
+                    .accessibilityLabel(copiedDiff ? "Diff copied" : "Copy unified diff")
+
+                    if let openBuilderAction {
                         Button {
-                            onOpenInIDE()
+                            openBuilderAction()
                         } label: {
-                            Label("Open in IDE", systemImage: "chevron.left.forwardslash.chevron.right")
+                            Label("Open in Builder", systemImage: "hammer.fill")
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 10)
-                                .frame(minHeight: 44)
+                                .frame(minHeight: 40)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
@@ -1864,6 +2029,11 @@ struct LCAgentDiffCard: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
         }
+        .task(id: copyTick) {
+            guard copyTick > 0 else { return }
+            try? await Task.sleep(for: .seconds(1.8))
+            copiedDiff = false
+        }
     }
 }
 
@@ -1872,141 +2042,7 @@ private struct LCAgentDiffChangeBar: View {
     let deletions: Int
 
     var body: some View {
-        let segments = 5
-        let counts = segmentCounts(segments: segments)
-
-        HStack(spacing: 2) {
-            ForEach(0..<counts.green, id: \.self) { _ in
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.green)
-                    .frame(width: 5, height: 6)
-            }
-            ForEach(0..<counts.red, id: \.self) { _ in
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.red)
-                    .frame(width: 5, height: 6)
-            }
-            ForEach(0..<counts.neutral, id: \.self) { _ in
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.secondary.opacity(0.28))
-                    .frame(width: 5, height: 6)
-            }
-        }
-        .accessibilityHidden(true)
-    }
-
-    private func segmentCounts(segments: Int) -> (green: Int, red: Int, neutral: Int) {
-        let posAdd = max(0, additions)
-        let posDel = max(0, deletions)
-        if posAdd == 0 && posDel == 0 {
-            return (0, 0, segments)
-        }
-        if posAdd == 0 {
-            return (0, segments, 0)
-        }
-        if posDel == 0 {
-            return (segments, 0, 0)
-        }
-        let ratio = Double(posAdd) / Double(posAdd + posDel)
-        let rawGreen = Int((ratio * Double(segments)).rounded())
-        let green = min(segments - 1, max(1, rawGreen))
-        let red = max(1, segments - green)
-        let neutral = max(0, segments - green - red)
-        return (green, red, neutral)
-    }
-}
-
-private struct LCAgentDiffHunkBody: View {
-    let unifiedDiff: String
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let lines = LCAgentDisplayHelpers.parseDiffLines(unifiedDiff)
-
-        ScrollView([.horizontal, .vertical], showsIndicators: true) {
-            LazyVStack(alignment: .leading, spacing: 1) {
-                ForEach(lines) { line in
-                    diffLineRow(line)
-                }
-            }
-            .padding(.vertical, 4)
-        }
-        .frame(maxHeight: 260)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .background {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(.tertiarySystemGroupedBackground))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
-        }
-        .textSelection(.enabled)
-    }
-
-    @ViewBuilder
-    private func diffLineRow(_ line: LCAgentDiffLine) -> some View {
-        switch line.kind {
-        case .addition:
-            let content = line.text.hasPrefix("+") ? String(line.text.dropFirst()) : line.text
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("+")
-                    .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(LCAgentDisplayHelpers.adaptiveBadgeForeground(for: .green, colorScheme: colorScheme))
-                    .frame(width: 10, alignment: .center)
-                Text(content.isEmpty ? " " : content)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.primary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background {
-                Color.green.opacity(colorScheme == .light ? 0.14 : 0.18)
-            }
-        case .deletion:
-            let content = line.text.hasPrefix("-") ? String(line.text.dropFirst()) : line.text
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("-")
-                    .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(LCAgentDisplayHelpers.adaptiveBadgeForeground(for: .red, colorScheme: colorScheme))
-                    .frame(width: 10, alignment: .center)
-                Text(content.isEmpty ? " " : content)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.primary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background {
-                Color.red.opacity(colorScheme == .light ? 0.14 : 0.18)
-            }
-        case .hunk:
-            Text(line.text)
-                .font(.caption2.monospaced().weight(.semibold))
-                .foregroundStyle(.tint)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2.5)
-                .background {
-                    Color.accentColor.opacity(0.10)
-                }
-        case .header:
-            Text(line.text)
-                .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 1.5)
-        case .context:
-            Text(line.text.isEmpty ? " " : line.text)
-                .font(.caption2.monospaced())
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 1.5)
-        }
+        LCAgentRichDiffChangeMeter(additions: additions, deletions: deletions)
     }
 }
 
@@ -2025,6 +2061,8 @@ struct LCAgentToolCallCard: View {
 
     @State private var isExpanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.lcAgentOpenFileInBuilder) private var openFileInBuilder
 
     private static let dumpInspectorToolNames: Set<String> = [
         "dump_create_from_app",
@@ -2185,9 +2223,23 @@ struct LCAgentToolCallCard: View {
         )
     }
 
+    private var isFileEditTool: Bool {
+        (toolName == "write_file" || toolName == "edit_file") && !isError
+    }
+
     var body: some View {
         let actionDumpId = resolvedDumpId
         let showsOpenDumpAction = actionDumpId != nil && onOpenDump != nil
+        let extractedArgPath = isFileEditTool
+            ? LCAgentUnifiedDiffParser.extractFilePath(fromArgumentsJSON: argumentsText)
+            : nil
+        let extractedDiffInfo = (isFileEditTool && !isRunning)
+            ? outputText.flatMap { LCAgentUnifiedDiffParser.extractEmbeddedDiff(from: $0) }
+            : nil
+        let parsedDiff = extractedDiffInfo.map {
+            LCAgentUnifiedDiffParser.parse($0.diff, explicitFilePath: extractedArgPath)
+        }
+        let resolvedEditPath = extractedArgPath ?? parsedDiff?.resolvedFilePath
 
         VStack(alignment: .leading, spacing: 6) {
             Button {
@@ -2227,6 +2279,17 @@ struct LCAgentToolCallCard: View {
 
                     Spacer(minLength: 6)
 
+                    if let parsedDiff, parsedDiff.additions > 0 || parsedDiff.deletions > 0 {
+                        HStack(spacing: 4) {
+                            Text("+\(parsedDiff.additions)")
+                                .foregroundStyle(LCAgentDisplayHelpers.adaptiveBadgeForeground(for: .green, colorScheme: colorScheme))
+                            Text("-\(parsedDiff.deletions)")
+                                .foregroundStyle(LCAgentDisplayHelpers.adaptiveBadgeForeground(for: .red, colorScheme: colorScheme))
+                        }
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .fixedSize()
+                    }
+
                     Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -2241,15 +2304,48 @@ struct LCAgentToolCallCard: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 8) {
+                    if let extractedDiffInfo {
+                        LCAgentRichDiffView(
+                            unifiedDiff: extractedDiffInfo.diff,
+                            filePath: resolvedEditPath,
+                            isClosed: !isRunning,
+                            showsHeader: true
+                        )
+
+                        if !extractedDiffInfo.summaryText.isEmpty {
+                            Text(extractedDiffInfo.summaryText)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 2)
+                        }
+                    }
+
                     if !argumentsText.isEmpty {
                         LCAgentToolPayloadBlock(title: "Arguments", payload: argumentsText, tint: .secondary)
                     }
-                    if let outputText, !outputText.isEmpty {
+
+                    if extractedDiffInfo == nil, let outputText, !outputText.isEmpty {
                         LCAgentToolPayloadBlock(
                             title: isError ? "Error Output" : "Result",
                             payload: outputText,
                             tint: isError ? .red : .primary
                         )
+                    }
+
+                    if extractedDiffInfo == nil, let resolvedEditPath, let openFileInBuilder {
+                        HStack {
+                            Spacer(minLength: 0)
+                            Button {
+                                openFileInBuilder(resolvedEditPath)
+                            } label: {
+                                Label("Open in Builder", systemImage: "hammer.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .frame(minHeight: 40)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.regular)
+                        }
                     }
                 }
                 .padding(.bottom, showsOpenDumpAction ? 2 : 6)

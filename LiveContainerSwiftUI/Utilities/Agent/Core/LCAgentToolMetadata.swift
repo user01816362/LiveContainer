@@ -99,7 +99,13 @@ enum LCAgentToolMetadata {
         "apple_docs_lookup": Classification(executionMode: .parallelReadOnly, group: .studioIDE, deferLoading: true),
         "web_fetch": Classification(executionMode: .parallelReadOnly, group: .studioIDE, deferLoading: true),
         "github_search": Classification(executionMode: .parallelReadOnly, group: .studioIDE, deferLoading: true),
-        "download_file": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true)
+        "download_file": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
+
+        // MARK: Linux OS & GitHub CLI Workspace (4 tools — deferred)
+        "linux_os_manage": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true),
+        "linux_exec": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true),
+        "linux_fs": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true),
+        "github_manage": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true)
     ]
 
     /// Pure read-only action values on multi-action tools that are safe to execute concurrently.
@@ -122,6 +128,17 @@ enum LCAgentToolMetadata {
         "dumps_manage": ["list_headers"],
         "binary_patch_macho": ["list_revisions"],
         "debug_script": ["list"],
+        "linux_os_manage": ["list", "catalog", "status"],
+        "linux_fs": ["list", "read"],
+        "github_manage": [
+            "status",
+            "list_repos",
+            "list_prs",
+            "list_issues",
+            "list_workflows",
+            "list_releases",
+            "api_get"
+        ],
         "debug_inspect": [
             "ui_tree_rich",
             "object_inspect",

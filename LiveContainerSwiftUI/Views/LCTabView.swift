@@ -124,6 +124,19 @@ struct LCTabView: View {
                 }
             }
         }
+        .fullScreenCover(isPresented: $sharedModel.isLinuxWorkspacePresented) {
+            LCLinuxHubView()
+        }
+        .onChange(of: sharedModel.isLinuxWorkspacePresented) { _, isPresented in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                LCAgentOverlayManager.shared.bringToFrontIfNeeded()
+            }
+            if isPresented {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    LCAgentOverlayManager.shared.bringToFrontIfNeeded()
+                }
+            }
+        }
         .onChange(of: sharedModel.activeStudioSection) { _, newSection in
             if newSection != .agent {
                 studioDetent = .large
@@ -317,6 +330,26 @@ struct LCTabView: View {
                 }
             }
             sharedModel.openBuilder(tab: tab, projectId: projectId, filePath: filePath, line: line)
+        case "linux", "cli", "terminal":
+            var tab: LCLinuxTab = .terminal
+            var workingDirectory: String? = nil
+            var command: String? = nil
+            if let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                let queryItems = components.queryItems ?? []
+                if let tabRaw = queryItems.first(where: { $0.name.lowercased() == "tab" })?.value?.lowercased(),
+                   let parsedTab = LCLinuxTab(rawValue: tabRaw) {
+                    tab = parsedTab
+                }
+                workingDirectory = queryItems.first(where: {
+                    let name = $0.name.lowercased()
+                    return name == "cwd" || name == "dir" || name == "workingdirectory" || name == "path"
+                })?.value
+                command = queryItems.first(where: {
+                    let name = $0.name.lowercased()
+                    return name == "cmd" || name == "command"
+                })?.value
+            }
+            sharedModel.openLinuxWorkspace(tab: tab, workingDirectory: workingDirectory, command: command)
         case "agent", "studio":
             if let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
                 let queryItems = components.queryItems ?? []

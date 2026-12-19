@@ -20,7 +20,8 @@ enum LCAgentToolsetRouter {
         .binaryRE,
         .debugRuntime,
         .appOpsContainers,
-        .studioIDE
+        .studioIDE,
+        .linuxCLI
     ]
 
     // MARK: - `load_toolset` Tool Definition
@@ -33,14 +34,15 @@ enum LCAgentToolsetRouter {
             "properties": .object([
                 "groups": .object([
                     "type": .string("array"),
-                    "description": .string("Domain tool groups to unlock: 'binary_re', 'debug_runtime', 'app_ops_containers', 'studio_ide'."),
+                    "description": .string("Domain tool groups to unlock: 'binary_re', 'debug_runtime', 'app_ops_containers', 'studio_ide', 'linux_cli'."),
                     "items": .object([
                         "type": .string("string"),
                         "enum": .array([
                             .string(LCAgentToolGroup.binaryRE.rawValue),
                             .string(LCAgentToolGroup.debugRuntime.rawValue),
                             .string(LCAgentToolGroup.appOpsContainers.rawValue),
-                            .string(LCAgentToolGroup.studioIDE.rawValue)
+                            .string(LCAgentToolGroup.studioIDE.rawValue),
+                            .string(LCAgentToolGroup.linuxCLI.rawValue)
                         ])
                     ])
                 ])
@@ -67,7 +69,8 @@ enum LCAgentToolsetRouter {
     static func autoPreActivatedGroups(
         hasActiveDump: Bool,
         isDebugStudioActive: Bool,
-        hasActiveProjectOrBuilder: Bool = false
+        hasActiveProjectOrBuilder: Bool = false,
+        isLinuxWorkspacePresented: Bool = false
     ) -> Set<LCAgentToolGroup> {
         var groups: Set<LCAgentToolGroup> = []
         if hasActiveDump {
@@ -78,6 +81,9 @@ enum LCAgentToolsetRouter {
         }
         if hasActiveProjectOrBuilder {
             groups.insert(.studioIDE)
+        }
+        if isLinuxWorkspacePresented {
+            groups.insert(.linuxCLI)
         }
         return groups
     }
@@ -148,6 +154,7 @@ enum LCAgentToolsetRouter {
     - `debug_runtime`: Debug Studio open, live telemetry/status, console logs, network capture, screenshots, automated UI driving, view hierarchy, runtime inspection.
     - `app_ops_containers`: App settings/lifecycle/launch/multitask/install/uninstall/resign, data containers & privacy profiles, SQLite queries, modules, AltStore sources, downloads, diagnostics.
     - `studio_ide`: Builder projects (create/write/edit/delete/notes), Swift/ObjC/C build & export, on-device toolchain management, online iOS SDK search/download/verify, Apple docs lookup, and `web_fetch` / `github_search` / `download_file`.
+    - `linux_cli`: Linux OS create/install/start/stop/import/export, headless shell exec (`git`, `gh`, `python3`, `node`), guest OS filesystem read/write/edit/delete, and authenticated GitHub API/PR/workflow management.
     """
 
     // MARK: - Execution (`load_toolset`)

@@ -66,7 +66,8 @@ struct LCFilePreviewView: View {
                         fileURL: entry.url,
                         rootURL: rootURL,
                         needsSecurityScope: needsSecurityScope,
-                        attemptPrettyJSON: entry.kind == .json
+                        attemptPrettyJSON: entry.kind == .json,
+                        isReadOnly: isReadOnly
                     )
                 case .image:
                     LCImageFileViewer(
@@ -179,11 +180,24 @@ private struct LCTextFileViewer: View {
     let rootURL: URL
     let needsSecurityScope: Bool
     let attemptPrettyJSON: Bool
+    var isReadOnly: Bool = true
 
     @State private var preview: LCFileTextPreview?
     @State private var errorMessage: String?
     @State private var isLoading = true
     @State private var copied = false
+    @State private var showEditorSheet = false
+
+    private static let nonEditableResourceExtensions: Set<String> = ["car", "nib", "hbc", "zst"]
+
+    private var canEditFile: Bool {
+        guard !isReadOnly, let preview, !preview.isTruncated else { return false }
+        let ext = fileURL.pathExtension.lowercased()
+        if Self.nonEditableResourceExtensions.contains(ext) || fileURL.lastPathComponent == "global-metadata.dat" {
+            return false
+        }
+        return true
+    }
 
     var body: some View {
         Group {
@@ -218,8 +232,13 @@ private struct LCTextFileViewer: View {
             }
         }
         .toolbar {
-            if let text = preview?.text {
-                ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if canEditFile {
+                    Button("Edit") {
+                        showEditorSheet = true
+                    }
+                }
+                if let text = preview?.text {
                     Button {
                         UIPasteboard.general.string = text
                         copied = true
@@ -228,6 +247,16 @@ private struct LCTextFileViewer: View {
                     }
                 }
             }
+        }
+        .sheet(isPresented: $showEditorSheet, onDismiss: {
+            Task { await loadText() }
+        }) {
+            LCTextFileEditorSheet(
+                fileURL: fileURL,
+                rootURL: rootURL,
+                needsSecurityScope: needsSecurityScope,
+                fallbackText: preview?.text ?? ""
+            )
         }
         .task(id: fileURL) {
             await loadText()
@@ -264,6 +293,179 @@ private struct LCTextFileViewer: View {
                 errorMessage = error.localizedDescription
                 isLoading = false
             }
+        }
+    }
+}
+
+private struct LCTextFileEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let fileURL: URL
+    let rootURL: URL
+    let needsSecurityScope: Bool
+    let fallbackText: String
+
+    @State private var draftText = ""
+    @State private var savedText = ""
+    @State private var jumpToLine: Int?
+    @State private var isLoading = true
+    @State private var isSaving = false
+    @State private var showSavedBadge = false
+    @State private var showDiscardConfirmation = false
+    @State private var errorMessage: String?
+
+    private var isDirty: Bool {
+        !isLoading && draftText != savedText
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if isLoading {
+                    ProgressView("Opening editor…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    LCStudioCodeEditorView(
+                        text: $draftText,
+                        filePath: fileURL.path,
+                        diagnostics: [],
+                        jumpToLine: $jumpToLine,
+                        isEditable: !isSaving,
+                        readOnlyLabel: "Saving…",
+                        onSaveShortcut: {
+                            Task { await saveFile() }
+                        }
+                    )
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(isDirty ? "lc.common.cancel".loc : "Done") {
+                        if isDirty {
+                            showDiscardConfirmation = true
+                        } else {
+                            dismiss()
+                        }
+                    }
+                    .disabled(isSaving)
+                }
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 6) {
+                        Text(fileURL.lastPathComponent)
+                            .font(.headline)
+                            .lineLimit(1)
+                        if isDirty {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 7, height: 7)
+                                .accessibilityLabel("Unsaved changes")
+                        } else if showSavedBadge {
+                            Text("Saved")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                        }
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        Task { await saveFile() }
+                    } label: {
+                        if isSaving {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Save")
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(!isDirty || isSaving || isLoading)
+                    .keyboardShortcut("s", modifiers: .command)
+                }
+            }
+            .interactiveDismissDisabled(isDirty)
+            .confirmationDialog(
+                "Discard Unsaved Changes?",
+                isPresented: $showDiscardConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Discard Changes", role: .destructive) {
+                    dismiss()
+                }
+                Button("Keep Editing", role: .cancel) {}
+            } message: {
+                Text("Your edits to \"\(fileURL.lastPathComponent)\" have not been saved.")
+            }
+            .alert("Save Failed", isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            )) {
+                Button("lc.common.ok".loc, role: .cancel) {}
+            } message: {
+                Text(errorMessage ?? "")
+            }
+            .task(id: fileURL) {
+                await loadRawText()
+            }
+            .task(id: showSavedBadge) {
+                guard showSavedBadge else { return }
+                try? await Task.sleep(for: .seconds(1.5))
+                if !Task.isCancelled {
+                    showSavedBadge = false
+                }
+            }
+        }
+    }
+
+    private func loadRawText() async {
+        isLoading = true
+        let url = fileURL
+        let root = rootURL
+        let scope = needsSecurityScope
+        do {
+            let loaded = try await lcRunOffMain {
+                try LCFileExplorerService.loadTextPreview(
+                    at: url,
+                    rootURL: root,
+                    needsSecurityScope: scope,
+                    attemptPrettyJSON: false
+                )
+            }
+            if !Task.isCancelled {
+                draftText = loaded.text
+                savedText = loaded.text
+                isLoading = false
+            }
+        } catch {
+            if !Task.isCancelled {
+                draftText = fallbackText
+                savedText = fallbackText
+                isLoading = false
+            }
+        }
+    }
+
+    private func saveFile() async {
+        guard isDirty, !isSaving else { return }
+        isSaving = true
+        defer { isSaving = false }
+        let content = draftText
+        let url = fileURL
+        let root = rootURL
+        let scope = needsSecurityScope
+        do {
+            try await lcRunOffMain {
+                try LCFileExplorerService.saveTextFile(
+                    content,
+                    to: url,
+                    rootURL: root,
+                    needsSecurityScope: scope
+                )
+            }
+            savedText = content
+            showSavedBadge = true
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }

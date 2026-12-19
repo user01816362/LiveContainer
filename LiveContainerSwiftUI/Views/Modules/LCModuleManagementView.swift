@@ -229,12 +229,15 @@ private struct LCManagedModuleFolderView: View {
         }
         .navigationTitle(isRoot ? "lc.tabView.modules".loc : baseURL.lastPathComponent)
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItemGroup(placement: .topBarLeading) {
                 if let destinationMode, isRoot {
                     Button("lc.common.close".loc, action: destinationMode.onClose)
                 } else if isRoot && !isDestinationMode {
                     LCBuilderTopBarButton {
                         sharedModel.openBuilder(tab: .projects, projectId: nil, filePath: nil, line: nil)
+                    }
+                    LCLinuxTopBarButton {
+                        sharedModel.openLinuxWorkspace(tab: .terminal)
                     }
                 }
             }
@@ -282,6 +285,12 @@ private struct LCManagedModuleFolderView: View {
                                 sharedModel.openBuilder(tab: .projects, projectId: nil, filePath: nil, line: nil)
                             } label: {
                                 Label("Create Module in Builder…", systemImage: "hammer.circle")
+                            }
+
+                            Button {
+                                sharedModel.openLinuxWorkspace(tab: .terminal)
+                            } label: {
+                                Label("Open Linux CLI…", systemImage: "terminal")
                             }
                         } label: {
                             Label("add", systemImage: "plus")

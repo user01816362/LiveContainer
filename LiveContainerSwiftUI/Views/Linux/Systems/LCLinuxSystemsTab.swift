@@ -1,0 +1,839 @@
+//
+//  LCLinuxSystemsTab.swift
+//  LiveContainerSwiftUI
+//
+//  Linux Systems management & Optional OS Catalog tab:
+//  - Installed OS cards (Start / Stop / Restart, Export `.tar.gz`, Configure
+//    RAM/CPU/Shell/Host Mounts/Port Forwarding, Delete with confirmation).
+//  - Optional OS Catalog ("Download OS") featuring all `LCLinuxDistroID`
+//    options with prominent Recommended badges on Alpine & Debian, 1-tap
+//    Software Preset picker, Custom OCI image pull sheet, `.tar.gz`/`.tar.xz`
+//    archive importer, and live download/provisioning progress.
+//
+
+import SwiftUI
+import SwiptermKit
+import UniformTypeIdentifiers
+
+private struct LCLinuxExportArchiveItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+struct LCLinuxSystemsTab: View {
+    let onOpenTerminal: () -> Void
+    let onDismissHub: () -> Void
+
+    private let linuxManager = LCLinuxWorkspaceManager.shared
+
+    @State private var selectedPreset: LCLinuxSoftwarePreset = .devGitHub
+    @State private var installingDistro: LCLinuxDistroID?
+    @State private var configuringContainer: LCLinuxContainerRecord?
+    @State private var pendingDeleteContainer: LCLinuxContainerRecord?
+    @State private var showCustomOCISheet = false
+    @State private var showImportArchivePicker = false
+    @State private var pendingImportArchiveURL: URL?
+    @State private var importArchiveName = ""
+    @State private var exportItem: LCLinuxExportArchiveItem?
+    @State private var errorMessage: String?
+    @State private var statusToast: String?
+
+    private var catalogDistros: [LCLinuxDistroID] {
+        LCLinuxDistroID.allCases.filter { $0 != .customOCI && $0 != .customArchive }
+    }
+
+    private var allowedArchiveTypes: [UTType] {
+        var types: [UTType] = [.gzip, .archive, .data]
+        if let xz = UTType(filenameExtension: "xz") {
+            types.append(xz)
+        }
+        if let tar = UTType(filenameExtension: "tar") {
+            types.append(tar)
+        }
+        return types
+    }
+
+    private var liveProgressInfo: (message: String, progress: Double)? {
+        if case .provisioning(let msg, let prog) = linuxManager.runtimeState {
+            return (msg, prog)
+        }
+        if case .booting(let msg) = linuxManager.runtimeState {
+            return (msg, 0)
+        }
+        if linuxManager.isOperating {
+            return (linuxManager.statusMessage ?? "Working…", linuxManager.operationProgress)
+        }
+        return nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let info = liveProgressInfo {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(info.message.isEmpty ? "Working…" : info.message)
+                                    .font(.subheadline.weight(.medium))
+                                Spacer()
+                                if info.progress > 0 {
+                                    Text("\(Int(min(max(info.progress, 0), 1) * 100))%")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if info.progress > 0 {
+                                ProgressView(value: min(max(info.progress, 0), 1))
+                                    .progressViewStyle(.linear)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    } header: {
+                        Text("Active Operation")
+                    }
+                }
+
+                installedSystemsSection
+                downloadCatalogSection
+                customSourcesSection
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Systems")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: onDismissHub) {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel("Close Linux Workspace")
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button("Pull Custom OCI Image…", systemImage: "shippingbox") {
+                            showCustomOCISheet = true
+                        }
+                        Button("Import .tar.gz / .tar.xz…", systemImage: "square.and.arrow.down") {
+                            showImportArchivePicker = true
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .disabled(linuxManager.isOperating)
+                    .accessibilityLabel("Add Linux System")
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let statusToast {
+                    Text(statusToast)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .glassEffect(.regular, in: .capsule)
+                        .padding(.bottom, 12)
+                        .transition(.opacity)
+                }
+            }
+            .task(id: statusToast) {
+                guard statusToast != nil else { return }
+                try? await Task.sleep(for: .seconds(2.4))
+                guard !Task.isCancelled else { return }
+                statusToast = nil
+            }
+            .sheet(item: $installingDistro) { distro in
+                LCLinuxInstallDistroSheet(
+                    distro: distro,
+                    initialPreset: selectedPreset
+                ) { name, ociRef, preset, memoryMB, cpuCount in
+                    installOS(
+                        name: name,
+                        distro: distro,
+                        ociReference: ociRef,
+                        preset: preset,
+                        memoryMB: memoryMB,
+                        cpuCount: cpuCount
+                    )
+                }
+            }
+            .sheet(isPresented: $showCustomOCISheet) {
+                LCLinuxInstallDistroSheet(
+                    distro: .customOCI,
+                    initialPreset: selectedPreset
+                ) { name, ociRef, preset, memoryMB, cpuCount in
+                    installOS(
+                        name: name,
+                        distro: .customOCI,
+                        ociReference: ociRef,
+                        preset: preset,
+                        memoryMB: memoryMB,
+                        cpuCount: cpuCount
+                    )
+                }
+            }
+            .sheet(item: $configuringContainer) { container in
+                LCLinuxContainerConfigSheet(container: container)
+            }
+            .sheet(item: $exportItem) { item in
+                ActivityViewController(activityItems: [item.url])
+                    .presentationDetents([.medium, .large])
+            }
+            .fileImporter(
+                isPresented: $showImportArchivePicker,
+                allowedContentTypes: allowedArchiveTypes
+            ) { result in
+                switch result {
+                case .success(let url):
+                    importArchiveName = url.deletingPathExtension().deletingPathExtension().lastPathComponent
+                    pendingImportArchiveURL = url
+                case .failure(let error):
+                    errorMessage = error.localizedDescription
+                }
+            }
+            .alert("Import Linux Archive", item: $pendingImportArchiveURL) { url in
+                TextField("System Name", text: $importArchiveName)
+                Button("Import") {
+                    let chosenName = importArchiveName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    importArchive(from: url, name: chosenName.isEmpty ? "Imported Linux" : chosenName)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { url in
+                Text("Import \"\(url.lastPathComponent)\" as a new Linux OS container.")
+            }
+            .alert("Delete Linux OS?", item: $pendingDeleteContainer) { container in
+                Button("Delete \"\(container.name)\"", role: .destructive) {
+                    deleteContainer(container)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { container in
+                Text("This permanently removes \"\(container.name)\" and its guest root filesystem (\(ByteCountFormatter.string(fromByteCount: container.diskBytes, countStyle: .file))).")
+            }
+            .alert("Systems", item: $errorMessage) { _ in
+                Button("OK", role: .cancel) {}
+            } message: { Text($0) }
+        }
+    }
+
+    // MARK: - Installed Systems Section
+
+    private var installedSystemsSection: some View {
+        Section {
+            if linuxManager.containers.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("No Linux Systems Installed")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Linux systems are completely optional and downloaded on demand. Choose Alpine or Debian below to get started.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            } else {
+                ForEach(linuxManager.containers) { container in
+                    installedContainerCard(container)
+                }
+            }
+        } header: {
+            Text("Installed Systems")
+        }
+    }
+
+    private func installedContainerCard(_ container: LCLinuxContainerRecord) -> some View {
+        let isThisRunning = (linuxManager.activeContainerId == container.id && linuxManager.isRunning)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: container.distro.systemImage)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(isThisRunning ? Color.green : Color.accentColor)
+                    .frame(width: 28)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(container.name)
+                            .font(.headline)
+                        Text(isThisRunning ? "Running" : "Stopped")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .foregroundStyle(isThisRunning ? Color.green : Color.secondary)
+                            .background(
+                                (isThisRunning ? Color.green : Color.secondary).opacity(0.14),
+                                in: Capsule()
+                            )
+                    }
+
+                    Text("\(container.distro.displayName) · \(container.softwarePreset.displayName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Text("\(container.memoryLimitMB) MB RAM · \(container.cpuCount) vCPU · \(ByteCountFormatter.string(fromByteCount: container.diskBytes, countStyle: .file))")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+
+                Spacer()
+            }
+
+            HStack(spacing: 8) {
+                if isThisRunning {
+                    Button {
+                        onOpenTerminal()
+                    } label: {
+                        Label("Terminal", systemImage: "terminal")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button {
+                        restartContainer()
+                    } label: {
+                        Label("Restart", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(linuxManager.isOperating)
+
+                    Button(role: .destructive) {
+                        Task { await linuxManager.stopOS() }
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(linuxManager.isOperating)
+                } else {
+                    Button {
+                        startContainer(container)
+                    } label: {
+                        Label("Start", systemImage: "play.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(linuxManager.isOperating)
+                }
+
+                Spacer()
+
+                Menu {
+                    Button("Configure…", systemImage: "slider.horizontal.3") {
+                        configuringContainer = container
+                    }
+                    Button("Export .tar.gz", systemImage: "square.and.arrow.up") {
+                        exportContainer(container)
+                    }
+                    Divider()
+                    Button("Delete OS", systemImage: "trash", role: .destructive) {
+                        pendingDeleteContainer = container
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                }
+                .accessibilityLabel("Options for \(container.name)")
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: - Optional OS Catalog ("Download OS")
+
+    private var downloadCatalogSection: some View {
+        Section {
+            Picker("Software Preset", selection: $selectedPreset) {
+                ForEach(LCLinuxSoftwarePreset.allCases) { preset in
+                    Text(preset.displayName).tag(preset)
+                }
+            }
+            .pickerStyle(.segmented)
+            .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
+
+            Text(selectedPreset.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            ForEach(catalogDistros) { distro in
+                catalogRow(distro)
+            }
+        } header: {
+            Text("Download OS")
+        } footer: {
+            Text("All Linux images are optional and stored cleanly inside Application Support. Alpine is fastest & lightest; Debian provides full glibc compatibility.")
+        }
+    }
+
+    private func catalogRow(_ distro: LCLinuxDistroID) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: distro.systemImage)
+                .font(.title3)
+                .foregroundStyle(distro.isRecommended ? Color.accentColor : Color.secondary)
+                .frame(width: 28)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(distro.displayName)
+                        .font(.body.weight(.semibold))
+                    if let badge = distro.recommendedBadge, !badge.isEmpty {
+                        Text(badge)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .foregroundStyle(distro == .alpine ? Color.green : Color.blue)
+                            .background(
+                                (distro == .alpine ? Color.green : Color.blue).opacity(0.14),
+                                in: Capsule()
+                            )
+                            .lineLimit(1)
+                    }
+                }
+
+                Text(distro.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+
+                Text("~\(distro.approximateDownloadMB) MB · \(distro.packageManagerName) · \(distro.defaultOCIReference)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                installingDistro = distro
+            } label: {
+                Text("Get")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(linuxManager.isOperating)
+        }
+        .padding(.vertical, 3)
+    }
+
+    // MARK: - Custom OCI & Archive Import Section
+
+    private var customSourcesSection: some View {
+        Section("Custom Images & Archives") {
+            Button {
+                showCustomOCISheet = true
+            } label: {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pull Custom OCI Image")
+                            .foregroundStyle(.primary)
+                        Text("Pull any arm64 OCI tag like ubuntu:24.04 or ghcr.io/owner/image")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: LCLinuxDistroID.customOCI.systemImage)
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .disabled(linuxManager.isOperating)
+
+            Button {
+                showImportArchivePicker = true
+            } label: {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Import .tar.gz / .tar.xz Archive")
+                            .foregroundStyle(.primary)
+                        Text("Import a local rootfs tarball or previously exported Linux backup")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: LCLinuxDistroID.customArchive.systemImage)
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .disabled(linuxManager.isOperating)
+        }
+    }
+
+    // MARK: - Actions
+
+    private func startContainer(_ container: LCLinuxContainerRecord) {
+        Task {
+            do {
+                try await linuxManager.startOS(containerId: container.id)
+                if linuxManager.sessions.isEmpty {
+                    let session = try await linuxManager.createSession()
+                    linuxManager.activeSessionId = session.id
+                }
+                onOpenTerminal()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func restartContainer() {
+        Task {
+            do {
+                try await linuxManager.restartOS()
+                statusToast = "Restarted Linux OS"
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func installOS(
+        name: String,
+        distro: LCLinuxDistroID,
+        ociReference: String?,
+        preset: LCLinuxSoftwarePreset,
+        memoryMB: Int,
+        cpuCount: Int
+    ) {
+        Task {
+            do {
+                let record = try await linuxManager.createAndInstallOS(
+                    name: name,
+                    distro: distro,
+                    ociReference: ociReference,
+                    softwarePreset: preset,
+                    memoryLimitMB: memoryMB,
+                    cpuCount: cpuCount
+                )
+                linuxManager.selectedContainerId = record.id
+                statusToast = "Installed \(record.name)"
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func importArchive(from url: URL, name: String) {
+        Task {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let record = try await linuxManager.importOSArchive(
+                    from: url,
+                    name: name,
+                    distro: .customArchive
+                )
+                linuxManager.selectedContainerId = record.id
+                statusToast = "Imported \(record.name)"
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func exportContainer(_ container: LCLinuxContainerRecord) {
+        Task {
+            do {
+                let archiveURL = try await linuxManager.exportOSArchive(containerId: container.id)
+                exportItem = LCLinuxExportArchiveItem(url: archiveURL)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func deleteContainer(_ container: LCLinuxContainerRecord) {
+        Task {
+            do {
+                try await linuxManager.deleteOS(containerId: container.id)
+                statusToast = "Deleted \(container.name)"
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - Install Distro / Custom OCI Sheet
+
+private struct LCLinuxInstallDistroSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let distro: LCLinuxDistroID
+    let onInstall: (String, String?, LCLinuxSoftwarePreset, Int, Int) -> Void
+
+    @State private var name: String
+    @State private var ociReference: String
+    @State private var preset: LCLinuxSoftwarePreset
+    @State private var memoryLimitMB: Int = 1024
+    @State private var cpuCount: Int = 2
+
+    init(
+        distro: LCLinuxDistroID,
+        initialPreset: LCLinuxSoftwarePreset,
+        onInstall: @escaping (String, String?, LCLinuxSoftwarePreset, Int, Int) -> Void
+    ) {
+        self.distro = distro
+        self.onInstall = onInstall
+        _name = State(initialValue: distro == .customOCI ? "Custom Linux" : distro.displayName)
+        _ociReference = State(initialValue: distro.defaultOCIReference)
+        _preset = State(initialValue: initialPreset)
+    }
+
+    private var canInstall: Bool {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return false }
+        if distro == .customOCI {
+            return !ociReference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return true
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("System Identity") {
+                    TextField("Display Name", text: $name)
+                    if distro == .customOCI {
+                        TextField("OCI Image (e.g. ubuntu:24.04)", text: $ociReference)
+                            .font(.system(.body, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } else {
+                        LabeledContent("Image", value: distro.defaultOCIReference)
+                        LabeledContent("Approx. Size", value: "~\(distro.approximateDownloadMB) MB")
+                    }
+                }
+
+                Section {
+                    Picker("Preset", selection: $preset) {
+                        ForEach(LCLinuxSoftwarePreset.allCases) { item in
+                            Text(item.displayName).tag(item)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                } header: {
+                    Text("Software Preset")
+                } footer: {
+                    Text(preset.subtitle)
+                }
+
+                Section("Resources") {
+                    Stepper("Memory: \(memoryLimitMB) MB", value: $memoryLimitMB, in: 256...4096, step: 256)
+                    Stepper("CPU Cores: \(cpuCount)", value: $cpuCount, in: 1...8)
+                }
+            }
+            .navigationTitle(distro == .customOCI ? "Pull OCI Image" : "Install \(distro.displayName)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Install") {
+                        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanRef = ociReference.trimmingCharacters(in: .whitespacesAndNewlines)
+                        onInstall(
+                            cleanName,
+                            cleanRef.isEmpty ? nil : cleanRef,
+                            preset,
+                            memoryLimitMB,
+                            cpuCount
+                        )
+                        dismiss()
+                    }
+                    .disabled(!canInstall)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Container Configuration Sheet (RAM / CPU / Shell / Mounts / Ports)
+
+private struct LCLinuxContainerConfigSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    private let linuxManager = LCLinuxWorkspaceManager.shared
+
+    @State private var draft: LCLinuxContainerRecord
+    @State private var newPortText = ""
+    @State private var newPortProtocol: LinuxPort.TransportProtocol = .tcp
+    @State private var errorMessage: String?
+
+    init(container: LCLinuxContainerRecord) {
+        _draft = State(initialValue: container)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("General") {
+                    TextField("Name", text: $draft.name)
+                    TextField("Default Shell", text: $draft.defaultShell)
+                        .font(.system(.body, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+
+                Section("Resources") {
+                    Stepper("Memory: \(draft.memoryLimitMB) MB", value: $draft.memoryLimitMB, in: 256...4096, step: 256)
+                    Stepper("CPU Cores: \(draft.cpuCount)", value: $draft.cpuCount, in: 1...8)
+                }
+
+                Section {
+                    if draft.hostMounts.isEmpty {
+                        Text("No host mounts configured.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach($draft.hostMounts) { $mount in
+                            Toggle(isOn: Binding(
+                                get: { mount.enabled },
+                                set: { enabled in
+                                    mount.enabled = enabled
+                                    Task {
+                                        try? await linuxManager.toggleMount(
+                                            containerId: draft.id,
+                                            mountId: mount.id,
+                                            enabled: enabled
+                                        )
+                                    }
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(mount.label)
+                                            .font(.subheadline.weight(.medium))
+                                        Text(mount.readOnly ? "RO" : "RW")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.secondary.opacity(0.16), in: Capsule())
+                                    }
+                                    Text(mount.guestPath)
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Host Mounts")
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        TextField("Port (e.g. 8080)", text: $newPortText)
+                            .keyboardType(.numberPad)
+                            .font(.system(.body, design: .monospaced))
+                        Picker("Protocol", selection: $newPortProtocol) {
+                            Text("TCP").tag(LinuxPort.TransportProtocol.tcp)
+                            Text("UDP").tag(LinuxPort.TransportProtocol.udp)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 110)
+
+                        Button("Forward") {
+                            addPortForward()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(UInt16(newPortText.trimmingCharacters(in: .whitespaces)) == nil)
+                    }
+
+                    if !linuxManager.forwardedPorts.isEmpty {
+                        ForEach(linuxManager.forwardedPorts, id: \.self) { port in
+                            HStack {
+                                Text("\(port.transportProtocol.rawValue.uppercased()) :\(port.number)")
+                                    .font(.system(.subheadline, design: .monospaced))
+                                Spacer()
+                                Button(role: .destructive) {
+                                    removePortForward(port)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+
+                    if let status = linuxManager.networkStatus, !status.ports.isEmpty {
+                        ForEach(status.ports) { portInfo in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(portInfo.id.transportProtocol.rawValue.uppercased()) :\(portInfo.id.number)")
+                                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                    if let proc = portInfo.processes.first?.name {
+                                        Text(proc)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { portInfo.isForwarded },
+                                    set: { enabled in
+                                        do {
+                                            try linuxManager.setPortForwarding(
+                                                port: portInfo.id.number,
+                                                proto: portInfo.id.transportProtocol,
+                                                enabled: enabled
+                                            )
+                                        } catch {
+                                            errorMessage = error.localizedDescription
+                                        }
+                                    }
+                                ))
+                                .labelsHidden()
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Port Forwarding")
+                } footer: {
+                    Text("Forwarded TCP/UDP ports are reachable on localhost from iOS apps and Safari while this Linux OS is running.")
+                }
+            }
+            .navigationTitle("Configure \(draft.name)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        do {
+                            try linuxManager.updateContainerConfig(draft)
+                            dismiss()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
+                }
+            }
+            .alert("Configuration", item: $errorMessage) { _ in
+                Button("OK", role: .cancel) {}
+            } message: { Text($0) }
+        }
+    }
+
+    private func addPortForward() {
+        guard let portNum = UInt16(newPortText.trimmingCharacters(in: .whitespaces)), portNum > 0 else { return }
+        do {
+            try linuxManager.setPortForwarding(port: portNum, proto: newPortProtocol, enabled: true)
+            newPortText = ""
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func removePortForward(_ port: LinuxPort) {
+        do {
+            try linuxManager.setPortForwarding(port: port.number, proto: port.transportProtocol, enabled: false)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}

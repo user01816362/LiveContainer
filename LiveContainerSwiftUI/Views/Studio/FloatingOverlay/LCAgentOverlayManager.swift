@@ -299,10 +299,10 @@ final class LCAgentOverlayManager {
         if let overlayPresented = hostingController?.presentedViewController, !overlayPresented.isBeingDismissed {
             return
         }
-        // Keep the floating overlay above LCBuilderHubView (and Framed Debug Studio) fullScreenCover
+        // Keep the floating overlay above LCBuilderHubView, LCLinuxHubView (and Framed Debug Studio) fullScreenCover
         // UITransitionViews, while avoiding covering unrelated system alerts or nested modal sheets.
         if let presented = window.rootViewController?.presentedViewController, !presented.isBeingDismissed {
-            if model.isBuilderPresented || model.activeDebugApp != nil {
+            if model.isBuilderPresented || model.isLinuxWorkspacePresented || model.activeDebugApp != nil {
                 if let nested = presented.presentedViewController, !nested.isBeingDismissed {
                     return
                 }

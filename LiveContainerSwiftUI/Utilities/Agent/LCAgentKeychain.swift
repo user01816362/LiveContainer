@@ -25,6 +25,10 @@ enum LCAgentKeychain {
     private static let oauthService = "com.livecontainer.studio.agent.oauth"
     private static let remoteBuilderService = "com.livecontainer.studio.remoteBuilder.tokens"
     private static let awsService = "com.livecontainer.studio.agent.aws"
+    private static let githubService = "com.livecontainer.studio.github.tokens"
+
+    private static let githubTokenAccount = "github.accessToken"
+    private static let githubRefreshTokenAccount = "github.refreshToken"
 
     private static let awsAccessKeyAccount = "aws.accessKeyID"
     private static let awsSecretKeyAccount = "aws.secretAccessKey"
@@ -350,6 +354,56 @@ enum LCAgentKeychain {
         return maskedPreview(for: creds.accessKeyID)
     }
 
+    // MARK: - GitHub CLI & API Tokens
+
+    @discardableResult
+    static func saveGitHubToken(_ rawToken: String, account: String = githubTokenAccount) -> Bool {
+        let cleaned = sanitizeSecret(rawToken)
+        if cleaned.isEmpty {
+            deleteItem(service: githubService, account: account)
+            return true
+        }
+        do {
+            try saveItem(cleaned, service: githubService, account: account)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func loadGitHubToken(account: String = githubTokenAccount) -> String? {
+        guard let raw = loadItem(service: githubService, account: account) else { return nil }
+        let cleaned = sanitizeSecret(raw)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    static func deleteGitHubToken(account: String = githubTokenAccount) {
+        deleteItem(service: githubService, account: account)
+    }
+
+    @discardableResult
+    static func saveGitHubRefreshToken(_ rawToken: String) -> Bool {
+        saveGitHubToken(rawToken, account: githubRefreshTokenAccount)
+    }
+
+    static func loadGitHubRefreshToken() -> String? {
+        loadGitHubToken(account: githubRefreshTokenAccount)
+    }
+
+    static func deleteGitHubTokens() {
+        deleteItem(service: githubService, account: githubTokenAccount)
+        deleteItem(service: githubService, account: githubRefreshTokenAccount)
+    }
+
+    static func hasGitHubToken() -> Bool {
+        loadGitHubToken() != nil
+    }
+
+    static func maskedGitHubTokenPreview() -> String? {
+        guard let token = loadGitHubToken() else { return nil }
+        return maskedPreview(for: token)
+    }
+
     // MARK: - Secret Scrubbing
 
     static func scrubSecrets(from text: String) -> String {
@@ -384,6 +438,9 @@ enum LCAgentKeychain {
         for remoteSecret in loadAllItems(service: remoteBuilderService) where remoteSecret.count >= 6 {
             knownSecrets.append(remoteSecret)
         }
+        for githubSecret in loadAllItems(service: githubService) where githubSecret.count >= 6 {
+            knownSecrets.append(githubSecret)
+        }
 
         // Replace longest secrets first to avoid partial substring remnants
         for secret in Set(knownSecrets).sorted(by: { $0.count > $1.count }) {
@@ -415,6 +472,9 @@ enum LCAgentKeychain {
         let patterns: [(String, String)] = [
             // Anthropic API keys
             (#"sk-ant-[A-Za-z0-9_\-]{10,}"#, "[REDACTED]"),
+            // GitHub personal access, fine-grained, OAuth, and App tokens
+            (#"github_pat_[A-Za-z0-9_]{20,}"#, "[REDACTED]"),
+            (#"gh[pousr]_[A-Za-z0-9_]{20,}"#, "[REDACTED]"),
             // OpenAI / OpenRouter / DeepSeek keys
             (#"sk-(?:proj-|or-v1-|svcacct-|live-|test-)?[A-Za-z0-9_\-]{16,}"#, "[REDACTED]"),
             // Google AI / Gemini keys

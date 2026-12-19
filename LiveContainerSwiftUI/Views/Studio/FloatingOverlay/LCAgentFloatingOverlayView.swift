@@ -335,6 +335,9 @@ struct LCAgentFloatingOverlayView: View {
                 Button("Open Builder", systemImage: "hammer") {
                     sharedModel.openBuilder(tab: sharedModel.activeBuilderTab)
                 }
+                Button("Open Linux CLI", systemImage: "terminal") {
+                    sharedModel.openLinuxWorkspace(tab: sharedModel.activeLinuxTab)
+                }
                 Divider()
                 Button("Close Floating Mode", systemImage: "xmark", role: .destructive) {
                     overlayManager.exitFloatingMode()
@@ -667,6 +670,9 @@ struct LCAgentFloatingOverlayView: View {
         if let debugApp = sharedModel.activeDebugApp {
             return debugApp.displayName
         }
+        if sharedModel.isLinuxWorkspacePresented {
+            return LCLinuxWorkspaceManager.shared.activeContainer?.name ?? "Linux CLI"
+        }
         if let builderProject = activeBuilderProjectName, !builderProject.isEmpty {
             return builderProject
         }
@@ -679,6 +685,9 @@ struct LCAgentFloatingOverlayView: View {
         }
         if let debugApp = sharedModel.activeDebugApp {
             return debugApp.displayName
+        }
+        if sharedModel.isLinuxWorkspacePresented {
+            return LCLinuxWorkspaceManager.shared.activeContainer?.name ?? "Linux CLI"
         }
         if let builderProject = activeBuilderProjectName, !builderProject.isEmpty {
             return builderProject

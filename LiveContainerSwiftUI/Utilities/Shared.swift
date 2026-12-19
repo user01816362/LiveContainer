@@ -25,6 +25,8 @@ struct LCPath {
     public static let studioSDKsPath = docPath.appendingPathComponent("StudioSDKs")
     public static let studioModuleCachePath = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).last!.appendingPathComponent("StudioModuleCache")
     public static let agentDataPath = docPath.appendingPathComponent("AgentData")
+    public static let linuxWorkspacePath = (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).last ?? docPath).appendingPathComponent("LinuxWorkspace")
+    public static let linuxSharedPath = docPath.appendingPathComponent("LinuxShared")
     
     public static let lcGroupDocPath = {
         let fm = FileManager()
@@ -154,6 +156,10 @@ class SharedModel: ObservableObject {
     @Published var builderRequestedProjectId: String? = nil
     @Published var builderRequestedFilePath: String? = nil
     @Published var builderRequestedLine: Int? = nil
+    @Published var isLinuxWorkspacePresented: Bool = false
+    @Published var activeLinuxTab: LCLinuxTab = .terminal
+    @Published var linuxRequestedDirectoryPath: String? = nil
+    @Published var linuxRequestedCommand: String? = nil
 
     func openBuilder(
         tab: LCBuilderTab = .projects,
@@ -165,9 +171,10 @@ class SharedModel: ObservableObject {
         if let filePath { builderRequestedFilePath = filePath }
         if let line { builderRequestedLine = line }
         activeBuilderTab = tab
-        let wasStudioPresented = isStudioPresented
+        let hadOtherModal = isStudioPresented || isLinuxWorkspacePresented
         isStudioPresented = false
-        if wasStudioPresented {
+        isLinuxWorkspacePresented = false
+        if hadOtherModal {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(350))
                 self?.isBuilderPresented = true
@@ -182,15 +189,41 @@ class SharedModel: ObservableObject {
             studioInitialPrompt = prompt
         }
         activeStudioSection = section
-        let wasBuilderPresented = isBuilderPresented
+        let hadOtherModal = isBuilderPresented || isLinuxWorkspacePresented
         isBuilderPresented = false
-        if wasBuilderPresented {
+        isLinuxWorkspacePresented = false
+        if hadOtherModal {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(350))
                 self?.isStudioPresented = true
             }
         } else {
             isStudioPresented = true
+        }
+    }
+
+    func openLinuxWorkspace(
+        tab: LCLinuxTab = .terminal,
+        workingDirectory: String? = nil,
+        command: String? = nil
+    ) {
+        if let workingDirectory, !workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            linuxRequestedDirectoryPath = workingDirectory
+        }
+        if let command, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            linuxRequestedCommand = command
+        }
+        activeLinuxTab = tab
+        let hadOtherModal = isStudioPresented || isBuilderPresented
+        isStudioPresented = false
+        isBuilderPresented = false
+        if hadOtherModal {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                self?.isLinuxWorkspacePresented = true
+            }
+        } else {
+            isLinuxWorkspacePresented = true
         }
     }
 
