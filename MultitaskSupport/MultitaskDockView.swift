@@ -910,7 +910,7 @@ final class AppInfoProvider {
     func bringMultitaskViewToFront(uuid: String, from center: CGPoint? = nil) -> Bool {
         self.noteUserActivity(wakeDock: true)
         ensureWindowHostingViewAttached()
-        guard let windowScene = activeWindowScene else {
+        guard activeWindowScene != nil else {
             return false
         }
         guard let targetView = findMultitaskView(withUUID: uuid) else {

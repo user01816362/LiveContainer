@@ -316,7 +316,7 @@ nonisolated enum LCAgentSVGParser {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         if lower == "none" {
-            return .none
+            return LCAgentSVGPaint.none
         }
         if lower == "currentcolor" {
             return .currentColor
@@ -1198,7 +1198,7 @@ private struct LCAgentSVGCanvasView: View {
 
             var baseStyle = LCAgentSVGStyle()
             baseStyle.fill = .color(LCAgentRGBA(r: 0, g: 0, b: 0, a: 1))
-            baseStyle.stroke = .none
+            baseStyle.stroke = LCAgentSVGPaint.none
             baseStyle.strokeWidth = 1.0
             let rootEffective = document.rootStyle.merged(with: baseStyle)
 
@@ -1290,7 +1290,7 @@ private struct LCAgentSVGCanvasView: View {
             cgPath.move(to: p1)
             cgPath.addLine(to: p2)
             var merged = style.merged(with: inherited)
-            merged.fill = .none
+            merged.fill = LCAgentSVGPaint.none
             paintPath(cgPath, style: merged, transform: transform, in: &context)
 
         case .polyline(let points, let closed, let style, let transform):

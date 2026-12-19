@@ -37,9 +37,12 @@ static BOOL LCQueryRequiresOmittedAccessGroup(CFDictionaryRef query) {
         return NO;
     }
     // securityd rejects kSecAttrAccessGroup when combined with persistent ref or item list queries.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     return CFDictionaryContainsKey(query, kSecValuePersistentRef) ||
            CFDictionaryContainsKey(query, kSecMatchItemList) ||
            CFDictionaryContainsKey(query, kSecUseItemList);
+#pragma clang diagnostic pop
 }
 
 static BOOL LCKeyDictHasExplicitAccessGroup(NSDictionary *dict) {

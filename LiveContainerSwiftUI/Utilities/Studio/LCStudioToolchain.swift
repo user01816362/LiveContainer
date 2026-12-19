@@ -3320,7 +3320,7 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         isBuilding = true
         LCLiveDiagnosticsEngine.shared.cancelDeepChecksForBuild()
         currentPhaseProgress = 0.02
-        let task = Task<LCStudioBuildResult, Never> { @MainActor in
+        let task = Task<LCStudioBuildResult, Never> { @MainActor [self] in
             let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
             var settings = self.loadSettings(for: projectId)
             var effectiveSettings = settings
@@ -3375,11 +3375,12 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
                 customToolchainPath: customLocalPath,
                 customRemoteURL: customRemoteURL,
                 onProgress: { [weak self] fraction, status in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isBuilding else { return }
-                        self.currentPhaseProgress = max(0, min(0.92, fraction))
+                    guard let manager = self else { return }
+                    Task { @MainActor [weak manager] in
+                        guard let manager, manager.isBuilding else { return }
+                        manager.currentPhaseProgress = max(0, min(0.92, fraction))
                         if !status.isEmpty {
-                            self.buildStatus = status
+                            manager.buildStatus = status
                         }
                     }
                 }

@@ -1391,7 +1391,7 @@ final class LCMCPClientManager {
 
     private func parseMCPAuthMode(_ raw: String) -> LCMCPAuthMode? {
         switch raw {
-        case "none": return .none
+        case "none": return LCMCPAuthMode.none
         case "bearer": return .bearer
         case "custom_header", "customheader", "custom-header": return .customHeader
         default: return nil

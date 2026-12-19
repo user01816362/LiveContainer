@@ -1,5 +1,7 @@
 @import Foundation;
 
+NS_ASSUME_NONNULL_BEGIN
+
 @interface LCSharedUtils : NSObject
 + (nullable NSString *)teamIdentifier;
 + (nullable NSString *)appGroupID;
@@ -8,32 +10,34 @@
 + (nullable NSData *)certificateData;
 + (nullable NSString *)certificatePassword;
 + (BOOL)isJITLessConfigured;
-+ (void)saveCertificateData:(nonnull NSData *)certData password:(nonnull NSString *)password;
++ (void)saveCertificateData:(NSData *)certData password:(NSString *)password;
 + (void)clearCertificateData;
 + (void)migrateCertificateToHostKeychainIfNeeded;
-+ (nullable NSUUID *)webKitStoreIdentifierForContainerUUID:(nonnull NSString *)dataUUID;
-+ (void)removeWebKitDataStoreForContainerUUID:(nonnull NSString *)dataUUID;
-+ (void)removeKeychainItemsForContainerUUID:(nonnull NSString *)dataUUID
++ (nullable NSUUID *)webKitStoreIdentifierForContainerUUID:(NSString *)dataUUID;
++ (void)removeWebKitDataStoreForContainerUUID:(NSString *)dataUUID;
++ (void)removeKeychainItemsForContainerUUID:(NSString *)dataUUID
                             keychainGroupId:(NSInteger)keychainGroupId
                             wipeEntireGroup:(BOOL)wipeEntireGroup;
 + (BOOL)launchToGuestAppWithClassicMode:(NSUInteger)classicMode;
 + (BOOL)launchToGuestAppWithURL:(NSURL *)url;
-+ (void)setWebPageUrlForNextLaunch:(NSString*)urlString;
-+ (BOOL)isLCSchemeInUse:(NSString*)lc;
-+ (NSString*)getContainerUsingLCSchemeWithFolderName:(NSString*)folderName;
-+ (void)setContainerUsingByLC:(NSString*)lc folderName:(NSString*)folderName auditToken:(uint64_t)val57;
++ (void)setWebPageUrlForNextLaunch:(nullable NSString *)urlString;
++ (BOOL)isLCSchemeInUse:(NSString *)lc;
++ (nullable NSString *)getContainerUsingLCSchemeWithFolderName:(nullable NSString *)folderName;
++ (void)setContainerUsingByLC:(NSString *)lc folderName:(NSString *)folderName auditToken:(uint64_t)val57;
 + (void)moveSharedAppFolderBack;
-+ (NSBundle*)findBundleWithBundleId:(NSString*)bundleId isSharedAppOut:(bool*)isSharedAppOut;
-+ (void)dumpPreferenceToPath:(NSString*)plistLocationTo dataUUID:(NSString*)dataUUID;
-+ (NSString*)findDefaultContainerWithBundleId:(NSString*)bundleId;
-+ (NSArray<NSString*>*)lcUnorderedUrlSchemes;
-+ (NSArray<NSString*>*)lcUrlSchemes;
++ (nullable NSBundle *)findBundleWithBundleId:(NSString *)bundleId isSharedAppOut:(nullable bool *)isSharedAppOut;
++ (void)dumpPreferenceToPath:(NSString *)plistLocationTo dataUUID:(NSString *)dataUUID;
++ (nullable NSString *)findDefaultContainerWithBundleId:(NSString *)bundleId;
++ (nullable NSArray<NSString *> *)lcUnorderedUrlSchemes;
++ (nullable NSArray<NSString *> *)lcUrlSchemes;
 + (void)cacheProcessEnvironmentPaths;
-+ (NSString *)cachedLcHomePath;
-+ (NSString *)cachedLpHomePath;
-+ (NSString *)cachedGlobalModulesFolderPath;
-+ (void)ensureContainerDirectoriesAtPath:(NSString *)containerPath;
-+ (void)wipeStrictContainerIfNeededAtPath:(NSString *)containerPath force:(BOOL)force;
-+ (void)wipeStrictContainerForDataUUIDIfNeeded:(NSString *)dataUUID;
-+ (nullable NSDictionary *)containerInfoForDataUUID:(nonnull NSString *)dataUUID;
++ (nullable NSString *)cachedLcHomePath;
++ (nullable NSString *)cachedLpHomePath;
++ (nullable NSString *)cachedGlobalModulesFolderPath;
++ (void)ensureContainerDirectoriesAtPath:(nullable NSString *)containerPath;
++ (void)wipeStrictContainerIfNeededAtPath:(nullable NSString *)containerPath force:(BOOL)force;
++ (void)wipeStrictContainerForDataUUIDIfNeeded:(nullable NSString *)dataUUID;
++ (nullable NSDictionary *)containerInfoForDataUUID:(NSString *)dataUUID;
 @end
+
+NS_ASSUME_NONNULL_END

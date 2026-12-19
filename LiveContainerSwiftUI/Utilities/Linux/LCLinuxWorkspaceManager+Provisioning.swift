@@ -78,7 +78,7 @@ extension LCLinuxWorkspaceManager {
                 let layerLabel = "Downloading layer \(index + 1)/\(layers.count)…"
                 setStatusMessage(layerLabel)
 
-                try await registryClient.download(layer, of: parsedReference, to: layerURL) { bytesWritten, _ in
+                try await registryClient.download(layer, of: parsedReference, to: layerURL) { [weak self] bytesWritten, _ in
                     let combined = Double(baseDownloaded + bytesWritten) / Double(totalLayerBytes)
                     let overall = min(0.05 + combined * 0.60, 0.65)
                     Task { @MainActor [weak self] in
@@ -100,7 +100,7 @@ extension LCLinuxWorkspaceManager {
 
             let hostname = Self.sanitizedHostname(from: finalName)
             let builder = try LinuxRootImageBuilder(root: rootURL)
-            try await builder.addLayers(rootLayers) { fraction in
+            try await builder.addLayers(rootLayers) { [weak self] fraction in
                 let overall = min(0.68 + fraction * 0.27, 0.95)
                 Task { @MainActor [weak self] in
                     self?.setOperationProgress(overall)
@@ -197,7 +197,7 @@ extension LCLinuxWorkspaceManager {
         do {
             let builder = try LinuxRootImageBuilder(root: rootURL)
             do {
-                _ = try await builder.addImageArchive(at: archiveURL) { fraction in
+                _ = try await builder.addImageArchive(at: archiveURL) { [weak self] fraction in
                     let overall = min(0.05 + fraction * 0.88, 0.93)
                     Task { @MainActor [weak self] in
                         self?.setOperationProgress(overall)
@@ -216,7 +216,7 @@ extension LCLinuxWorkspaceManager {
             }() {
                 throw ociError
             } catch {
-                try await builder.add(LinuxRootImage.archive(at: archiveURL)) { fraction in
+                try await builder.add(LinuxRootImage.archive(at: archiveURL)) { [weak self] fraction in
                     let overall = min(0.05 + fraction * 0.88, 0.93)
                     Task { @MainActor [weak self] in
                         self?.setOperationProgress(overall)
@@ -311,7 +311,7 @@ extension LCLinuxWorkspaceManager {
         }
 
         do {
-            try await LinuxRootImage.export(from: rootURL, to: destinationURL) { fraction in
+            try await LinuxRootImage.export(from: rootURL, to: destinationURL) { [weak self] fraction in
                 Task { @MainActor [weak self] in
                     self?.setOperationProgress(fraction)
                     self?.setStatusMessage("Exporting \(record.name)… (\(Int((fraction * 100).rounded()))%)")

@@ -11,10 +11,17 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// MARK: - Environment Entry for Builder File Navigation
+// MARK: - Environment Key for Builder File Navigation
+
+private struct LCAgentOpenFileInBuilderKey: EnvironmentKey {
+    static let defaultValue: ((String) -> Void)? = nil
+}
 
 extension EnvironmentValues {
-    @Entry var lcAgentOpenFileInBuilder: ((String) -> Void)? = nil
+    var lcAgentOpenFileInBuilder: ((String) -> Void)? {
+        get { self[LCAgentOpenFileInBuilderKey.self] }
+        set { self[LCAgentOpenFileInBuilderKey.self] = newValue }
+    }
 }
 
 // MARK: - Share Sheet Item

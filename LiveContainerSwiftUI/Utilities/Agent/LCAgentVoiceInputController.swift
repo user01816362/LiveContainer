@@ -451,9 +451,8 @@ final class LCAgentVoiceInputController {
                 ?? (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
             Task { @MainActor [weak self] in
                 guard let self, self.isActive else { return }
-                if let typeValue,
-                   let type = AVAudioSession.InterruptionType(rawValue: typeValue),
-                   type == .began {
+                // AVAudioSessionInterruptionTypeBegan == 1 (avoids deprecated InterruptionType enum on iOS 27).
+                if typeValue == 1 {
                     self.stop()
                 }
             }
