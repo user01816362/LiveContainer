@@ -47,10 +47,14 @@ final class LCLiveRuntimeSessionManager {
     static let shared = LCLiveRuntimeSessionManager()
 
     private(set) var activeMode: LCLiveLaunchMode? = nil
+    private(set) var activeApp: LCAppModel? = nil
     private(set) var activeAppName: String? = nil
     private(set) var activeBundleID: String? = nil
     private(set) var activeDataUUID: String? = nil
     private(set) var activePID: Int32? = nil
+
+    /// Data container UUIDs that were launched in Multitask with `LCDebugAgent` enabled.
+    private(set) var debugEnabledDataUUIDs: Set<String> = []
 
     /// Single strongly-owned debug manager when running headless debug sessions
     /// (Stage / Multitask). Framed Debug Studio registers its own instance here
@@ -58,6 +62,21 @@ final class LCLiveRuntimeSessionManager {
     private(set) var managedDebugManager: LCDebugStudioManager? = nil
 
     private init() {}
+
+    func markDebugEnabled(forDataUUID dataUUID: String) {
+        guard !dataUUID.isEmpty else { return }
+        debugEnabledDataUUIDs.insert(dataUUID)
+    }
+
+    func clearDebugEnabled(forDataUUID dataUUID: String) {
+        guard !dataUUID.isEmpty else { return }
+        debugEnabledDataUUIDs.remove(dataUUID)
+    }
+
+    func isDebugEnabled(forDataUUID dataUUID: String) -> Bool {
+        guard !dataUUID.isEmpty else { return false }
+        return debugEnabledDataUUIDs.contains(dataUUID)
+    }
 
     // MARK: - Headless Multitask / Stage Debug Attachment
 
@@ -75,10 +94,12 @@ final class LCLiveRuntimeSessionManager {
         let manager = LCDebugStudioManager()
         managedDebugManager = manager
         activeMode = mode
+        activeApp = app
         activeAppName = app.displayName
         activeBundleID = app.bundleIdentifier
         activeDataUUID = dataUUID
         activePID = pid > 0 ? pid : nil
+        markDebugEnabled(forDataUUID: dataUUID)
 
         DataManager.shared.model.activeDebugManager = manager
         manager.startConnecting(expectedPID: pid)
@@ -104,6 +125,7 @@ final class LCLiveRuntimeSessionManager {
            activeDataUUID == dataUUID,
            (pid <= 0 || current.telemetryStore.pid == Int(pid)) {
             activeMode = mode
+            activeApp = app
             activeAppName = app.displayName
             activeBundleID = app.bundleIdentifier
             if !current.isConnected && !current.isConnecting && pid > 0 {
@@ -116,6 +138,7 @@ final class LCLiveRuntimeSessionManager {
             _ = startManagedDebugSession(app: app, dataUUID: dataUUID, pid: pid, mode: mode)
         } else {
             activeMode = mode
+            activeApp = app
             activeAppName = app.displayName
             activeBundleID = app.bundleIdentifier
             activeDataUUID = dataUUID
@@ -129,6 +152,7 @@ final class LCLiveRuntimeSessionManager {
         mode: LCLiveLaunchMode
     ) {
         activeMode = mode
+        activeApp = app
         activeAppName = app.displayName
         activeBundleID = app.bundleIdentifier
         activeDataUUID = dataUUID
@@ -144,6 +168,7 @@ final class LCLiveRuntimeSessionManager {
         }
 
         activeMode = .debugStudio
+        activeApp = app
         activeAppName = app.displayName
         activeBundleID = app.bundleIdentifier
         activeDataUUID = app.uiSelectedContainer?.folderName ?? app.uiDefaultDataFolder
@@ -170,6 +195,7 @@ final class LCLiveRuntimeSessionManager {
         }
         if activeMode == .debugStudio {
             activeMode = nil
+            activeApp = nil
             activeAppName = nil
             activeBundleID = nil
             activeDataUUID = nil
@@ -183,10 +209,16 @@ final class LCLiveRuntimeSessionManager {
     // MARK: - Guest Exit Cleanup
 
     func handleMultitaskGuestExited(dataUUID: String, pid: Int32) {
+        if !dataUUID.isEmpty {
+            debugEnabledDataUUIDs.remove(dataUUID)
+        }
         let matchesActiveUUID = !dataUUID.isEmpty && activeDataUUID == dataUUID
         let matchesActivePID = pid > 0 && activePID == pid
 
         if matchesActiveUUID || matchesActivePID {
+            if let activeUUID = activeDataUUID, !activeUUID.isEmpty {
+                debugEnabledDataUUIDs.remove(activeUUID)
+            }
             if let managed = managedDebugManager {
                 managed.markGuestExited(pid: pid > 0 ? pid : activePID)
                 if DataManager.shared.model.activeDebugManager === managed {
@@ -195,6 +227,7 @@ final class LCLiveRuntimeSessionManager {
                 managedDebugManager = nil
             }
             activeMode = nil
+            activeApp = nil
             activeAppName = nil
             activeBundleID = nil
             activeDataUUID = nil
@@ -362,7 +395,10 @@ enum LCLiveRuntimeLauncher {
 
         // If already running in Multitask, focus it and apply Stage maximized/collapsed dock if requested.
         if MultitaskManager.isUsing(container: dataUUID) {
-            sharedModel.isStudioPresented = false
+            if sharedModel.isStudioPresented {
+                sharedModel.isStudioPresented = false
+                try? await Task.sleep(for: .milliseconds(300))
+            }
 
             let existingDecoratedVC = findDecoratedViewController(forDataUUID: dataUUID)
             _ = MultitaskDockManager.shared.bringMultitaskViewToFront(uuid: dataUUID)
@@ -387,15 +423,53 @@ enum LCLiveRuntimeLauncher {
                 return pid
             }()
 
+            let modeLabel = mode == .stage ? "Stage (full-screen Multitask)" : "Multitask"
+            let sessionManager = LCLiveRuntimeSessionManager.shared
+            let isActiveDebugConnectedForContainer = sharedModel.activeDebugManager?.isConnected == true
+                && (sessionManager.activeDataUUID == nil || sessionManager.activeDataUUID == dataUUID)
+            let hasDebugAgent = sessionManager.isDebugEnabled(forDataUUID: dataUUID) || isActiveDebugConnectedForContainer
+
+            if attachDebug && !hasDebugAgent {
+                sessionManager.recordNonDebugMultitaskSession(
+                    app: app,
+                    dataUUID: dataUUID,
+                    pid: existingPID,
+                    mode: mode
+                )
+                if showFloatingAgentOverlay {
+                    LCAgentOverlayManager.shared.showOverlay(
+                        forAppName: app.displayName,
+                        bundleID: app.bundleIdentifier,
+                        pid: existingPID
+                    )
+                }
+                return LCLiveLaunchResult(
+                    ok: false,
+                    modeUsed: mode.rawValue,
+                    pid: existingPID,
+                    message: "'\(app.displayName)' is already running in \(modeLabel) mode without LCDebugAgent attached. Close the running app and relaunch with debug enabled, or retry with attachDebug=false.",
+                    requiresStandaloneConfirmation: false
+                )
+            }
+
+            var debugNote = ""
             if attachDebug {
-                LCLiveRuntimeSessionManager.shared.attachDebugSessionIfNeeded(
+                sessionManager.attachDebugSessionIfNeeded(
                     app: app,
                     dataUUID: dataUUID,
                     pid: existingPID ?? 0,
                     mode: mode
                 )
+                if let activeManager = sharedModel.activeDebugManager {
+                    let connected = activeManager.isConnected
+                        ? true
+                        : await waitForDebugConnection(manager: activeManager, timeoutSeconds: 8.0)
+                    debugNote = connected
+                        ? " Debug Agent connected."
+                        : " Debug Agent is connecting in the background."
+                }
             } else {
-                LCLiveRuntimeSessionManager.shared.recordNonDebugMultitaskSession(
+                sessionManager.recordNonDebugMultitaskSession(
                     app: app,
                     dataUUID: dataUUID,
                     pid: existingPID,
@@ -411,12 +485,11 @@ enum LCLiveRuntimeLauncher {
                 )
             }
 
-            let modeLabel = mode == .stage ? "Stage (full-screen Multitask)" : "Multitask"
             return LCLiveLaunchResult(
                 ok: true,
                 modeUsed: mode.rawValue,
                 pid: existingPID,
-                message: "Brought running '\(app.displayName)' to front in \(modeLabel) mode.",
+                message: "Brought running '\(app.displayName)' to front in \(modeLabel) mode.\(debugNote)",
                 requiresStandaloneConfirmation: false
             )
         }
@@ -458,8 +531,12 @@ enum LCLiveRuntimeLauncher {
             LCDebugStudioManager.clearStaleSessionMetadata()
         }
 
-        // Dismiss full Studio Hub sheet so the guest app renders cleanly on screen.
-        sharedModel.isStudioPresented = false
+        // Dismiss full Studio Hub sheet so UISheetPresentationController finishes
+        // dismissing before LCUtils.launchMultitaskGuestApp attaches the guest window & dock.
+        if sharedModel.isStudioPresented {
+            sharedModel.isStudioPresented = false
+            try? await Task.sleep(for: .milliseconds(300))
+        }
 
         let isStageMode = (mode == .stage)
         let pid: Int32
@@ -492,11 +569,12 @@ enum LCLiveRuntimeLauncher {
                 pid: pid,
                 mode: mode
             )
-            let connected = await waitForDebugConnection(manager: manager, timeoutSeconds: 2.5)
+            let connected = await waitForDebugConnection(manager: manager, timeoutSeconds: 8.0)
             debugNote = connected
                 ? " Debug Agent connected."
                 : " Debug Agent is connecting in the background."
         } else {
+            LCLiveRuntimeSessionManager.shared.clearDebugEnabled(forDataUUID: dataUUID)
             LCLiveRuntimeSessionManager.shared.recordNonDebugMultitaskSession(
                 app: app,
                 dataUUID: dataUUID,
@@ -622,7 +700,7 @@ enum LCLiveRuntimeLauncher {
         }
 
         if attachDebug {
-            let sharedDefaults = LCUtils.appGroupUserDefault
+            let sharedDefaults = UserDefaults.lcShared() ?? LCUtils.appGroupUserDefault
             sharedDefaults.set(app.bundleIdentifier, forKey: "LCDebugPendingBundleID")
             if let relPath = app.appInfo.relativeBundlePath, !relPath.isEmpty {
                 sharedDefaults.set(relPath, forKey: "LCDebugPendingRelativePath")
@@ -644,6 +722,12 @@ enum LCLiveRuntimeLauncher {
                 requiresStandaloneConfirmation: false
             )
         } catch {
+            if attachDebug {
+                let sharedDefaults = UserDefaults.lcShared() ?? LCUtils.appGroupUserDefault
+                sharedDefaults.removeObject(forKey: "LCDebugPendingBundleID")
+                sharedDefaults.removeObject(forKey: "LCDebugPendingRelativePath")
+                sharedDefaults.synchronize()
+            }
             return LCLiveLaunchResult(
                 ok: false,
                 modeUsed: LCLiveLaunchMode.standalone.rawValue,
@@ -748,12 +832,15 @@ enum LCLiveRuntimeLauncher {
     }
 
     private static func waitForDebugConnection(manager: LCDebugStudioManager, timeoutSeconds: TimeInterval) async -> Bool {
+        if manager.isConnected {
+            return true
+        }
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if manager.isConnected {
                 return true
             }
-            if manager.connectionError != nil {
+            if manager.connectionError != nil || !manager.isConnecting {
                 return false
             }
             try? await Task.sleep(for: .milliseconds(150))

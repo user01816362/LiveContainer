@@ -119,12 +119,12 @@ actor LCAgentToolSpilloverStore {
         let lineCount = min(max(1, args["line_count"]?.intValue ?? 150), 400)
         let query = args["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-        if !query.isEmpty {
-            return renderFilteredLines(spillId: rawId, lines: lines, query: query, startLine: startLine, maxMatches: lineCount)
-        }
-
         guard startLine <= totalLines else {
             return LCAgentToolExecutionOutcome(content: "Spill '\(rawId)' has \(totalLines) line(s); start_line=\(startLine) is past EOF.")
+        }
+
+        if !query.isEmpty {
+            return renderFilteredLines(spillId: rawId, lines: lines, query: query, startLine: startLine, maxMatches: lineCount)
         }
 
         let endLine = min(totalLines, startLine + lineCount - 1)

@@ -1251,7 +1251,11 @@ static inline BOOL LCTTryConsumeRateLimitBudget(LCDebugTraceHookRecord *record) 
         for (NSUInteger i = 0; i < self.retiredHooks.count; i++) {
             LCDebugTraceHookRecord *rec = self.retiredHooks[i];
             int32_t inFlight = atomic_load_explicit(&rec->inFlightCount, memory_order_acquire);
-            if (inFlight <= 0 && (now - rec.retiredAt) >= kLCDebugRetireGraceSeconds) {
+            if (inFlight > 0) {
+                // Keep pushing retiredAt forward while threads remain in-flight so the full
+                // 150ms grace period is measured after the last thread exits the trampoline.
+                rec.retiredAt = now;
+            } else if ((now - rec.retiredAt) >= kLCDebugRetireGraceSeconds) {
                 [readyToFree addObject:rec];
                 [removeIndices addIndex:i];
             }

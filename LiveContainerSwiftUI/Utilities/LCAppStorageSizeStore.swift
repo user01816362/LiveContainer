@@ -266,6 +266,21 @@ final class LCAppStorageSizeStore {
     }
 
     func requestScan(for app: LCAppModel, highPriority: Bool = false) {
+        guard let job = buildScanJobIfNeeded(for: app, highPriority: highPriority) else {
+            return
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            await self.scanner.enqueue(job) { [weak self] completedKey, completedGen, snapshot in
+                Task { @MainActor [weak self] in
+                    self?.applyScanResult(key: completedKey, generation: completedGen, snapshot: snapshot)
+                }
+            }
+        }
+    }
+
+    private func buildScanJobIfNeeded(for app: LCAppModel, highPriority: Bool) -> LCStorageScanJob? {
         let key = cacheKey(for: app)
         registerTrackedApp(app, for: key)
 
@@ -280,7 +295,7 @@ final class LCAppStorageSizeStore {
            let existing,
            Set(existing.dataBytesByContainer.keys) == expectedFolders,
            (now - existing.computedAt) < freshnessTTL {
-            return
+            return nil
         }
 
         let generation = generations[key, default: 0]
@@ -298,7 +313,7 @@ final class LCAppStorageSizeStore {
             cachedModTime = nil
         }
 
-        let job = LCStorageScanJob(
+        return LCStorageScanJob(
             key: key,
             generation: generation,
             highPriority: highPriority,
@@ -311,15 +326,6 @@ final class LCAppStorageSizeStore {
             cachedBundleModTime: cachedModTime,
             forceBundleRescan: forceBundle
         )
-
-        Task { [weak self] in
-            guard let self else { return }
-            await self.scanner.enqueue(job) { [weak self] completedKey, completedGen, snapshot in
-                Task { @MainActor [weak self] in
-                    self?.applyScanResult(key: completedKey, generation: completedGen, snapshot: snapshot)
-                }
-            }
-        }
     }
 
     func invalidateApp(relativeBundlePath: String, includeBundle: Bool = true) {
@@ -339,11 +345,9 @@ final class LCAppStorageSizeStore {
             )
         }
 
-        Task {
-            await scanner.cancel(key: relativeBundlePath)
-        }
         schedulePersist()
 
+        var jobToEnqueue: LCStorageScanJob?
         if let app = trackedApps[relativeBundlePath]?.app {
             let bundleExists: Bool
             if let bp = app.appInfo.bundlePath(), !bp.isEmpty {
@@ -352,7 +356,20 @@ final class LCAppStorageSizeStore {
                 bundleExists = false
             }
             if bundleExists || !includeBundle {
-                requestScan(for: app, highPriority: true)
+                jobToEnqueue = buildScanJobIfNeeded(for: app, highPriority: true)
+            }
+        }
+
+        let job = jobToEnqueue
+        Task { [weak self] in
+            guard let self else { return }
+            await self.scanner.cancel(key: relativeBundlePath)
+            if let job {
+                await self.scanner.enqueue(job) { [weak self] completedKey, completedGen, snapshot in
+                    Task { @MainActor [weak self] in
+                        self?.applyScanResult(key: completedKey, generation: completedGen, snapshot: snapshot)
+                    }
+                }
             }
         }
     }
@@ -392,14 +409,25 @@ final class LCAppStorageSizeStore {
             }
         }
 
-        Task {
-            await scanner.cancelAll()
-        }
         schedulePersist()
 
+        var jobsToEnqueue: [LCStorageScanJob] = []
         for (_, box) in trackedApps {
-            if let app = box.app {
-                requestScan(for: app, highPriority: false)
+            if let app = box.app, let job = buildScanJobIfNeeded(for: app, highPriority: false) {
+                jobsToEnqueue.append(job)
+            }
+        }
+
+        let jobs = jobsToEnqueue
+        Task { [weak self] in
+            guard let self else { return }
+            await self.scanner.cancelAll()
+            for job in jobs {
+                await self.scanner.enqueue(job) { [weak self] completedKey, completedGen, snapshot in
+                    Task { @MainActor [weak self] in
+                        self?.applyScanResult(key: completedKey, generation: completedGen, snapshot: snapshot)
+                    }
+                }
             }
         }
     }

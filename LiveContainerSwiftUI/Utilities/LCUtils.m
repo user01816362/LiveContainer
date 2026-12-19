@@ -163,6 +163,20 @@ static UIWindow * _Nullable LCPrimaryHostWindowInScene(UIWindowScene * _Nullable
         }
         UIWindow *primaryHostWindow = LCPrimaryHostWindowInScene(windowScene);
         UIViewController *rootVC = primaryHostWindow.rootViewController;
+        if (!rootVC) {
+            NSError *error = [NSError errorWithDomain:@"LiveProcess"
+                                                 code:3
+                                             userInfo:@{NSLocalizedDescriptionKey: @"Unable to locate an active host root view controller for Multitask launch."}];
+            if (completionHandler) completionHandler(nil, error);
+            return;
+        }
+
+        MultitaskDockManager *dock = [MultitaskDockManager shared];
+        BOOL dockWasAlreadyVisible = dock.isVisible;
+        if (collapseDock && !dockWasAlreadyVisible) {
+            [dock prepareInitialCollapsedState:YES];
+        }
+
         DecoratedAppSceneViewController *launcherView = [[DecoratedAppSceneViewController alloc] initWindowName:displayName
                                                                                                        bundleId:bundleId
                                                                                                        dataUUID:dataUUID
@@ -180,11 +194,16 @@ static UIWindow * _Nullable LCPrimaryHostWindowInScene(UIWindowScene * _Nullable
         }
 
         if (collapseDock) {
-            MultitaskDockManager *dock = [MultitaskDockManager shared];
-            if (!dock.isCollapsed) {
-                [dock toggleDockCollapse];
-            } else {
-                [dock notifyDockCollapseChanged];
+            if (dockWasAlreadyVisible) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!dock.isCollapsed) {
+                        [dock toggleDockCollapse];
+                    } else {
+                        [dock notifyDockCollapseChanged];
+                    }
+                });
+            } else if (startMaximized) {
+                [launcherView updateVerticalConstraints];
             }
         }
     });

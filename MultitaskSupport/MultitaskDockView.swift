@@ -127,7 +127,7 @@ final class AppInfoProvider {
     @objc public static let shared = MultitaskDockManager()
     
     @Published var apps: [DockAppModel] = []
-    @Published var isVisible: Bool = false
+    @Published @objc public var isVisible: Bool = false
     @Published @objc var isCollapsed: Bool = false
     @Published var isDockHidden: Bool = false
     @Published var isAutoHidden: Bool = false
@@ -547,6 +547,9 @@ final class AppInfoProvider {
     private func updateDockFrame(animated: Bool = true) {
         guard let hostingController = hostingController,
               let screenBounds = keyWindow?.bounds else { return }
+        if hostingController.view.transform != .identity {
+            hostingController.view.transform = .identity
+        }
         let currentDockWidth = self.dockWidth
         
         let dockHeight = calculateTargetDockHeight(forWidth: currentDockWidth)
@@ -621,6 +624,9 @@ final class AppInfoProvider {
     }
 
     private func applyNewFrame(_ newFrame: CGRect, for hostingController: UIHostingController<AnyView>, animated: Bool) {
+        if hostingController.view.transform != .identity {
+            hostingController.view.transform = .identity
+        }
         if animated {
             UIView.animate(
                 withDuration: Constants.standardAnimationDuration,
@@ -629,6 +635,7 @@ final class AppInfoProvider {
                 initialSpringVelocity: Constants.standardSpringVelocity,
                 options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]
             ) {
+                hostingController.view.transform = .identity
                 hostingController.view.frame = newFrame
             }
         } else {
@@ -1062,6 +1069,15 @@ final class AppInfoProvider {
         }
     }
     
+    @objc public func prepareInitialCollapsedState(_ collapsed: Bool) {
+        guard !isVisible else { return }
+        self.isCollapsed = collapsed
+        if !collapsed {
+            self.cancelAutoHideTimer()
+            self.isAutoHidden = false
+        }
+    }
+
     @objc public func toggleDockCollapse() {
         self.isCollapsed.toggle()
         if !self.isCollapsed {

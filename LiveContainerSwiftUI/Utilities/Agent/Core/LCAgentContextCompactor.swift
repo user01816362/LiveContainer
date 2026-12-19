@@ -47,6 +47,10 @@ enum LCAgentContextCompactor {
     ) -> [LCAgentMessage] {
         guard !messages.isEmpty else { return [] }
         let targetBudget = max(512, Int(Double(max(512, max(0, contextWindow) - max(0, reservedOverheadTokens))) * 0.78))
+        let initialTokens = estimateTokenCount(messages)
+        if initialTokens <= targetBudget {
+            return messages
+        }
 
         var compacted = stageOneSlidingPrune(messages, protectedToolTokens: protectedToolOutputTokenBudget, aggressiveTextTrim: false)
         if estimateTokenCount(compacted) <= targetBudget { return compacted }
@@ -92,25 +96,34 @@ enum LCAgentContextCompactor {
                 }
             }
         }
+        let lastGenuineUserIndex: Int? = messages.lastIndex { msg in
+            guard msg.role == .user else { return false }
+            return msg.blocks.contains { block in
+                if case .toolResult = block { return false }
+                return true
+            }
+        }
         let recentCutoff = max(0, messages.count - (aggressiveTextTrim ? 2 : 6))
         let toolInputLimit = aggressiveTextTrim ? 320 : 1_000
         let toolOutputLimit = aggressiveTextTrim ? 320 : 600
         return messages.enumerated().map { index, message in
             let isOlder = index < recentCutoff
+            let preserveActiveReasoning = message.role == .assistant
+                && lastGenuineUserIndex.map { index >= $0 } == true
             var blocks: [LCAgentContentBlock] = []
             blocks.reserveCapacity(message.blocks.count)
             for block in message.blocks {
                 switch block {
                 case .thinking: continue
                 case .providerReasoning(let provider, let text, let sig, let opaque):
-                    if !isOlder { blocks.append(.providerReasoning(provider: provider, text: text, signature: sig, opaqueData: opaque)) }
+                    if !isOlder || preserveActiveReasoning { blocks.append(.providerReasoning(provider: provider, text: text, signature: sig, opaqueData: opaque)) }
                 case .text(let text):
                     blocks.append((isOlder && aggressiveTextTrim && text.count > 2_000) ? .text("\(String(text.prefix(600)))\n… [Compacted earlier text: \(text.count) chars]") : .text(text))
                 case .toolUse(let call):
                     if isOlder && call.inputJSON.count > toolInputLimit && (call.name == "write_file" || call.name == "edit_file") {
                         let summaryObj = ["path": call.decodedArguments()?["path"]?.stringValue ?? "", "_compacted": "Earlier \(call.name) (\(call.inputJSON.count) chars) omitted"]
                         let json = (try? JSONSerialization.data(withJSONObject: summaryObj, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-                        blocks.append(.toolUse(LCAgentToolCall(id: call.id, name: call.name, inputJSON: json)))
+                        blocks.append(.toolUse(LCAgentToolCall(id: call.id, name: call.name, inputJSON: json, thoughtSignature: call.thoughtSignature)))
                     } else { blocks.append(.toolUse(call)) }
                 case .toolResult(let payload):
                     let protected = protectedIDs.contains(payload.toolUseId) || alwaysProtectedToolNames.contains(payload.name)
@@ -314,14 +327,35 @@ enum LCAgentContextCompactor {
     }
 
     private static func estimateToolResultChars(_ r: LCAgentToolResultPayload) -> Int { r.name.count + r.content.count + 24 + (r.imageBase64 != nil ? 6_000 : 0) }
+    private static func isToolResultTurn(_ message: LCAgentMessage) -> Bool {
+        if message.role == .tool { return true }
+        if message.role == .user {
+            return message.blocks.contains { block in
+                if case .toolResult = block { return true }
+                return false
+            }
+        }
+        return false
+    }
+
     private static func groupAtomicTurns(_ messages: [LCAgentMessage]) -> [[LCAgentMessage]] {
         var groups: [[LCAgentMessage]] = [], idx = 0
         while idx < messages.count {
             let msg = messages[idx]
             let hasToolUse = msg.blocks.contains { if case .toolUse = $0 { return true }; return false }
-            if msg.role == .assistant, hasToolUse, idx + 1 < messages.count, messages[idx + 1].role == .tool {
-                groups.append([msg, messages[idx + 1]]); idx += 2
-            } else { groups.append([msg]); idx += 1 }
+            if msg.role == .assistant, hasToolUse {
+                var group: [LCAgentMessage] = [msg]
+                var nextIdx = idx + 1
+                while nextIdx < messages.count, isToolResultTurn(messages[nextIdx]) {
+                    group.append(messages[nextIdx])
+                    nextIdx += 1
+                }
+                groups.append(group)
+                idx = nextIdx
+            } else {
+                groups.append([msg])
+                idx += 1
+            }
         }
         return groups
     }

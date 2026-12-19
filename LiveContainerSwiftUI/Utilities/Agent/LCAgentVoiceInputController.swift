@@ -23,7 +23,6 @@ private struct RecognitionEventError: Sendable {
     let code: Int
     let localizedDescription: String
     let isBenign: Bool
-    let isOnDeviceFailure: Bool
 }
 
 @MainActor
@@ -33,20 +32,23 @@ final class LCAgentVoiceInputController {
 
     private(set) var isRecording = false
     private(set) var isStarting = false
+    private(set) var isFinishing = false
+    private(set) var activeOwnerID: String?
     private(set) var errorMessage: String?
     private(set) var usesOnDeviceRecognition = false
 
     var isActive: Bool {
-        isStarting || isRecording
+        isStarting || isRecording || isFinishing
     }
 
     @ObservationIgnored private var audioEngine: AVAudioEngine?
     @ObservationIgnored private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     @ObservationIgnored private var recognitionTask: SFSpeechRecognitionTask?
     @ObservationIgnored private var onTranscript: ((String) -> Void)?
+    @ObservationIgnored private var onComplete: ((String) -> Void)?
+    @ObservationIgnored private var latestTranscript = ""
     @ObservationIgnored private var hasInstalledTap = false
     @ObservationIgnored private var didActivateAudioSession = false
-    @ObservationIgnored private var isFinishing = false
     @ObservationIgnored private var startTask: Task<Void, Never>?
     @ObservationIgnored private var finishTask: Task<Void, Never>?
     @ObservationIgnored private var sessionID: UInt64 = 0
@@ -56,49 +58,74 @@ final class LCAgentVoiceInputController {
     @ObservationIgnored private var routeChangeObserver: NSObjectProtocol?
     #endif
 
-    func toggle(onTranscript: @escaping (String) -> Void) {
+    func toggle(
+        ownerID: String = "default",
+        onTranscript: @escaping (String) -> Void,
+        onComplete: ((String) -> Void)? = nil
+    ) {
         if isActive {
-            stop()
-            return
+            if activeOwnerID == ownerID {
+                if !isFinishing {
+                    stop(ownerID: ownerID)
+                }
+                return
+            }
+            cancelAll()
         }
 
-        cancel()
+        cancelAll()
         sessionID &+= 1
         let pendingSessionID = sessionID
+        activeOwnerID = ownerID
         isStarting = true
         errorMessage = nil
+        latestTranscript = ""
 
         startTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, self.sessionID == pendingSessionID else { return }
             await self.startInternal(
                 sessionID: pendingSessionID,
+                ownerID: ownerID,
                 onTranscript: onTranscript,
-                allowRetry: true
+                onComplete: onComplete
             )
         }
     }
 
-    func start(onTranscript: @escaping (String) -> Void) async {
+    func start(
+        ownerID: String = "default",
+        onTranscript: @escaping (String) -> Void,
+        onComplete: ((String) -> Void)? = nil
+    ) async {
         guard !Task.isCancelled else { return }
-        cancel()
+        cancelAll()
 
         sessionID &+= 1
         let currentSessionID = sessionID
+        activeOwnerID = ownerID
         isStarting = true
         errorMessage = nil
+        latestTranscript = ""
 
         await startInternal(
             sessionID: currentSessionID,
+            ownerID: ownerID,
             onTranscript: onTranscript,
-            allowRetry: true
+            onComplete: onComplete
         )
     }
 
     /// Gracefully stops audio capture and waits briefly for the final punctuated
     /// transcription callback before tearing down the speech task and audio session.
-    func stop() {
+    func stop(ownerID: String? = nil) {
+        if let ownerID, activeOwnerID != ownerID {
+            return
+        }
+        if isFinishing {
+            return
+        }
         guard isRecording else {
-            cancel()
+            cancel(ownerID: ownerID)
             return
         }
 
@@ -121,15 +148,29 @@ final class LCAgentVoiceInputController {
             finishTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(750))
                 guard let self, !Task.isCancelled, self.sessionID == stoppingSessionID else { return }
-                self.finalizeTeardown()
+                self.finalizeTeardown(deliverCompletion: true)
             }
         } else {
-            finalizeTeardown()
+            finalizeTeardown(deliverCompletion: true)
         }
     }
 
-    /// Immediately aborts any active, starting, or finishing dictation session.
-    func cancel() {
+    /// Immediately aborts any active, starting, or finishing dictation session
+    /// owned by `ownerID` (or any owner when `ownerID` is nil).
+    func cancel(ownerID: String? = nil) {
+        if let ownerID, activeOwnerID != ownerID {
+            return
+        }
+        cancelAll()
+    }
+
+    func clearError() {
+        errorMessage = nil
+    }
+
+    // MARK: - Internal Session Lifecycle
+
+    private func cancelAll() {
         sessionID &+= 1
         startTask?.cancel()
         startTask = nil
@@ -138,8 +179,11 @@ final class LCAgentVoiceInputController {
         isStarting = false
         isRecording = false
         isFinishing = false
+        activeOwnerID = nil
         usesOnDeviceRecognition = false
         onTranscript = nil
+        onComplete = nil
+        latestTranscript = ""
 
         tearDownAudioEngine()
 
@@ -154,16 +198,11 @@ final class LCAgentVoiceInputController {
         deactivateAudioSessionIfNeeded()
     }
 
-    func clearError() {
-        errorMessage = nil
-    }
-
-    // MARK: - Internal Session Lifecycle
-
     private func startInternal(
         sessionID currentSessionID: UInt64,
+        ownerID: String,
         onTranscript: @escaping (String) -> Void,
-        allowRetry: Bool
+        onComplete: ((String) -> Void)?
     ) async {
         guard !Task.isCancelled, sessionID == currentSessionID else { return }
 
@@ -173,6 +212,11 @@ final class LCAgentVoiceInputController {
             if sessionID == currentSessionID {
                 isStarting = false
                 startTask = nil
+                if !isRecording && !isFinishing {
+                    activeOwnerID = nil
+                    self.onTranscript = nil
+                    self.onComplete = nil
+                }
             }
         }
 
@@ -233,14 +277,16 @@ final class LCAgentVoiceInputController {
 
             let hwFormat = inputNode.outputFormat(forBus: 0)
             guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
-                cancel()
+                cancelAll()
                 errorMessage = "Microphone input format is unavailable."
                 return
             }
 
             audioEngine = engine
             recognitionRequest = request
+            activeOwnerID = ownerID
             self.onTranscript = onTranscript
+            self.onComplete = onComplete
 
             recognitionTask = Self.startRecognitionTask(
                 recognizer: recognizer,
@@ -249,15 +295,15 @@ final class LCAgentVoiceInputController {
                 Task { @MainActor [weak self] in
                     guard let self, self.sessionID == currentSessionID else { return }
                     if let text, !text.isEmpty {
+                        self.latestTranscript = text
                         self.onTranscript?(text)
                     }
                     if isFinal {
-                        self.finalizeTeardown()
+                        self.finalizeTeardown(deliverCompletion: true)
                     } else if let eventError {
                         self.handleRecognitionError(
                             eventError,
-                            sessionID: currentSessionID,
-                            allowRetry: allowRetry
+                            sessionID: currentSessionID
                         )
                     }
                 }
@@ -273,48 +319,34 @@ final class LCAgentVoiceInputController {
             isStarting = false
             startTask = nil
         } catch {
-            cancel()
+            cancelAll()
             errorMessage = "Could not start voice input: \(error.localizedDescription)"
         }
     }
 
     private func handleRecognitionError(
         _ eventError: RecognitionEventError,
-        sessionID expectedSessionID: UInt64,
-        allowRetry: Bool
+        sessionID expectedSessionID: UInt64
     ) {
         guard sessionID == expectedSessionID else { return }
 
         if isFinishing || eventError.isBenign {
-            finalizeTeardown()
+            let shouldDeliver = isFinishing || !latestTranscript.isEmpty
+            finalizeTeardown(deliverCompletion: shouldDeliver)
             return
         }
 
-        if allowRetry, eventError.isOnDeviceFailure, let callback = onTranscript {
-            cancel()
-            sessionID &+= 1
-            let retrySessionID = sessionID
-            isStarting = true
-            errorMessage = nil
-            startTask = Task { @MainActor [weak self] in
-                guard let self, !Task.isCancelled, self.sessionID == retrySessionID else { return }
-                await self.startInternal(
-                    sessionID: retrySessionID,
-                    onTranscript: callback,
-                    allowRetry: false
-                )
-            }
-            return
-        }
-
-        let wasActive = isRecording || isStarting
-        cancel()
+        let wasActive = isRecording || isStarting || isFinishing
+        cancelAll()
         if wasActive {
             errorMessage = eventError.localizedDescription
         }
     }
 
-    private func finalizeTeardown() {
+    private func finalizeTeardown(deliverCompletion: Bool) {
+        let completion = deliverCompletion ? onComplete : nil
+        let finalTranscript = latestTranscript
+
         sessionID &+= 1
         finishTask?.cancel()
         finishTask = nil
@@ -323,8 +355,11 @@ final class LCAgentVoiceInputController {
         isStarting = false
         isRecording = false
         isFinishing = false
+        activeOwnerID = nil
         usesOnDeviceRecognition = false
         onTranscript = nil
+        onComplete = nil
+        latestTranscript = ""
 
         tearDownAudioEngine()
 
@@ -337,6 +372,8 @@ final class LCAgentVoiceInputController {
         task?.cancel()
 
         deactivateAudioSessionIfNeeded()
+
+        completion?(finalTranscript)
     }
 
     private func tearDownAudioEngine() {
@@ -378,7 +415,7 @@ final class LCAgentVoiceInputController {
             let typeValue = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
                 ?? (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
             Task { @MainActor [weak self] in
-                guard let self, self.isActive || self.isFinishing else { return }
+                guard let self, self.isActive else { return }
                 if let typeValue,
                    let type = AVAudioSession.InterruptionType(rawValue: typeValue),
                    type == .began {
@@ -395,7 +432,7 @@ final class LCAgentVoiceInputController {
             let reasonValue = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
                 ?? (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
             Task { @MainActor [weak self] in
-                guard let self, self.isActive || self.isFinishing else { return }
+                guard let self, self.isActive else { return }
                 if let reasonValue,
                    let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue),
                    reason == .oldDeviceUnavailable {
@@ -553,8 +590,7 @@ final class LCAgentVoiceInputController {
                     domain: nsError.domain,
                     code: nsError.code,
                     localizedDescription: nsError.localizedDescription,
-                    isBenign: Self.isBenignRecognitionError(nsError),
-                    isOnDeviceFailure: Self.isOnDeviceRecognitionError(nsError)
+                    isBenign: Self.isBenignRecognitionError(nsError)
                 )
             }
             onEvent(text, isFinal, eventError)
@@ -574,10 +610,5 @@ final class LCAgentVoiceInputController {
             return true
         }
         return false
-    }
-
-    nonisolated private static func isOnDeviceRecognitionError(_ error: NSError) -> Bool {
-        error.domain == "kAFAssistantErrorDomain"
-            && (error.code == 1101 || error.code == 1103 || error.code == 1107 || error.code == 203)
     }
 }

@@ -309,8 +309,9 @@ enum LCARM64Disassembler {
                         || (word & 0xFC000000) == 0x14000000 {
                 // RET / unconditional B resets basic block tracking
                 for r in 0..<31 { adrpPages[r] = nil }
-            } else if let writtenReg = destinationGPR(for: word), writtenReg < 31 {
-                adrpPages[writtenReg] = nil
+            } else if let written = destinationGPR(for: word) {
+                if written.0 < 31 { adrpPages[written.0] = nil }
+                if let second = written.1, second < 31 { adrpPages[second] = nil }
             }
 
             instructions.append(LCARM64Instruction(
@@ -650,23 +651,23 @@ enum LCARM64Disassembler {
         return candidate
     }
 
-    private static func destinationGPR(for insn: UInt32) -> Int? {
+    private static func destinationGPR(for insn: UInt32) -> (Int, Int?)? {
         let op0 = (insn >> 25) & 0xF
         if op0 == 0b1000 || op0 == 0b1001 {
             // Data processing immediate writes Rd in bits 4..0
-            return Int(insn & 0x1F)
+            return (Int(insn & 0x1F), nil)
         }
         if op0 == 0b0101 || op0 == 0b1101 {
             // Data processing register writes Rd in bits 4..0 (except ccmp/ccmn)
             if (insn & 0x1FE00410) == 0x1A400000 { return nil }
-            return Int(insn & 0x1F)
+            return (Int(insn & 0x1F), nil)
         }
         if (insn & 0x3A000000) == 0x28000000 {
-            // LDP (GPR)
+            // LDP / LDNP / LDPSW (GPR): writes both Rt (bits 4..0) and Rt2 (bits 14..10)
             let isSIMD = ((insn >> 26) & 1) != 0
             let isLoad = ((insn >> 22) & 1) != 0
             if !isSIMD && isLoad {
-                return Int(insn & 0x1F)
+                return (Int(insn & 0x1F), Int((insn >> 10) & 0x1F))
             }
         }
         if (insn & 0x3B000000) == 0x38000000 {
@@ -674,7 +675,7 @@ enum LCARM64Disassembler {
             let isSIMD = ((insn >> 26) & 1) != 0
             let opc = (insn >> 22) & 3
             if !isSIMD && opc != 0 {
-                return Int(insn & 0x1F)
+                return (Int(insn & 0x1F), nil)
             }
         }
         return nil

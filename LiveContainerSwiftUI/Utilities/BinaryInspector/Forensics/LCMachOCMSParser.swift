@@ -199,6 +199,11 @@ enum LCMachOCMSParser {
             let expectedHash = Data(superBlobData[expectedStart..<(expectedStart + hashSize)])
             let expectedIsAllZero = expectedHash.allSatisfy { $0 == 0 }
 
+            // In Apple's CodeDirectory format, an all-zero special slot digest indicates an unbound slot, not a mismatch.
+            if expectedIsAllZero {
+                continue
+            }
+
             let payloadData: Data?
             if let slotType = spec.embeddedSlotType {
                 payloadData = embeddedBlobs[slotType]
@@ -207,11 +212,6 @@ enum LCMachOCMSParser {
                 payloadData = readBoundedFileData(at: candidateURL)
             } else {
                 payloadData = nil
-            }
-
-            // Skip unused special slots whose expected digest is all zeroes and have no corresponding payload.
-            if expectedIsAllZero && payloadData == nil {
-                continue
             }
 
             let expectedPrefix = hexPrefix(expectedHash)
@@ -238,7 +238,7 @@ enum LCMachOCMSParser {
             }
 
             let actualPrefix = hexPrefix(actualHash)
-            let matched = !expectedIsAllZero && (actualHash == expectedHash)
+            let matched = (actualHash == expectedHash)
             checks.append(LCMachOCodeDirectorySlotCheck(
                 id: spec.id,
                 slotName: spec.name,

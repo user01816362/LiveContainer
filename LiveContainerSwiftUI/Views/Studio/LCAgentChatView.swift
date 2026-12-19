@@ -74,8 +74,10 @@ struct LCAgentChatView: View {
     private let manager = LCAgentSessionManager.shared
     private let dumpStore = LCDumpStore.shared
     private let voiceController = LCAgentVoiceInputController.shared
+    private let overlayManager = LCAgentOverlayManager.shared
 
     private static let maxImageAttachments = 6
+    private static let chatVoiceOwnerID = "chat_view"
 
     @State private var composerText = ""
     @State private var voiceBaseDraft = ""
@@ -192,8 +194,8 @@ struct LCAgentChatView: View {
                 queuedSteers: manager.queuedSteers,
                 isRunning: manager.isRunning,
                 isCapturingScreenshot: isCapturingScreenshot,
-                isRecordingVoice: voiceController.isActive,
-                isStartingVoice: voiceController.isStarting,
+                isRecordingVoice: voiceController.activeOwnerID == Self.chatVoiceOwnerID && voiceController.isActive,
+                isStartingVoice: voiceController.activeOwnerID == Self.chatVoiceOwnerID && voiceController.isStarting,
                 supportsVision: supportsVision,
                 composerNotice: voiceController.errorMessage ?? composerNotice,
                 hasActiveDebugApp: (DataManager.shared.model.activeDebugManager ?? sharedModel.activeDebugManager) != nil,
@@ -253,6 +255,7 @@ struct LCAgentChatView: View {
         .task(id: composerNotice) {
             guard composerNotice != nil else { return }
             try? await Task.sleep(for: .seconds(3.5))
+            guard !Task.isCancelled else { return }
             composerNotice = nil
         }
         .task(id: voiceController.errorMessage) {
@@ -308,23 +311,27 @@ struct LCAgentChatView: View {
         .onAppear {
             manager.ensureLoaded()
             consumeInitialPromptIfNeeded()
+            consumePendingOverlayDraftIfNeeded()
         }
         .onDisappear {
-            voiceController.cancel()
+            voiceController.cancel(ownerID: Self.chatVoiceOwnerID)
         }
         .onChange(of: sharedModel.studioInitialPrompt) { _, _ in
             consumeInitialPromptIfNeeded()
+        }
+        .onChange(of: overlayManager.pendingComposerDraft) { _, _ in
+            consumePendingOverlayDraftIfNeeded()
         }
     }
 
     // MARK: - Composer & Multimodal Actions
 
     private func toggleVoiceInput() {
-        if !voiceController.isActive {
+        if !(voiceController.activeOwnerID == Self.chatVoiceOwnerID && voiceController.isActive) {
             voiceBaseDraft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         voiceController.clearError()
-        voiceController.toggle { spoken in
+        voiceController.toggle(ownerID: Self.chatVoiceOwnerID) { spoken in
             let cleaned = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { return }
             composerText = voiceBaseDraft.isEmpty ? cleaned : "\(voiceBaseDraft) \(cleaned)"
@@ -332,7 +339,7 @@ struct LCAgentChatView: View {
     }
 
     private func sendOrSteerPrompt() {
-        voiceController.cancel()
+        voiceController.cancel(ownerID: Self.chatVoiceOwnerID)
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !imageAttachments.isEmpty else { return }
 
@@ -539,6 +546,16 @@ struct LCAgentChatView: View {
             composerText = prompt
             isComposerFocused = true
         }
+    }
+
+    private func consumePendingOverlayDraftIfNeeded() {
+        guard let draft = overlayManager.pendingComposerDraft?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !draft.isEmpty else {
+            return
+        }
+        overlayManager.pendingComposerDraft = nil
+        let existing = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        composerText = existing.isEmpty ? draft : "\(existing) \(draft)"
     }
 }
 

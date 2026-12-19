@@ -1055,6 +1055,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
     private let progressSubject = PassthroughSubject<(UUID, Double), Never>()
 
     @MainActor private var pendingPreInstallQueue: [LCPendingDownloadPreInstallRequest] = []
+    @MainActor private var pillAutoDismissTask: Task<Void, Never>?
     @MainActor private var bgCompletionHandler: (() -> Void)?
     @MainActor private var hasHydratedItems = false
     @MainActor private var didCheckNotificationAuth = false
@@ -1143,6 +1144,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                 self.items = initialItems
                 self.hasHydratedItems = true
                 self.seedProgressStore(from: initialItems)
+                self.dismissPillIfOnlyCompleted(in: initialItems)
             }
         }
 
@@ -1180,6 +1182,64 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         items = snapshot
         hasHydratedItems = true
         seedProgressStore(from: snapshot)
+        dismissPillIfOnlyCompleted(in: snapshot)
+    }
+
+    @MainActor
+    private var hasActiveOrPausedItems: Bool {
+        items.contains { $0.state.isActive || $0.state == .paused }
+            || pendingPreInstallRequest != nil
+            || !pendingPreInstallQueue.isEmpty
+    }
+
+    @MainActor
+    private func dismissPillIfOnlyCompleted(in list: [LCDownloadTaskItem]) {
+        guard !list.isEmpty else { return }
+        let hasActivePausedOrFailed = list.contains {
+            $0.state.isActive || $0.state == .paused || $0.state.failedMessage != nil
+        }
+        if !hasActivePausedOrFailed {
+            isPillDismissed = true
+        }
+    }
+
+    @MainActor
+    private func cancelPillAutoDismiss() {
+        pillAutoDismissTask?.cancel()
+        pillAutoDismissTask = nil
+    }
+
+    @MainActor
+    private func scheduleCompletedPillAutoDismissIfIdle() {
+        cancelPillAutoDismiss()
+        guard !hasActiveOrPausedItems else { return }
+        pillAutoDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4.5))
+            guard !Task.isCancelled, let self else { return }
+            guard !self.hasActiveOrPausedItems else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                self.isPillDismissed = true
+            }
+            self.pillAutoDismissTask = nil
+        }
+    }
+
+    @MainActor
+    public func dismissPill(clearingCompletedOnly: Bool = true) {
+        cancelPillAutoDismiss()
+        withAnimation(.easeInOut(duration: 0.25)) {
+            isPillDismissed = true
+        }
+        guard clearingCompletedOnly else { return }
+        let completedIds = items.filter { $0.state == .completed }.map(\.id)
+        guard !completedIds.isEmpty else { return }
+        for id in completedIds {
+            removePersistedResumeData(for: id)
+            latestByteCounts.removeValue(forKey: id)
+            progressStore.clear(id: id)
+        }
+        items.removeAll { $0.state == .completed }
+        persistQueue()
     }
 
     @MainActor
@@ -1326,6 +1386,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                 )
                 persistQueue()
             }
+            cancelPillAutoDismiss()
             isPillDismissed = false
             return items[idx]
         }
@@ -1341,6 +1402,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
             for item in conflicting {
                 if case .installing = item.state {
                     // Installation is already writing to disk; keep the in-flight install alive.
+                    cancelPillAutoDismiss()
                     isPillDismissed = false
                     return item
                 }
@@ -1378,6 +1440,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
 
         let targetKind = LCDownloadKind.module(destinationFolderPath: destinationFolder.path)
         if let existing = items.first(where: { $0.url == url && $0.kind == targetKind && $0.state.isActive }) {
+            cancelPillAutoDismiss()
             isPillDismissed = false
             return existing
         }
@@ -1439,6 +1502,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         )
         items.insert(item, at: 0)
         progressStore.updateStage(id: item.id, progress: 0.02, detail: "Preparing…")
+        cancelPillAutoDismiss()
         isPillDismissed = false
         persistQueue()
 
@@ -1515,6 +1579,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                         body: "Finished installing in LiveContainer.",
                         itemId: itemId
                     )
+                    self.scheduleCompletedPillAutoDismissIfIdle()
                 }
 
                 if let warning = outcome.warningMessage {
@@ -1565,6 +1630,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                 items.insert(newItem, at: 0)
             }
             progressStore.updateStage(id: newItem.id, progress: 0, detail: error.localizedDescription)
+            cancelPillAutoDismiss()
             isPillDismissed = false
             persistQueue()
             showAlert(title: "lc.common.error".loc, message: error.localizedDescription)
@@ -1595,6 +1661,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
         let initialDetail = Self.formatByteProgress(received: newItem.receivedBytes, total: newItem.totalBytes)
         progressStore.update(id: newItem.id, progress: newItem.progress, detail: initialDetail, speedText: "")
         progressSubject.send((newItem.id, newItem.progress))
+        cancelPillAutoDismiss()
         isPillDismissed = false
         persistQueue()
         task.resume()
@@ -2188,6 +2255,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                         body: "Finished installing in LiveContainer.",
                         itemId: item.id
                     )
+                    scheduleCompletedPillAutoDismissIfIdle()
                 }
                 if let warning = outcome.warningMessage {
                     showAlert(
@@ -2219,6 +2287,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                         body: "Finished installing module.",
                         itemId: item.id
                     )
+                    scheduleCompletedPillAutoDismissIfIdle()
                 }
                 if let signingWarning = result.signingWarning {
                     showAlert(title: "Warning", message: signingWarning)
@@ -2284,6 +2353,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                     body: "Finished installing in LiveContainer.",
                     itemId: request.downloadItemId
                 )
+                scheduleCompletedPillAutoDismissIfIdle()
             }
             if let warning = outcome.warningMessage {
                 showAlert(
@@ -2333,12 +2403,15 @@ public struct LCDownloadPillBar: View {
     }
 
     public var body: some View {
-        if !downloadManager.isPillDismissed, let item = summaryItem {
-            LCDownloadPillContent(item: item, totalCount: downloadManager.items.count)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+        VStack(spacing: 0) {
+            if !downloadManager.isPillDismissed, let item = summaryItem {
+                LCDownloadPillContent(item: item, totalCount: downloadManager.items.count)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
+        .animation(.easeInOut(duration: 0.25), value: downloadManager.isPillDismissed)
     }
 }
 
@@ -2465,10 +2538,19 @@ private struct LCDownloadPillContent: View {
                 .controlSize(.small)
                 .allowsHitTesting(false)
                 .padding(.horizontal, 4)
-        case .completed, .failed:
+        case .completed:
             Button {
-                downloadManager.clearCompleted()
-                downloadManager.isPillDismissed = true
+                downloadManager.dismissPill(clearingCompletedOnly: true)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.bold())
+                    .padding(6)
+            }
+            .buttonStyle(.glass)
+            .accessibilityLabel("Dismiss")
+        case .failed:
+            Button {
+                downloadManager.dismissPill(clearingCompletedOnly: false)
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption.bold())

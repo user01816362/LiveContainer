@@ -547,6 +547,7 @@ struct LCDebugTraceEventEntry: Identifiable, Decodable, Hashable, Equatable, Sen
 struct LCDebugScriptEventEntry: Identifiable, Decodable, Hashable, Equatable, Sendable {
     let id: String
     let scriptId: String?
+    let hookId: String?
     let timestamp: Double?
     let level: String
     let kind: String?
@@ -558,6 +559,8 @@ struct LCDebugScriptEventEntry: Identifiable, Decodable, Hashable, Equatable, Se
         case id
         case scriptId
         case script_id
+        case hookId
+        case hook_id
         case timestamp
         case ts
         case level
@@ -566,6 +569,8 @@ struct LCDebugScriptEventEntry: Identifiable, Decodable, Hashable, Equatable, Se
         case message
         case text
         case summary
+        case error
+        case trace
         case detail
         case payload
         case thread
@@ -574,6 +579,7 @@ struct LCDebugScriptEventEntry: Identifiable, Decodable, Hashable, Equatable, Se
     init(
         id: String = UUID().uuidString,
         scriptId: String? = nil,
+        hookId: String? = nil,
         timestamp: Double? = nil,
         level: String = "log",
         kind: String? = nil,
@@ -583,6 +589,7 @@ struct LCDebugScriptEventEntry: Identifiable, Decodable, Hashable, Equatable, Se
     ) {
         self.id = id
         self.scriptId = scriptId
+        self.hookId = hookId
         self.timestamp = timestamp
         self.level = level
         self.kind = kind
@@ -597,20 +604,174 @@ struct LCDebugScriptEventEntry: Identifiable, Decodable, Hashable, Equatable, Se
         self.id = decodedId.isEmpty ? UUID().uuidString : decodedId
         self.scriptId = (try? c.decodeIfPresent(String.self, forKey: .scriptId))
             ?? (try? c.decodeIfPresent(String.self, forKey: .script_id))
+        let decodedHookId = ((try? c.decodeIfPresent(String.self, forKey: .hookId))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .hook_id)))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.hookId = (decodedHookId?.isEmpty == false) ? decodedHookId : nil
         self.timestamp = (try? c.decodeIfPresent(Double.self, forKey: .timestamp))
             ?? (try? c.decodeIfPresent(Double.self, forKey: .ts))
-        let decodedLevel = (try? c.decodeIfPresent(String.self, forKey: .level)) ?? ""
-        self.level = decodedLevel.isEmpty ? "log" : decodedLevel
-        self.kind = (try? c.decodeIfPresent(String.self, forKey: .kind))
-            ?? (try? c.decodeIfPresent(String.self, forKey: .type))
-        let decodedMsg = (try? c.decodeIfPresent(String.self, forKey: .message))
+
+        let decodedKind = ((try? c.decodeIfPresent(String.self, forKey: .kind))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .type)))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.kind = (decodedKind?.isEmpty == false) ? decodedKind : nil
+        let normalizedKind = decodedKind?.lowercased() ?? ""
+
+        let decodedLevel = ((try? c.decodeIfPresent(String.self, forKey: .level)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let decodedMsg = ((try? c.decodeIfPresent(String.self, forKey: .message))
             ?? (try? c.decodeIfPresent(String.self, forKey: .text))
             ?? (try? c.decodeIfPresent(String.self, forKey: .summary))
-            ?? ""
-        self.message = decodedMsg
-        self.detail = (try? c.decodeIfPresent(String.self, forKey: .detail))
-            ?? (try? c.decodeIfPresent(String.self, forKey: .payload))
-        self.thread = try? c.decodeIfPresent(String.self, forKey: .thread)
+            ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let decodedError = (try? c.decodeIfPresent(String.self, forKey: .error))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let decodedTrace = try? c.decodeIfPresent(LCJSONValue.self, forKey: .trace)
+        let rawDetail = ((try? c.decodeIfPresent(String.self, forKey: .detail))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .payload)))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let decodedThread = (try? c.decodeIfPresent(String.self, forKey: .thread))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if normalizedKind == "error" {
+            self.level = "error"
+            let primaryError = (decodedError?.isEmpty == false) ? decodedError! : decodedMsg
+            self.message = primaryError.isEmpty ? "Script error" : primaryError
+            var detailParts: [String] = []
+            if let h = self.hookId {
+                detailParts.append("hook=\(h)")
+            }
+            if let rawDetail, !rawDetail.isEmpty {
+                detailParts.append(rawDetail)
+            } else if !decodedMsg.isEmpty, let decodedError, !decodedError.isEmpty, decodedMsg != decodedError {
+                detailParts.append(decodedMsg)
+            }
+            self.detail = detailParts.isEmpty ? nil : detailParts.joined(separator: " | ")
+            self.thread = (decodedThread?.isEmpty == false) ? decodedThread : nil
+        } else if normalizedKind == "trace" {
+            self.level = decodedLevel.isEmpty ? "trace" : decodedLevel
+            let summary = Self.formatTraceEvent(decodedTrace, hookId: self.hookId)
+            self.message = !decodedMsg.isEmpty ? decodedMsg : summary.message
+            if let rawDetail, !rawDetail.isEmpty {
+                self.detail = rawDetail
+            } else {
+                self.detail = summary.detail
+            }
+            let resolvedThread = (decodedThread?.isEmpty == false) ? decodedThread : summary.thread
+            self.thread = (resolvedThread?.isEmpty == false) ? resolvedThread : nil
+        } else {
+            self.level = decodedLevel.isEmpty
+                ? ((decodedError?.isEmpty == false) ? "error" : "log")
+                : decodedLevel
+            if !decodedMsg.isEmpty {
+                self.message = decodedMsg
+            } else if let decodedError, !decodedError.isEmpty {
+                self.message = decodedError
+            } else if let decodedTrace {
+                let summary = Self.formatTraceEvent(decodedTrace, hookId: self.hookId)
+                self.message = summary.message
+            } else if let rawDetail, !rawDetail.isEmpty {
+                self.message = rawDetail
+            } else if let kind = self.kind, !kind.isEmpty {
+                self.message = "[\(kind)]"
+            } else {
+                self.message = "(script event)"
+            }
+            if let rawDetail, !rawDetail.isEmpty {
+                self.detail = rawDetail
+            } else if let h = self.hookId {
+                self.detail = "hook=\(h)"
+            } else {
+                self.detail = nil
+            }
+            self.thread = (decodedThread?.isEmpty == false) ? decodedThread : nil
+        }
+    }
+
+    private static func formatTraceEvent(
+        _ trace: LCJSONValue?,
+        hookId: String?
+    ) -> (message: String, detail: String?, thread: String?) {
+        guard let trace else {
+            let msg = hookId.map { "Trace hit (\($0))" } ?? "Trace hit"
+            return (msg, hookId.map { "hook=\($0)" }, nil)
+        }
+
+        if let obj = trace.objectValue {
+            let signature = obj["signature"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let className = obj["className"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let selector = obj["selector"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let returnValue = obj["returnValue"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let durationMs = obj["durationMs"]?.doubleValue
+            let thread = obj["thread"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let argsList = obj["args"]?.arrayValue ?? []
+
+            let callName: String
+            if !signature.isEmpty {
+                callName = signature
+            } else if !className.isEmpty || !selector.isEmpty {
+                callName = [className, selector].filter { !$0.isEmpty }.joined(separator: " ")
+            } else if let hookId {
+                callName = "Trace hit (\(hookId))"
+            } else {
+                callName = "Trace hit"
+            }
+
+            var message = callName
+            if !returnValue.isEmpty {
+                message += " -> \(returnValue)"
+            }
+            if let durationMs {
+                message += String(format: " (%.3fms)", durationMs)
+            }
+
+            var detailParts: [String] = []
+            if let hookId {
+                detailParts.append("hook=\(hookId)")
+            }
+            if !argsList.isEmpty {
+                let formattedArgs = argsList.prefix(6).map { compactJSONSummary($0) }.joined(separator: ", ")
+                let overflow = argsList.count > 6 ? ", …(+\(argsList.count - 6))" : ""
+                detailParts.append("args=[\(formattedArgs)\(overflow)]")
+            }
+            if let thread, !thread.isEmpty {
+                detailParts.append("thread=\(thread)")
+            }
+            if detailParts.isEmpty && !obj.isEmpty {
+                detailParts.append(compactJSONSummary(trace))
+            }
+
+            return (
+                message: message,
+                detail: detailParts.isEmpty ? nil : detailParts.joined(separator: " | "),
+                thread: thread
+            )
+        }
+
+        let compact = compactJSONSummary(trace)
+        let msg = compact.isEmpty ? (hookId.map { "Trace hit (\($0))" } ?? "Trace hit") : compact
+        return (msg, hookId.map { "hook=\($0)" }, nil)
+    }
+
+    private static func compactJSONSummary(_ value: LCJSONValue) -> String {
+        switch value {
+        case .string(let s):
+            return s.count > 120 ? String(s.prefix(120)) + "…" : s
+        case .int(let i):
+            return String(i)
+        case .double(let d):
+            return String(d)
+        case .bool(let b):
+            return b ? "true" : "false"
+        case .null:
+            return "null"
+        case .array(let arr):
+            let items = arr.prefix(6).map { compactJSONSummary($0) }.joined(separator: ", ")
+            return "[\(items)\(arr.count > 6 ? ", …" : "")]"
+        case .object(let dict):
+            let pairs = dict.keys.sorted().prefix(8).map { "\($0)=\(compactJSONSummary(dict[$0] ?? .null))" }
+            return "{\(pairs.joined(separator: ", "))\(dict.count > 8 ? ", …" : "")}"
+        }
     }
 }
 
@@ -985,6 +1146,27 @@ final class LCDebugStudioManager {
 
     func reconnect() {
         startConnecting(expectedPID: expectedPID)
+    }
+
+    @MainActor
+    func waitWhileConnecting(timeoutSeconds: Double = 6.0) async -> Bool {
+        if isConnected {
+            return true
+        }
+        guard isConnecting else {
+            return false
+        }
+        let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
+        while Date() < deadline {
+            if isConnected {
+                return true
+            }
+            if !isConnecting || connectionError != nil || guestTerminated {
+                return false
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        return isConnected
     }
 
     func markGuestExited(pid: Int32? = nil) {
@@ -1641,8 +1823,9 @@ final class LCDebugStudioManager {
         return try await sendAndDecode(request: req, as: [LCDebugDylibRichEntry].self)
     }
 
-    func searchObjCClasses(query: String, image: String? = nil, limit: Int? = nil) async {
-        guard let base = baseURL else { return }
+    @discardableResult
+    func searchObjCClasses(query: String, image: String? = nil, limit: Int? = nil) async -> [String] {
+        guard let base = baseURL else { return [] }
         var comp = URLComponents(url: base.appendingPathComponent("api/classes"), resolvingAgainstBaseURL: false)
         var items: [URLQueryItem] = [URLQueryItem(name: "q", value: query)]
         if let image, !image.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1652,20 +1835,25 @@ final class LCDebugStudioManager {
             items.append(URLQueryItem(name: "limit", value: String(limit)))
         }
         comp?.queryItems = items
-        guard let url = comp?.url else { return }
+        guard let url = comp?.url else { return [] }
         if let matches: [String] = await fetchJSON(url: url) {
             inspectorStore.objcClasses = matches
+            return matches
         }
+        return []
     }
 
-    func inspectObjCClass(_ className: String) async {
-        guard let base = baseURL else { return }
+    @discardableResult
+    func inspectObjCClass(_ className: String) async -> LCDebugClassDetail? {
+        guard let base = baseURL else { return nil }
         var comp = URLComponents(url: base.appendingPathComponent("api/classes"), resolvingAgainstBaseURL: false)
         comp?.queryItems = [URLQueryItem(name: "class", value: className)]
-        guard let url = comp?.url else { return }
+        guard let url = comp?.url else { return nil }
         if let detail: LCDebugClassDetail = await fetchJSON(url: url) {
             inspectorStore.selectedClassDetail = detail
+            return detail
         }
+        return nil
     }
 
     func fetchObjCClassDetailRich(_ className: String) async throws -> LCDebugRichClassDetail {

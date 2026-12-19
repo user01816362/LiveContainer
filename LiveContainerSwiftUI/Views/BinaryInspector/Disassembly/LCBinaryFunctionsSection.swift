@@ -34,13 +34,13 @@ struct LCBinaryFunctionEntry: Identifiable, Hashable, Sendable {
     }
 }
 
-private struct LCBinaryXrefsTarget: Identifiable, Equatable {
+fileprivate struct LCBinaryXrefsTarget: Identifiable, Equatable {
     var id: UInt64 { address }
     let address: UInt64
     let label: String?
 }
 
-private struct LCDisasmBreadcrumb: Identifiable, Hashable {
+fileprivate struct LCDisasmBreadcrumb: Identifiable, Hashable {
     let id: Int
     let address: UInt64
 }
@@ -48,45 +48,52 @@ private struct LCDisasmBreadcrumb: Identifiable, Hashable {
 private struct LCBinaryFunctionIndexPayload: Sendable {
     let functionStarts: [LCMachOFunctionStart]
     let symbolMap: [UInt64: String]
-    let stringMap: [UInt64: String]
     let entries: [LCBinaryFunctionEntry]
     let namedCount: Int
+    let includedObjCDump: Bool
 }
 
 @MainActor
 @Observable
-private final class LCBinaryFunctionsViewModel {
+final class LCBinaryFunctionsViewModel {
     private(set) var loadedSliceKey: String?
     private(set) var isLoadingIndex = false
     private(set) var indexError: String?
+    private(set) var didMergeObjCDump = false
 
     private(set) var functionStarts: [LCMachOFunctionStart] = []
     private(set) var symbolMap: [UInt64: String] = [:]
-    private(set) var stringMap: [UInt64: String] = [:]
-    private(set) var allEntries: [LCBinaryFunctionEntry] = [] {
-        didSet { recomputeFilteredEntries() }
-    }
+    private(set) var allEntries: [LCBinaryFunctionEntry] = []
     private(set) var namedCount = 0
 
     var searchQuery = "" {
-        didSet { recomputeFilteredEntries() }
+        didSet {
+            guard searchQuery != oldValue else { return }
+            scheduleRecomputeFilteredEntries(debounceMilliseconds: 150)
+        }
     }
     var namedOnly = false {
-        didSet { recomputeFilteredEntries() }
+        didSet {
+            guard namedOnly != oldValue else { return }
+            scheduleRecomputeFilteredEntries(debounceMilliseconds: 0)
+        }
     }
     private(set) var filteredEntries: [LCBinaryFunctionEntry] = []
     private(set) var visibleEntries: [LCBinaryFunctionEntry] = []
+    @ObservationIgnored private var filterTask: Task<Void, Never>?
+    @ObservationIgnored private var filterGeneration: UInt64 = 0
 
-    private(set) var navigationStack: [LCDisasmBreadcrumb] = []
+    fileprivate private(set) var navigationStack: [LCDisasmBreadcrumb] = []
     private var nextBreadcrumbID = 1
     private(set) var disassemblyResult: LCARM64DisassemblyResult?
     private(set) var isDisassembling = false
     private(set) var disassemblyError: String?
 
     var showRawBytes = false
-    var xrefsTarget: LCBinaryXrefsTarget?
+    fileprivate var xrefsTarget: LCBinaryXrefsTarget?
 
     static let maxDisplayedFunctions = 2000
+    static let maxIndexedSymbols = 60_000
 
     var activeAddress: UInt64? {
         navigationStack.last?.address
@@ -99,13 +106,18 @@ private final class LCBinaryFunctionsViewModel {
     }
 
     func resetForNewSlice() {
+        filterTask?.cancel()
+        filterTask = nil
+        filterGeneration &+= 1
         loadedSliceKey = nil
         isLoadingIndex = false
         indexError = nil
+        didMergeObjCDump = false
         functionStarts = []
         symbolMap = [:]
-        stringMap = [:]
         allEntries = []
+        filteredEntries = []
+        visibleEntries = []
         namedCount = 0
         navigationStack = []
         disassemblyResult = nil
@@ -114,15 +126,28 @@ private final class LCBinaryFunctionsViewModel {
         xrefsTarget = nil
     }
 
-    func applyIndex(_ payload: LCBinaryFunctionIndexPayload, sliceKey: String) {
+    fileprivate func applyIndex(_ payload: LCBinaryFunctionIndexPayload, sliceKey: String) {
         functionStarts = payload.functionStarts
         symbolMap = payload.symbolMap
-        stringMap = payload.stringMap
         namedCount = payload.namedCount
         allEntries = payload.entries
+        didMergeObjCDump = payload.includedObjCDump
         loadedSliceKey = sliceKey
         indexError = nil
         isLoadingIndex = false
+        scheduleRecomputeFilteredEntries(debounceMilliseconds: 0)
+    }
+
+    func applyObjCEnrichment(
+        symbolMap updatedSymbolMap: [UInt64: String],
+        entries updatedEntries: [LCBinaryFunctionEntry],
+        namedCount updatedNamedCount: Int
+    ) {
+        symbolMap = updatedSymbolMap
+        allEntries = updatedEntries
+        namedCount = updatedNamedCount
+        didMergeObjCDump = true
+        scheduleRecomputeFilteredEntries(debounceMilliseconds: 0)
     }
 
     func setIndexLoading() {
@@ -192,28 +217,51 @@ private final class LCBinaryFunctionsViewModel {
         return String(format: "sub_%llX", address)
     }
 
-    private func recomputeFilteredEntries() {
+    private func scheduleRecomputeFilteredEntries(debounceMilliseconds: Int) {
+        filterTask?.cancel()
+        filterGeneration &+= 1
+        let generation = filterGeneration
+        let entriesSnapshot = allEntries
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let strippedHex = trimmed.hasPrefix("0x") ? String(trimmed.dropFirst(2)) : trimmed
+        let onlyNamed = namedOnly
+        let maxDisplayed = Self.maxDisplayedFunctions
 
-        let matched: [LCBinaryFunctionEntry]
-        if trimmed.isEmpty && !namedOnly {
-            matched = allEntries
-        } else {
-            matched = allEntries.filter { entry in
-                if namedOnly && !entry.isNamed {
-                    return false
-                }
-                guard !trimmed.isEmpty else { return true }
-                return entry.searchHaystack.contains(trimmed)
-                    || (!strippedHex.isEmpty && entry.searchHaystack.contains(strippedHex))
-            }
+        if trimmed.isEmpty && !onlyNamed {
+            filteredEntries = entriesSnapshot
+            visibleEntries = entriesSnapshot.count > maxDisplayed
+                ? Array(entriesSnapshot.prefix(maxDisplayed))
+                : entriesSnapshot
+            return
         }
-        filteredEntries = matched
-        if matched.count > Self.maxDisplayedFunctions {
-            visibleEntries = Array(matched.prefix(Self.maxDisplayedFunctions))
-        } else {
-            visibleEntries = matched
+
+        filterTask = Task { [weak self] in
+            if debounceMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMilliseconds))
+            }
+            guard !Task.isCancelled else { return }
+
+            let result = await Task.detached(priority: .userInitiated) { () -> ([LCBinaryFunctionEntry], [LCBinaryFunctionEntry]) in
+                let strippedHex = trimmed.hasPrefix("0x") ? String(trimmed.dropFirst(2)) : trimmed
+                var matched: [LCBinaryFunctionEntry] = []
+                for entry in entriesSnapshot {
+                    if Task.isCancelled { return ([], []) }
+                    if onlyNamed && !entry.isNamed {
+                        continue
+                    }
+                    if !trimmed.isEmpty {
+                        let hits = entry.searchHaystack.contains(trimmed)
+                            || (!strippedHex.isEmpty && entry.searchHaystack.contains(strippedHex))
+                        if !hits { continue }
+                    }
+                    matched.append(entry)
+                }
+                let visible = matched.count > maxDisplayed ? Array(matched.prefix(maxDisplayed)) : matched
+                return (matched, visible)
+            }.value
+
+            guard !Task.isCancelled, let self, self.filterGeneration == generation else { return }
+            self.filteredEntries = result.0
+            self.visibleEntries = result.1
         }
     }
 }
@@ -225,10 +273,9 @@ struct LCBinaryFunctionsSection: View {
     let needsSecurityScope: Bool
     let cachedObjCDump: LCObjCDumpResult?
     let cachedSymbols: LCMachOSymbolsResult?
-    let cachedStrings: LCMachOStringsResult?
+    let model: LCBinaryFunctionsViewModel
     @Binding var jumpAddress: UInt64?
 
-    @State private var model = LCBinaryFunctionsViewModel()
     @State private var copiedDisassembly = false
     @State private var reloadToken = 0
 
@@ -309,12 +356,12 @@ struct LCBinaryFunctionsSection: View {
                         model.xrefsTarget = LCBinaryXrefsTarget(address: address, label: label)
                     }
                 )
+                .searchable(
+                    text: $bindableModel.searchQuery,
+                    prompt: "Search functions by name or 0x address"
+                )
             }
         }
-        .searchable(
-            text: $bindableModel.searchQuery,
-            prompt: "Search functions by name or 0x address"
-        )
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if let activeAddress = model.activeAddress {
@@ -352,12 +399,17 @@ struct LCBinaryFunctionsSection: View {
                 }
             )
         }
-        .task(id: "\(sliceKey)#\(reloadToken)") {
+        .task(id: "\(sliceKey)#\(reloadToken)#\(cachedObjCDump != nil)") {
             await loadFunctionIndexIfNeeded()
         }
         .task(id: "\(sliceKey)#\(model.activeAddress.map(String.init) ?? "none")") {
             guard let target = model.activeAddress,
                   model.loadedSliceKey == sliceKey else { return }
+            let alignedTarget = target & ~UInt64(0x3)
+            if let existing = model.disassemblyResult,
+               existing.instructions.contains(where: { $0.address == alignedTarget }) {
+                return
+            }
             await disassemble(address: target)
         }
         .onChange(of: jumpAddress) {
@@ -375,6 +427,9 @@ struct LCBinaryFunctionsSection: View {
     private func loadFunctionIndexIfNeeded() async {
         guard !context.overview.header.isEncrypted, isARM64Slice else { return }
         if model.loadedSliceKey == sliceKey {
+            if let preloadedObjC = cachedObjCDump, !model.didMergeObjCDump {
+                await enrichLoadedIndexWithObjC(preloadedObjC)
+            }
             consumePendingJumpIfReady()
             return
         }
@@ -390,8 +445,8 @@ struct LCBinaryFunctionsSection: View {
         let scope = needsSecurityScope
         let preloadedObjC = cachedObjCDump
         let preloadedSymbols = cachedSymbols
-        let preloadedStrings = cachedStrings
         let currentSliceKey = sliceKey
+        let maxSymbols = LCBinaryFunctionsViewModel.maxIndexedSymbols
 
         do {
             let payload = try await lcRunOffMain { () throws -> LCBinaryFunctionIndexPayload in
@@ -407,47 +462,34 @@ struct LCBinaryFunctionsSection: View {
                 if let preloadedSymbols {
                     symbolsRes = preloadedSymbols
                 } else {
+                    let boundedContext = LCMachOParsedSliceContext(
+                        overview: ctx.overview,
+                        vmMap: ctx.vmMap,
+                        chainedFixups: ctx.chainedFixups,
+                        symtabOffset: ctx.symtabOffset,
+                        symtabCount: min(ctx.symtabCount, UInt32(maxSymbols)),
+                        strtabOffset: ctx.strtabOffset,
+                        strtabSize: ctx.strtabSize,
+                        exportsTrieOffset: ctx.exportsTrieOffset,
+                        exportsTrieSize: ctx.exportsTrieSize,
+                        functionStartsOffset: ctx.functionStartsOffset,
+                        functionStartsSize: ctx.functionStartsSize
+                    )
                     symbolsRes = try? LCMachOSymbolsParser.parseSymbols(
-                        context: ctx,
+                        context: boundedContext,
                         rootURL: sRoot,
                         needsSecurityScope: scope
                     )
                 }
 
                 try Task.checkCancellation()
-                let objcRes: LCObjCDumpResult?
-                if let preloadedObjC {
-                    objcRes = preloadedObjC
-                } else if !ctx.overview.header.isEncrypted {
-                    objcRes = try? LCMachOObjCDumper.dumpMetadata(
-                        context: ctx,
-                        rootURL: sRoot,
-                        needsSecurityScope: scope
-                    )
-                } else {
-                    objcRes = nil
-                }
-
-                try Task.checkCancellation()
-                let stringsRes: LCMachOStringsResult?
-                if let preloadedStrings {
-                    stringsRes = preloadedStrings
-                } else if !ctx.overview.header.isEncrypted {
-                    stringsRes = try? LCMachOStringsParser.extractStrings(
-                        context: ctx,
-                        rootURL: sRoot,
-                        needsSecurityScope: scope,
-                        maxSectionBytes: 2 * 1024 * 1024,
-                        maxStrings: 25_000
-                    )
-                } else {
-                    stringsRes = nil
-                }
-
                 var symbolMap: [UInt64: String] = [:]
                 if let symbolsRes {
-                    symbolMap.reserveCapacity(symbolsRes.symbols.count)
+                    symbolMap.reserveCapacity(min(symbolsRes.symbols.count, maxSymbols))
                     for sym in symbolsRes.symbols where sym.address != 0 {
+                        if symbolMap.count >= maxSymbols && symbolMap[sym.address] == nil {
+                            break
+                        }
                         let candidate = sym.demangledName.isEmpty ? sym.rawName : sym.demangledName
                         guard !candidate.isEmpty else { continue }
                         if symbolMap[sym.address] == nil || sym.scope == .exported {
@@ -456,83 +498,23 @@ struct LCBinaryFunctionsSection: View {
                     }
                 }
 
-                // ObjC method IMPs give readable `-[Class sel:]` names even in stripped binaries.
-                if let objcRes {
-                    for cls in objcRes.classes {
-                        for m in cls.classMethods where m.implementationAddress != 0 {
-                            symbolMap[m.implementationAddress] = "+[\(cls.name) \(m.name)]"
-                        }
-                        for m in cls.instanceMethods where m.implementationAddress != 0 {
-                            symbolMap[m.implementationAddress] = "-[\(cls.name) \(m.name)]"
-                        }
-                    }
-                    for cat in objcRes.categories {
-                        for m in cat.classMethods where m.implementationAddress != 0 {
-                            symbolMap[m.implementationAddress] = "+[\(cat.className)(\(cat.name)) \(m.name)]"
-                        }
-                        for m in cat.instanceMethods where m.implementationAddress != 0 {
-                            symbolMap[m.implementationAddress] = "-[\(cat.className)(\(cat.name)) \(m.name)]"
-                        }
-                    }
+                // Reuse already-loaded ObjC dump if present; never eagerly parse giant ObjC metadata here.
+                if let objcRes = preloadedObjC {
+                    Self.mergeObjCMethodIMPs(from: objcRes, into: &symbolMap)
                 }
 
-                var stringMap: [UInt64: String] = [:]
-                if let stringsRes {
-                    stringMap.reserveCapacity(stringsRes.entries.count)
-                    for entry in stringsRes.entries where entry.vmAddress != 0 {
-                        stringMap[entry.vmAddress] = entry.value
-                    }
-                }
-
-                var entries: [LCBinaryFunctionEntry] = []
-                var namedCount = 0
-
-                if !starts.isEmpty {
-                    entries.reserveCapacity(starts.count)
-                    for fn in starts {
-                        let resolved = symbolMap[fn.startAddress]
-                        let isNamed = resolved != nil
-                        if isNamed { namedCount += 1 }
-                        let hex = String(format: "0x%llX", fn.startAddress)
-                        let display = resolved ?? String(format: "sub_%llX", fn.startAddress)
-                        entries.append(LCBinaryFunctionEntry(
-                            address: fn.startAddress,
-                            size: fn.size,
-                            displayName: display,
-                            isNamed: isNamed,
-                            hexAddress: hex,
-                            searchHaystack: "\(display.lowercased()) \(hex.lowercased())"
-                        ))
-                    }
-                } else {
-                    // Fallback when LC_FUNCTION_STARTS is absent: surface executable symbols/IMPs.
-                    let textRanges: [(UInt64, UInt64)] = ctx.overview.segments
-                        .filter { $0.name == "__TEXT" }
-                        .map { ($0.vmAddress, $0.vmAddress &+ $0.vmSize) }
-                    let sortedAddrs = symbolMap.keys.sorted()
-                    entries.reserveCapacity(sortedAddrs.count)
-                    for addr in sortedAddrs {
-                        let inText = textRanges.isEmpty || textRanges.contains { addr >= $0.0 && addr < $0.1 }
-                        guard inText, let name = symbolMap[addr] else { continue }
-                        namedCount += 1
-                        let hex = String(format: "0x%llX", addr)
-                        entries.append(LCBinaryFunctionEntry(
-                            address: addr,
-                            size: nil,
-                            displayName: name,
-                            isNamed: true,
-                            hexAddress: hex,
-                            searchHaystack: "\(name.lowercased()) \(hex.lowercased())"
-                        ))
-                    }
-                }
+                let (entries, namedCount) = Self.buildFunctionEntries(
+                    starts: starts,
+                    symbolMap: symbolMap,
+                    segments: ctx.overview.segments
+                )
 
                 return LCBinaryFunctionIndexPayload(
                     functionStarts: starts,
                     symbolMap: symbolMap,
-                    stringMap: stringMap,
                     entries: entries,
-                    namedCount: namedCount
+                    namedCount: namedCount,
+                    includedObjCDump: preloadedObjC != nil
                 )
             }
 
@@ -545,6 +527,103 @@ struct LCBinaryFunctionsSection: View {
                 model.setIndexError(error.localizedDescription)
             }
         }
+    }
+
+    private func enrichLoadedIndexWithObjC(_ objcDump: LCObjCDumpResult) async {
+        let starts = model.functionStarts
+        let baseSymbolMap = model.symbolMap
+        let segments = context.overview.segments
+        let expectedSliceKey = sliceKey
+
+        let enriched = await Task.detached(priority: .utility) { () -> ([UInt64: String], [LCBinaryFunctionEntry], Int) in
+            var merged = baseSymbolMap
+            Self.mergeObjCMethodIMPs(from: objcDump, into: &merged)
+            let (entries, namedCount) = Self.buildFunctionEntries(
+                starts: starts,
+                symbolMap: merged,
+                segments: segments
+            )
+            return (merged, entries, namedCount)
+        }.value
+
+        guard !Task.isCancelled, model.loadedSliceKey == expectedSliceKey else { return }
+        model.applyObjCEnrichment(
+            symbolMap: enriched.0,
+            entries: enriched.1,
+            namedCount: enriched.2
+        )
+    }
+
+    private nonisolated static func mergeObjCMethodIMPs(
+        from objcRes: LCObjCDumpResult,
+        into symbolMap: inout [UInt64: String]
+    ) {
+        for cls in objcRes.classes {
+            for m in cls.classMethods where m.implementationAddress != 0 {
+                symbolMap[m.implementationAddress] = "+[\(cls.name) \(m.name)]"
+            }
+            for m in cls.instanceMethods where m.implementationAddress != 0 {
+                symbolMap[m.implementationAddress] = "-[\(cls.name) \(m.name)]"
+            }
+        }
+        for cat in objcRes.categories {
+            for m in cat.classMethods where m.implementationAddress != 0 {
+                symbolMap[m.implementationAddress] = "+[\(cat.className)(\(cat.name)) \(m.name)]"
+            }
+            for m in cat.instanceMethods where m.implementationAddress != 0 {
+                symbolMap[m.implementationAddress] = "-[\(cat.className)(\(cat.name)) \(m.name)]"
+            }
+        }
+    }
+
+    private nonisolated static func buildFunctionEntries(
+        starts: [LCMachOFunctionStart],
+        symbolMap: [UInt64: String],
+        segments: [LCMachOSegmentInfo]
+    ) -> ([LCBinaryFunctionEntry], Int) {
+        var entries: [LCBinaryFunctionEntry] = []
+        var namedCount = 0
+
+        if !starts.isEmpty {
+            entries.reserveCapacity(starts.count)
+            for fn in starts {
+                let resolved = symbolMap[fn.startAddress]
+                let isNamed = resolved != nil
+                if isNamed { namedCount += 1 }
+                let hex = String(format: "0x%llX", fn.startAddress)
+                let display = resolved ?? String(format: "sub_%llX", fn.startAddress)
+                entries.append(LCBinaryFunctionEntry(
+                    address: fn.startAddress,
+                    size: fn.size,
+                    displayName: display,
+                    isNamed: isNamed,
+                    hexAddress: hex,
+                    searchHaystack: "\(display.lowercased()) \(hex.lowercased())"
+                ))
+            }
+        } else {
+            let textRanges: [(UInt64, UInt64)] = segments
+                .filter { $0.name == "__TEXT" }
+                .map { ($0.vmAddress, $0.vmAddress &+ $0.vmSize) }
+            let sortedAddrs = symbolMap.keys.sorted()
+            entries.reserveCapacity(sortedAddrs.count)
+            for addr in sortedAddrs {
+                let inText = textRanges.isEmpty || textRanges.contains { addr >= $0.0 && addr < $0.1 }
+                guard inText, let name = symbolMap[addr] else { continue }
+                namedCount += 1
+                let hex = String(format: "0x%llX", addr)
+                entries.append(LCBinaryFunctionEntry(
+                    address: addr,
+                    size: nil,
+                    displayName: name,
+                    isNamed: true,
+                    hexAddress: hex,
+                    searchHaystack: "\(name.lowercased()) \(hex.lowercased())"
+                ))
+            }
+        }
+
+        return (entries, namedCount)
     }
 
     private func consumePendingJumpIfReady() {
@@ -561,7 +640,6 @@ struct LCBinaryFunctionsSection: View {
         let scope = needsSecurityScope
         let starts = model.functionStarts
         let syms = model.symbolMap
-        let strs = model.stringMap
 
         do {
             let result = try await lcRunOffMain {
@@ -572,7 +650,7 @@ struct LCBinaryFunctionsSection: View {
                     targetAddress: address,
                     functionStarts: starts,
                     symbolMap: syms,
-                    stringMap: strs,
+                    stringMap: [:],
                     maxInstructions: 1000
                 )
             }
@@ -907,15 +985,26 @@ private struct LCBinaryDisassemblyPane: View {
                     .listStyle(.plain)
                     .environment(\.layoutDirection, .leftToRight)
                     .onAppear {
-                        if activeAddress != result.startAddress,
-                           result.instructions.contains(where: { $0.address == activeAddress }) {
-                            proxy.scrollTo(activeAddress, anchor: .center)
+                        let alignedTarget = activeAddress & ~UInt64(0x3)
+                        if alignedTarget != result.startAddress,
+                           result.instructions.contains(where: { $0.address == alignedTarget }) {
+                            proxy.scrollTo(alignedTarget, anchor: .center)
                         }
                     }
                     .onChange(of: result.startAddress) {
-                        if activeAddress != result.startAddress,
-                           result.instructions.contains(where: { $0.address == activeAddress }) {
-                            proxy.scrollTo(activeAddress, anchor: .center)
+                        let alignedTarget = activeAddress & ~UInt64(0x3)
+                        if result.instructions.contains(where: { $0.address == alignedTarget }) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(alignedTarget, anchor: .center)
+                            }
+                        }
+                    }
+                    .onChange(of: activeAddress) {
+                        let alignedTarget = activeAddress & ~UInt64(0x3)
+                        if result.instructions.contains(where: { $0.address == alignedTarget }) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(alignedTarget, anchor: .center)
+                            }
                         }
                     }
                 }

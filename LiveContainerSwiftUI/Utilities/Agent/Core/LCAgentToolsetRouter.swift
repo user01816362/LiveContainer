@@ -54,14 +54,12 @@ enum LCAgentToolsetRouter {
     // MARK: - Provider Capability & Selection
 
     static func supportsAnthropicToolSearch(config: LCAgentProviderConfig) -> Bool {
-        guard config.activeWireFormat == .claudeMessages else { return false }
-        if config.activeProvider == .anthropic {
-            return true
-        }
-        if config.activeProvider == .custom,
-           let host = URL(string: config.resolvedBaseURL)?.host?.lowercased() {
-            return host == "api.anthropic.com" || host.hasSuffix(".anthropic.com")
-        }
+        // Use the universal cache-safe sticky `load_toolset` tiered router across all providers
+        // (including Anthropic Claude Haiku 4.5, Sonnet 4.6, Opus 4.6, Bedrock, OpenAI, Gemini, and proxies)
+        // to avoid native Anthropic tool-search incompatibilities (`cache_control` on `defer_loading`,
+        // `server_tool_use`/`tool_search_tool_result` SSE blocks, `pause_turn` empty responses,
+        // and Claude 3.x / Haiku 4.5 HTTP 400s).
+        _ = config
         return false
     }
 

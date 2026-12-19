@@ -1025,7 +1025,8 @@ enum LCAgentToolRegistry {
         )
     ] + [
         LCAgentToolSpilloverStore.toolDefinition,
-        LCAgentToolsetRouter.toolDefinition
+        LCAgentToolsetRouter.toolDefinition,
+        LCAgentFileManagerTools.toolDefinition
     ] + LCAgentLiveContainerTools.toolDefinitions
       + LCAgentBinaryPatchTools.toolDefinitions
       + LCAgentExtendedAppTools.toolDefinitions
@@ -1122,7 +1123,7 @@ enum LCAgentToolRegistry {
                 progressHandler: progressHandler
             )
 
-        // Core Engine Meta-Tools
+        // Core Engine Meta-Tools & File Manager
         case "read_tool_output":
             return await LCAgentToolSpilloverStore.execute(toolCall: call)
         case "load_toolset":
@@ -1130,6 +1131,8 @@ enum LCAgentToolRegistry {
                 content: "load_toolset must be handled by the active agent session manager.",
                 isError: true
             )
+        case "lc_file_manager":
+            return await LCAgentFileManagerTools.execute(args: args, activeProjectId: activeProjectId)
 
         default:
             if let liveContainerOutcome = await LCAgentLiveContainerTools.execute(
@@ -2594,6 +2597,8 @@ enum LCAgentToolRegistry {
         let appDesc: String
         if let app = DataManager.shared.model.activeDebugApp {
             appDesc = "\(app.displayName) (\(app.bundleIdentifier))"
+        } else if let activeName = LCLiveRuntimeSessionManager.shared.activeAppName, !activeName.isEmpty {
+            appDesc = activeName
         } else {
             appDesc = "Unknown"
         }

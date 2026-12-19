@@ -505,7 +505,7 @@ struct LCAppSettingsView: View {
                             Text("Clearing...")
                         }
                     } else {
-                        Text("Clear Cache & Temp")
+                        Label("Clear Cache & Temp", systemImage: "eraser.line.dashed")
                     }
                 }
                 .disabled(isClearingCacheAndTemp || isStorageLoading || isAppOrContainerRunning)

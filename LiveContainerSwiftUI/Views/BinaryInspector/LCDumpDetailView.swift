@@ -446,6 +446,7 @@ struct LCDumpDetailView: View {
         .task(id: toastMessage) {
             guard toastMessage != nil else { return }
             try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
             withAnimation(.snappy(duration: 0.25)) {
                 toastMessage = nil
             }
@@ -2535,6 +2536,7 @@ struct LCDumpFileReaderSheet: View {
             .task(id: copied) {
                 guard copied else { return }
                 try? await Task.sleep(for: .seconds(1.4))
+                guard !Task.isCancelled else { return }
                 copied = false
             }
         }

@@ -1821,6 +1821,17 @@ enum LCAgentExtendedDevTools {
     )
 
     @MainActor
+    private static func ensureDebugConnected(_ manager: LCDebugStudioManager) async -> Bool {
+        if manager.isConnected {
+            return true
+        }
+        if manager.isConnecting {
+            return await manager.waitWhileConnecting(timeoutSeconds: 6.0)
+        }
+        return false
+    }
+
+    @MainActor
     private static func executeDebugInspect(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
         let action = trimmedArg(args, "action").lowercased()
         guard !action.isEmpty else {
@@ -1980,7 +1991,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
 
         let requestId = trimmedArg(args, "request_id")
         let entry: LCDebugNetworkEntry
@@ -2103,7 +2114,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
 
         let requestId = trimmedArg(args, "request_id")
         let entry: LCDebugNetworkEntry
@@ -2144,7 +2155,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let redact = args["redact"]?.boolValue ?? true
         guard let url = await manager.exportHARFileURL(redact: redact) else {
             return errorOutcome("Failed to export HAR from Debug Agent.")
@@ -2208,7 +2219,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        if manager.isConnected {
+        if await ensureDebugConnected(manager) {
             await manager.loadEvents()
         }
         let kind = trimmedArg(args, "kind").lowercased()
@@ -2251,7 +2262,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
 
         let filter = trimmedArg(args, "filter")
         let includeSystem = args["include_system"]?.boolValue ?? !filter.isEmpty
@@ -2317,17 +2328,16 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let query = trimmedArg(args, "query")
         let imageFilter = trimmedArg(args, "image")
         let limit = min(max(1, args["limit"]?.intValue ?? 100), 500)
 
-        await manager.searchObjCClasses(
+        let matches = await manager.searchObjCClasses(
             query: query,
             image: imageFilter.isEmpty ? nil : imageFilter,
             limit: limit
         )
-        let matches = manager.inspectorStore.objcClasses
         let slice = Array(matches.prefix(limit))
 
         let imageNote = imageFilter.isEmpty ? "" : ", image='\(imageFilter)'"
@@ -2348,7 +2358,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let className = trimmedArg(args, "class_name")
         guard !className.isEmpty else {
             return errorOutcome("Missing required parameter 'class_name' for objc_inspect.")
@@ -2419,12 +2429,7 @@ enum LCAgentExtendedDevTools {
             return scrubbedCappedOutcome(lines.joined(separator: "\n"))
         }
 
-        let previous = manager.inspectorStore.selectedClassDetail
-        manager.inspectorStore.selectedClassDetail = nil
-        defer { manager.inspectorStore.selectedClassDetail = previous }
-        await manager.inspectObjCClass(className)
-
-        guard let detail = manager.inspectorStore.selectedClassDetail,
+        guard let detail = await manager.inspectObjCClass(className),
               !(detail.className.isEmpty && detail.methods.isEmpty && detail.properties.isEmpty && detail.ivars.isEmpty) else {
             return errorOutcome("ObjC class '\(className)' was not found or could not be inspected.")
         }
@@ -2470,7 +2475,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let className = trimmedArg(args, "class_name")
         let selector = trimmedArg(args, "selector")
         guard !className.isEmpty, !selector.isEmpty else {
@@ -2503,7 +2508,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let className = trimmedArg(args, "class_name")
         let selector = trimmedArg(args, "selector")
         if (!className.isEmpty && selector.isEmpty) || (className.isEmpty && !selector.isEmpty) {
@@ -2533,7 +2538,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let query = trimmedArg(args, "query")
         let limit = min(max(1, args["limit"]?.intValue ?? 50), 250)
 
@@ -2591,7 +2596,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let addrArg = trimmedArg(args, "address")
         let imageArg = trimmedArg(args, "image")
         let offsetArg = trimmedArg(args, "unslid_offset")
@@ -2647,7 +2652,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let redact = args["redact"]?.boolValue ?? true
         let section = trimmedArg(args, "section").lowercased()
         let allowedSections: Set<String> = ["", "all", "keychain", "cookies", "cache", "pasteboard", "bundle", "process"]
@@ -2753,7 +2758,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let pathFilter = trimmedArg(args, "path")
         let section = trimmedArg(args, "section").lowercased()
         let allowedSections: Set<String> = ["", "all", "files", "defaults", "keychain"]
@@ -2825,7 +2830,7 @@ enum LCAgentExtendedDevTools {
 
     @MainActor
     private static func debugFridaInfo(manager: LCDebugStudioManager) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         await manager.loadFridaInfo()
         guard let info = manager.inspectorStore.fridaInfo else {
             return errorOutcome("Failed to load Frida/LLDB info from Debug Agent.")
@@ -2855,7 +2860,7 @@ enum LCAgentExtendedDevTools {
         read: @MainActor (LCDebugStudioManager) -> Bool,
         toggle: @MainActor (LCDebugStudioManager) async -> Void
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         await manager.refreshStatusOnly()
         let current = read(manager)
         if let desired = args["enabled"]?.boolValue, current == desired {
@@ -2872,7 +2877,7 @@ enum LCAgentExtendedDevTools {
 
     @MainActor
     private static func debugMemoryWarning(manager: LCDebugStudioManager) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         await manager.simulateMemoryWarning()
         return LCAgentToolExecutionOutcome(content: "Sent simulated memory warning to the guest app.")
     }
@@ -2911,7 +2916,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         await manager.loadNetworkSettings()
 
         if let patch = args["network_settings"]?.objectValue, !patch.isEmpty {
@@ -3039,7 +3044,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         guard let enabled = args["enabled"]?.boolValue else {
             return errorOutcome("Missing required boolean parameter 'enabled' for set_mac_lan.")
         }
@@ -3058,8 +3063,8 @@ enum LCAgentExtendedDevTools {
 
     @MainActor
     private static func debugAttachJIT(manager: LCDebugStudioManager) async -> LCAgentToolExecutionOutcome {
-        guard let appModel = DataManager.shared.model.activeDebugApp else {
-            return errorOutcome("No active Debug Studio app model is available for JIT attach.")
+        guard let appModel = DataManager.shared.model.activeDebugApp ?? LCLiveRuntimeSessionManager.shared.activeApp else {
+            return errorOutcome("No active Debug Studio or Stage app model is available for JIT attach.")
         }
         await manager.attachJIT(for: appModel)
         let status = manager.jitStatusBanner ?? "JIT attach requested for '\(appModel.displayName)'."
@@ -3139,7 +3144,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let maxDepth = min(max(1, args["max_depth"]?.intValue ?? 16), 32)
         do {
             let payload = try await manager.fetchRichViewHierarchy(maxDepth: maxDepth)
@@ -3158,7 +3163,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let target = resolveHandleOrAddr(args)
         guard !target.isEmpty else {
             return errorOutcome("Missing required parameter 'handle_or_addr' (e.g. 'obj_12' or '0x...') for object_inspect.")
@@ -3180,7 +3185,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let target = resolveHandleOrAddr(args)
         let keyPath = trimmedArg(args, "key_path")
         guard !target.isEmpty, !keyPath.isEmpty else {
@@ -3203,7 +3208,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let className = trimmedArg(args, "class_name")
         guard !className.isEmpty else {
             return errorOutcome("Missing required parameter 'class_name' for heap_choose.")
@@ -3231,7 +3236,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let appOnly = args["app_only"]?.boolValue ?? true
         let limit = min(max(1, args["limit"]?.intValue ?? 100), 500)
         do {
@@ -3251,7 +3256,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let target = resolveHandleOrAddr(args)
         guard !target.isEmpty else {
             return errorOutcome("Missing required parameter 'handle_or_addr' for heap_refs.")
@@ -3274,7 +3279,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let appOnly = args["app_only"]?.boolValue ?? true
         let leakedOnly = args["leaked_only"]?.boolValue ?? false
         let limit = min(max(1, args["limit"]?.intValue ?? 100), 500)
@@ -3296,7 +3301,7 @@ enum LCAgentExtendedDevTools {
 
     @MainActor
     private static func debugDBList(manager: LCDebugStudioManager) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         do {
             let payload = try await manager.listRuntimeDatabases()
             if let failure = jsonFailureOutcomeIfNeeded(payload, context: "Runtime database listing failed") {
@@ -3314,7 +3319,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let path = trimmedArg(args, "path")
         let sql = trimmedArg(args, "sql")
         guard !path.isEmpty, !sql.isEmpty else {
@@ -3338,7 +3343,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let relPath = trimmedArg(args, "relative_path").isEmpty ? trimmedArg(args, "path") : trimmedArg(args, "relative_path")
         do {
             let payload = try await manager.listRuntimeSandboxFiles(relativePath: relPath)
@@ -3358,7 +3363,7 @@ enum LCAgentExtendedDevTools {
         manager: LCDebugStudioManager,
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
-        guard manager.isConnected else { return notConnectedOutcome }
+        guard await ensureDebugConnected(manager) else { return notConnectedOutcome }
         let relPath = trimmedArg(args, "relative_path").isEmpty ? trimmedArg(args, "path") : trimmedArg(args, "relative_path")
         guard !relPath.isEmpty else {
             return errorOutcome("Missing required parameter 'relative_path' for fs_read.")
@@ -3388,7 +3393,7 @@ enum LCAgentExtendedDevTools {
         guard let manager = DataManager.shared.model.activeDebugManager else {
             return noDebugSessionOutcome
         }
-        guard manager.isConnected else {
+        guard await ensureDebugConnected(manager) else {
             return notConnectedOutcome
         }
 

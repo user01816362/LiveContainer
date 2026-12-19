@@ -60,6 +60,10 @@ enum LCARM64Assembler {
         let index: UInt32   // 0..31
         let is64: Bool
         let isSP: Bool      // true for sp/wsp, false for xzr/wzr
+
+        var isZR: Bool {
+            index == 31 && !isSP
+        }
     }
 
     private static let conditionMap: [String: UInt32] = [
@@ -258,7 +262,7 @@ enum LCARM64Assembler {
         case "braa", "brab", "blraa", "blrab":
             try requireCount(ops, 2, line: line)
             let rn = try parseGPR(ops[0], allowSP: false, line: line)
-            let rm = try parseGPR(ops[1], allowSP: true, line: line)
+            let rm = try parseGPR(ops[1], allowSP: true, allowZR: false, line: line)
             guard rn.is64, rm.is64 else {
                 throw LCARM64AssemblerError.syntaxError(line: line, reason: "\(mnemonic) requires 64-bit registers.")
             }
@@ -429,12 +433,40 @@ enum LCARM64Assembler {
 
         // Immediate form: mov xd, #imm
         if ops[1].hasPrefix("#") || isNumericLiteral(ops[1]) {
-            guard !rd.isSP else {
-                throw LCARM64AssemblerError.invalidRegister(token: ops[0], line: line)
-            }
             let signedVal = try parseSignedImm64(ops[1], line: line)
             let bitPattern = UInt64(bitPattern: signedVal)
-            return encodeMovImmediate(rd: rd, value: bitPattern)
+            if !rd.is64 {
+                let rawImm = ops[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                let strippedHash = rawImm.hasPrefix("#") ? String(rawImm.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines) : rawImm
+                let isNegative = strippedHash.hasPrefix("-")
+                if isNegative {
+                    guard signedVal >= Int64(Int32.min) && signedVal <= Int64(UInt32.max) else {
+                        throw LCARM64AssemblerError.outOfRange(
+                            detail: "32-bit MOV immediate \(ops[1]) must fit in Int32.min...UInt32.max.",
+                            line: line
+                        )
+                    }
+                } else {
+                    guard bitPattern <= UInt64(UInt32.max) else {
+                        throw LCARM64AssemblerError.outOfRange(
+                            detail: "32-bit MOV immediate \(ops[1]) must fit in Int32.min...UInt32.max.",
+                            line: line
+                        )
+                    }
+                }
+            }
+
+            if rd.isSP {
+                // Only logical bitmask immediate (ORR Rd|SP, XZR, #imm) can target SP/WSP.
+                let sf: UInt32 = rd.is64 ? 0x80000000 : 0
+                let masked: UInt64 = rd.is64 ? bitPattern : (bitPattern & 0xFFFF_FFFF)
+                if let bitmask = encodeBitMaskImmediate(masked, regSize: rd.is64 ? 64 : 32) {
+                    return [sf | 0x32000000 | (bitmask.n << 22) | (bitmask.immr << 16) | (bitmask.imms << 10) | (31 << 5) | rd.index]
+                }
+                throw LCARM64AssemblerError.invalidRegister(token: ops[0], line: line)
+            }
+
+            return try encodeMovImmediate(rd: rd, value: bitPattern, rdToken: ops[0], line: line)
         }
 
         // Register form: mov xd, xm (or sp/wsp)
@@ -444,14 +476,25 @@ enum LCARM64Assembler {
         }
         let sf: UInt32 = rd.is64 ? 0x80000000 : 0
         if rd.isSP || rm.isSP {
-            // ADD Rd, Rm, #0
+            // ADD Rd|SP, Rm|SP, #0 encodes reg 31 as SP/WSP, NEVER XZR/WZR.
+            if rd.isZR {
+                throw LCARM64AssemblerError.invalidRegister(token: ops[0], line: line)
+            }
+            if rm.isZR {
+                throw LCARM64AssemblerError.invalidRegister(token: ops[1], line: line)
+            }
             return [sf | 0x11000000 | (rm.index << 5) | rd.index]
         }
         // ORR Rd, XZR/WZR, Rm
         return [sf | 0x2A0003E0 | (rm.index << 16) | rd.index]
     }
 
-    private static func encodeMovImmediate(rd: ParsedRegister, value: UInt64) -> [UInt32] {
+    private static func encodeMovImmediate(
+        rd: ParsedRegister,
+        value: UInt64,
+        rdToken: String,
+        line: String
+    ) throws -> [UInt32] {
         let sf: UInt32 = rd.is64 ? 0x80000000 : 0
         let masked: UInt64 = rd.is64 ? value : (value & 0xFFFF_FFFF)
         let chunks = rd.is64 ? 4 : 2
@@ -465,7 +508,7 @@ enum LCARM64Assembler {
             }
         }
         if nonZeroChunks.isEmpty {
-            return [sf | 0x52800000 | rd.index] // movz rd, #0
+            return [sf | 0x52800000 | rd.index] // movz rd, #0 (safely discards into xzr/wzr)
         }
         if nonZeroChunks.count == 1 {
             let (hw, imm) = nonZeroChunks[0]
@@ -489,8 +532,11 @@ enum LCARM64Assembler {
             return [sf | 0x12800000 | (hw << 21) | (imm << 5) | rd.index]
         }
 
-        // Check single ORR (logical bitmask immediate)
+        // Check single ORR (logical bitmask immediate): Rd=31 encodes SP/WSP, NOT XZR/WZR!
         if let bitmask = encodeBitMaskImmediate(masked, regSize: rd.is64 ? 64 : 32) {
+            guard !rd.isZR else {
+                throw LCARM64AssemblerError.invalidRegister(token: rdToken, line: line)
+            }
             return [sf | 0x32000000 | (bitmask.n << 22) | (bitmask.immr << 16) | (bitmask.imms << 10) | (31 << 5) | rd.index]
         }
 
@@ -551,8 +597,28 @@ enum LCARM64Assembler {
         }
         let isSub = mnemonic.hasPrefix("sub")
         let setsFlags = mnemonic.hasSuffix("s")
-        let rd = try parseGPR(ops[0], allowSP: !setsFlags, line: line)
-        let rn = try parseGPR(ops[1], allowSP: true, line: line)
+        let isImmediate = ops[2].hasPrefix("#") || isNumericLiteral(ops[2])
+        let rd: ParsedRegister
+        let rn: ParsedRegister
+        if isImmediate {
+            // ADD/SUB immediate: Rd allows SP (not ZR); ADDS/SUBS immediate: Rd allows ZR (not SP).
+            // Rn always allows SP (not ZR).
+            rd = try parseGPR(ops[0], allowSP: !setsFlags, allowZR: setsFlags, line: line)
+            rn = try parseGPR(ops[1], allowSP: true, allowZR: false, line: line)
+        } else {
+            rd = try parseGPR(ops[0], allowSP: !setsFlags, allowZR: true, line: line)
+            rn = try parseGPR(ops[1], allowSP: true, allowZR: true, line: line)
+            if rd.isSP || rn.isSP {
+                // Extended register encoding: Rn encodes 31 as SP (never ZR);
+                // non-flag-setting Rd encodes 31 as SP (never ZR).
+                if rn.isZR {
+                    throw LCARM64AssemblerError.invalidRegister(token: ops[1], line: line)
+                }
+                if !setsFlags && rd.isZR {
+                    throw LCARM64AssemblerError.invalidRegister(token: ops[0], line: line)
+                }
+            }
+        }
         guard rd.is64 == rn.is64 else {
             throw LCARM64AssemblerError.syntaxError(line: line, reason: "Register width mismatch in \(mnemonic).")
         }
@@ -564,7 +630,8 @@ enum LCARM64Assembler {
             throw LCARM64AssemblerError.syntaxError(line: line, reason: "\(mnemonic) expects 2 or 3 operands.")
         }
         let isSub = (mnemonic == "cmp")
-        let rn = try parseGPR(ops[0], allowSP: true, line: line)
+        let isImmediate = ops[1].hasPrefix("#") || isNumericLiteral(ops[1])
+        let rn = try parseGPR(ops[0], allowSP: true, allowZR: !isImmediate, line: line)
         let rd = ParsedRegister(index: 31, is64: rn.is64, isSP: false) // xzr / wzr
         return try encodeAddSubCore(isSub: isSub, setsFlags: true, rd: rd, rn: rn, rhsOp: ops[1], shiftOp: ops.count == 3 ? ops[2] : nil, line: line)
     }
@@ -742,8 +809,12 @@ enum LCARM64Assembler {
         let isLoad = mnemonic.hasPrefix("ldur")
         let size: UInt32
         switch mnemonic {
-        case "ldurb", "sturb": size = 0
-        case "ldurh", "sturh": size = 1
+        case "ldurb", "sturb":
+            guard !rt.is64 else { throw LCARM64AssemblerError.syntaxError(line: line, reason: "\(mnemonic) requires a 32-bit w register.") }
+            size = 0
+        case "ldurh", "sturh":
+            guard !rt.is64 else { throw LCARM64AssemblerError.syntaxError(line: line, reason: "\(mnemonic) requires a 32-bit w register.") }
+            size = 1
         default: size = rt.is64 ? 3 : 2
         }
         let opc: UInt32 = isLoad ? 1 : 0
@@ -803,7 +874,7 @@ enum LCARM64Assembler {
 
     // MARK: - Operand Parsers
 
-    private static func parseGPR(_ token: String, allowSP: Bool, line: String) throws -> ParsedRegister {
+    private static func parseGPR(_ token: String, allowSP: Bool = false, allowZR: Bool = true, line: String) throws -> ParsedRegister {
         let lower = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lower {
         case "sp":
@@ -813,8 +884,10 @@ enum LCARM64Assembler {
             guard allowSP else { throw LCARM64AssemblerError.invalidRegister(token: token, line: line) }
             return ParsedRegister(index: 31, is64: false, isSP: true)
         case "xzr":
+            guard allowZR else { throw LCARM64AssemblerError.invalidRegister(token: token, line: line) }
             return ParsedRegister(index: 31, is64: true, isSP: false)
         case "wzr":
+            guard allowZR else { throw LCARM64AssemblerError.invalidRegister(token: token, line: line) }
             return ParsedRegister(index: 31, is64: false, isSP: false)
         case "fp":
             return ParsedRegister(index: 29, is64: true, isSP: false)
@@ -850,7 +923,7 @@ enum LCARM64Assembler {
         guard parts.count == 1 || parts.count == 2 else {
             throw LCARM64AssemblerError.syntaxError(line: line, reason: "Malformed memory operand '\(token)'.")
         }
-        let base = try parseGPR(parts[0], allowSP: true, line: line)
+        let base = try parseGPR(parts[0], allowSP: true, allowZR: false, line: line)
         guard base.is64 else {
             throw LCARM64AssemblerError.invalidRegister(token: parts[0], line: line)
         }

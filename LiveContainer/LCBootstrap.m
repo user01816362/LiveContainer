@@ -426,25 +426,28 @@ static void LCMigrateLegacyTweaksFolderAtBasePath(NSString *basePath) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *legacyTweaksPath = [basePath stringByAppendingPathComponent:@"Tweaks"];
     NSString *modulesPath = [basePath stringByAppendingPathComponent:@"Modules"];
-    BOOL legacyIsDir = NO;
-    if ([fm fileExistsAtPath:legacyTweaksPath isDirectory:&legacyIsDir] && legacyIsDir) {
-        NSString *legacyLoaderPath = [legacyTweaksPath stringByAppendingPathComponent:@"TweakLoader.dylib"];
-        if ([fm attributesOfItemAtPath:legacyLoaderPath error:nil] != nil) {
-            [fm removeItemAtPath:legacyLoaderPath error:nil];
-        }
-        BOOL modulesIsDir = NO;
-        BOOL modulesExists = [fm fileExistsAtPath:modulesPath isDirectory:&modulesIsDir];
-        if (!modulesExists) {
+    // Check lstat file type directly so symlinks are never followed during migration.
+    NSDictionary<NSFileAttributeKey, id> *legacyAttrs = [fm attributesOfItemAtPath:legacyTweaksPath error:nil];
+    if ([legacyAttrs[NSFileType] isEqualToString:NSFileTypeDirectory]) {
+        NSDictionary<NSFileAttributeKey, id> *modulesAttrs = [fm attributesOfItemAtPath:modulesPath error:nil];
+        if (modulesAttrs == nil) {
+            NSString *legacyLoaderPath = [legacyTweaksPath stringByAppendingPathComponent:@"TweakLoader.dylib"];
+            if ([fm attributesOfItemAtPath:legacyLoaderPath error:nil] != nil) {
+                [fm removeItemAtPath:legacyLoaderPath error:nil];
+            }
             NSError *moveError = nil;
             if (![fm moveItemAtPath:legacyTweaksPath toPath:modulesPath error:&moveError] && moveError) {
                 NSLog(@"[LCBootstrap] Failed to migrate Tweaks -> Modules at %@: %@", basePath, moveError);
             }
-        } else if (modulesIsDir) {
+        } else if ([modulesAttrs[NSFileType] isEqualToString:NSFileTypeDirectory]) {
             NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:legacyTweaksPath error:nil];
             for (NSString *item in items) {
                 NSString *src = [legacyTweaksPath stringByAppendingPathComponent:item];
                 if ([item isEqualToString:@"TweakLoader.dylib"]) {
-                    [fm removeItemAtPath:src error:nil];
+                    NSString *target = [fm destinationOfSymbolicLinkAtPath:src error:nil];
+                    if (![target isEqualToString:@"../Modules/ModuleLoader.dylib"]) {
+                        [fm removeItemAtPath:src error:nil];
+                    }
                     continue;
                 }
                 NSString *dst = [modulesPath stringByAppendingPathComponent:item];
@@ -461,6 +464,44 @@ static void LCMigrateLegacyTweaksFolderAtBasePath(NSString *basePath) {
     NSString *staleLoaderInModules = [modulesPath stringByAppendingPathComponent:@"TweakLoader.dylib"];
     if ([fm attributesOfItemAtPath:staleLoaderInModules error:nil] != nil) {
         [fm removeItemAtPath:staleLoaderInModules error:nil];
+    }
+}
+
+static void LCEnsureLegacyTweakLoaderCompatSymlinkAtBasePath(NSString *basePath) {
+    if (basePath.length == 0) {
+        return;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *modulesPath = [basePath stringByAppendingPathComponent:@"Modules"];
+    NSDictionary<NSFileAttributeKey, id> *modulesAttrs = [fm attributesOfItemAtPath:modulesPath error:nil];
+    if (![modulesAttrs[NSFileType] isEqualToString:NSFileTypeDirectory]) {
+        return;
+    }
+    NSString *legacyTweaksPath = [basePath stringByAppendingPathComponent:@"Tweaks"];
+    NSDictionary<NSFileAttributeKey, id> *tweaksAttrs = [fm attributesOfItemAtPath:legacyTweaksPath error:nil];
+    if (tweaksAttrs == nil) {
+        if (![fm createDirectoryAtPath:legacyTweaksPath withIntermediateDirectories:YES attributes:nil error:nil]) {
+            return;
+        }
+    } else if (![tweaksAttrs[NSFileType] isEqualToString:NSFileTypeDirectory]) {
+        return;
+    } else {
+        // Only install/maintain compatibility symlink when Tweaks has no user content remaining.
+        NSArray<NSString *> *contents = [fm contentsOfDirectoryAtPath:legacyTweaksPath error:nil];
+        for (NSString *item in contents) {
+            if (![item isEqualToString:@"TweakLoader.dylib"]) {
+                return;
+            }
+        }
+    }
+    NSString *compatLoaderPath = [legacyTweaksPath stringByAppendingPathComponent:@"TweakLoader.dylib"];
+    NSString *expectedTarget = @"../Modules/ModuleLoader.dylib";
+    NSString *currentTarget = [fm destinationOfSymbolicLinkAtPath:compatLoaderPath error:nil];
+    if (![currentTarget isEqualToString:expectedTarget]) {
+        if ([fm attributesOfItemAtPath:compatLoaderPath error:nil] != nil) {
+            [fm removeItemAtPath:compatLoaderPath error:nil];
+        }
+        symlink(expectedTarget.UTF8String, compatLoaderPath.UTF8String);
     }
 }
 
@@ -587,6 +628,10 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         NSString *target = [lcBundlePath stringByAppendingPathComponent:@"Frameworks/ModuleLoader.dylib"];
         symlink(target.UTF8String, moduleLoaderPath.UTF8String);
     }
+
+    // Keep lightweight compatibility symlink Tweaks/TweakLoader.dylib -> ../Modules/ModuleLoader.dylib
+    // so already-installed pre-rev8 apps launched directly from shortcuts/URL schemes still dlopen cleanly.
+    LCEnsureLegacyTweakLoaderCompatSymlinkAtBasePath(moduleFolder.stringByDeletingLastPathComponent);
 
     // If JIT is enabled, bypass library validation so we can load arbitrary binaries
     bool isJitEnabled = checkJITEnabled();
@@ -895,7 +940,8 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     
     if(isSideStore) {
         moduleLoaderLoaded = true;
-        dlopen([lcMainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/ModuleLoader.dylib"].UTF8String, RTLD_LAZY|RTLD_GLOBAL);
+        NSString *sideStoreModuleLoaderRelative = isLiveProcess ? @"../../Frameworks/ModuleLoader.dylib" : @"Frameworks/ModuleLoader.dylib";
+        dlopen([lcMainBundle.bundlePath stringByAppendingPathComponent:sideStoreModuleLoaderRelative].UTF8String, RTLD_LAZY|RTLD_GLOBAL);
     }
     
     if(sideStoreExist) {

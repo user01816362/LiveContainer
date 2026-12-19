@@ -2016,19 +2016,28 @@ enum LCAgentBinaryPatchTools {
 
             if isDir.boolValue {
                 let binURL = try resolveBinaryInsideBundle(bundleURL: resolvedURL, relativePath: normalizedRelPath)
+                let matchingInstalledApp = await findInstalledAppContaining(url: binURL)
+                    ?? (await findInstalledAppContaining(url: resolvedURL))
+                if matchingInstalledApp != nil {
+                    try await requireUnlockedIfPathInsideInstalledApp(binURL)
+                }
                 return ResolvedMutableTarget(
-                    displayLabel: resolvedURL.lastPathComponent,
+                    displayLabel: matchingInstalledApp.map { "\($0.displayName) (\($0.bundleId))" } ?? resolvedURL.lastPathComponent,
                     binaryURL: binURL,
-                    appBundleURL: ext == "app" ? resolvedURL : nil,
-                    installedApp: nil
+                    appBundleURL: matchingInstalledApp.map { URL(fileURLWithPath: $0.bundlePath, isDirectory: true) } ?? (ext == "app" ? resolvedURL : nil),
+                    installedApp: matchingInstalledApp
                 )
             }
 
+            let matchingInstalledApp = await findInstalledAppContaining(url: resolvedURL)
+            if matchingInstalledApp != nil {
+                try await requireUnlockedIfPathInsideInstalledApp(resolvedURL)
+            }
             return ResolvedMutableTarget(
-                displayLabel: resolvedURL.lastPathComponent,
+                displayLabel: matchingInstalledApp.map { "\($0.displayName) (\($0.bundleId))" } ?? resolvedURL.lastPathComponent,
                 binaryURL: resolvedURL,
-                appBundleURL: nil,
-                installedApp: nil
+                appBundleURL: matchingInstalledApp.map { URL(fileURLWithPath: $0.bundlePath, isDirectory: true) },
+                installedApp: matchingInstalledApp
             )
         }
 
@@ -2153,6 +2162,31 @@ enum LCAgentBinaryPatchTools {
             return
         }
         try await unlockInstalledAppContaining(canonicalPath: canonical)
+    }
+
+    @MainActor
+    private static func findInstalledAppContaining(url: URL) -> ResolvedInstalledAppInfo? {
+        let canonicalPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let model = DataManager.shared.model
+        let allApps = model.apps + model.arm32EmuApps + model.hiddenApps
+        for app in allApps {
+            guard let bundlePath = app.appInfo.bundlePath(), !bundlePath.isEmpty else { continue }
+            let canonicalBundle = URL(fileURLWithPath: bundlePath, isDirectory: true)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path
+            let bundlePrefix = canonicalBundle.hasSuffix("/") ? canonicalBundle : canonicalBundle + "/"
+            if canonicalPath == canonicalBundle || canonicalPath.hasPrefix(bundlePrefix) {
+                return ResolvedInstalledAppInfo(
+                    displayName: app.appInfo.displayName() ?? app.displayName,
+                    bundleId: app.bundleIdentifier,
+                    bundlePath: bundlePath,
+                    relativeBundlePath: app.appInfo.relativeBundlePath,
+                    moduleFolder: app.appInfo.moduleFolder
+                )
+            }
+        }
+        return nil
     }
 
     @MainActor

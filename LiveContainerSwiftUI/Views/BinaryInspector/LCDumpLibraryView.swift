@@ -727,6 +727,7 @@ struct LCDumpLibraryView: View {
         .task(id: toastMessage) {
             guard toastMessage != nil else { return }
             try? await Task.sleep(for: .seconds(2.2))
+            guard !Task.isCancelled else { return }
             withAnimation(.snappy(duration: 0.25)) {
                 toastMessage = nil
             }
@@ -1727,6 +1728,7 @@ struct LCDumpDiffSheet: View {
             .task(id: copiedReport) {
                 guard copiedReport else { return }
                 try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled else { return }
                 copiedReport = false
             }
         }
@@ -2034,6 +2036,7 @@ private struct LCDumpFullDiffReportSheet: View {
             .task(id: copied) {
                 guard copied else { return }
                 try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled else { return }
                 copied = false
             }
         }

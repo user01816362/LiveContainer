@@ -18,17 +18,21 @@ struct LCAgentFloatingOverlayView: View {
     private let agentManager = LCAgentSessionManager.shared
     private let voiceController = LCAgentVoiceInputController.shared
 
+    private static let pillVoiceOwnerID = "floating_pill"
+
     // Draggable pill offset relative to its default top-center anchor
     @State private var pillOffset: CGSize = .zero
     @GestureState private var pillDragTranslation: CGSize = .zero
     @State private var pillSize: CGSize = CGSize(width: 220, height: 42)
+    @State private var lastPillDragEndedAt: Date = .distantPast
 
     // Card height drag feedback
     @GestureState private var cardDragOffsetY: CGFloat = 0
 
     // Pill quick-voice session tracking
     @State private var isPillVoiceSessionActive = false
-    @State private var pillVoiceDraft = ""
+    @State private var pillVoiceTranscript = ""
+    @State private var pillVoiceError: String?
 
     // Amber pulse animation when agent has pending ask_user questions
     @State private var questionPulse = false
@@ -42,6 +46,44 @@ struct LCAgentFloatingOverlayView: View {
 
     private var status: LCAgentStatusSummary {
         agentManager.statusSummary
+    }
+
+    private var isPillVoiceOwned: Bool {
+        voiceController.activeOwnerID == Self.pillVoiceOwnerID
+    }
+
+    private var isPillVoiceActive: Bool {
+        isPillVoiceSessionActive && isPillVoiceOwned && voiceController.isActive
+    }
+
+    private var isPillVoiceRecording: Bool {
+        isPillVoiceSessionActive && isPillVoiceOwned && voiceController.isRecording
+    }
+
+    private var isPillVoiceStarting: Bool {
+        isPillVoiceSessionActive && isPillVoiceOwned && voiceController.isStarting
+    }
+
+    private var isPillVoiceFinishing: Bool {
+        isPillVoiceSessionActive && isPillVoiceOwned && voiceController.isFinishing
+    }
+
+    private var isDraggingPill: Bool {
+        pillDragTranslation != .zero
+    }
+
+    private var hasVisibleGuestTopBar: Bool {
+        for app in MultitaskDockManager.shared.apps {
+            guard let view = app.view, !view.isHidden, view.alpha >= 0.1 else { continue }
+            if let vc = view._viewDelegate() as? DecoratedAppSceneViewController,
+               !vc.isMinimized,
+               let navBar = vc.navigationBar,
+               !navBar.isHidden,
+               navBar.alpha > 0.05 {
+                return true
+            }
+        }
+        return false
     }
 
     var body: some View {
@@ -59,9 +101,28 @@ struct LCAgentFloatingOverlayView: View {
             .animation(.spring(response: 0.32, dampingFraction: 0.84), value: overlayManager.isExpanded)
             .animation(.spring(response: 0.30, dampingFraction: 0.86), value: overlayManager.isFullHeightCard)
         }
-        .onChange(of: voiceController.isRecording) { wasRecording, isRecording in
-            if wasRecording && !isRecording && isPillVoiceSessionActive {
-                finishPillVoiceCapture()
+        .ignoresSafeArea(.container, edges: .all)
+        .onChange(of: voiceController.errorMessage) { _, newError in
+            if let newError, !newError.isEmpty {
+                if isPillVoiceSessionActive {
+                    isPillVoiceSessionActive = false
+                    pillVoiceTranscript = ""
+                }
+                if !overlayManager.isExpanded {
+                    pillVoiceError = newError
+                }
+            }
+        }
+        .task(id: pillVoiceError) {
+            guard pillVoiceError != nil else { return }
+            try? await Task.sleep(for: .seconds(3.5))
+            guard !Task.isCancelled else { return }
+            pillVoiceError = nil
+            voiceController.clearError()
+        }
+        .onChange(of: voiceController.isActive) { _, active in
+            if !active && isPillVoiceSessionActive {
+                isPillVoiceSessionActive = false
             }
         }
         .onChange(of: status.hasPendingQuestions) { _, hasPending in
@@ -70,7 +131,9 @@ struct LCAgentFloatingOverlayView: View {
                     questionPulse = true
                 }
             } else {
-                questionPulse = false
+                withAnimation(.default) {
+                    questionPulse = false
+                }
             }
         }
         .onAppear {
@@ -108,16 +171,20 @@ struct LCAgentFloatingOverlayView: View {
         let containerWidth = geo.size.width
         let containerHeight = geo.size.height
 
+        let halfPillHeight = max(pillSize.height * 0.5, 20)
+        let hasTopBar = hasVisibleGuestTopBar
+        let defaultTopY: CGFloat = hasTopBar ? (safeTop + 56) : (safeTop + 14)
+
         let baseX = containerWidth * 0.5
-        let baseY = safeTop + 28
+        let baseY = defaultTopY + halfPillHeight
 
         let horizontalEdgeClearance: CGFloat = 58
         let halfPillWidth = max(pillSize.width * 0.5, 92)
         let minX = min(baseX, horizontalEdgeClearance + halfPillWidth)
         let maxX = max(baseX, containerWidth - horizontalEdgeClearance - halfPillWidth)
 
-        let minY = safeTop + 26
-        let maxY = max(minY, containerHeight - safeBottom - 36)
+        let minY = safeTop + 12 + halfPillHeight
+        let maxY = max(minY, containerHeight - safeBottom - max(32, halfPillHeight + 12))
 
         let rawX = baseX + pillOffset.width + pillDragTranslation.width
         let rawY = baseY + pillOffset.height + pillDragTranslation.height
@@ -125,21 +192,16 @@ struct LCAgentFloatingOverlayView: View {
         let clampedY = min(max(rawY, minY), maxY)
 
         return collapsedPillContent
-            .onGeometryChange(for: CGRect.self) { proxy in
-                proxy.frame(in: .global)
-            } action: { frame in
-                pillSize = frame.size
-                if !overlayManager.isExpanded {
-                    overlayManager.updateInteractiveFrame(frame)
-                }
-            }
-            .position(x: clampedX, y: clampedY)
-            .highPriorityGesture(
+            .simultaneousGesture(
                 DragGesture(minimumDistance: 6)
                     .updating($pillDragTranslation) { value, state, _ in
                         state = value.translation
                     }
                     .onEnded { value in
+                        let dragDistance = hypot(value.translation.width, value.translation.height)
+                        if dragDistance >= 6 {
+                            lastPillDragEndedAt = Date()
+                        }
                         let finalRawX = baseX + pillOffset.width + value.translation.width
                         let finalRawY = baseY + pillOffset.height + value.translation.height
                         let finalClampedX = min(max(finalRawX, minX), maxX)
@@ -152,15 +214,34 @@ struct LCAgentFloatingOverlayView: View {
                         }
                     }
             )
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { frame in
+                pillSize = frame.size
+                if !overlayManager.isExpanded {
+                    overlayManager.updateInteractiveFrame(frame)
+                }
+            }
+            .position(x: clampedX, y: clampedY)
     }
 
     private var collapsedPillContent: some View {
         GlassEffectContainer(spacing: 6) {
             HStack(spacing: 8) {
                 Button {
-                    if isPillVoiceSessionActive && voiceController.isRecording {
-                        voiceController.stop()
+                    guard !isDraggingPill && Date().timeIntervalSince(lastPillDragEndedAt) > 0.2 else {
+                        return
                     }
+                    if isPillVoiceSessionActive || isPillVoiceOwned {
+                        let partial = pillVoiceTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                        voiceController.cancel(ownerID: Self.pillVoiceOwnerID)
+                        isPillVoiceSessionActive = false
+                        pillVoiceTranscript = ""
+                        if !partial.isEmpty {
+                            overlayManager.pendingComposerDraft = partial
+                        }
+                    }
+                    pillVoiceError = nil
                     overlayManager.setExpanded(true)
                 } label: {
                     HStack(spacing: 7) {
@@ -174,7 +255,7 @@ struct LCAgentFloatingOverlayView: View {
                             if let subtitle = pillSecondaryLabel {
                                 Text(subtitle)
                                     .font(.caption2)
-                                    .foregroundStyle(status.hasPendingQuestions ? Color.orange : Color.secondary)
+                                    .foregroundStyle(pillSubtitleColor)
                                     .lineLimit(1)
                             }
                         }
@@ -188,19 +269,28 @@ struct LCAgentFloatingOverlayView: View {
                 Button {
                     togglePillVoiceDictation()
                 } label: {
-                    Image(systemName: (isPillVoiceSessionActive && voiceController.isRecording) ? "waveform" : "mic.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle((isPillVoiceSessionActive && voiceController.isRecording) ? .white : .primary)
-                        .frame(width: 28, height: 28)
-                        .background(
-                            (isPillVoiceSessionActive && voiceController.isRecording)
-                                ? AnyShapeStyle(Color.red)
-                                : AnyShapeStyle(Color.primary.opacity(0.08)),
-                            in: Circle()
-                        )
+                    Group {
+                        if isPillVoiceStarting || isPillVoiceFinishing {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: isPillVoiceRecording ? "waveform" : "mic.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(isPillVoiceRecording ? .white : .primary)
+                        }
+                    }
+                    .frame(width: 28, height: 28)
+                    .background(
+                        isPillVoiceActive
+                            ? AnyShapeStyle(Color.red)
+                            : AnyShapeStyle(Color.primary.opacity(0.08)),
+                        in: Circle()
+                    )
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel((isPillVoiceSessionActive && voiceController.isRecording) ? "Stop Voice Dictation and Send" : "Quick Voice Command")
+                .disabled(isPillVoiceFinishing)
+                .accessibilityLabel(isPillVoiceActive ? "Stop Voice Dictation and Send" : "Quick Voice Command")
 
                 // Quick Stop button while Agent is actively running
                 if status.isRunning {
@@ -221,7 +311,7 @@ struct LCAgentFloatingOverlayView: View {
             .padding(.trailing, 8)
             .padding(.vertical, 6)
             .frame(maxWidth: 290)
-            .glassEffect(.regular.interactive(), in: .capsule)
+            .glassEffect(.regular, in: .capsule)
             .overlay {
                 if status.hasPendingQuestions {
                     Capsule()
@@ -230,7 +320,7 @@ struct LCAgentFloatingOverlayView: View {
                             lineWidth: questionPulse ? 2.0 : 1.0
                         )
                         .allowsHitTesting(false)
-                } else if isPillVoiceSessionActive && voiceController.isRecording {
+                } else if isPillVoiceActive {
                     Capsule()
                         .strokeBorder(Color.red.opacity(0.85), lineWidth: 1.5)
                         .allowsHitTesting(false)
@@ -248,7 +338,7 @@ struct LCAgentFloatingOverlayView: View {
 
     @ViewBuilder
     private var pillStatusIndicator: some View {
-        if isPillVoiceSessionActive && voiceController.isRecording {
+        if isPillVoiceActive {
             Circle()
                 .fill(Color.red)
                 .frame(width: 8, height: 8)
@@ -269,8 +359,15 @@ struct LCAgentFloatingOverlayView: View {
     }
 
     private var pillPrimaryLabel: String {
-        if isPillVoiceSessionActive && voiceController.isRecording {
-            let live = pillVoiceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isPillVoiceStarting {
+            return "Starting Mic…"
+        }
+        if isPillVoiceFinishing {
+            let live = pillVoiceTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            return live.isEmpty ? "Finishing…" : live
+        }
+        if isPillVoiceRecording {
+            let live = pillVoiceTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
             return live.isEmpty ? "Listening…" : live
         }
         if status.hasPendingQuestions {
@@ -283,8 +380,17 @@ struct LCAgentFloatingOverlayView: View {
     }
 
     private var pillSecondaryLabel: String? {
-        if isPillVoiceSessionActive && voiceController.isRecording {
+        if isPillVoiceFinishing {
+            return "Sending voice command…"
+        }
+        if isPillVoiceRecording {
             return "Tap mic to send"
+        }
+        if isPillVoiceStarting {
+            return "Preparing voice input"
+        }
+        if let pillVoiceError, !pillVoiceError.isEmpty {
+            return pillVoiceError
         }
         if status.hasPendingQuestions {
             return "Tap to answer"
@@ -299,16 +405,29 @@ struct LCAgentFloatingOverlayView: View {
         return "AI Agent"
     }
 
+    private var pillSubtitleColor: Color {
+        if pillVoiceError != nil {
+            return .red
+        }
+        if status.hasPendingQuestions {
+            return .orange
+        }
+        return .secondary
+    }
+
     // MARK: - States 2 & 3: Expanded Floating Card (50% / 84%)
 
     private func expandedFloatingCard(in geo: GeometryProxy) -> some View {
+        let safeTop = geo.safeAreaInsets.top
+        let safeBottom = geo.safeAreaInsets.bottom
         let totalHeight = geo.size.height
-        let baseCardHeight: CGFloat = overlayManager.isFullHeightCard
+        let desiredHeight: CGFloat = overlayManager.isFullHeightCard
             ? max(420, totalHeight * 0.84)
             : max(320, totalHeight * 0.50)
-        let interactiveHeight = min(
-            max(240, baseCardHeight - cardDragOffsetY),
-            totalHeight - geo.safeAreaInsets.top - 12
+        let maxAvailableHeight = max(180, totalHeight - safeTop - safeBottom - 16)
+        let interactiveHeight = max(
+            180,
+            min(max(180, desiredHeight - cardDragOffsetY), maxAvailableHeight)
         )
 
         return VStack(spacing: 0) {
@@ -366,7 +485,7 @@ struct LCAgentFloatingOverlayView: View {
         }
         .shadow(color: Color.black.opacity(0.28), radius: 22, y: 8)
         .padding(.horizontal, 8)
-        .padding(.bottom, max(6, geo.safeAreaInsets.bottom > 0 ? 4 : 8))
+        .padding(.bottom, safeBottom + 6)
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .global)
         } action: { frame in
@@ -485,25 +604,30 @@ struct LCAgentFloatingOverlayView: View {
     }
 
     private func togglePillVoiceDictation() {
-        if isPillVoiceSessionActive && voiceController.isRecording {
-            voiceController.stop()
+        if isPillVoiceActive {
+            voiceController.stop(ownerID: Self.pillVoiceOwnerID)
             return
         }
-        if voiceController.isRecording {
-            voiceController.stop()
-        }
-        pillVoiceDraft = ""
+        pillVoiceTranscript = ""
+        pillVoiceError = nil
         isPillVoiceSessionActive = true
         voiceController.clearError()
-        voiceController.toggle { spoken in
-            pillVoiceDraft = spoken
-        }
+        voiceController.toggle(
+            ownerID: Self.pillVoiceOwnerID,
+            onTranscript: { spoken in
+                pillVoiceTranscript = spoken
+            },
+            onComplete: { finalTranscript in
+                finishPillVoiceCapture(with: finalTranscript)
+            }
+        )
     }
 
-    private func finishPillVoiceCapture() {
+    private func finishPillVoiceCapture(with finalTranscript: String) {
         isPillVoiceSessionActive = false
-        let transcript = pillVoiceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        pillVoiceDraft = ""
+        let transcript = (finalTranscript.isEmpty ? pillVoiceTranscript : finalTranscript)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        pillVoiceTranscript = ""
         guard !transcript.isEmpty else { return }
         agentManager.ensureLoaded()
         agentManager.sendPrompt(transcript)
@@ -614,6 +738,14 @@ private struct LCAgentOverlayInspectorSheet: View {
                     .transition(.opacity)
             }
         }
+        .task(id: toastMessage) {
+            guard toastMessage != nil else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            withAnimation {
+                toastMessage = nil
+            }
+        }
     }
 
     private var quickActionsBar: some View {
@@ -675,14 +807,6 @@ private struct LCAgentOverlayInspectorSheet: View {
 
     private func showToast(_ message: String) {
         withAnimation { toastMessage = message }
-        Task {
-            try? await Task.sleep(for: .seconds(1.5))
-            withAnimation {
-                if toastMessage == message {
-                    toastMessage = nil
-                }
-            }
-        }
     }
 
     private func copyWithFeedback(_ value: String, message: String) {

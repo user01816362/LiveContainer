@@ -98,6 +98,7 @@ private struct LCManagedModuleFolderView: View {
     @State private var isModuleSigning = false
     @State private var isImportingModules = false
     @State private var pendingImportSession: LCModuleInspectionSession?
+    @State private var lastPresentedImportSession: LCModuleInspectionSession?
     @State private var transferRequest: LCModuleTransferRequest?
     @State private var inspectedModuleTarget: LCModuleInspectTarget?
     @State private var browsedFolderTarget: LCModuleBrowseTarget?
@@ -344,6 +345,8 @@ private struct LCManagedModuleFolderView: View {
             }
         )
         .sheet(item: $pendingImportSession, onDismiss: {
+            lastPresentedImportSession?.cleanup()
+            lastPresentedImportSession = nil
             pendingImportSession?.cleanup()
             pendingImportSession = nil
         }) { session in
@@ -352,11 +355,14 @@ private struct LCManagedModuleFolderView: View {
                 destinationFolderURL: baseURL,
                 destinationFolderName: isRoot ? "Modules" : baseURL.lastPathComponent,
                 onComplete: { result in
+                    lastPresentedImportSession?.cleanup()
+                    lastPresentedImportSession = nil
                     pendingImportSession = nil
                     finalizeModuleImportResult(result)
                 },
                 onCancel: {
                     session.cleanup()
+                    lastPresentedImportSession = nil
                     pendingImportSession = nil
                 }
             )
@@ -684,6 +690,7 @@ private struct LCManagedModuleFolderView: View {
             isImportingModules = false
 
             if session.requiresReview {
+                lastPresentedImportSession = session
                 pendingImportSession = session
                 return
             }

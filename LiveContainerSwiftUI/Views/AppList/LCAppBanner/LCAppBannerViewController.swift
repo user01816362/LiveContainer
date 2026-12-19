@@ -643,28 +643,39 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
             }
 
             let relativeBundlePath = appInfo.relativeBundlePath
-            let fileManager = FileManager.default
-            try fileManager.removeItem(atPath: bundlePath)
+            let dataRootURL = LCPath.dataPath
+            let containerCleanups: [(dataUUID: String, keychainGroupId: Int, isUniqueGroup: Bool)] = shouldRemoveAppFolders
+                ? containers.map { container in
+                    let dataUUID = container.folderName
+                    let isUniqueGroup = LCContainer.isKeychainGroupIdUnique(container.keychainGroupId, forFolderName: dataUUID)
+                    return (dataUUID, container.keychainGroupId, isUniqueGroup)
+                }
+                : []
+            let containerUUIDs = containerCleanups.map(\.dataUUID)
+
+            try await Task.detached(priority: .userInitiated) {
+                let fileManager = FileManager.default
+                try fileManager.removeItem(atPath: bundlePath)
+                for dataUUID in containerUUIDs {
+                    try? fileManager.removeItem(at: dataRootURL.appendingPathComponent(dataUUID))
+                    try? fileManager.removeItem(at: fileManager.temporaryDirectory.appendingPathComponent(dataUUID, isDirectory: true))
+                }
+            }.value
+
             delegate.removeApp(app: configuration.model)
             if let relativeBundlePath {
                 LCAppStorageSizeStore.shared.invalidateApp(relativeBundlePath: relativeBundlePath, includeBundle: true)
             }
 
-            if shouldRemoveAppFolders {
-                for container in containers {
-                    let dataUUID = container.folderName
-                    try? fileManager.removeItem(at: LCPath.dataPath.appendingPathComponent(dataUUID))
-                    let isUniqueGroup = LCContainer.isKeychainGroupIdUnique(container.keychainGroupId, forFolderName: dataUUID)
-                    LCUtils.removeAppKeychain(
-                        dataUUID: dataUUID,
-                        keychainGroupId: container.keychainGroupId,
-                        wipeEntireGroup: isUniqueGroup
-                    )
-                    LCSharedUtils.removeWebKitDataStore(forContainerUUID: dataUUID)
-                    try? fileManager.removeItem(at: fileManager.temporaryDirectory.appendingPathComponent(dataUUID, isDirectory: true))
-                    DataManager.shared.model.appDataFolderNames.removeAll { $0 == dataUUID }
-                    LCAppStorageSizeStore.shared.invalidateContainer(folderName: dataUUID)
-                }
+            for item in containerCleanups {
+                LCUtils.removeAppKeychain(
+                    dataUUID: item.dataUUID,
+                    keychainGroupId: item.keychainGroupId,
+                    wipeEntireGroup: item.isUniqueGroup
+                )
+                LCSharedUtils.removeWebKitDataStore(forContainerUUID: item.dataUUID)
+                DataManager.shared.model.appDataFolderNames.removeAll { $0 == item.dataUUID }
+                LCAppStorageSizeStore.shared.invalidateContainer(folderName: item.dataUUID)
             }
         } catch {
             showError(error.localizedDescription)
@@ -691,7 +702,6 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
         if let snapshot = LCAppStorageSizeStore.shared.snapshot(for: model) {
             bannerView.updateStorageSize(snapshot, model: model)
         }
-        LCAppStorageSizeStore.shared.requestScan(for: model, highPriority: true)
 
         let message: String
         if summary.bytesFreed > 0 {

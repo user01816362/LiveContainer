@@ -17,10 +17,11 @@ enum LCAgentToolMetadata {
     }
 
     private static let table: [String: Classification] = [
-        // MARK: Core Tools (16 tools — always loaded eagerly)
+        // MARK: Core Tools (17 tools — always loaded eagerly)
         "ask_user": Classification(executionMode: .interactive, group: .core, deferLoading: false),
         "read_tool_output": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "load_toolset": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
+        "lc_file_manager": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
         "list_installed_apps": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "app_get_details": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "app_list_files": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
@@ -100,13 +101,16 @@ enum LCAgentToolMetadata {
 
     /// Pure read-only action values on multi-action tools that are safe to execute concurrently.
     private static let readOnlyActionsByTool: [String: Set<String>] = [
+        "lc_file_manager": ["list", "stat", "search"],
         "update_project_notes": ["read"],
-        "sources_manage": ["list", "search", "list_apps", "check_updates", "get_app"],
-        "downloads_manage": ["list", "status"],
-        "livecontainer_settings": ["get", "list_dangling", "list_appgroup_folders", "get_symbol_offsets"],
-        "container_profile_manage": ["get", "list", "audit", "telemetry", "catalog", "presets", "default_policy"],
-        "studio_manage": ["get_settings", "toolchain", "diagnostics", "list_sdks"],
-        "dumps_manage": ["status", "headers", "info"],
+        "sources_manage": ["list", "search", "updates", "versions"],
+        "downloads_manage": ["list"],
+        "livecontainer_settings": ["get", "sort_get"],
+        "container_profile_manage": ["get", "audit", "telemetry", "list_catalog", "list_presets", "export_presets_json"],
+        "studio_manage": ["get_settings", "toolchain_status", "diagnostics", "sdk_list"],
+        "dumps_manage": ["list_headers"],
+        "binary_patch_macho": ["list_revisions"],
+        "debug_script": ["list"],
         "debug_inspect": [
             "ui_tree_rich",
             "object_inspect",
@@ -122,7 +126,6 @@ enum LCAgentToolMetadata {
             "network_body",
             "events",
             "dylibs",
-            "objc",
             "objc_search",
             "objc_inspect",
             "mempeek",

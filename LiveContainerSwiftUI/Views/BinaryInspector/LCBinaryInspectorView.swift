@@ -69,6 +69,8 @@ struct LCBinaryInspectorView: View {
     @State private var isLoadingStrings = false
     @State private var stringsError: String?
 
+    @State private var functionsModel = LCBinaryFunctionsViewModel()
+
     @State private var isExporting = false
     @State private var exportedShareURL: URL?
     @State private var exportErrorMessage: String?
@@ -194,7 +196,7 @@ struct LCBinaryInspectorView: View {
                             needsSecurityScope: needsSecurityScope,
                             cachedObjCDump: objcDump,
                             cachedSymbols: symbolsResult,
-                            cachedStrings: stringsResult,
+                            model: functionsModel,
                             jumpAddress: $disasmJumpAddress
                         )
                     case .structure:
@@ -369,6 +371,7 @@ struct LCBinaryInspectorView: View {
         stringsResult = nil
         stringsError = nil
         disasmJumpAddress = nil
+        functionsModel.resetForNewSlice()
 
         let explicitTarget = activeBinaryURL
         let sliceIdx = selectedSliceIndex

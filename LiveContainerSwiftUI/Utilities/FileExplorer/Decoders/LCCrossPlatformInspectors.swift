@@ -114,7 +114,7 @@ enum LCCrossPlatformInspectors {
     // MARK: - Unity IL2CPP (global-metadata.dat)
 
     private static func inspectIL2CPP(at url: URL) -> LCResourceInspectionReport? {
-        guard let reader = try? LCBoundedFileReader(url: url), reader.fileSize >= 176,
+        guard let reader = try? LCBoundedFileReader(url: url), reader.fileSize >= 192,
               let hdr = try? reader.readData(offset: 0, count: 192),
               hdr.lcReadUInt32(at: 0).map(UInt32.init(littleEndian:)) == il2cppMagic,
               let version = hdr.lcReadInt32(at: 4).map(Int32.init(littleEndian:)),
@@ -269,30 +269,57 @@ enum LCCrossPlatformInspectors {
               let cmds = try? reader.readSliceData(sliceOffset: sliceOff, sliceSize: sliceSize, relativeOffset: 32, count: Int(sizeofcmds)) else { return nil }
 
         var segments: [(vmaddr: UInt64, vmsize: UInt64, fileoff: UInt64)] = []
+        var preferredBase: UInt64?
         var symoff: UInt32 = 0, nsyms: UInt32 = 0, stroff: UInt32 = 0, strsize: UInt32 = 0
+        var exportOff: UInt32 = 0, exportSize: UInt32 = 0
         var off = 0
         for _ in 0..<min(ncmds, 4096) {
             guard off + 8 <= cmds.count,
                   let cmd = cmds.lcReadUInt32(at: off).map(UInt32.init(littleEndian:)),
                   let cmdsize = cmds.lcReadUInt32(at: off + 4).map(UInt32.init(littleEndian:)),
-                  cmdsize >= 8, off + Int(cmdsize) <= cmds.count else { break }
-            if cmd == 0x19 && cmdsize >= 56 {
-                segments.append((
-                    cmds.lcReadUInt64(at: off + 24).map(UInt64.init(littleEndian:)) ?? 0,
-                    cmds.lcReadUInt64(at: off + 32).map(UInt64.init(littleEndian:)) ?? 0,
-                    cmds.lcReadUInt64(at: off + 40).map(UInt64.init(littleEndian:)) ?? 0
-                ))
-            } else if cmd == 0x2 && cmdsize >= 24 {
+                  cmdsize >= 8 else { break }
+            let (nextOff, nextOv) = off.addingReportingOverflow(Int(cmdsize))
+            guard !nextOv, nextOff <= cmds.count else { break }
+            if cmd == 0x19 && cmdsize >= 56 { // LC_SEGMENT_64
+                let segName = cmds.lcReadCString(at: off + 8, maxLength: 16)
+                let vmaddr = cmds.lcReadUInt64(at: off + 24).map(UInt64.init(littleEndian:)) ?? 0
+                let vmsize = cmds.lcReadUInt64(at: off + 32).map(UInt64.init(littleEndian:)) ?? 0
+                let fileoff = cmds.lcReadUInt64(at: off + 40).map(UInt64.init(littleEndian:)) ?? 0
+                segments.append((vmaddr, vmsize, fileoff))
+                if segName == "__TEXT" {
+                    preferredBase = vmaddr
+                } else if preferredBase == nil && segName != "__PAGEZERO" {
+                    preferredBase = vmaddr
+                }
+            } else if cmd == 0x2 && cmdsize >= 24 { // LC_SYMTAB
                 symoff = cmds.lcReadUInt32(at: off + 8).map(UInt32.init(littleEndian:)) ?? 0
                 nsyms = cmds.lcReadUInt32(at: off + 12).map(UInt32.init(littleEndian:)) ?? 0
                 stroff = cmds.lcReadUInt32(at: off + 16).map(UInt32.init(littleEndian:)) ?? 0
                 strsize = cmds.lcReadUInt32(at: off + 20).map(UInt32.init(littleEndian:)) ?? 0
+            } else if cmd == 0x8000_0033 && cmdsize >= 16 { // LC_DYLD_EXPORTS_TRIE
+                exportOff = cmds.lcReadUInt32(at: off + 8).map(UInt32.init(littleEndian:)) ?? 0
+                exportSize = cmds.lcReadUInt32(at: off + 12).map(UInt32.init(littleEndian:)) ?? 0
+            } else if (cmd == 0x22 || cmd == 0x8000_0022) && cmdsize >= 48 { // LC_DYLD_INFO / LC_DYLD_INFO_ONLY
+                let candOff = cmds.lcReadUInt32(at: off + 40).map(UInt32.init(littleEndian:)) ?? 0
+                let candSize = cmds.lcReadUInt32(at: off + 44).map(UInt32.init(littleEndian:)) ?? 0
+                if exportSize == 0 && candSize > 0 {
+                    exportOff = candOff
+                    exportSize = candSize
+                }
             }
-            off += Int(cmdsize)
+            off = nextOff
         }
 
-        let dartTargets: Set<String> = ["_kDartVmSnapshotData", "_kDartIsolateSnapshotData", "_kDartVmSnapshotInstructions", "_kDartIsolateSnapshotInstructions"]
+        let dartTargets: [String] = [
+            "_kDartVmSnapshotData",
+            "_kDartIsolateSnapshotData",
+            "_kDartVmSnapshotInstructions",
+            "_kDartIsolateSnapshotInstructions"
+        ]
+        let dartTargetSet = Set(dartTargets)
         var found: [String: UInt64] = [:]
+
+        // 1. Scan LC_SYMTAB if present
         if nsyms > 0, strsize > 0, Int(nsyms) <= 100_000, Int(strsize) <= 8 * 1024 * 1024,
            let symData = try? reader.readSliceData(sliceOffset: sliceOff, sliceSize: sliceSize, relativeOffset: UInt64(symoff), count: min(Int(nsyms) * 16, 4 * 1024 * 1024)),
            let strData = try? reader.readSliceData(sliceOffset: sliceOff, sliceSize: sliceSize, relativeOffset: UInt64(stroff), count: min(Int(strsize), 4 * 1024 * 1024)) {
@@ -300,7 +327,23 @@ enum LCCrossPlatformInspectors {
                 let strx = Int(symData.lcReadUInt32(at: i * 16).map(UInt32.init(littleEndian:)) ?? 0)
                 guard strx > 0, strx < strData.count else { continue }
                 let name = strData.lcReadCString(at: strx, maxLength: 64)
-                if dartTargets.contains(name) { found[name] = symData.lcReadUInt64(at: i * 16 + 8).map(UInt64.init(littleEndian:)) ?? 0 }
+                if dartTargetSet.contains(name) { found[name] = symData.lcReadUInt64(at: i * 16 + 8).map(UInt64.init(littleEndian:)) ?? 0 }
+            }
+        }
+
+        // 2. Also scan LC_DYLD_EXPORTS_TRIE / LC_DYLD_INFO_ONLY for stripped/modern Flutter App.framework binaries
+        if found.count < dartTargets.count, exportSize > 0, UInt64(exportOff) < sliceSize,
+           let trieData = try? reader.readSliceData(
+               sliceOffset: sliceOff,
+               sliceSize: sliceSize,
+               relativeOffset: UInt64(exportOff),
+               count: Int(min(UInt64(exportSize), min(sliceSize - UInt64(exportOff), 4 * 1024 * 1024)))
+           ) {
+            let base = preferredBase ?? 0
+            for target in dartTargets where found[target] == nil {
+                if let addr = lookupExportTrieSymbol(target, in: trieData, preferredBase: base) {
+                    found[target] = addr
+                }
             }
         }
         guard !found.isEmpty else { return nil }
@@ -308,8 +351,11 @@ enum LCCrossPlatformInspectors {
         var metadata: [String: String] = ["Dart Symbols": found.keys.sorted().joined(separator: ", ")]
         var items: [String] = found.keys.sorted().map { "\($0) @ 0x\(String(found[$0] ?? 0, radix: 16))" }
         if let vmAddr = found["_kDartVmSnapshotData"],
-           let seg = segments.first(where: { vmAddr >= $0.vmaddr && vmAddr < $0.vmaddr &+ $0.vmsize }) {
-            let fileOff = seg.fileoff + (vmAddr - seg.vmaddr)
+           let seg = segments.first(where: { seg in
+               let (segEnd, ov) = seg.vmaddr.addingReportingOverflow(seg.vmsize)
+               return vmAddr >= seg.vmaddr && (ov || vmAddr < segEnd)
+           }) {
+            let fileOff = seg.fileoff &+ (vmAddr &- seg.vmaddr)
             if let snap = try? reader.readSliceData(sliceOffset: sliceOff, sliceSize: sliceSize, relativeOffset: fileOff, count: 512),
                snap.lcReadUInt32(at: 0).map(UInt32.init(littleEndian:)) == dartSnapshotMagic {
                 let snapSize = snap.lcReadUInt64(at: 8).map(UInt64.init(littleEndian:)) ?? 0
@@ -336,6 +382,97 @@ enum LCCrossPlatformInspectors {
             metadata: metadata,
             items: items
         )
+    }
+
+    private static func lookupExportTrieSymbol(
+        _ symbol: String,
+        in data: Data,
+        preferredBase: UInt64
+    ) -> UInt64? {
+        guard !data.isEmpty else { return nil }
+        let targetBytes = Array(symbol.utf8)
+        var targetIdx = 0
+        var nodeOffset = 0
+        var visited = Set<Int>()
+
+        for _ in 0..<64 {
+            guard nodeOffset >= 0, nodeOffset < data.count, visited.insert(nodeOffset).inserted else {
+                return nil
+            }
+            var cursor = nodeOffset
+            guard let rawTermSize = readULEB128(data, cursor: &cursor, limit: data.count),
+                  let termSize = Int(exactly: rawTermSize),
+                  termSize <= data.count - cursor else {
+                return nil
+            }
+            let childrenStart = cursor + termSize
+
+            if targetIdx == targetBytes.count {
+                guard termSize > 0 else { return nil }
+                var termCursor = cursor
+                let flags = readULEB128(data, cursor: &termCursor, limit: childrenStart) ?? 0
+                if (flags & 0x08) != 0 { return nil } // re-export
+                let rawVal = readULEB128(data, cursor: &termCursor, limit: childrenStart) ?? 0
+                let kind = flags & 0x03
+                return (kind == 2) ? rawVal : (preferredBase &+ rawVal)
+            }
+
+            cursor = childrenStart
+            guard cursor < data.count else { return nil }
+            let childCount = Int(data[data.startIndex + cursor])
+            cursor += 1
+
+            var matchedNext: (offset: Int, advance: Int)?
+            for _ in 0..<childCount {
+                guard cursor < data.count else { return nil }
+                let labelStart = cursor
+                while cursor < data.count && data[data.startIndex + cursor] != 0 {
+                    cursor += 1
+                }
+                guard cursor < data.count else { return nil }
+                let labelLen = cursor - labelStart
+                cursor += 1 // skip NUL terminator
+                guard let childOffRaw = readULEB128(data, cursor: &cursor, limit: data.count),
+                      let childOff = Int(exactly: childOffRaw) else {
+                    return nil
+                }
+                if matchedNext == nil, labelLen > 0, targetIdx + labelLen <= targetBytes.count {
+                    var matches = true
+                    for j in 0..<labelLen {
+                        if data[data.startIndex + labelStart + j] != targetBytes[targetIdx + j] {
+                            matches = false
+                            break
+                        }
+                    }
+                    if matches {
+                        matchedNext = (childOff, labelLen)
+                    }
+                }
+            }
+
+            guard let next = matchedNext else { return nil }
+            targetIdx += next.advance
+            nodeOffset = next.offset
+        }
+        return nil
+    }
+
+    private static func readULEB128(_ data: Data, cursor: inout Int, limit: Int) -> UInt64? {
+        var result: UInt64 = 0
+        var shift: UInt64 = 0
+        while cursor < limit {
+            let byte = data[data.startIndex + cursor]
+            cursor += 1
+            if shift < 64 {
+                result |= UInt64(byte & 0x7F) << shift
+            }
+            if (byte & 0x80) == 0 {
+                return result
+            }
+            shift += 7
+            if shift > 70 { return nil }
+        }
+        return nil
     }
 
     private static func scanDartSDKVersion(reader: LCBoundedFileReader, sliceOff: UInt64, sliceSize: UInt64, startOff: UInt64) -> String? {

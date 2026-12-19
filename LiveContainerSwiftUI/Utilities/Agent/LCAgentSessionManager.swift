@@ -2045,12 +2045,21 @@ final class LCAgentSessionManager {
                 var completedUsage = LCAgentTokenUsage()
 
                 let fallbackConfig = resolvedFallbackConfigIfReady()
+                let fallbackToolsToSend: [LCAgentToolDefinition]? = fallbackConfig.map { fbConfig in
+                    LCAgentToolsetRouter.selectToolsForTurn(
+                        allTools: LCAgentToolRegistry.allDefinitions,
+                        config: fbConfig,
+                        loadedGroups: currentThread.loadedToolGroups,
+                        isAppleOnDevice: fbConfig.activeWireFormat == .appleOnDevice || fbConfig.activeProvider == .appleFoundationModels
+                    )
+                }
                 let stream = LCAgentLLMClient.streamTurn(
                     config: config,
                     systemPrompt: systemPrompt,
                     messages: apiMessages,
                     tools: toolsToSend,
-                    fallbackConfig: fallbackConfig
+                    fallbackConfig: fallbackConfig,
+                    fallbackTools: fallbackToolsToSend
                 )
 
                 for try await event in stream {
@@ -2529,7 +2538,8 @@ final class LCAgentSessionManager {
             2. Installed Apps, Settings, Execution & Multitask Control (`list_installed_apps`, `app_get_details`, `app_update_settings`, `app_lifecycle_manage`, `run_app`, `list_running_apps`, `control_running_app`, `install_ipa`, `uninstall_app`, `resign_app`):
                - Inspect full metadata/sizes/schemes/settings, mutate per-app settings, launch apps (prefer `run_app` with `mode: "multitask"` so Chat stays open live!), list/focus/minimize/terminate running Multitask apps, install local `.ipa`/`.tipa`/`.app` bundles with realtime progress, safely uninstall private apps, and force re-sign apps.
                - `app_lifecycle_manage`: metadata/Info.plist edit & reset, clone, export IPA/data/binaries, move private↔AppGroup, lock/hide, URL schemes/SideStore.
-            3. Data Containers, Profiles, SQLite, Cleanup & Settings (`app_list_containers`, `app_manage_container`, `container_profile_manage`, `app_query_sqlite`, `app_clear_cache`, `app_write_data_file`, `app_delete_data_file`, `livecontainer_settings`, `livecontainer_diagnostics`):
+            3. Unified File Manager, Data Containers, Profiles, SQLite, Cleanup & Settings (`lc_file_manager`, `app_list_containers`, `app_manage_container`, `container_profile_manage`, `app_query_sqlite`, `app_clear_cache`, `app_write_data_file`, `app_delete_data_file`, `livecontainer_settings`, `livecontainer_diagnostics`):
+               - `lc_file_manager`: Filza-style unified folder/file/archive manager across `documents`, `app_group`, `app_data`, `studio`, `modules`, and `tmp` scopes — supports `list`, `stat` (optional SHA-256), `search` (filename/content), `mkdir`, `write` (UTF-8 or base64 ≤4MB, optional `preserve_plist_format`), `edit` (with diff), `rename`, `move`, `copy`, `delete` (`confirm: true`), `zip`, and `unzip` with strict sandbox containment and protection of system roots, `Applications/`, signing credentials, and metadata files.
                - Create/select/set-default/clear/delete containers, clean up orphan data folders, clear per-app or global caches/temp with exact MB freed, safely read/write/delete files inside data containers (`LCContainerInfo.plist` protected), and diagnose LiveContainer version, store, JIT-less/signing certificate health, multitask state, and full storage breakdown.
                - `container_profile_manage`: privacy/spoof profiles, leak audit/autofix, telemetry, hardware catalog, presets, default policy. `app_query_sqlite`: read-only SQLite tables/rows/queries in app containers. `livecontainer_settings`: global/multitask settings, sort order, multi-LC priority & IPA build, notifications, symbol offsets, dangling/AppGroup folders, guest keychain wipe.
             4. Modules, AltStore/SideStore Sources & Download Queue (`modules_list`, `module_manage`, `sources_manage`, `downloads_manage`):
@@ -2548,7 +2558,7 @@ final class LCAgentSessionManager {
             - Static analysis first: when asked to inspect, reverse-engineer, security-audit, or dump any installed app, ALWAYS call `dump_create_from_app` (and/or `app_get_details`, `app_list_files`, `app_read_file`) FIRST — zero Debug Mode needed, runs in background with realtime progress into Organized Dumps. Only call `open_app_debug_studio` when live runtime console logs, network capture, screenshots, JIT-less runtime scripting, or automated UI driving are specifically needed.
             - Live full-screen runtime analysis without restart: use `open_app_debug_studio` or `run_app(mode: "stage", attach_debug: true)` for 100% full-screen live runtime analysis with the Floating Agent Overlay so the user can watch & steer live without process restart (only use `mode: "standalone"` with `allow_standalone_restart: true` when the user explicitly confirms a standalone restart).
             - JIT-less deep live inspection: use `debug_script` (`JavaScriptCore` + ObjC runtime bridge: `ObjC.choose`, `ObjC.inspect`, `ObjC.trace`, `UI.*`, `Memory.read`, `Modules.*`, `Net.*`, `DB.*`) and `debug_inspect` (`ui_tree_rich`, `heap_choose`, `object_inspect`, `notifications_observers`) for deep live runtime & UI/UX analysis without JIT.
-            - Safety rule for destructive actions: BEFORE calling `uninstall_app`, `app_manage_container` (`clear_data`, `delete`, or `cleanup_unused`), `app_delete_data_file`, or `module_manage` (`delete`), ALWAYS confirm with `ask_user` first (clearly stating what will be deleted) unless the user explicitly requested that exact destructive action in their message — and then pass `confirm: true`.
+            - Safety rule for destructive actions: BEFORE calling `uninstall_app`, `app_manage_container` (`clear_data`, `delete`, or `cleanup_unused`), `app_delete_data_file`, `lc_file_manager` (`delete` or destructive `overwrite`), or `module_manage` (`delete`), ALWAYS confirm with `ask_user` first (clearly stating what will be deleted) unless the user explicitly requested that exact destructive action in their message — and then pass `confirm: true`.
             - Studio IDE edits: always inspect existing files with `read_file` or `list_files` before editing; prefer surgical `edit_file` changes; target Swift 6.0 strict concurrency and modern iOS 27 SwiftUI APIs (`@Observable`, `@MainActor`, `NavigationStack`).
             - Use `ask_user` when key preferences are genuinely ambiguous or before destructive operations. Keep answers clear, concise, and grounded in actual tool outputs.
             """
@@ -2584,7 +2594,9 @@ final class LCAgentSessionManager {
         let sharedModel = DataManager.shared.model
         sections.append(buildLiveContainerStateLine())
         if let debugManager = sharedModel.activeDebugManager {
-            let appName = sharedModel.activeDebugApp?.displayName ?? "Guest App"
+            let appName = sharedModel.activeDebugApp?.displayName
+                ?? LCLiveRuntimeSessionManager.shared.activeAppName
+                ?? "Guest App"
             sections.append(
                 "Debug Studio: Open for '\(appName)' (connected=\(debugManager.isConnected), pid=\(debugManager.telemetryStore.pid))."
             )

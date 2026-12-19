@@ -43,6 +43,7 @@ extern kern_return_t mach_vm_read_overwrite(
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
+#include <poll.h>
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
 #endif
@@ -1799,7 +1800,6 @@ static void LCSendAllBlocking(int fd, const uint8_t *bytes, size_t length) {
     [self startOSLogPolling];
     [self installNetworkEngine];
     [self installUIAndEventHooks];
-    [LCDebugNotificationRegistry installIfNeeded];
     __weak typeof(self) weakSelf = self;
     [[LCDebugScriptEngine shared] configureUIHandlersWithDriveBlock:^NSDictionary *(NSDictionary *payload) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -2631,6 +2631,10 @@ static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len
     if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &accLen) != 0 || accepting == 0) {
         return NO;
     }
+    struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+    if (poll(&pfd, 1, 0) < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        return NO;
+    }
     return YES;
 }
 
@@ -2797,19 +2801,24 @@ static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len
     dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)listenFD, 0, self.serverQueue);
     __weak typeof(self) weakSelf = self;
     dispatch_source_set_event_handler(src, ^{
+        int abortedRetries = 0;
         for (;;) {
             struct sockaddr_in clientAddr;
             socklen_t len = sizeof(clientAddr);
             int clientFD = accept(listenFD, (struct sockaddr *)&clientAddr, &len);
             if (clientFD < 0) {
                 int err = errno;
-                if (err == EINTR || err == ECONNABORTED) {
+                if (err == EINTR) {
+                    continue;
+                }
+                if (err == ECONNABORTED && abortedRetries < 8) {
+                    abortedRetries++;
                     continue;
                 }
                 if (err == EAGAIN || err == EWOULDBLOCK) {
                     break;
                 }
-                // Fatal accept() error (e.g. socket reclaimed after background suspension): recover cleanly
+                // Fatal accept() error (or persistent ECONNABORTED on defunct socket after backgrounding): recover cleanly
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 dispatch_source_cancel(src);
                 if (strongSelf) {
@@ -2824,10 +2833,16 @@ static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len
                 }
                 break;
             }
+            abortedRetries = 0;
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) {
+                close(clientFD);
+                break;
+            }
             int yes = 1;
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
             BOOL isLoopback = (clientAddr.sin_family == AF_INET && ntohl(clientAddr.sin_addr.s_addr) == INADDR_LOOPBACK);
-            [weakSelf handleClientSocket:clientFD isLoopback:isLoopback boundPort:boundPort];
+            [strongSelf handleClientSocket:clientFD isLoopback:isLoopback boundPort:boundPort];
         }
     });
     dispatch_source_set_cancel_handler(src, ^{
@@ -3062,6 +3077,14 @@ static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len
             NSData *initData = [initFrame dataUsingEncoding:NSUTF8StringEncoding];
             ssize_t sent = send(clientFD, initData.bytes, initData.length, MSG_DONTWAIT);
             if (sent == (ssize_t)initData.length || (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+                static const NSUInteger kLCMaxSSEClients = 16;
+                while (self.sseClientFDs.count >= kLCMaxSSEClients) {
+                    NSNumber *oldest = self.sseClientFDs.firstObject;
+                    [self.sseClientFDs removeObjectAtIndex:0];
+                    if (oldest) {
+                        close(oldest.intValue);
+                    }
+                }
                 [self.sseClientFDs addObject:@(clientFD)];
                 atomic_store(&self->_sseClientCountAtomic, self.sseClientFDs.count);
                 [self updateSamplingTimersState];
@@ -3309,6 +3332,7 @@ static size_t LCUTF8IncompleteTrailingByteCount(const uint8_t *bytes, size_t len
                 if (parsed > 0) limit = (NSUInteger)MAX(1, MIN(1000, parsed));
             }
         }
+        [LCDebugNotificationRegistry installIfNeeded];
         NSDictionary *res = [LCDebugNotificationRegistry captureObserversAppOnly:appOnly leakedOnly:leakedOnly limit:limit];
         [self writeResponseFD:clientFD status:200 contentType:"application/json" data:LCJSONDataFromObject(res ?: @{})];
         return;

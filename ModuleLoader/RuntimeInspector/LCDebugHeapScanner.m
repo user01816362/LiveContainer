@@ -12,9 +12,25 @@
 #import "LCDebugHeapScanner.h"
 #import "LCDebugObjectRegistry.h"
 
+#include <TargetConditionals.h>
 #include <mach/mach.h>
+#if !TARGET_OS_IPHONE && __has_include(<mach/mach_vm.h>)
+#include <mach/mach_vm.h>
+#else
+extern kern_return_t mach_vm_read_overwrite(
+    vm_map_t target_task,
+    mach_vm_address_t address,
+    mach_vm_size_t size,
+    mach_vm_address_t data,
+    mach_vm_size_t *outsize
+);
+#endif
 #include <malloc/malloc.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -179,8 +195,7 @@ static void LCHeapDestroyClassTable(LCHeapClassTable *table) {
     }
 }
 
-static inline LCHeapClassSlot *LCHeapLookupClassSlot(const LCHeapClassTable *table, uintptr_t rawIsa) {
-    uintptr_t clsPtr = rawIsa & table->isaMask;
+static inline LCHeapClassSlot *LCHeapFindSlotByPtr(const LCHeapClassTable *table, uintptr_t clsPtr) {
     if (clsPtr == 0) return NULL;
     size_t idx = LCHeapHashPtr(clsPtr) & table->mask;
     while (table->slots[idx].occupied) {
@@ -192,16 +207,98 @@ static inline LCHeapClassSlot *LCHeapLookupClassSlot(const LCHeapClassTable *tab
     return NULL;
 }
 
+static inline LCHeapClassSlot *LCHeapLookupClassSlot(const LCHeapClassTable *table, uintptr_t rawIsa) {
+    uintptr_t clsPtr = rawIsa & table->isaMask;
+    LCHeapClassSlot *slot = LCHeapFindSlotByPtr(table, clsPtr);
+    if (slot) {
+        return slot;
+    }
+#if __has_feature(ptrauth_calls)
+    if ((rawIsa & 0x1ULL) == 0) {
+        uintptr_t stripped = (uintptr_t)ptrauth_strip((void *)rawIsa, ptrauth_key_asda);
+        if (stripped != 0 && stripped != clsPtr) {
+            return LCHeapFindSlotByPtr(table, stripped);
+        }
+    }
+#endif
+    return NULL;
+}
+
 // MARK: - Zone Enumerator Plumbing (Pure C, Zero Allocations Under Lock)
+
+static inline BOOL LCHeapSafeReadMemory(vm_address_t addr, void *dst, size_t len) {
+    if (addr == 0 || !dst || len == 0) {
+        return NO;
+    }
+    mach_vm_size_t outSize = 0;
+    kern_return_t kr = mach_vm_read_overwrite(
+        mach_task_self(),
+        (mach_vm_address_t)addr,
+        (mach_vm_size_t)len,
+        (mach_vm_address_t)dst,
+        &outSize
+    );
+    return (kr == KERN_SUCCESS && outSize == (mach_vm_size_t)len);
+}
 
 static kern_return_t LCHeapInProcessMemoryReader(task_t task,
                                                  vm_address_t remote_address,
                                                  vm_size_t size,
                                                  void **local_memory) {
-    (void)task;
-    (void)size;
+    if (!local_memory) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    if (remote_address == 0 || (size > 0 && remote_address > UINTPTR_MAX - size)) {
+        *local_memory = NULL;
+        return KERN_INVALID_ADDRESS;
+    }
+    if (size == 0) {
+        *local_memory = (void *)remote_address;
+        return KERN_SUCCESS;
+    }
+    // Validate readability of every 4KB page in [remote_address, remote_address + size) via
+    // mach_vm_read_overwrite without allocating or clobbering prior local_memory pointers.
+    task_t targetTask = (task != MACH_PORT_NULL) ? task : mach_task_self();
+    uintptr_t cur = (uintptr_t)remote_address;
+    uintptr_t end = cur + (uintptr_t)size;
+    while (cur < end) {
+        uint8_t probe = 0;
+        mach_vm_size_t outSize = 0;
+        kern_return_t kr = mach_vm_read_overwrite(
+            targetTask,
+            (mach_vm_address_t)cur,
+            1,
+            (mach_vm_address_t)&probe,
+            &outSize
+        );
+        if (kr != KERN_SUCCESS || outSize != 1) {
+            *local_memory = NULL;
+            return KERN_INVALID_ADDRESS;
+        }
+        uintptr_t nextPage = (cur & ~(uintptr_t)0xFFFULL) + 0x1000ULL;
+        if (nextPage <= cur) {
+            break;
+        }
+        cur = nextPage;
+    }
     *local_memory = (void *)remote_address;
     return KERN_SUCCESS;
+}
+
+static BOOL LCHeapShouldSkipZone(malloc_zone_t *zone) {
+    if (!zone || !zone->introspect || !zone->introspect->enumerator) {
+        return YES;
+    }
+    const char *zname = malloc_get_zone_name(zone);
+    if (zname && zname[0] != '\0') {
+        if (strstr(zname, "Guard") != NULL ||
+            strstr(zname, "Quarantine") != NULL ||
+            strstr(zname, "ProbGuard") != NULL ||
+            strstr(zname, "Sanitizer") != NULL) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static void LCHeapEnumerateAllZones(void *context, vm_range_recorder_t recorder) {
@@ -214,7 +311,7 @@ static void LCHeapEnumerateAllZones(void *context, vm_range_recorder_t recorder)
 
     for (unsigned int i = 0; i < zoneCount; i++) {
         malloc_zone_t *zone = (malloc_zone_t *)zones[i];
-        if (!zone || !zone->introspect || !zone->introspect->enumerator) {
+        if (LCHeapShouldSkipZone(zone)) {
             continue;
         }
 
@@ -260,8 +357,10 @@ static void LCHeapFindInstancesRecorder(task_t task,
         if (addr == 0 || (addr & 0x7ULL) != 0 || size < sizeof(uintptr_t)) {
             continue;
         }
-        uintptr_t rawIsa = *(const uintptr_t *)addr;
-        if (rawIsa == 0) continue;
+        uintptr_t rawIsa = 0;
+        if (!LCHeapSafeReadMemory(addr, &rawIsa, sizeof(rawIsa)) || rawIsa == 0) {
+            continue;
+        }
 
         LCHeapClassSlot *slot = LCHeapLookupClassSlot(table, rawIsa);
         if (!slot || !slot->isTargetClass) continue;
@@ -297,8 +396,10 @@ static void LCHeapSnapshotRecorder(task_t task,
         if (addr == 0 || (addr & 0x7ULL) != 0 || size < sizeof(uintptr_t)) {
             continue;
         }
-        uintptr_t rawIsa = *(const uintptr_t *)addr;
-        if (rawIsa == 0) continue;
+        uintptr_t rawIsa = 0;
+        if (!LCHeapSafeReadMemory(addr, &rawIsa, sizeof(rawIsa)) || rawIsa == 0) {
+            continue;
+        }
 
         LCHeapClassSlot *slot = LCHeapLookupClassSlot(table, rawIsa);
         if (!slot) continue;
@@ -346,33 +447,96 @@ static void LCHeapFindRefsRecorder(task_t task,
         if ((uintptr_t)addr == target) {
             continue;
         }
-        uintptr_t rawIsa = *(const uintptr_t *)addr;
-        if (rawIsa == 0) continue;
+        uintptr_t rawIsa = 0;
+        if (!LCHeapSafeReadMemory(addr, &rawIsa, sizeof(rawIsa)) || rawIsa == 0) {
+            continue;
+        }
 
         LCHeapClassSlot *slot = LCHeapLookupClassSlot(table, rawIsa);
         if (!slot || size < slot->instanceSize) {
             continue;
         }
 
-        // Scan pointer-aligned words inside the object body (bounded to 4096 bytes per object).
+        // Scan pointer-aligned words inside the object body (bounded to 4096 bytes per object)
+        // via mach_vm_read_overwrite chunks so guard/unmapped pages never fault.
         size_t scanBytes = (size > 4096) ? 4096 : (size_t)size;
-        size_t wordCount = scanBytes / sizeof(uintptr_t);
-        const uintptr_t *words = (const uintptr_t *)addr;
-        for (size_t w = 1; w < wordCount; w++) {
-            if (words[w] == target) {
-                ctx->totalMatched++;
-                if (ctx->count < ctx->capacity) {
-                    ctx->hits[ctx->count].holderAddr = (uintptr_t)addr;
-                    ctx->hits[ctx->count].byteOffset = w * sizeof(uintptr_t);
-                    ctx->count++;
-                }
+        size_t offset = sizeof(uintptr_t);
+        BOOL foundRef = NO;
+        uintptr_t wordBuf[64];
+        while (offset + sizeof(uintptr_t) <= scanBytes && !foundRef) {
+            size_t remaining = scanBytes - offset;
+            size_t chunkBytes = (remaining > sizeof(wordBuf)) ? sizeof(wordBuf) : remaining;
+            chunkBytes &= ~(sizeof(uintptr_t) - 1);
+            if (chunkBytes == 0) break;
+            if (!LCHeapSafeReadMemory(addr + offset, wordBuf, chunkBytes)) {
                 break;
             }
+            size_t wordCount = chunkBytes / sizeof(uintptr_t);
+            for (size_t w = 0; w < wordCount; w++) {
+                if (wordBuf[w] == target) {
+                    ctx->totalMatched++;
+                    if (ctx->count < ctx->capacity) {
+                        ctx->hits[ctx->count].holderAddr = (uintptr_t)addr;
+                        ctx->hits[ctx->count].byteOffset = offset + w * sizeof(uintptr_t);
+                        ctx->count++;
+                    }
+                    foundRef = YES;
+                    break;
+                }
+            }
+            offset += chunkBytes;
         }
     }
 }
 
 // MARK: - Post-Unlock Formatting Helpers
+
+static id _Nullable LCHeapSafeRetainObjectAtAddress(uintptr_t addr) {
+    if (addr == 0 || (addr & 0x8000000000000001ULL) != 0 || (addr & 0x7ULL) != 0) {
+        return nil;
+    }
+    if (!LCDebugIsValidObjCObject((const void *)addr)) {
+        return nil;
+    }
+    __unsafe_unretained id rawObj = (__bridge id)(void *)addr;
+    if (!rawObj) {
+        return nil;
+    }
+    Class cls = object_getClass(rawObj);
+    if (!cls || LCHeapIsDenylistedClass(cls)) {
+        return nil;
+    }
+    BOOL isNSObjectSubclass = NO;
+    Class cursor = cls;
+    int depth = 0;
+    while (cursor && depth < 64) {
+        if (cursor == NSObject.class) {
+            isNSObjectSubclass = YES;
+            break;
+        }
+        cursor = class_getSuperclass(cursor);
+        depth++;
+    }
+    if (!isNSObjectSubclass) {
+        return nil;
+    }
+    SEL allowSel = sel_registerName("allowsWeakReference");
+    if (!class_respondsToSelector(cls, allowSel)) {
+        return nil;
+    }
+    BOOL allowsWeak = NO;
+    @try {
+        allowsWeak = ((BOOL (*)(id, SEL))objc_msgSend)(rawObj, allowSel);
+    } @catch (__unused NSException *ex) {
+        return nil;
+    }
+    if (!allowsWeak) {
+        return nil;
+    }
+    __weak id weakRef = rawObj;
+    id strongObj = weakRef;
+    return strongObj;
+}
 
 static NSString *LCHeapSafeBriefSummary(id obj) {
     Class cls = object_getClass(obj);
@@ -477,10 +641,10 @@ static NSString *LCHeapIvarNameAtOffset(Class cls, size_t byteOffset) {
     NSMutableArray<NSDictionary<NSString *, id> *> *instances = [NSMutableArray arrayWithCapacity:MIN(ctx.count, (size_t)cappedLimit)];
     for (size_t i = 0; i < ctx.count && instances.count < cappedLimit; i++) {
         uintptr_t addr = rawMatches[i];
-        if (!LCDebugIsValidObjCObject((const void *)addr)) {
+        id obj = LCHeapSafeRetainObjectAtAddress(addr);
+        if (!obj) {
             continue;
         }
-        id obj = (__bridge id)(void *)addr;
         Class liveCls = object_getClass(obj);
         if (!liveCls || !LCHeapClassMatchesTarget(liveCls, targetCls, includeSubclasses)) {
             continue;
@@ -626,10 +790,10 @@ static NSString *LCHeapIvarNameAtOffset(Class cls, size_t byteOffset) {
     for (size_t i = 0; i < ctx.count && refs.count < cappedLimit; i++) {
         uintptr_t holderAddr = rawHits[i].holderAddr;
         size_t offset = rawHits[i].byteOffset;
-        if (!LCDebugIsValidObjCObject((const void *)holderAddr)) {
+        id holder = LCHeapSafeRetainObjectAtAddress(holderAddr);
+        if (!holder) {
             continue;
         }
-        id holder = (__bridge id)(void *)holderAddr;
         if (holder == registry) {
             continue;
         }

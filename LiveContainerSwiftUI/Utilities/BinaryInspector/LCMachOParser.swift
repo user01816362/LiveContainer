@@ -938,11 +938,33 @@ enum LCMachOParser {
 
         let cmsCerts = cmsPayload.map { LCMachOCMSParser.parseCMSCertificates(from: $0) } ?? []
         let effectiveBundleRoot: URL? = {
-            if let bundleRootURL { return bundleRootURL }
             let parent = binaryURL.deletingLastPathComponent()
-            let ext = parent.pathExtension.lowercased()
-            if ext == "app" || ext == "framework" || ext == "appex" {
+            let parentExt = parent.pathExtension.lowercased()
+            if parentExt == "app" || parentExt == "framework" || parentExt == "appex" || parentExt == "bundle" || parentExt == "xctest" {
                 return parent
+            }
+            // Handle versioned frameworks (e.g. Foo.framework/Versions/A/Foo)
+            let grandParent = parent.deletingLastPathComponent()
+            if grandParent.lastPathComponent == "Versions" {
+                let greatGrandParent = grandParent.deletingLastPathComponent()
+                if greatGrandParent.pathExtension.lowercased() == "framework" {
+                    let fm = FileManager.default
+                    if fm.fileExists(atPath: parent.appendingPathComponent("_CodeSignature/CodeResources").path)
+                        || fm.fileExists(atPath: parent.appendingPathComponent("Info.plist").path) {
+                        return parent
+                    }
+                    return greatGrandParent
+                }
+            }
+            // Handle macOS-style bundles (Foo.app/Contents/MacOS/Foo)
+            if parent.lastPathComponent == "MacOS" && grandParent.lastPathComponent == "Contents" {
+                return grandParent
+            }
+            // Standalone dylibs (e.g. Frameworks/libfoo.dylib) do not own the host app's Info.plist;
+            // only fall back to bundleRootURL if the binary sits directly inside bundleRootURL.
+            if let bundleRootURL,
+               parent.standardizedFileURL.path == bundleRootURL.standardizedFileURL.path {
+                return bundleRootURL
             }
             return nil
         }()

@@ -288,32 +288,51 @@ static void LCNotifRemoveObserverRecords(NSNotificationCenter *center,
     [self lcdebug_addObserver:observer selector:aSelector name:aName object:anObject];
     if (gLCNotifReentryGuard) return;
     gLCNotifReentryGuard = YES;
-    @autoreleasepool {
-        LCNotifRecordObserver(self, observer, aSelector, aName, anObject, NO);
+    @try {
+        @autoreleasepool {
+            LCNotifRecordObserver(self, observer, aSelector, aName, anObject, NO);
+        }
+    } @finally {
+        gLCNotifReentryGuard = NO;
     }
-    gLCNotifReentryGuard = NO;
 }
 
 - (id<NSObject>)lcdebug_addObserverForName:(nullable NSNotificationName)name
                                     object:(nullable id)obj
                                      queue:(nullable NSOperationQueue *)queue
                                 usingBlock:(void (^)(NSNotification *note))block {
-    id<NSObject> token = [self lcdebug_addObserverForName:name object:obj queue:queue usingBlock:block];
-    if (gLCNotifReentryGuard || !token) return token;
-    gLCNotifReentryGuard = YES;
-    @autoreleasepool {
-        LCNotifRecordObserver(self, token, NULL, name, obj, YES);
+    if (gLCNotifReentryGuard) {
+        return [self lcdebug_addObserverForName:name object:obj queue:queue usingBlock:block];
     }
-    gLCNotifReentryGuard = NO;
+    // Set reentry guard BEFORE calling original IMP so Foundation's internal
+    // addObserver:selector:name:object: call is not double-logged.
+    gLCNotifReentryGuard = YES;
+    id<NSObject> token = nil;
+    @try {
+        token = [self lcdebug_addObserverForName:name object:obj queue:queue usingBlock:block];
+        if (token) {
+            @autoreleasepool {
+                LCNotifRecordObserver(self, token, NULL, name, obj, YES);
+            }
+        }
+    } @finally {
+        gLCNotifReentryGuard = NO;
+    }
     return token;
 }
 
 - (void)lcdebug_removeObserver:(id)observer {
-    [self lcdebug_removeObserver:observer];
-    if (gLCNotifReentryGuard) return;
+    if (gLCNotifReentryGuard) {
+        [self lcdebug_removeObserver:observer];
+        return;
+    }
     gLCNotifReentryGuard = YES;
-    LCNotifRemoveObserverRecords(self, observer, nil, nil);
-    gLCNotifReentryGuard = NO;
+    @try {
+        [self lcdebug_removeObserver:observer];
+        LCNotifRemoveObserverRecords(self, observer, nil, nil);
+    } @finally {
+        gLCNotifReentryGuard = NO;
+    }
 }
 
 - (void)lcdebug_removeObserver:(id)observer
@@ -322,8 +341,11 @@ static void LCNotifRemoveObserverRecords(NSNotificationCenter *center,
     [self lcdebug_removeObserver:observer name:aName object:anObject];
     if (gLCNotifReentryGuard) return;
     gLCNotifReentryGuard = YES;
-    LCNotifRemoveObserverRecords(self, observer, aName, anObject);
-    gLCNotifReentryGuard = NO;
+    @try {
+        LCNotifRemoveObserverRecords(self, observer, aName, anObject);
+    } @finally {
+        gLCNotifReentryGuard = NO;
+    }
 }
 
 @end
@@ -368,27 +390,91 @@ static void LCNotifRemoveObserverRecords(NSNotificationCenter *center,
 
     LCDebugObjectRegistry *registry = [LCDebugObjectRegistry shared];
     NSMutableArray<NSDictionary<NSString *, id> *> *results = [NSMutableArray arrayWithCapacity:MIN(snapshot.count, cappedLimit)];
+
+    // Pre-pass: count live block observers per (center, notificationName, caller site) to detect
+    // duplicate/orphaned block observers without false-positive leak alarms on iOS 9+ selector observers.
+    NSMutableDictionary<NSString *, NSNumber *> *liveBlockSiteCounts = [NSMutableDictionary dictionary];
+    for (LCDebugNotifObserverRecord *rec in snapshot) {
+        if (!rec.isBlockObserver) continue;
+        id liveObs = rec.tracksWeakReference ? rec.weakObserver : nil;
+        BOOL deallocated = (rec.tracksWeakReference && liveObs == nil);
+        if (deallocated) continue;
+        if (rec.callerImage.length == 0 && rec.callerSymbol.length == 0 && rec.callerOffset.length == 0) {
+            continue;
+        }
+        NSString *siteKey = [NSString stringWithFormat:@"%llx|%@|%@|%@|%@",
+                             (unsigned long long)rec.centerAddress,
+                             rec.notificationName ?: @"*",
+                             rec.callerImage ?: @"",
+                             rec.callerSymbol ?: @"",
+                             rec.callerOffset ?: @""];
+        NSUInteger prev = liveBlockSiteCounts[siteKey].unsignedIntegerValue;
+        liveBlockSiteCounts[siteKey] = @(prev + 1);
+    }
+
     NSUInteger leakedTotal = 0;
+    NSUInteger aliveTotal = 0;
+    NSUInteger deallocatedTotal = 0;
+    NSUInteger blockTotal = 0;
+    NSUInteger selectorTotal = 0;
     NSUInteger appTotal = 0;
 
     for (LCDebugNotifObserverRecord *rec in snapshot) {
         id liveObserver = rec.tracksWeakReference ? rec.weakObserver : nil;
         BOOL isDeallocated = (rec.tracksWeakReference && liveObserver == nil);
-        if (isDeallocated) leakedTotal++;
+        NSString *kind = rec.isBlockObserver ? @"block" : @"selector";
+        NSString *state = @"untracked";
+        if (isDeallocated) {
+            state = @"deallocated";
+            deallocatedTotal++;
+        } else if (liveObserver != nil || rec.isBlockObserver) {
+            state = @"alive";
+            aliveTotal++;
+        }
+
+        if (rec.isBlockObserver) {
+            blockTotal++;
+        } else {
+            selectorTotal++;
+        }
         if (rec.isAppBundle) appTotal++;
 
+        // On iOS 9+, selector observers auto-unregister cleanly when deallocated (NOT leaks).
+        // Block observers stay strongly retained by NSNotificationCenter until removeObserver:,
+        // so repeated live block registrations from the same callsite indicate suspected leaks.
+        NSUInteger duplicateCount = 1;
+        BOOL isLeaked = NO;
+        if (rec.isBlockObserver && !isDeallocated) {
+            if (rec.callerImage.length > 0 || rec.callerSymbol.length > 0 || rec.callerOffset.length > 0) {
+                NSString *siteKey = [NSString stringWithFormat:@"%llx|%@|%@|%@|%@",
+                                     (unsigned long long)rec.centerAddress,
+                                     rec.notificationName ?: @"*",
+                                     rec.callerImage ?: @"",
+                                     rec.callerSymbol ?: @"",
+                                     rec.callerOffset ?: @""];
+                duplicateCount = liveBlockSiteCounts[siteKey].unsignedIntegerValue;
+                if (duplicateCount > 1) {
+                    isLeaked = YES;
+                }
+            }
+        }
+        if (isLeaked) leakedTotal++;
+
         if (appOnly && !rec.isAppBundle) continue;
-        if (leakedOnly && !isDeallocated) continue;
+        if (leakedOnly && !isLeaked) continue;
         if (results.count >= cappedLimit) continue;
 
         NSMutableDictionary<NSString *, id> *item = [@{
             @"name": rec.notificationName ?: @"*",
+            @"kind": kind,
+            @"state": state,
             @"observerClass": rec.observerClassName ?: @"Object",
             @"observerPtr": [NSString stringWithFormat:@"0x%llx", (unsigned long long)rec.observerAddress],
             @"selector": rec.selectorName ?: @"",
             @"isBlockObserver": @(rec.isBlockObserver),
             @"isDeallocated": @(isDeallocated),
-            @"isLeaked": @(isDeallocated),
+            @"isLeaked": @(isLeaked),
+            @"duplicateCount": @(duplicateCount),
             @"isDefaultCenter": @(rec.isDefaultCenter),
             @"objectClass": rec.objectClassName ?: @"",
             @"objectPtr": rec.objectAddress ? [NSString stringWithFormat:@"0x%llx", (unsigned long long)rec.objectAddress] : @"",
@@ -400,7 +486,10 @@ static void LCNotifRemoveObserverRecords(NSNotificationCenter *center,
         } mutableCopy];
 
         if (liveObserver != nil) {
-            item[@"observerHandle"] = [registry registerObject:liveObserver];
+            NSString *handle = [registry registerObject:liveObserver];
+            if (handle.length > 0) {
+                item[@"observerHandle"] = handle;
+            }
         }
         [results addObject:item];
     }
@@ -411,6 +500,10 @@ static void LCNotifRemoveObserverRecords(NSNotificationCenter *center,
         @"appOnly": @(appOnly),
         @"leakedOnly": @(leakedOnly),
         @"totalTracked": @(snapshot.count),
+        @"aliveCount": @(aliveTotal),
+        @"deallocatedCount": @(deallocatedTotal),
+        @"blockObserverCount": @(blockTotal),
+        @"selectorObserverCount": @(selectorTotal),
         @"appObserverCount": @(appTotal),
         @"leakedCount": @(leakedTotal),
         @"count": @(results.count),

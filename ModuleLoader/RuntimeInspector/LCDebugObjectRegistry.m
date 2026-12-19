@@ -130,7 +130,7 @@ static BOOL LCDebugClassIsInKnownSet(Class _Nullable cls) {
     return found;
 }
 
-static BOOL LCDebugIsTaggedPointerBits(uintptr_t raw) {
+static BOOL LCDebugIsTaggedPointer(uintptr_t raw) {
 #if defined(__arm64__) || defined(__aarch64__)
     return (raw & 0x8000000000000000ULL) != 0;
 #else
@@ -146,7 +146,7 @@ BOOL LCDebugIsValidObjCObject(const void * _Nullable ptr) {
 
     // Check tagged pointer bits (ARM64 bit 63 / x86_64 bit 0, matching mask 0x8000000000000001ULL).
     if ((raw & 0x8000000000000001ULL) != 0) {
-        if (!LCDebugIsTaggedPointerBits(raw)) {
+        if (!LCDebugIsTaggedPointer(raw)) {
             return NO;
         }
         if (raw == UINTPTR_MAX) {
@@ -216,6 +216,55 @@ BOOL LCDebugIsValidObjCObject(const void * _Nullable ptr) {
 
 // MARK: - Weak Reference & Main-Thread Safety Helpers
 
+static BOOL LCDebugClassIsNSObjectSubclass(Class _Nullable cls) {
+    Class cursor = cls;
+    int depth = 0;
+    while (cursor && depth < 64) {
+        if (cursor == NSObject.class) {
+            return YES;
+        }
+        cursor = class_getSuperclass(cursor);
+        depth++;
+    }
+    return NO;
+}
+
+static id _Nullable LCDebugSafeRetainObjectAtAddress(uintptr_t rawAddr) {
+    // Reject fabricated tagged pointers and unaligned raw addresses from user input.
+    if (rawAddr == 0 || LCDebugIsTaggedPointer(rawAddr) || (rawAddr & 0x7ULL) != 0) {
+        return nil;
+    }
+    if (!LCDebugIsValidObjCObject((const void *)rawAddr)) {
+        return nil;
+    }
+    __unsafe_unretained id rawObj = (__bridge id)(void *)rawAddr;
+    if (!rawObj) {
+        return nil;
+    }
+    Class cls = object_getClass(rawObj);
+    if (!cls || LCDebugIsDenylistedRuntimeClass(cls) || !LCDebugClassIsNSObjectSubclass(cls)) {
+        return nil;
+    }
+    SEL allowSel = sel_registerName("allowsWeakReference");
+    if (!class_respondsToSelector(cls, allowSel)) {
+        return nil;
+    }
+    BOOL allowsWeak = NO;
+    @try {
+        allowsWeak = ((BOOL (*)(id, SEL))objc_msgSend)(rawObj, allowSel);
+    } @catch (__unused NSException *ex) {
+        return nil;
+    }
+    if (!allowsWeak) {
+        return nil;
+    }
+    // Load strong ref via weak reference: if rawObj is mid-dealloc, objc_loadWeakRetained
+    // returns nil safely without resurrecting or crashing.
+    __weak id weakRef = rawObj;
+    id strongObj = weakRef;
+    return strongObj;
+}
+
 static BOOL LCDebugObjectSupportsWeakRef(id _Nullable obj) {
     if (!obj) return NO;
     uintptr_t raw = (uintptr_t)(__bridge void *)obj;
@@ -223,7 +272,7 @@ static BOOL LCDebugObjectSupportsWeakRef(id _Nullable obj) {
         return NO;
     }
     Class cls = object_getClass(obj);
-    if (!cls || LCDebugIsDenylistedRuntimeClass(cls)) {
+    if (!cls || LCDebugIsDenylistedRuntimeClass(cls) || !LCDebugClassIsNSObjectSubclass(cls)) {
         return NO;
     }
     SEL sel = sel_registerName("allowsWeakReference");
@@ -557,13 +606,19 @@ static BOOL LCDebugParseUnsignedAddress(NSString *raw, uintptr_t *outAddr) {
     if (!obj) {
         return @"";
     }
+    uintptr_t rawPtr = (uintptr_t)(__bridge void *)obj;
+    BOOL isTagged = LCDebugIsTaggedPointer(rawPtr);
     BOOL weakSafe = LCDebugObjectSupportsWeakRef(obj);
+    if (!weakSafe && !isTagged) {
+        // Never strongly retain non-weak-safe or deallocating heap objects in pinnedByHandle.
+        return @"";
+    }
     os_unfair_lock_lock(&_lock);
     NSString *existing = nil;
     if (weakSafe) {
         existing = [self.objectToHandle objectForKey:obj];
     } else {
-        // Pointer identity search in bounded LRU pin ring for tagged/non-weak objects.
+        // Pointer identity search in bounded LRU pin ring for tagged pointer values.
         for (NSString *h in self.pinnedByHandle) {
             if (self.pinnedByHandle[h] == obj) {
                 existing = h;
@@ -620,10 +675,7 @@ static BOOL LCDebugParseUnsignedAddress(NSString *raw, uintptr_t *outAddr) {
     if (!LCDebugParseUnsignedAddress(trimmed, &addr)) {
         return nil;
     }
-    if (!LCDebugIsValidObjCObject((const void *)addr)) {
-        return nil;
-    }
-    id obj = (__bridge id)(void *)addr;
+    id obj = LCDebugSafeRetainObjectAtAddress(addr);
     if (obj) {
         [self registerObject:obj];
     }
@@ -795,11 +847,18 @@ static BOOL LCDebugParseUnsignedAddress(NSString *raw, uintptr_t *outAddr) {
                 entry[@"value"] = NSNull.null;
                 return entry;
             }
-            if (!LCDebugIsValidObjCObject((const void *)rawVal)) {
+            id child = nil;
+            if (LCDebugIsTaggedPointer(rawVal)) {
+                if (LCDebugIsValidObjCObject((const void *)rawVal)) {
+                    child = (__bridge id)(void *)rawVal;
+                }
+            } else {
+                child = LCDebugSafeRetainObjectAtAddress(rawVal);
+            }
+            if (!child) {
                 entry[@"value"] = [NSString stringWithFormat:@"<unvalidated 0x%llx>", (unsigned long long)rawVal];
                 return entry;
             }
-            __unsafe_unretained id child = (__bridge id)(void *)rawVal;
             NSDictionary *nested = [self describeNestedObject:child];
             entry[@"value"] = nested[@"value"] ?: NSNull.null;
             if (nested[@"handle"]) entry[@"handle"] = nested[@"handle"];
@@ -1208,6 +1267,203 @@ static BOOL LCDebugClassHasSafeKeyAccess(Class cls, id obj, NSString *segment) {
     return NO;
 }
 
+- (NSDictionary *)formatKVCResultObject:(id)current trimmedPath:(NSString *)trimmedPath {
+    if (!NSThread.isMainThread) {
+        BOOL needsMainForResult = LCDebugObjectRequiresMainThread(current);
+        if (!needsMainForResult && [current isKindOfClass:NSArray.class]) {
+            NSArray *arr = (NSArray *)current;
+            NSUInteger cap = MIN(arr.count, (NSUInteger)50);
+            for (NSUInteger i = 0; i < cap; i++) {
+                if (LCDebugObjectRequiresMainThread(arr[i])) {
+                    needsMainForResult = YES;
+                    break;
+                }
+            }
+        } else if (!needsMainForResult && [current isKindOfClass:NSSet.class]) {
+            NSArray *all = ((NSSet *)current).allObjects;
+            NSUInteger cap = MIN(all.count, (NSUInteger)50);
+            for (NSUInteger i = 0; i < cap; i++) {
+                if (LCDebugObjectRequiresMainThread(all[i])) {
+                    needsMainForResult = YES;
+                    break;
+                }
+            }
+        }
+        if (needsMainForResult) {
+            NSDictionary *mainResult = LCDebugRunOnMainIfNeeded(YES, ^id {
+                return [self formatKVCResultObject:current trimmedPath:trimmedPath];
+            });
+            return mainResult ?: @{
+                @"ok": @NO,
+                @"error": @"Timed out evaluating KVC path on main thread."
+            };
+        }
+    }
+
+    NSDictionary *formatted = [self describeNestedObject:current];
+    NSMutableDictionary<NSString *, id> *outDict = [@{
+        @"ok": @YES,
+        @"keyPath": trimmedPath,
+        @"isNil": @NO,
+        @"type": formatted[@"type"] ?: @"id",
+        @"value": formatted[@"value"] ?: NSNull.null
+    } mutableCopy];
+
+    if (formatted[@"handle"]) {
+        outDict[@"handle"] = formatted[@"handle"];
+    } else {
+        // Always register non-nil returned ObjC objects so callers can chain KVC/inspection.
+        NSString *regHandle = [self registerObject:current];
+        if (regHandle.length > 0) {
+            outDict[@"handle"] = regHandle;
+        }
+    }
+    if (formatted[@"ptr"]) outDict[@"ptr"] = formatted[@"ptr"];
+    if (formatted[@"count"]) outDict[@"count"] = formatted[@"count"];
+
+    if ([current isKindOfClass:NSArray.class]) {
+        NSArray *arr = (NSArray *)current;
+        NSUInteger cap = MIN(arr.count, (NSUInteger)50);
+        NSMutableArray<NSDictionary<NSString *, id> *> *items = [NSMutableArray arrayWithCapacity:cap];
+        for (NSUInteger i = 0; i < cap; i++) {
+            [items addObject:[self describeNestedObject:arr[i]]];
+        }
+        outDict[@"items"] = items;
+        outDict[@"truncated"] = @(arr.count > cap);
+    } else if ([current isKindOfClass:NSSet.class]) {
+        NSArray *all = ((NSSet *)current).allObjects;
+        NSUInteger cap = MIN(all.count, (NSUInteger)50);
+        NSMutableArray<NSDictionary<NSString *, id> *> *items = [NSMutableArray arrayWithCapacity:cap];
+        for (NSUInteger i = 0; i < cap; i++) {
+            [items addObject:[self describeNestedObject:all[i]]];
+        }
+        outDict[@"items"] = items;
+        outDict[@"truncated"] = @(all.count > cap);
+    }
+    return outDict;
+}
+
+- (NSDictionary *)evaluateKVCSegments:(NSArray<NSString *> *)segments
+                           startIndex:(NSUInteger)startIndex
+                        currentObject:(id _Nullable)startObj
+                          trimmedPath:(NSString *)trimmedPath {
+    id current = startObj;
+    for (NSUInteger i = startIndex; i < segments.count; i++) {
+        NSString *seg = segments[i];
+        if (!current || current == (id)kCFNull) {
+            return @{
+                @"ok": @YES,
+                @"keyPath": trimmedPath,
+                @"stoppedAtSegment": @(i),
+                @"isNil": @YES,
+                @"value": NSNull.null
+            };
+        }
+
+        // Hop to main thread whenever any step reaches a UIView/UIViewController/CALayer.
+        if (!NSThread.isMainThread && LCDebugObjectRequiresMainThread(current)) {
+            id capturedCurrent = current;
+            NSDictionary *mainResult = LCDebugRunOnMainIfNeeded(YES, ^id {
+                return [self evaluateKVCSegments:segments
+                                      startIndex:i
+                                   currentObject:capturedCurrent
+                                     trimmedPath:trimmedPath];
+            });
+            return mainResult ?: @{
+                @"ok": @NO,
+                @"error": @"Timed out evaluating KVC path on main thread."
+            };
+        }
+
+        if ([current isKindOfClass:UIPasteboard.class]) {
+            return @{
+                @"ok": @NO,
+                @"error": @"KVC traversal on UIPasteboard is disallowed."
+            };
+        }
+
+        if ([current isKindOfClass:NSArray.class]) {
+            NSUInteger idx = 0;
+            if (LCDebugParseArrayIndex(seg, &idx)) {
+                NSArray *arr = (NSArray *)current;
+                if (idx >= arr.count) {
+                    return @{
+                        @"ok": @NO,
+                        @"error": [NSString stringWithFormat:@"Array index %lu out of bounds (count=%lu) at segment '%@'.",
+                                   (unsigned long)idx, (unsigned long)arr.count, seg]
+                    };
+                }
+                current = arr[idx];
+                continue;
+            }
+            if ([seg isEqualToString:@"count"]) {
+                current = @(((NSArray *)current).count);
+                continue;
+            }
+            if ([seg isEqualToString:@"firstObject"]) {
+                current = ((NSArray *)current).firstObject;
+                continue;
+            }
+            if ([seg isEqualToString:@"lastObject"]) {
+                current = ((NSArray *)current).lastObject;
+                continue;
+            }
+            return @{
+                @"ok": @NO,
+                @"error": [NSString stringWithFormat:@"Unsupported key '%@' on NSArray (use numeric index, count, firstObject, or lastObject).", seg]
+            };
+        }
+
+        if ([current isKindOfClass:NSDictionary.class]) {
+            NSDictionary *dict = (NSDictionary *)current;
+            if ([seg isEqualToString:@"count"] && dict[@"count"] == nil) {
+                current = @(dict.count);
+                continue;
+            }
+            if ([seg isEqualToString:@"allKeys"] && dict[@"allKeys"] == nil) {
+                current = dict.allKeys;
+                continue;
+            }
+            current = dict[seg];
+            continue;
+        }
+
+        Class curCls = object_getClass(current);
+        if (!curCls || LCDebugIsDenylistedRuntimeClass(curCls)) {
+            return @{
+                @"ok": @NO,
+                @"error": @"Encountered unsafe object class during KVC traversal."
+            };
+        }
+        if (!LCDebugClassHasSafeKeyAccess(curCls, current, seg)) {
+            return @{
+                @"ok": @NO,
+                @"error": [NSString stringWithFormat:@"Key '%@' has no safe getter, property, or ivar on %@.", seg, @(class_getName(curCls))]
+            };
+        }
+
+        @try {
+            current = [current valueForKey:seg];
+        } @catch (NSException *ex) {
+            return @{
+                @"ok": @NO,
+                @"error": [NSString stringWithFormat:@"KVC exception at '%@': %@", seg, ex.reason ?: ex.name]
+            };
+        }
+    }
+
+    if (!current || current == (id)kCFNull) {
+        return @{
+            @"ok": @YES,
+            @"keyPath": trimmedPath,
+            @"isNil": @YES,
+            @"value": NSNull.null
+        };
+    }
+
+    return [self formatKVCResultObject:current trimmedPath:trimmedPath];
+}
+
 - (NSDictionary *)evaluateKVCPath:(NSString *)keyPath onHandleOrAddress:(NSString *)handleOrAddr {
     id rootObj = [self resolveHandleOrAddress:handleOrAddr];
     if (!rootObj) {
@@ -1248,154 +1504,7 @@ static BOOL LCDebugClassHasSafeKeyAccess(Class cls, id obj, NSString *segment) {
         }
     }
 
-    BOOL needsMain = LCDebugObjectRequiresMainThread(rootObj);
-    NSDictionary *result = LCDebugRunOnMainIfNeeded(needsMain, ^id{
-        id current = rootObj;
-        for (NSUInteger i = 0; i < segments.count; i++) {
-            NSString *seg = segments[i];
-            if (!current || current == (id)kCFNull) {
-                return @{
-                    @"ok": @YES,
-                    @"keyPath": trimmedPath,
-                    @"stoppedAtSegment": @(i),
-                    @"isNil": @YES,
-                    @"value": NSNull.null
-                };
-            }
-
-            if ([current isKindOfClass:UIPasteboard.class]) {
-                return @{
-                    @"ok": @NO,
-                    @"error": @"KVC traversal on UIPasteboard is disallowed."
-                };
-            }
-
-            if ([current isKindOfClass:NSArray.class]) {
-                NSUInteger idx = 0;
-                if (LCDebugParseArrayIndex(seg, &idx)) {
-                    NSArray *arr = (NSArray *)current;
-                    if (idx >= arr.count) {
-                        return @{
-                            @"ok": @NO,
-                            @"error": [NSString stringWithFormat:@"Array index %lu out of bounds (count=%lu) at segment '%@'.",
-                                       (unsigned long)idx, (unsigned long)arr.count, seg]
-                        };
-                    }
-                    current = arr[idx];
-                    continue;
-                }
-                if ([seg isEqualToString:@"count"]) {
-                    current = @(((NSArray *)current).count);
-                    continue;
-                }
-                if ([seg isEqualToString:@"firstObject"]) {
-                    current = ((NSArray *)current).firstObject;
-                    continue;
-                }
-                if ([seg isEqualToString:@"lastObject"]) {
-                    current = ((NSArray *)current).lastObject;
-                    continue;
-                }
-                return @{
-                    @"ok": @NO,
-                    @"error": [NSString stringWithFormat:@"Unsupported key '%@' on NSArray (use numeric index, count, firstObject, or lastObject).", seg]
-                };
-            }
-
-            if ([current isKindOfClass:NSDictionary.class]) {
-                NSDictionary *dict = (NSDictionary *)current;
-                if ([seg isEqualToString:@"count"] && dict[@"count"] == nil) {
-                    current = @(dict.count);
-                    continue;
-                }
-                if ([seg isEqualToString:@"allKeys"] && dict[@"allKeys"] == nil) {
-                    current = dict.allKeys;
-                    continue;
-                }
-                current = dict[seg];
-                continue;
-            }
-
-            Class curCls = object_getClass(current);
-            if (!curCls || LCDebugIsDenylistedRuntimeClass(curCls)) {
-                return @{
-                    @"ok": @NO,
-                    @"error": @"Encountered unsafe object class during KVC traversal."
-                };
-            }
-            if (!LCDebugClassHasSafeKeyAccess(curCls, current, seg)) {
-                return @{
-                    @"ok": @NO,
-                    @"error": [NSString stringWithFormat:@"Key '%@' has no safe getter, property, or ivar on %@.", seg, @(class_getName(curCls))]
-                };
-            }
-
-            @try {
-                current = [current valueForKey:seg];
-            } @catch (NSException *ex) {
-                return @{
-                    @"ok": @NO,
-                    @"error": [NSString stringWithFormat:@"KVC exception at '%@': %@", seg, ex.reason ?: ex.name]
-                };
-            }
-        }
-
-        if (!current || current == (id)kCFNull) {
-            return @{
-                @"ok": @YES,
-                @"keyPath": trimmedPath,
-                @"isNil": @YES,
-                @"value": NSNull.null
-            };
-        }
-
-        NSDictionary *formatted = [self describeNestedObject:current];
-        NSMutableDictionary<NSString *, id> *outDict = [@{
-            @"ok": @YES,
-            @"keyPath": trimmedPath,
-            @"isNil": @NO,
-            @"type": formatted[@"type"] ?: @"id",
-            @"value": formatted[@"value"] ?: NSNull.null
-        } mutableCopy];
-
-        if (formatted[@"handle"]) {
-            outDict[@"handle"] = formatted[@"handle"];
-        } else {
-            // Always register non-nil returned ObjC objects so callers can chain KVC/inspection.
-            outDict[@"handle"] = [self registerObject:current];
-        }
-        if (formatted[@"ptr"]) outDict[@"ptr"] = formatted[@"ptr"];
-        if (formatted[@"count"]) outDict[@"count"] = formatted[@"count"];
-
-        if ([current isKindOfClass:NSArray.class]) {
-            NSArray *arr = (NSArray *)current;
-            NSUInteger cap = MIN(arr.count, (NSUInteger)50);
-            NSMutableArray<NSDictionary<NSString *, id> *> *items = [NSMutableArray arrayWithCapacity:cap];
-            for (NSUInteger i = 0; i < cap; i++) {
-                [items addObject:[self describeNestedObject:arr[i]]];
-            }
-            outDict[@"items"] = items;
-            outDict[@"truncated"] = @(arr.count > cap);
-        } else if ([current isKindOfClass:NSSet.class]) {
-            NSArray *all = ((NSSet *)current).allObjects;
-            NSUInteger cap = MIN(all.count, (NSUInteger)50);
-            NSMutableArray<NSDictionary<NSString *, id> *> *items = [NSMutableArray arrayWithCapacity:cap];
-            for (NSUInteger i = 0; i < cap; i++) {
-                [items addObject:[self describeNestedObject:all[i]]];
-            }
-            outDict[@"items"] = items;
-            outDict[@"truncated"] = @(all.count > cap);
-        }
-        return outDict;
-    });
-
-    if (!result) {
-        return @{
-            @"ok": @NO,
-            @"error": @"Timed out evaluating KVC path on main thread."
-        };
-    }
-    return result;
+    return [self evaluateKVCSegments:segments startIndex:0 currentObject:rootObj trimmedPath:trimmedPath];
 }
 
 @end

@@ -368,7 +368,7 @@ static BOOL LCDBHasSQLiteMagicHeader(NSString *fullPath) {
 static NSArray<NSString *> *LCDBReadTableNames(const LCDBSQLiteAPI *api, NSString *fullPath) {
     if (!api || !api->loaded) return @[];
     sqlite3 *db = NULL;
-    if (api->open_v2(fullPath.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK || !db) {
+    if (api->open_v2(fullPath.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, NULL) != SQLITE_OK || !db) {
         if (db) LCDBCloseDB(api, db);
         return @[];
     }
@@ -513,7 +513,7 @@ static NSArray<NSString *> *LCDBReadTableNames(const LCDBSQLiteAPI *api, NSStrin
     sqlite3 *db = NULL;
     int openRc = api->open_v2(resolved.fileSystemRepresentation,
                               &db,
-                              SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
+                              SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
                               NULL);
     if (openRc != SQLITE_OK || !db) {
         NSString *msg = (db && api->errmsg) ? @(api->errmsg(db)) : @"Failed to open SQLite database read-only.";

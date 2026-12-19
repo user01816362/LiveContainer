@@ -2,9 +2,10 @@
 //  LCAgentOverlayManager.swift
 //  LiveContainerSwiftUI
 //
-//  Coordinates the floating Liquid Glass AI Agent overlay window lifecycle,
-//  pass-through hit-testing bounds, safe key-window acquisition/restoration,
-//  and automatic hiding whenever the full Studio Hub sheet is presented.
+//  Coordinates the floating Liquid Glass AI Agent overlay lifecycle inside
+//  LiveContainer's primary host window (mirroring MultitaskDockManager's
+//  single-window pattern), pass-through hit-testing bounds, and automatic
+//  hiding whenever the full Studio Hub sheet is presented.
 //
 
 import Observation
@@ -24,8 +25,13 @@ final class LCAgentOverlayManager {
     private(set) var pid: Int32? = nil
     private(set) var isTemporarilyHiddenForStudio: Bool = false
 
-    @ObservationIgnored private var overlayWindow: LCAgentOverlayWindow?
+    /// Partial voice dictation transcript handed off from the collapsed pill
+    /// when the user taps to expand into the floating chat composer.
+    var pendingComposerDraft: String? = nil
+
+    @ObservationIgnored private var overlayHostView: LCAgentOverlayHostView?
     @ObservationIgnored private var hostingController: UIHostingController<AnyView>?
+    @ObservationIgnored private weak var attachedWindow: UIWindow?
 
     private init() {}
 
@@ -37,8 +43,8 @@ final class LCAgentOverlayManager {
         self.pid = pid
         self.isPresented = true
 
-        ensureWindowAttached()
-        applyWindowVisibility()
+        ensureOverlayAttached()
+        applyOverlayVisibility()
     }
 
     func hideOverlay() {
@@ -48,22 +54,16 @@ final class LCAgentOverlayManager {
         appName = nil
         bundleID = nil
         pid = nil
+        pendingComposerDraft = nil
 
         releaseKeyWindowToPrimaryHost()
-        if let window = overlayWindow {
-            window.isOverlayExpanded = false
-            window.interactiveFrameInWindow = .zero
-            window.isHidden = true
-            window.rootViewController = nil
-            overlayWindow = nil
-            hostingController = nil
-        }
+        detachOverlayHierarchy()
     }
 
     func setExpanded(_ expanded: Bool) {
         if expanded && !isPresented {
             isPresented = true
-            ensureWindowAttached()
+            ensureOverlayAttached()
         }
 
         let wasExpanded = isExpanded
@@ -72,13 +72,13 @@ final class LCAgentOverlayManager {
             isFullHeightCard = false
         }
 
-        overlayWindow?.isOverlayExpanded = expanded
+        overlayHostView?.isOverlayExpanded = expanded
 
         if wasExpanded && !expanded {
             releaseKeyWindowToPrimaryHost()
         }
 
-        applyWindowVisibility()
+        applyOverlayVisibility()
     }
 
     // MARK: - Session & Studio Coordination
@@ -101,36 +101,28 @@ final class LCAgentOverlayManager {
         if hidden {
             releaseKeyWindowToPrimaryHost()
         }
-        applyWindowVisibility()
+        applyOverlayVisibility()
     }
 
     func updateInteractiveFrame(_ frame: CGRect) {
-        overlayWindow?.interactiveFrameInWindow = frame
+        overlayHostView?.interactiveFrameInWindow = frame
     }
 
-    /// Promotes the overlay window to key window only while the user interacts
-    /// with the expanded composer or a presented inspector/settings sheet.
+    /// Ensures LiveContainer's primary host window is key when interacting with
+    /// the expanded composer or presenting a sheet from the overlay.
     func acquireKeyWindowForInput() {
-        guard isPresented, !isTemporarilyHiddenForStudio, isExpanded, let window = overlayWindow else {
+        guard isPresented, !isTemporarilyHiddenForStudio, isExpanded else {
             return
         }
-        if window.isHidden {
-            window.isHidden = false
-        }
-        if !window.isKeyWindow {
+        if let window = attachedWindow ?? primaryHostWindow(), !window.isKeyWindow {
             window.makeKey()
         }
     }
 
-    /// Dismisses any keyboard active in the overlay window and returns key-window
-    /// ownership to LiveContainer's primary host window (skipping LCAgentOverlayWindow).
+    /// Dismisses any keyboard active inside the floating overlay host view
+    /// without disrupting the underlying guest app.
     func releaseKeyWindowToPrimaryHost() {
-        if let window = overlayWindow {
-            window.endEditing(true)
-            if window.isKeyWindow, let primary = primaryHostWindow(in: window.windowScene) {
-                primary.makeKey()
-            }
-        }
+        overlayHostView?.endEditing(true)
     }
 
     func openFullStudio() {
@@ -142,23 +134,25 @@ final class LCAgentOverlayManager {
         model.isStudioPresented = true
     }
 
-    // MARK: - Window Plumbing
+    // MARK: - Single-Window Overlay Plumbing
 
-    private func ensureWindowAttached() {
-        guard let scene = activeWindowScene() else { return }
+    private func ensureOverlayAttached() {
+        guard let primaryWindow = primaryHostWindow() else { return }
 
-        if let existing = overlayWindow {
-            if existing.windowScene !== scene {
-                existing.windowScene = scene
+        if let existingHostView = overlayHostView,
+           existingHostView.superview === primaryWindow,
+           attachedWindow === primaryWindow {
+            if existingHostView.frame != primaryWindow.bounds {
+                existingHostView.frame = primaryWindow.bounds
             }
+            existingHostView.isOverlayExpanded = isExpanded
             return
         }
 
-        let window = LCAgentOverlayWindow(windowScene: scene)
-        window.isOverlayExpanded = isExpanded
-        window.onRequestKeyWindowForInput = { [weak self] in
-            self?.acquireKeyWindowForInput()
-        }
+        detachOverlayHierarchy()
+
+        let hostView = LCAgentOverlayHostView(frame: primaryWindow.bounds)
+        hostView.isOverlayExpanded = isExpanded
 
         let rootView = AnyView(
             LCAgentFloatingOverlayView()
@@ -169,26 +163,72 @@ final class LCAgentOverlayManager {
         host.view.isOpaque = false
         host.safeAreaRegions = .all
 
-        window.rootViewController = host
+        if let rootVC = primaryWindow.rootViewController {
+            rootVC.addChild(host)
+            hostView.addSubview(host.view)
+            host.view.frame = hostView.bounds
+            host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            host.didMove(toParent: rootVC)
+        } else {
+            hostView.addSubview(host.view)
+            host.view.frame = hostView.bounds
+            host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        }
+
+        primaryWindow.addSubview(hostView)
+        bringHostViewToFrontIfSafe(hostView, in: primaryWindow)
+
+        self.overlayHostView = hostView
         self.hostingController = host
-        self.overlayWindow = window
+        self.attachedWindow = primaryWindow
     }
 
-    private func applyWindowVisibility() {
-        guard let window = overlayWindow else { return }
+    private func detachOverlayHierarchy() {
+        if let host = hostingController {
+            host.willMove(toParent: nil)
+            host.view.removeFromSuperview()
+            host.removeFromParent()
+            hostingController = nil
+        }
+        if let hostView = overlayHostView {
+            hostView.isOverlayExpanded = false
+            hostView.interactiveFrameInWindow = .zero
+            hostView.isHidden = true
+            hostView.removeFromSuperview()
+            overlayHostView = nil
+        }
+        attachedWindow = nil
+    }
+
+    private func applyOverlayVisibility() {
         let shouldShow = isPresented && !isTemporarilyHiddenForStudio && !DataManager.shared.model.isStudioPresented
         if shouldShow {
-            // Never call makeKeyAndVisible() in collapsed state so the guest app
-            // keeps uninterrupted keyboard focus.
-            if window.isHidden {
-                window.isHidden = false
+            ensureOverlayAttached()
+            guard let hostView = overlayHostView else { return }
+            hostView.isOverlayExpanded = isExpanded
+            if hostView.isHidden {
+                hostView.isHidden = false
             }
-        } else {
-            window.endEditing(true)
-            if !window.isHidden {
-                window.isHidden = true
+            if let window = hostView.window ?? attachedWindow ?? primaryHostWindow() {
+                if hostView.frame != window.bounds {
+                    hostView.frame = window.bounds
+                }
+                bringHostViewToFrontIfSafe(hostView, in: window)
+            }
+        } else if let hostView = overlayHostView {
+            hostView.endEditing(true)
+            if !hostView.isHidden {
+                hostView.isHidden = true
             }
         }
+    }
+
+    private func bringHostViewToFrontIfSafe(_ hostView: LCAgentOverlayHostView, in window: UIWindow) {
+        // Avoid covering an actively presented modal sheet/alert on the root view controller.
+        if let presented = window.rootViewController?.presentedViewController, !presented.isBeingDismissed {
+            return
+        }
+        window.bringSubviewToFront(hostView)
     }
 
     private func activeWindowScene() -> UIWindowScene? {

@@ -214,6 +214,7 @@ static NSString *LCJSFormatException(JSValue * _Nullable exc) {
 @property (nonatomic, copy) NSString *hookID;
 @property (nonatomic, copy) NSString *className;
 @property (nonatomic, copy) NSString *selectorName;
+@property (nonatomic, assign) BOOL stopped;
 @property (nonatomic, strong, nullable) JSManagedValue *onEnter;
 @property (nonatomic, strong, nullable) JSManagedValue *onLeave;
 @end
@@ -325,10 +326,15 @@ static NSString *LCJSFormatException(JSValue * _Nullable exc) {
 }
 
 - (NSUInteger)stopOwnedHooks {
-    NSArray<LCDebugScriptHookEntry *> *hooksToStop = nil;
+    NSMutableArray<LCDebugScriptHookEntry *> *hooksToStop = [NSMutableArray array];
     os_unfair_lock_lock(&_sessionLock);
-    hooksToStop = [self.ownedHooks copy];
-    [self.ownedHooks removeAllObjects];
+    // Keep entries in ownedHooks until teardownJSOnScriptQueue removes their JSManagedValue references.
+    for (LCDebugScriptHookEntry *entry in self.ownedHooks) {
+        if (!entry.stopped) {
+            entry.stopped = YES;
+            [hooksToStop addObject:entry];
+        }
+    }
     os_unfair_lock_unlock(&_sessionLock);
 
     NSUInteger stopped = 0;
@@ -350,15 +356,26 @@ static NSString *LCJSFormatException(JSValue * _Nullable exc) {
     JSVirtualMachine *vm = self.vm;
     os_unfair_lock_lock(&_sessionLock);
     NSArray<LCDebugScriptHookEntry *> *remaining = [self.ownedHooks copy];
+    os_unfair_lock_unlock(&_sessionLock);
+
+    // Always remove all JSManagedValue references from vm BEFORE clearing self.ownedHooks.
+    if (vm) {
+        for (LCDebugScriptHookEntry *entry in remaining) {
+            if (entry.onEnter) {
+                [vm removeManagedReference:entry.onEnter withOwner:self];
+                entry.onEnter = nil;
+            }
+            if (entry.onLeave) {
+                [vm removeManagedReference:entry.onLeave withOwner:self];
+                entry.onLeave = nil;
+            }
+        }
+    }
+
+    os_unfair_lock_lock(&_sessionLock);
     [self.ownedHooks removeAllObjects];
     os_unfair_lock_unlock(&_sessionLock);
 
-    if (vm) {
-        for (LCDebugScriptHookEntry *entry in remaining) {
-            if (entry.onEnter) [vm removeManagedReference:entry.onEnter withOwner:self];
-            if (entry.onLeave) [vm removeManagedReference:entry.onLeave withOwner:self];
-        }
-    }
     self.onEvent = nil;
     self.context = nil;
     self.vm = nil;
@@ -370,7 +387,9 @@ static NSString *LCJSFormatException(JSValue * _Nullable exc) {
     os_unfair_lock_unlock(&_sessionLock);
     NSMutableArray<NSDictionary *> *outArr = [NSMutableArray arrayWithCapacity:copy.count];
     for (LCDebugScriptHookEntry *entry in copy) {
-        [outArr addObject:[entry summaryDictionary]];
+        if (!entry.stopped) {
+            [outArr addObject:[entry summaryDictionary]];
+        }
     }
     return outArr;
 }

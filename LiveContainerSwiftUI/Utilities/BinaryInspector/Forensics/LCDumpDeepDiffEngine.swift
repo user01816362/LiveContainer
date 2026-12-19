@@ -12,6 +12,7 @@ import Foundation
 /// Computes deep structural diffs between two persisted LiveContainer dump directories.
 enum LCDumpDeepDiffEngine {
     private static let maxModifiedClasses = 500
+    private static let maxInspectedHeaderPairs = 3_000
     private static let maxMethodsPerClass = 100
     private static let maxScannedSymbols = 150_000
     private static let maxScannedStrings = 120_000
@@ -46,7 +47,7 @@ enum LCDumpDeepDiffEngine {
 
         let addedObjC = Array(newSnap.objcClasses.subtracting(oldSnap.objcClasses)).sorted()
         let removedObjC = Array(oldSnap.objcClasses.subtracting(newSnap.objcClasses)).sorted()
-        let modifiedObjC = try computeModifiedObjCClasses(oldSnap: oldSnap, newSnap: newSnap)
+        let (modifiedObjC, truncatedObjCHeaderPairs) = try computeModifiedObjCClasses(oldSnap: oldSnap, newSnap: newSnap)
 
         let addedSwift = Array(newSnap.swiftTypes.subtracting(oldSnap.swiftTypes)).sorted()
         let removedSwift = Array(oldSnap.swiftTypes.subtracting(newSnap.swiftTypes)).sorted()
@@ -71,6 +72,7 @@ enum LCDumpDeepDiffEngine {
         let markdown = renderMarkdownReport(
             oldManifest: oldManifest, newManifest: newManifest, createdAt: createdAt,
             addedObjC: addedObjC, removedObjC: removedObjC, modifiedObjC: modifiedObjC,
+            truncatedObjCHeaderPairs: truncatedObjCHeaderPairs,
             addedSwift: addedSwift, removedSwift: removedSwift,
             addedEnts: addedEnts, removedEnts: removedEnts,
             addedDylibs: addedDylibs, removedDylibs: removedDylibs,
@@ -111,10 +113,12 @@ enum LCDumpDeepDiffEngine {
                let entries = try? decoder.decode([LCDumpStoredObjCIndexEntry].self, from: data) {
                 for e in entries where e.kind == "class" {
                     snap.objcClasses.insert(e.name)
-                    if let rel = e.relativePath, !rel.isEmpty, snap.objcHeaderPaths[e.name] == nil {
-                        snap.objcHeaderPaths[e.name] = dumpDir.appendingPathComponent(rel)
-                    }
-                    if !e.sampleSelectors.isEmpty {
+                    if let rel = e.relativePath, !rel.isEmpty {
+                        if snap.objcHeaderPaths[e.name] == nil {
+                            snap.objcHeaderPaths[e.name] = dumpDir.appendingPathComponent(rel)
+                        }
+                        snap.objcFallbackSelectors.removeValue(forKey: e.name)
+                    } else if snap.objcHeaderPaths[e.name] == nil, !e.sampleSelectors.isEmpty {
                         snap.objcFallbackSelectors[e.name, default: []].formUnion(e.sampleSelectors)
                     }
                 }
@@ -149,13 +153,53 @@ enum LCDumpDeepDiffEngine {
 
     // MARK: - Method-Level ObjC Diff
 
-    private static func computeModifiedObjCClasses(oldSnap: DiffSnapshot, newSnap: DiffSnapshot) throws -> [LCDumpClassMethodDiff] {
+    private static func computeModifiedObjCClasses(
+        oldSnap: DiffSnapshot,
+        newSnap: DiffSnapshot
+    ) throws -> (diffs: [LCDumpClassMethodDiff], truncatedSkippedCount: Int) {
         var diffs: [LCDumpClassMethodDiff] = []
+        var inspectedHeaderPairs = 0
+        var truncatedSkippedCount = 0
+
         for className in oldSnap.objcClasses.intersection(newSnap.objcClasses).sorted() {
             try Task.checkCancellation()
             if diffs.count >= maxModifiedClasses { break }
-            let oldMethods = extractMethods(headerURL: oldSnap.objcHeaderPaths[className], fallback: oldSnap.objcFallbackSelectors[className])
-            let newMethods = extractMethods(headerURL: newSnap.objcHeaderPaths[className], fallback: newSnap.objcFallbackSelectors[className])
+
+            let oldHeaderURL = oldSnap.objcHeaderPaths[className]
+            let newHeaderURL = newSnap.objcHeaderPaths[className]
+            let oldMethods: Set<String>
+            let newMethods: Set<String>
+
+            if let oldURL = oldHeaderURL, let newURL = newHeaderURL {
+                if inspectedHeaderPairs >= maxInspectedHeaderPairs {
+                    truncatedSkippedCount += 1
+                    continue
+                }
+                inspectedHeaderPairs += 1
+
+                let oldSize = (try? oldURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+                let newSize = (try? newURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+                if let oldSize, let newSize, oldSize == newSize {
+                    if let oldData = readSmallData(at: oldURL, maxBytes: maxHeaderBytes),
+                       let newData = readSmallData(at: newURL, maxBytes: maxHeaderBytes) {
+                        if oldData == newData {
+                            continue
+                        }
+                        oldMethods = extractMethods(fromHeaderData: oldData)
+                        newMethods = extractMethods(fromHeaderData: newData)
+                    } else {
+                        oldMethods = extractMethods(headerURL: oldURL, fallback: oldSnap.objcFallbackSelectors[className])
+                        newMethods = extractMethods(headerURL: newURL, fallback: newSnap.objcFallbackSelectors[className])
+                    }
+                } else {
+                    oldMethods = extractMethods(headerURL: oldURL, fallback: oldSnap.objcFallbackSelectors[className])
+                    newMethods = extractMethods(headerURL: newURL, fallback: newSnap.objcFallbackSelectors[className])
+                }
+            } else {
+                oldMethods = extractMethods(headerURL: oldHeaderURL, fallback: oldSnap.objcFallbackSelectors[className])
+                newMethods = extractMethods(headerURL: newHeaderURL, fallback: newSnap.objcFallbackSelectors[className])
+            }
+
             guard !oldMethods.isEmpty || !newMethods.isEmpty else { continue }
             let added = Array(newMethods.subtracting(oldMethods).sorted().prefix(maxMethodsPerClass))
             let removed = Array(oldMethods.subtracting(newMethods).sorted().prefix(maxMethodsPerClass))
@@ -163,22 +207,26 @@ enum LCDumpDeepDiffEngine {
                 diffs.append(LCDumpClassMethodDiff(className: className, addedMethods: added, removedMethods: removed))
             }
         }
-        return diffs
+        return (diffs, truncatedSkippedCount)
     }
 
     private static func extractMethods(headerURL: URL?, fallback: Set<String>?) -> Set<String> {
-        if let headerURL, let data = readSmallData(at: headerURL, maxBytes: maxHeaderBytes),
-           let text = String(data: data, encoding: .utf8) {
-            var methods = Set<String>()
-            for rawLine in text.split(whereSeparator: \.isNewline) {
-                let t = rawLine.trimmingCharacters(in: .whitespaces)
-                guard t.hasPrefix("- (") || t.hasPrefix("+ (") || t.hasPrefix("-(") || t.hasPrefix("+(") else { continue }
-                let clean = t.range(of: "//").map { t[..<$0.lowerBound].trimmingCharacters(in: .whitespaces) } ?? t
-                if !clean.isEmpty { methods.insert(clean) }
-            }
-            return methods
+        if let headerURL, let data = readSmallData(at: headerURL, maxBytes: maxHeaderBytes) {
+            return extractMethods(fromHeaderData: data)
         }
         return fallback ?? []
+    }
+
+    private static func extractMethods(fromHeaderData data: Data) -> Set<String> {
+        guard let text = String(data: data, encoding: .utf8) else { return [] }
+        var methods = Set<String>()
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let t = rawLine.trimmingCharacters(in: .whitespaces)
+            guard t.hasPrefix("- (") || t.hasPrefix("+ (") || t.hasPrefix("-(") || t.hasPrefix("+(") else { continue }
+            let clean = t.range(of: "//").map { t[..<$0.lowerBound].trimmingCharacters(in: .whitespaces) } ?? t
+            if !clean.isEmpty { methods.insert(clean) }
+        }
+        return methods
     }
 
     // MARK: - Symbols, Strings, Info.plist & Segments
@@ -341,6 +389,7 @@ enum LCDumpDeepDiffEngine {
     private static func renderMarkdownReport(
         oldManifest: LCDumpManifest, newManifest: LCDumpManifest, createdAt: Date,
         addedObjC: [String], removedObjC: [String], modifiedObjC: [LCDumpClassMethodDiff],
+        truncatedObjCHeaderPairs: Int,
         addedSwift: [String], removedSwift: [String],
         addedEnts: [String], removedEnts: [String],
         addedDylibs: [String], removedDylibs: [String],
@@ -396,8 +445,11 @@ enum LCDumpDeepDiffEngine {
         appendPair("Linked Dylibs", added: addedDylibs, removed: removedDylibs)
         appendPair("Objective-C Classes", added: addedObjC, removed: removedObjC)
 
-        if !modifiedObjC.isEmpty {
+        if !modifiedObjC.isEmpty || truncatedObjCHeaderPairs > 0 {
             lines.append("## Modified Objective-C Classes (\(modifiedObjC.count))")
+            if truncatedObjCHeaderPairs > 0 {
+                lines.append("_Note: Method-level header inspection was capped at \(maxInspectedHeaderPairs) shared Objective-C classes (\(truncatedObjCHeaderPairs) additional class header pair(s) skipped)._")
+            }
             for cls in modifiedObjC.prefix(100) {
                 lines.append("### `\(cls.className)` (+\(cls.addedMethods.count) / -\(cls.removedMethods.count))")
                 for m in cls.addedMethods.prefix(25) { lines.append("- `+ \(m)`") }

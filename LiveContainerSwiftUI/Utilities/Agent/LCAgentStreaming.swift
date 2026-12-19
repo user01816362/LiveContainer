@@ -724,12 +724,34 @@ private enum LCMessageNormalizer {
         var i = 0
         while i < messages.count {
             let message = messages[i]
-            repaired.append(message)
 
             guard message.role == .assistant else {
+                // Strip any orphan .toolResult blocks that are not immediately preceded by a matching assistant .toolUse.
+                let filteredBlocks = message.blocks.filter { block in
+                    if case .toolResult = block { return false }
+                    return true
+                }
+                if !filteredBlocks.isEmpty {
+                    if filteredBlocks.count == message.blocks.count {
+                        repaired.append(message)
+                    } else {
+                        repaired.append(
+                            LCAgentMessage(
+                                id: message.id,
+                                role: message.role,
+                                blocks: filteredBlocks,
+                                createdAt: message.createdAt,
+                                usage: message.usage,
+                                attachedContextLabels: message.attachedContextLabels
+                            )
+                        )
+                    }
+                }
                 i += 1
                 continue
             }
+
+            repaired.append(message)
 
             let toolCalls: [LCAgentToolCall] = message.blocks.compactMap { block in
                 if case .toolUse(let call) = block { return call }
@@ -740,25 +762,56 @@ private enum LCMessageNormalizer {
                 continue
             }
 
+            let expectedCallIDs = Set(toolCalls.map(\.id))
+
             // Collect all tool results from the immediately following tool/result messages
-            // before the next plain user message, assistant message, or end of history.
+            // before the next plain user message, assistant message, or end of history,
+            // stripping any unmatched or duplicate .toolResult blocks.
             var matchedResultIDs: Set<String> = []
             var j = i + 1
             while j < messages.count {
                 let candidate = messages[j]
-                let candidateResultIDs: [String] = candidate.blocks.compactMap { block in
-                    if case .toolResult(let payload) = block { return payload.toolUseId }
-                    return nil
+                let candidateHasToolResult = candidate.blocks.contains { block in
+                    if case .toolResult = block { return true }
+                    return false
                 }
                 let isToolResultTurn = (candidate.role == .tool)
-                    || (candidate.role == .user && !candidateResultIDs.isEmpty)
+                    || (candidate.role == .user && candidateHasToolResult)
                 guard isToolResultTurn else {
                     break
                 }
-                for id in candidateResultIDs {
-                    matchedResultIDs.insert(id)
+
+                var keptBlocks: [LCAgentContentBlock] = []
+                keptBlocks.reserveCapacity(candidate.blocks.count)
+                for block in candidate.blocks {
+                    if case .toolResult(let payload) = block {
+                        guard expectedCallIDs.contains(payload.toolUseId),
+                              !matchedResultIDs.contains(payload.toolUseId) else {
+                            continue
+                        }
+                        matchedResultIDs.insert(payload.toolUseId)
+                        keptBlocks.append(block)
+                    } else {
+                        keptBlocks.append(block)
+                    }
                 }
-                repaired.append(candidate)
+
+                if !keptBlocks.isEmpty {
+                    if keptBlocks.count == candidate.blocks.count {
+                        repaired.append(candidate)
+                    } else {
+                        repaired.append(
+                            LCAgentMessage(
+                                id: candidate.id,
+                                role: candidate.role,
+                                blocks: keptBlocks,
+                                createdAt: candidate.createdAt,
+                                usage: candidate.usage,
+                                attachedContextLabels: candidate.attachedContextLabels
+                            )
+                        )
+                    }
+                }
                 j += 1
             }
 
@@ -965,7 +1018,8 @@ enum LCAgentLLMClient {
         tools: [LCAgentToolDefinition],
         credentialOverride: LCAgentCredentialOverride? = nil,
         fallbackConfig: LCAgentProviderConfig? = nil,
-        fallbackCredentialOverride: LCAgentCredentialOverride? = nil
+        fallbackCredentialOverride: LCAgentCredentialOverride? = nil,
+        fallbackTools: [LCAgentToolDefinition]? = nil
     ) -> AsyncThrowingStream<LCAgentStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -978,6 +1032,7 @@ enum LCAgentLLMClient {
                         credentialOverride: credentialOverride,
                         fallbackConfig: fallbackConfig,
                         fallbackCredentialOverride: fallbackCredentialOverride,
+                        fallbackTools: fallbackTools,
                         continuation: continuation
                     )
                     continuation.finish()
@@ -1269,6 +1324,7 @@ enum LCAgentLLMClient {
         credentialOverride: LCAgentCredentialOverride?,
         fallbackConfig: LCAgentProviderConfig?,
         fallbackCredentialOverride: LCAgentCredentialOverride?,
+        fallbackTools: [LCAgentToolDefinition]? = nil,
         continuation: AsyncThrowingStream<LCAgentStreamEvent, Error>.Continuation
     ) async throws {
         try Task.checkCancellation()
@@ -1285,6 +1341,7 @@ enum LCAgentLLMClient {
         }()
         let resolvedFallbackOverride: LCAgentCredentialOverride? = fallbackCredentialOverride
             ?? (effectiveFallback?.activeProvider == config.activeProvider ? credentialOverride : nil)
+        let resolvedFallbackTools = fallbackTools ?? tools
 
         if let fallback = effectiveFallback,
            let remaining = await modelCooldown.remainingCooldown(
@@ -1303,7 +1360,7 @@ enum LCAgentLLMClient {
                 config: fallback,
                 systemPrompt: systemPrompt,
                 messages: messages,
-                tools: tools,
+                tools: resolvedFallbackTools,
                 credentialOverride: resolvedFallbackOverride,
                 continuation: continuation
             )
@@ -1345,7 +1402,7 @@ enum LCAgentLLMClient {
                 config: fallback,
                 systemPrompt: systemPrompt,
                 messages: messages,
-                tools: tools,
+                tools: resolvedFallbackTools,
                 credentialOverride: resolvedFallbackOverride,
                 continuation: continuation
             )
@@ -1373,7 +1430,7 @@ enum LCAgentLLMClient {
                 config: fallback,
                 systemPrompt: systemPrompt,
                 messages: messages,
-                tools: tools,
+                tools: resolvedFallbackTools,
                 credentialOverride: resolvedFallbackOverride,
                 continuation: continuation
             )
@@ -1713,8 +1770,9 @@ enum LCAgentLLMClient {
                 }
                 mappedTools.append(entry)
             }
-            if enablePromptCaching, !mappedTools.isEmpty {
-                mappedTools[mappedTools.count - 1]["cache_control"] = ["type": "ephemeral"]
+            if enablePromptCaching,
+               let lastCacheableIdx = mappedTools.lastIndex(where: { ($0["defer_loading"] as? Bool) != true }) {
+                mappedTools[lastCacheableIdx]["cache_control"] = ["type": "ephemeral"]
             }
             body["tools"] = mappedTools
         }

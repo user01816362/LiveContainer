@@ -84,6 +84,12 @@ enum LCAgentForensicsTools {
             var fileURL: URL?
             if !ipsPath.isEmpty {
                 let resolved = try LCAgentBinaryPatchTools.resolveAllowedLocalPath(ipsPath, preferModules: false)
+                if isBlockedCredentialFile(at: resolved) {
+                    return LCAgentToolExecutionOutcome(
+                        content: "Blocked access to signing credential file '\(resolved.lastPathComponent)'.",
+                        isError: true
+                    )
+                }
                 guard FileManager.default.fileExists(atPath: resolved.path) else {
                     return LCAgentToolExecutionOutcome(content: "Crash report file not found: '\(ipsPath)'.", isError: true)
                 }
@@ -135,6 +141,12 @@ enum LCAgentForensicsTools {
         do {
             let rootURL = try await resolveTargetURL(args: args)
             let inspectURL = relPath.isEmpty ? rootURL : try resolveSafeRelativeChild(relativePath: relPath, inside: rootURL)
+            if isBlockedCredentialFile(at: rootURL) || isBlockedCredentialFile(at: inspectURL) {
+                return LCAgentToolExecutionOutcome(
+                    content: "Blocked access to signing credential file '\(inspectURL.lastPathComponent)'.",
+                    isError: true
+                )
+            }
             if let progressHandler { await progressHandler("Resource Inspect", "Decoding \(inspectURL.lastPathComponent)…") }
             let output = try await Task.detached(priority: .userInitiated) { try Self.inspectResource(at: inspectURL, maxItems: maxItems) }.value
             return LCAgentToolExecutionOutcome(content: clampOutput(output))
@@ -146,6 +158,9 @@ enum LCAgentForensicsTools {
     // MARK: - Resource Inspection Engine
 
     private static func inspectResource(at url: URL, maxItems: Int) throws -> String {
+        if isBlockedCredentialFile(at: url) {
+            throw makeError(403, "Blocked access to signing credential file '\(url.lastPathComponent)'.")
+        }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
             throw makeError(404, "Resource not found at '\(url.lastPathComponent)'.")
@@ -342,6 +357,24 @@ enum LCAgentForensicsTools {
             throw makeError(403, "Resolved relative_path escapes the target bundle.")
         }
         return candidate
+    }
+
+    private static func isBlockedCredentialFile(at url: URL) -> Bool {
+        let candidates = [url, url.resolvingSymlinksInPath().standardizedFileURL]
+        for candidate in candidates {
+            let name = candidate.lastPathComponent.lowercased()
+            let ext = candidate.pathExtension.lowercased()
+            if ext == "p12" || ext == "pfx" {
+                return true
+            }
+            if name == "pass.txt"
+                || name.hasPrefix("certpassword")
+                || name.hasPrefix("cert_password")
+                || name.hasPrefix("certificatepassword") {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Formatting & Schema Helpers

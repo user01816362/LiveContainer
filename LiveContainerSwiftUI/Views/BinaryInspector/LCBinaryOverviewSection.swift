@@ -70,6 +70,7 @@ struct LCBinaryOverviewSection: View {
         .task(id: copiedFeedback) {
             guard copiedFeedback != nil else { return }
             try? await Task.sleep(for: .seconds(1.4))
+            guard !Task.isCancelled else { return }
             copiedFeedback = nil
         }
     }
@@ -485,6 +486,7 @@ struct LCRawTextSheetView: View {
         .task(id: copied) {
             guard copied else { return }
             try? await Task.sleep(for: .seconds(1.4))
+            guard !Task.isCancelled else { return }
             copied = false
         }
     }

@@ -467,6 +467,7 @@ enum LCCacheCleaner {
 
                 // Remove orphan UUID-named folders and stale exports in tmp/.
                 let hostTmp = fm.temporaryDirectory
+                let now = Date()
                 if let entries = try? fm.contentsOfDirectory(at: hostTmp, includingPropertiesForKeys: nil, options: []) {
                     for entry in entries {
                         let name = entry.lastPathComponent
@@ -484,7 +485,16 @@ enum LCCacheCleaner {
                             }
                             continue
                         }
-                        if name == "LCExports" || name == "LCModuleStaging" || name == "LCTweakStaging" {
+                        if name == "LCModuleStaging" || name == "LCTweakStaging" {
+                            // Apply 1-hour grace period so active imports/downloads are never wiped mid-flight.
+                            metrics.merge(Self.cleanExpiredDirectoryChildren(
+                                at: entry,
+                                olderThan: Self.recentExportGraceInterval,
+                                now: now
+                            ))
+                            continue
+                        }
+                        if name == "LCExports" {
                             metrics.merge(Self.cleanDirectoryChildrenPreservingInode(at: entry))
                             continue
                         }
@@ -709,13 +719,20 @@ enum LCCacheCleaner {
             }
 
             let hostTmp = fm.temporaryDirectory
+            let now = Date()
             if let entries = try? fm.contentsOfDirectory(at: hostTmp, includingPropertiesForKeys: nil, options: []) {
                 for entry in entries {
                     let name = entry.lastPathComponent
                     if capturedBound.contains(name) || capturedActive.contains(name) || capturedUnused.contains(name) {
                         continue
                     }
-                    if name == "LCExports" || name == "LCModuleStaging" || name == "LCTweakStaging"
+                    if name == "LCModuleStaging" || name == "LCTweakStaging" {
+                        unusedAndOrphanBytes += Self.estimateExpiredChildrenBytes(
+                            at: entry,
+                            olderThan: Self.recentExportGraceInterval,
+                            now: now
+                        )
+                    } else if name == "LCExports"
                         || UUID(uuidString: name) != nil
                         || Self.recentTempWorkPrefixes.contains(where: { name.hasPrefix($0) }) {
                         unusedAndOrphanBytes += LCAppStorageSizeStore.calculateAllocatedSize(at: entry) ?? 0
@@ -1151,8 +1168,8 @@ enum LCCacheCleaner {
 
         var metrics = RawCleanMetrics()
         for entry in entries {
-            if let modDate = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-               now.timeIntervalSince(modDate) < graceInterval {
+            guard let modDate = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                  now.timeIntervalSince(modDate) > graceInterval else {
                 continue
             }
             metrics.merge(removeSingleItemSafely(at: entry))
@@ -1363,8 +1380,8 @@ enum LCCacheCleaner {
 
         var total: Int64 = 0
         for entry in entries {
-            if let modDate = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-               now.timeIntervalSince(modDate) < graceInterval {
+            guard let modDate = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                  now.timeIntervalSince(modDate) > graceInterval else {
                 continue
             }
             total += LCAppStorageSizeStore.calculateAllocatedSize(at: entry) ?? 0
