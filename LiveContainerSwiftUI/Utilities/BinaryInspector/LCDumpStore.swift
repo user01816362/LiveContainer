@@ -140,8 +140,8 @@ final class LCDumpStore {
         let baseDir = LCPath.dumpsPath
         let docRoot = LCPath.docPath
         let groupDocRoot = LCPath.lcGroupDocPath
-        let tweakRoot = LCPath.tweakPath
-        let groupTweakRoot = LCPath.lcGroupTweakPath
+        let moduleRoot = LCPath.modulePath
+        let groupModuleRoot = LCPath.lcGroupModulePath
         let coordinator = indexCoordinator
         let progressCallback: @Sendable (LCDumpProgress) -> Void = { [weak self] progress in
             Task { @MainActor [weak self] in
@@ -163,8 +163,8 @@ final class LCDumpStore {
                     baseDir: baseDir,
                     docRoot: docRoot,
                     groupDocRoot: groupDocRoot,
-                    tweakRoot: tweakRoot,
-                    groupTweakRoot: groupTweakRoot,
+                    moduleRoot: moduleRoot,
+                    groupModuleRoot: groupModuleRoot,
                     indexCoordinator: coordinator,
                     onProgress: progressCallback
                 )
@@ -585,8 +585,8 @@ extension LCDumpStore {
         baseDir: URL,
         docRoot: URL,
         groupDocRoot: URL,
-        tweakRoot: URL,
-        groupTweakRoot: URL,
+        moduleRoot: URL,
+        groupModuleRoot: URL,
         indexCoordinator: LCDumpIndexCoordinator,
         onProgress: @Sendable (LCDumpProgress) -> Void
     ) async throws -> (LCDumpManifest, [LCDumpIndexEntry]) {
@@ -646,8 +646,8 @@ extension LCDumpStore {
             sourceURL: sourceURL,
             docRoot: docRoot,
             groupDocRoot: groupDocRoot,
-            tweakRoot: tweakRoot,
-            groupTweakRoot: groupTweakRoot,
+            moduleRoot: moduleRoot,
+            groupModuleRoot: groupModuleRoot,
             extraRoot: rootURL
         )
 
@@ -1071,7 +1071,7 @@ extension LCDumpStore {
             usesARC: header.usesARC,
             hasStackCanary: header.hasStackCanary,
             isRestricted: header.isRestricted,
-            hasDisabledTweakLoaderMarker: header.hasDisabledTweakLoaderMarker
+            hasDisabledModuleLoaderMarker: header.hasDisabledModuleLoaderMarker
         )
         try writeJSON(storedHeader, to: machoDir.appendingPathComponent("header.json"))
 
@@ -2077,50 +2077,15 @@ extension LCDumpStore {
         let oldManifest = try readManifestSync(at: oldDir)
         let newManifest = try readManifestSync(at: newDir)
 
-        let oldSnap = collectDiffSnapshot(dumpDir: oldDir, manifest: oldManifest)
-        let newSnap = collectDiffSnapshot(dumpDir: newDir, manifest: newManifest)
-
-        let addedObjC = Array(newSnap.objcClasses.subtracting(oldSnap.objcClasses)).sorted()
-        let removedObjC = Array(oldSnap.objcClasses.subtracting(newSnap.objcClasses)).sorted()
-
-        let addedSwift = Array(newSnap.swiftTypes.subtracting(oldSnap.swiftTypes)).sorted()
-        let removedSwift = Array(oldSnap.swiftTypes.subtracting(newSnap.swiftTypes)).sorted()
-
-        let addedEnts = Array(newSnap.entitlements.subtracting(oldSnap.entitlements)).sorted()
-        let removedEnts = Array(oldSnap.entitlements.subtracting(newSnap.entitlements)).sorted()
-
-        let addedDylibs = Array(newSnap.dylibs.subtracting(oldSnap.dylibs)).sorted()
-        let removedDylibs = Array(oldSnap.dylibs.subtracting(newSnap.dylibs)).sorted()
-
         let createdAt = LCDumpJSON.now()
-        let markdown = renderDiffMarkdown(
+        let summary = try LCDumpDeepDiffEngine.computeDiff(
+            oldDir: oldDir,
             oldManifest: oldManifest,
+            newDir: newDir,
             newManifest: newManifest,
-            createdAt: createdAt,
-            addedObjCClasses: addedObjC,
-            removedObjCClasses: removedObjC,
-            addedSwiftTypes: addedSwift,
-            removedSwiftTypes: removedSwift,
-            addedEntitlements: addedEnts,
-            removedEntitlements: removedEnts,
-            addedDylibs: addedDylibs,
-            removedDylibs: removedDylibs
+            createdAt: createdAt
         )
-
-        let summary = LCDumpDiffSummary(
-            oldDumpId: oldDumpId,
-            newDumpId: newDumpId,
-            createdAt: createdAt,
-            addedObjCClasses: addedObjC,
-            removedObjCClasses: removedObjC,
-            addedSwiftTypes: addedSwift,
-            removedSwiftTypes: removedSwift,
-            addedEntitlements: addedEnts,
-            removedEntitlements: removedEnts,
-            addedDylibs: addedDylibs,
-            removedDylibs: removedDylibs,
-            markdownReport: markdown
-        )
+        let markdown = summary.markdownReport
 
         let safeNewComponent = sanitizedPathComponent(newDumpId, fallback: "new")
         let updatedEntries = try await indexCoordinator.runSerialized { _ in
@@ -2148,53 +2113,6 @@ extension LCDumpStore {
         }
 
         return (summary, updatedEntries)
-    }
-
-    private struct DiffSnapshot {
-        var objcClasses = Set<String>()
-        var swiftTypes = Set<String>()
-        var entitlements = Set<String>()
-        var dylibs = Set<String>()
-    }
-
-    nonisolated private static func collectDiffSnapshot(dumpDir: URL, manifest: LCDumpManifest) -> DiffSnapshot {
-        var snap = DiffSnapshot()
-        let decoder = LCDumpJSON.makeDecoder()
-        let targetsDir = dumpDir.appendingPathComponent("targets", isDirectory: true)
-
-        for target in manifest.targets {
-            let tDir = targetsDir.appendingPathComponent(target.slug, isDirectory: true)
-
-            if let data = try? Data(contentsOf: tDir.appendingPathComponent("objc/_index.json")),
-               let entries = try? decoder.decode([LCDumpStoredObjCIndexEntry].self, from: data) {
-                for entry in entries where entry.kind == "class" {
-                    snap.objcClasses.insert(entry.name)
-                }
-            }
-
-            if let data = try? Data(contentsOf: tDir.appendingPathComponent("swift/_index.json")),
-               let entries = try? decoder.decode([LCDumpStoredSwiftIndexEntry].self, from: data) {
-                for entry in entries {
-                    snap.swiftTypes.insert(entry.name)
-                }
-            }
-
-            if let data = try? Data(contentsOf: tDir.appendingPathComponent("macho/codesign.json")),
-               let cs = try? decoder.decode(LCDumpStoredCodeSign.self, from: data) {
-                for ent in cs.entitlements {
-                    snap.entitlements.insert("\(ent.key) = \(ent.value)")
-                }
-            }
-
-            if let data = try? Data(contentsOf: tDir.appendingPathComponent("macho/dylibs.json")),
-               let doc = try? decoder.decode(LCDumpStoredDylibsDocument.self, from: data) {
-                for dep in doc.dylibs {
-                    snap.dylibs.insert(dep.path)
-                }
-            }
-        }
-
-        return snap
     }
 
     // MARK: - Index Persistence & Self-Healing
@@ -2705,69 +2623,6 @@ extension LCDumpStore {
         return lines.joined(separator: "\n")
     }
 
-    nonisolated private static func renderDiffMarkdown(
-        oldManifest: LCDumpManifest,
-        newManifest: LCDumpManifest,
-        createdAt: Date,
-        addedObjCClasses: [String],
-        removedObjCClasses: [String],
-        addedSwiftTypes: [String],
-        removedSwiftTypes: [String],
-        addedEntitlements: [String],
-        removedEntitlements: [String],
-        addedDylibs: [String],
-        removedDylibs: [String]
-    ) -> String {
-        let iso = ISO8601DateFormatter()
-        var lines: [String] = [
-            "# Structural Dump Diff — \(oldManifest.displayName)",
-            "",
-            "- **Baseline (Old)**: `\(oldManifest.dumpId)` (v\(oldManifest.version))",
-            "- **Target (New)**: `\(newManifest.dumpId)` (v\(newManifest.version))",
-            "- **Generated**: `\(iso.string(from: createdAt))`",
-            "",
-            "## Summary",
-            "| Category | Added | Removed |",
-            "| --- | ---: | ---: |",
-            "| Objective-C Classes | +\(addedObjCClasses.count) | -\(removedObjCClasses.count) |",
-            "| Swift Types | +\(addedSwiftTypes.count) | -\(removedSwiftTypes.count) |",
-            "| Entitlements | +\(addedEntitlements.count) | -\(removedEntitlements.count) |",
-            "| Linked Dylibs | +\(addedDylibs.count) | -\(removedDylibs.count) |",
-            ""
-        ]
-
-        func appendSection(title: String, added: [String], removed: [String], maxPerList: Int = 500) {
-            guard !added.isEmpty || !removed.isEmpty else { return }
-            lines.append("## \(title)")
-            if !added.isEmpty {
-                lines.append("### Added (\(added.count))")
-                for item in added.prefix(maxPerList) {
-                    lines.append("- `+ \(item)`")
-                }
-                if added.count > maxPerList {
-                    lines.append("- _… and \(added.count - maxPerList) more_")
-                }
-            }
-            if !removed.isEmpty {
-                lines.append("### Removed (\(removed.count))")
-                for item in removed.prefix(maxPerList) {
-                    lines.append("- `- \(item)`")
-                }
-                if removed.count > maxPerList {
-                    lines.append("- _… and \(removed.count - maxPerList) more_")
-                }
-            }
-            lines.append("")
-        }
-
-        appendSection(title: "Entitlements", added: addedEntitlements, removed: removedEntitlements)
-        appendSection(title: "Linked Dylibs", added: addedDylibs, removed: removedDylibs)
-        appendSection(title: "Objective-C Classes", added: addedObjCClasses, removed: removedObjCClasses)
-        appendSection(title: "Swift Types", added: addedSwiftTypes, removed: removedSwiftTypes)
-
-        return lines.joined(separator: "\n")
-    }
-
     // MARK: - Utility Helpers
 
     nonisolated private static func buildObjCFTSBody(
@@ -2966,15 +2821,15 @@ extension LCDumpStore {
         sourceURL: URL,
         docRoot: URL,
         groupDocRoot: URL,
-        tweakRoot: URL,
-        groupTweakRoot: URL,
+        moduleRoot: URL,
+        groupModuleRoot: URL,
         extraRoot: URL? = nil
     ) -> String {
         let candidates = [
             sourceURL.standardizedFileURL.path,
             sourceURL.resolvingSymlinksInPath().standardizedFileURL.path
         ]
-        var roots: [URL] = [docRoot, groupDocRoot, tweakRoot, groupTweakRoot]
+        var roots: [URL] = [docRoot, groupDocRoot, moduleRoot, groupModuleRoot]
         if let extraRoot {
             roots.append(extraRoot)
         }

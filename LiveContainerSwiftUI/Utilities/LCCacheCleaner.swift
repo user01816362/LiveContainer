@@ -63,6 +63,10 @@ enum LCCacheCleaner {
         "LCInstall-",
         "LCRemoteApp-",
         "LCProjectImport-",
+        "LCModuleImport-",
+        "LCModuleDL-",
+        "LCModuleProbe-",
+        "LCModuleWork-",
         "LCTweakImport-",
         "LCTweakDL-",
         "LCTweakProbe-",
@@ -480,7 +484,7 @@ enum LCCacheCleaner {
                             }
                             continue
                         }
-                        if name == "LCExports" || name == "LCTweakStaging" {
+                        if name == "LCExports" || name == "LCModuleStaging" || name == "LCTweakStaging" {
                             metrics.merge(Self.cleanDirectoryChildrenPreservingInode(at: entry))
                             continue
                         }
@@ -711,7 +715,7 @@ enum LCCacheCleaner {
                     if capturedBound.contains(name) || capturedActive.contains(name) || capturedUnused.contains(name) {
                         continue
                     }
-                    if name == "LCExports" || name == "LCTweakStaging"
+                    if name == "LCExports" || name == "LCModuleStaging" || name == "LCTweakStaging"
                         || UUID(uuidString: name) != nil
                         || Self.recentTempWorkPrefixes.contains(where: { name.hasPrefix($0) }) {
                         unusedAndOrphanBytes += LCAppStorageSizeStore.calculateAllocatedSize(at: entry) ?? 0
@@ -1029,8 +1033,8 @@ enum LCCacheCleaner {
                 continue
             }
 
-            // Inside LCExports / LCTweakStaging, remove only expired items (>= 1 hour old).
-            if name == "LCExports" || name == "LCTweakStaging" {
+            // Inside LCExports / LCModuleStaging / LCTweakStaging, remove only expired items (>= 1 hour old).
+            if name == "LCExports" || name == "LCModuleStaging" || name == "LCTweakStaging" {
                 metrics.merge(cleanExpiredDirectoryChildren(at: entry, olderThan: recentExportGraceInterval, now: now))
                 continue
             }
@@ -1274,7 +1278,7 @@ enum LCCacheCleaner {
             if name.hasSuffix("-Inbox") && isSymbolicLink(at: entry) {
                 continue
             }
-            if name == "LCExports" || name == "LCTweakStaging" {
+            if name == "LCExports" || name == "LCModuleStaging" || name == "LCTweakStaging" {
                 total += estimateExpiredChildrenBytes(at: entry, olderThan: recentExportGraceInterval, now: now)
                 continue
             }

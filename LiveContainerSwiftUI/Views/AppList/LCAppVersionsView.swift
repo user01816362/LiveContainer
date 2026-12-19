@@ -231,7 +231,7 @@ struct LCAppVersionsView: View {
                     Text("Available Versions (\(versionGroups.count))")
                 } footer: {
                     if liveInstalledApp != nil {
-                        Text("Selecting an older version downgrades the app bundle while keeping your LiveContainer data folders, tweaks, and settings intact.")
+                        Text("Selecting an older version downgrades the app bundle while keeping your LiveContainer data folders, modules, and settings intact.")
                     }
                 }
             }

@@ -131,6 +131,7 @@ final class AppInfoProvider {
     @Published @objc var isCollapsed: Bool = false
     @Published var isDockHidden: Bool = false
     @Published var isAutoHidden: Bool = false
+    @Published var hasVisibleVirtualWindow: Bool = false
     @Published var settingsChanged: Bool = false
 
     @objc public var windowHostingView = VirtualWindowsHostView()
@@ -166,8 +167,36 @@ final class AppInfoProvider {
         LCUtils.appGroupUserDefault.bool(forKey: "LCHideCollapsedDock")
     }
 
+    private func computeHasVisibleVirtualWindow() -> Bool {
+        apps.contains { app in
+            guard let view = app.view else { return false }
+            if let vc = view._viewDelegate() as? DecoratedAppSceneViewController, vc.isMinimized {
+                return false
+            }
+            return !view.isHidden && view.alpha >= 0.1
+        }
+    }
+
     private var isCompletelyInvisible: Bool {
-        isAutoHidden || (isDockHidden && isCollapsed && isHideCollapsedDockEnabled)
+        guard hasVisibleVirtualWindow else { return false }
+        return isAutoHidden || (isDockHidden && isCollapsed && isHideCollapsedDockEnabled)
+    }
+
+    @objc public func updateAutoHideForWindowVisibility() {
+        let visible = computeHasVisibleVirtualWindow()
+        if hasVisibleVirtualWindow != visible {
+            hasVisibleVirtualWindow = visible
+        }
+        if !visible {
+            cancelAutoHideTimer()
+            if isAutoHidden {
+                isAutoHidden = false
+            }
+            syncInteractionAndWakeOverlays()
+        } else {
+            syncInteractionAndWakeOverlays()
+            scheduleAutoHideIfNeeded()
+        }
     }
 
     private func syncInteractionAndWakeOverlays(animated: Bool = true) {
@@ -334,19 +363,35 @@ final class AppInfoProvider {
             ?? windowScenes.first
     }
 
+    private func isPrimaryHostWindow(_ window: UIWindow) -> Bool {
+        !(window is LCAgentOverlayWindow)
+    }
+
     @objc public var keyWindow: UIWindow? {
         if let scene = activeWindowScene {
-            if let key = scene.keyWindow ?? scene.windows.first(where: { $0.isKeyWindow }) {
+            if let key = scene.keyWindow, isPrimaryHostWindow(key) {
                 return key
             }
-            if let window = scene.windows.first(where: { !$0.isHidden }) ?? scene.windows.first {
+            if let key = scene.windows.first(where: { $0.isKeyWindow && isPrimaryHostWindow($0) }) {
+                return key
+            }
+            if let window = scene.windows.first(where: { !$0.isHidden && $0.windowLevel == .normal && isPrimaryHostWindow($0) }) {
+                return window
+            }
+            if let window = scene.windows.first(where: { !$0.isHidden && isPrimaryHostWindow($0) }) {
+                return window
+            }
+            if let window = scene.windows.first(where: { isPrimaryHostWindow($0) }) {
                 return window
             }
         }
-        return UIApplication.shared.connectedScenes
+        let hostWindows = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .flatMap { $0.windows }
-            .first(where: { $0.isKeyWindow })
+            .filter { isPrimaryHostWindow($0) }
+        return hostWindows.first(where: { $0.isKeyWindow })
+            ?? hostWindows.first(where: { !$0.isHidden && $0.windowLevel == .normal })
+            ?? hostWindows.first
     }
 
     public var safeAreaInsets: UIEdgeInsets {
@@ -602,9 +647,11 @@ final class AppInfoProvider {
         self.apps.removeAll { $0.appUUID == appUUID }
         
         if self.apps.isEmpty {
+            self.hasVisibleVirtualWindow = false
             self.hideDock()
         } else if self.isVisible {
             self.updateDockFrame()
+            self.updateAutoHideForWindowVisibility()
         }
     }
     
@@ -616,6 +663,7 @@ final class AppInfoProvider {
         
         self.isVisible = true
         self.isAutoHidden = false
+        self.hasVisibleVirtualWindow = computeHasVisibleVirtualWindow()
         
         let screenBounds = keyWindow.bounds
         let currentDockWidth = self.dockWidth
@@ -693,6 +741,17 @@ final class AppInfoProvider {
 
     func scheduleAutoHideIfNeeded() {
         cancelAutoHideTimer()
+        let visible = computeHasVisibleVirtualWindow()
+        if hasVisibleVirtualWindow != visible {
+            hasVisibleVirtualWindow = visible
+        }
+        guard visible else {
+            if isAutoHidden {
+                isAutoHidden = false
+                syncInteractionAndWakeOverlays()
+            }
+            return
+        }
         guard isVisible, isCollapsed, isDockHidden, isAutoHideEnabled, !isHideCollapsedDockEnabled, !isUserInteracting, !isAutoHidden else {
             return
         }
@@ -702,7 +761,11 @@ final class AppInfoProvider {
             Task { @MainActor [weak self] in
                 guard let self, self.autoHideGeneration == generation else { return }
                 self.autoHideWorkItem = nil
-                guard self.isVisible, self.isCollapsed, self.isDockHidden, self.isAutoHideEnabled, !self.isHideCollapsedDockEnabled, !self.isUserInteracting else {
+                let stillHasVisibleWindow = self.computeHasVisibleVirtualWindow()
+                if self.hasVisibleVirtualWindow != stillHasVisibleWindow {
+                    self.hasVisibleVirtualWindow = stillHasVisibleWindow
+                }
+                guard stillHasVisibleWindow, self.isVisible, self.isCollapsed, self.isDockHidden, self.isAutoHideEnabled, !self.isHideCollapsedDockEnabled, !self.isUserInteracting else {
                     return
                 }
                 self.isAutoHidden = true
@@ -846,11 +909,7 @@ final class AppInfoProvider {
         guard let targetView = findMultitaskView(withUUID: uuid) else {
             return false
         }
-        let targetWindow = targetView.window
-            ?? windowScene.keyWindow
-            ?? windowScene.windows.first(where: { $0.isKeyWindow })
-            ?? windowScene.windows.first(where: { !$0.isHidden })
-            ?? windowScene.windows.first
+        let targetWindow = targetView.window ?? self.keyWindow
         guard let window = targetWindow else {
             return false
         }
@@ -874,10 +933,7 @@ final class AppInfoProvider {
         let isMaximized = decoratedVC?.isMaximized ?? false
 
         if let decoratedVC {
-            let restoreSelector = NSSelectorFromString("restoreFromMinimize")
-            if decoratedVC.responds(to: restoreSelector) {
-                _ = decoratedVC.perform(restoreSelector)
-            }
+            decoratedVC.restoreFromMinimize()
         }
         
         // when a fullscreen multitask app is brought to front, optionally hide other windows
@@ -914,10 +970,15 @@ final class AppInfoProvider {
                     view.alpha = 1.0
                     view.transform = .identity
                     view.frame = origFrame
+                },
+                completion: { [weak self] _ in
+                    self?.updateAutoHideForWindowVisibility()
                 }
             )
+            self.updateAutoHideForWindowVisibility()
         } else {
             bringViewToFront(view, in: window)
+            self.updateAutoHideForWindowVisibility()
             
             UIView.animate(withDuration: Constants.shortAnimationDuration1, animations: {
                 let scale = Constants.bringToFrontScale
@@ -960,6 +1021,7 @@ final class AppInfoProvider {
             self.showDock()
         } else if self.isVisible {
             self.updateDockFrame()
+            self.updateAutoHideForWindowVisibility()
         }
     }
     
@@ -1255,9 +1317,12 @@ public struct MultitaskDockSwiftView: View {
             .opacity(
                 dockManager.isAutoHidden
                     ? 0.0
-                    : (dockManager.isDockHidden ? (hideCollapsedDock && dockManager.isCollapsed ? 0.0 : 0.4) : 1.0)
+                    : (dockManager.isDockHidden
+                        ? (hideCollapsedDock && dockManager.isCollapsed && dockManager.hasVisibleVirtualWindow ? 0.0 : 0.4)
+                        : 1.0)
             )
             .animation(.easeInOut(duration: 0.25), value: dockManager.isAutoHidden)
+            .animation(.easeInOut(duration: 0.25), value: dockManager.hasVisibleVirtualWindow)
             .position(x: g.size.width / 2, y: g.size.height / 2)
         }
         .ignoresSafeArea()

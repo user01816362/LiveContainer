@@ -13,62 +13,63 @@ struct LCPackageComponentsView: View {
     @State private var searchText = ""
     @State private var inspectedItem: LCPackageComponentItem?
 
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var hasAnyVisibleComponent: Bool {
         LCPackageComponentKind.allCases.contains { !matchingIndices(for: $0).isEmpty }
     }
 
     var body: some View {
-        Group {
-            if store.components.isEmpty {
-                List {
-                    Section {
-                        ContentUnavailableView(
-                            "No Frameworks or Extensions Found",
-                            systemImage: "shippingbox",
-                            description: Text("This bundle does not embed custom Frameworks, Dylibs, PlugIns, or Watch apps.")
-                        )
-                        .listRowBackground(Color.clear)
-                    }
-                    if hiddenSystemDylibCount > 0 {
+        List {
+            if !store.components.isEmpty {
+                ForEach(LCPackageComponentKind.allCases, id: \.self) { kind in
+                    let indices = matchingIndices(for: kind)
+                    if !indices.isEmpty {
                         Section {
-                            Text("\(hiddenSystemDylibCount) required system libraries (/System/Library, /usr/lib) not shown.")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            } else if !hasAnyVisibleComponent && !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ContentUnavailableView.search(text: searchText)
-            } else {
-                List {
-                    ForEach(LCPackageComponentKind.allCases, id: \.self) { kind in
-                        let indices = matchingIndices(for: kind)
-                        if !indices.isEmpty {
-                            Section {
-                                ForEach(indices, id: \.self) { idx in
-                                    componentRow(item: $store.components[idx])
-                                }
-                            } header: {
-                                Text("\(kind.sectionTitle) (\(indices.count))")
-                            } footer: {
-                                if kind == .linkedDylib && hiddenSystemDylibCount > 0 {
-                                    Text("\(hiddenSystemDylibCount) required system libraries (/System/Library, /usr/lib) not shown.")
-                                }
+                            ForEach(indices, id: \.self) { idx in
+                                componentRow(item: $store.components[idx])
+                            }
+                        } header: {
+                            Text("\(kind.sectionTitle) (\(indices.count))")
+                        } footer: {
+                            if kind == .linkedDylib && hiddenSystemDylibCount > 0 {
+                                Text("\(hiddenSystemDylibCount) required system libraries (/System/Library, /usr/lib) not shown.")
                             }
                         }
                     }
+                }
 
-                    if hiddenSystemDylibCount > 0 && matchingIndices(for: .linkedDylib).isEmpty {
-                        Section {
-                            Text("\(hiddenSystemDylibCount) required system libraries (/System/Library, /usr/lib) not shown.")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
+                if hiddenSystemDylibCount > 0 && hasAnyVisibleComponent && matchingIndices(for: .linkedDylib).isEmpty {
+                    Section {
+                        Text("\(hiddenSystemDylibCount) required system libraries (/System/Library, /usr/lib) not shown.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
         }
-        .searchable(text: $searchText, prompt: "Filter frameworks, dylibs, plugins")
+        .overlay {
+            if store.components.isEmpty {
+                ContentUnavailableView(
+                    "No Frameworks or Extensions Found",
+                    systemImage: "shippingbox",
+                    description: Text(
+                        hiddenSystemDylibCount > 0
+                            ? "This bundle does not embed custom Frameworks, Dylibs, PlugIns, or Watch apps. (\(hiddenSystemDylibCount) required system libraries not shown.)"
+                            : "This bundle does not embed custom Frameworks, Dylibs, PlugIns, or Watch apps."
+                    )
+                )
+            } else if !hasAnyVisibleComponent && isSearching {
+                ContentUnavailableView.search(text: searchText)
+            }
+        }
+        .searchable(
+            text: $searchText,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "Search frameworks, dylibs, plugins"
+        )
         .navigationTitle("Bundle Components")
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(item: $inspectedItem) { item in

@@ -58,8 +58,8 @@ enum LCMachOParser {
     private static let maxSectionsPerSegment: UInt32 = 1024
     private static let maxFatSlices: UInt32 = 64
 
-    // Custom LiveContainer marker for disabled TweakLoader command
-    private static let lcDisabledTweakLoaderCmd: UInt32 = 0x114514
+    // Custom LiveContainer marker for disabled ModuleLoader command
+    private static let lcDisabledModuleLoaderCmd: UInt32 = 0x114514
 
     // Code signature blob magics (big-endian)
     private static let csMagicEmbeddedSignature: UInt32 = 0xfade0cc0
@@ -77,7 +77,7 @@ enum LCMachOParser {
 
     /// Lists all inspectable Mach-O binaries inside an app bundle (main executable,
     /// embedded `.framework`s, `.dylib`s, and `PlugIns/*.appex` executables),
-    /// including `.disabled`-suffixed tweak payloads.
+    /// including `.disabled`-suffixed module payloads.
     static func listBundleTargets(
         bundleURL: URL,
         rootURL: URL? = nil,
@@ -348,7 +348,7 @@ enum LCMachOParser {
         var hasChainedFixups = false
         var hasExportsTrie = false
         var hasCodeSignature = false
-        var hasDisabledTweakLoaderMarker = false
+        var hasDisabledModuleLoaderMarker = false
 
         var codeSigDataOffset: UInt64?
         var codeSigDataSize: UInt64?
@@ -560,9 +560,9 @@ enum LCMachOParser {
                     summary = "\(nsyms) symbols, strtab \(strSz) B"
                 }
 
-            case lcDisabledTweakLoaderCmd:
-                hasDisabledTweakLoaderMarker = true
-                summary = "Disabled TweakLoader load command marker"
+            case lcDisabledModuleLoaderCmd:
+                hasDisabledModuleLoaderMarker = true
+                summary = "Disabled ModuleLoader load command marker"
 
             default:
                 summary = "\(rawCmdSize) B"
@@ -595,7 +595,7 @@ enum LCMachOParser {
             fixupsDecoder = LCMachOChainedFixupsDecoder(vmMap: vmMap)
         }
 
-        // Parse LC_CODE_SIGNATURE (SuperBlob, CodeDirectory, XML/DER Entitlements)
+        // Parse LC_CODE_SIGNATURE (SuperBlob, CodeDirectory, XML/DER Entitlements, CMS Certs, Special Slots)
         let codeSign: LCMachOCodeSignInfo
         if let csOff = codeSigDataOffset, let csSz = codeSigDataSize, csSz > 0 {
             codeSign = parseCodeSignature(
@@ -605,6 +605,7 @@ enum LCMachOParser {
                 relativeOffset: csOff,
                 size: csSz,
                 binaryURL: reader.url,
+                bundleRootURL: bundleRootURL,
                 probeKernelSignature: !needsSecurityScope && (slice.architectureName == "arm64" || slice.architectureName == "arm64e"),
                 diagnostics: &diagnostics
             )
@@ -669,7 +670,7 @@ enum LCMachOParser {
             usesARC: usesARC,
             hasStackCanary: hasStackCanary,
             isRestricted: isRestricted,
-            hasDisabledTweakLoaderMarker: hasDisabledTweakLoaderMarker
+            hasDisabledModuleLoaderMarker: hasDisabledModuleLoaderMarker
         )
 
         let findings = runCompatibilityDoctor(
@@ -813,6 +814,7 @@ enum LCMachOParser {
         relativeOffset: UInt64,
         size: UInt64,
         binaryURL: URL,
+        bundleRootURL: URL? = nil,
         probeKernelSignature: Bool,
         diagnostics: inout [String]
     ) -> LCMachOCodeSignInfo {
@@ -838,6 +840,8 @@ enum LCMachOParser {
         var cdHashHex: String?
         var hashTypeName: String?
         var selectedHashRank: UInt8 = 0
+        var selectedCDOffset: Int?
+        var selectedCDLength: Int?
         var csFlags: UInt32 = 0
         var entitlementsXML: String?
         var entitlementsSummary: [(key: String, value: String)] = []
@@ -847,6 +851,7 @@ enum LCMachOParser {
         var derEntitlementsDict: [String: Any]?
         var hasCMS = false
         var cmsSize = 0
+        var cmsPayload: Data?
 
         for idx in 0..<blobCount {
             let indexPos = 12 + idx * 8
@@ -871,6 +876,8 @@ enum LCMachOParser {
                 let hashRank: UInt8 = (hashType == 2 || hashType == 3) ? 3 : (hashType == 4 ? 4 : 1)
                 if hashRank >= selectedHashRank {
                     selectedHashRank = hashRank
+                    selectedCDOffset = blobOffset
+                    selectedCDLength = blobLen
                     csFlags = flags
                     hashTypeName = codeSignHashName(hashType)
 
@@ -913,6 +920,9 @@ enum LCMachOParser {
             } else if slotType == csSlotSignature && blobMagic == csMagicBlobWrapper {
                 cmsSize = max(0, blobLen - 8)
                 hasCMS = cmsSize > 0
+                if hasCMS {
+                    cmsPayload = Data(data[(blobOffset + 8)..<(blobOffset + blobLen)])
+                }
             }
         }
 
@@ -924,6 +934,28 @@ enum LCMachOParser {
                 merged.append((key: key, value: summarizeEntitlementValue(derDict[key])))
             }
             entitlementsSummary = merged.sorted { $0.key < $1.key }
+        }
+
+        let cmsCerts = cmsPayload.map { LCMachOCMSParser.parseCMSCertificates(from: $0) } ?? []
+        let effectiveBundleRoot: URL? = {
+            if let bundleRootURL { return bundleRootURL }
+            let parent = binaryURL.deletingLastPathComponent()
+            let ext = parent.pathExtension.lowercased()
+            if ext == "app" || ext == "framework" || ext == "appex" {
+                return parent
+            }
+            return nil
+        }()
+        let slotChecks: [LCMachOCodeDirectorySlotCheck]
+        if let cdOff = selectedCDOffset, let cdLen = selectedCDLength {
+            slotChecks = LCMachOCMSParser.verifyCodeDirectorySpecialSlots(
+                superBlobData: data,
+                codeDirectoryOffset: cdOff,
+                codeDirectoryLength: cdLen,
+                bundleRootURL: effectiveBundleRoot
+            )
+        } else {
+            slotChecks = []
         }
 
         let isAdHoc = (csFlags & 0x0002) != 0
@@ -950,7 +982,9 @@ enum LCMachOParser {
             derEntitlementsXML: derEntitlementsXML,
             hasCMSSignature: hasCMS,
             cmsSignatureSize: cmsSize,
-            kernelSignatureValid: kernelValid
+            kernelSignatureValid: kernelValid,
+            cmsSignerCertificates: cmsCerts,
+            codeDirectorySlotChecks: slotChecks
         )
     }
 
@@ -1260,7 +1294,7 @@ enum LCMachOParser {
             guard dep.kind != .id else { return dep }
             let path = dep.path
 
-            // Detect jailbreak-only paths or tweak substrate dependencies
+            // Detect jailbreak-only paths or module substrate dependencies
             if path.hasPrefix("/var/jb/") || path.hasPrefix("/Library/MobileSubstrate/")
                 || path.contains("CydiaSubstrate") || path.contains("libellekit") || path.contains("libhooker") {
                 return LCMachODylibDependency(
@@ -1269,7 +1303,7 @@ enum LCMachOParser {
                     kind: dep.kind,
                     currentVersion: dep.currentVersion,
                     compatibilityVersion: dep.compatibilityVersion,
-                    statusNote: "Jailbreak substrate path — LiveContainer redirects CydiaSubstrate/ElleKit via TweakLoader if supported; otherwise may fail to load.",
+                    statusNote: "Jailbreak substrate path — LiveContainer redirects CydiaSubstrate/ElleKit via ModuleLoader if supported; otherwise may fail to load.",
                     isPotentiallyBroken: true
                 )
             }
@@ -1406,21 +1440,24 @@ enum LCMachOParser {
             ))
         }
 
-        // 4. TweakLoader status
-        let hasTweakLoader = dylibs.contains { $0.path.localizedCaseInsensitiveContains("TweakLoader") }
-        if hasTweakLoader {
+        // 4. ModuleLoader status
+        let hasModuleLoader = dylibs.contains {
+            $0.path.localizedCaseInsensitiveContains("ModuleLoader")
+                || $0.path.localizedCaseInsensitiveContains("TweakLoader")
+        }
+        if hasModuleLoader {
             findings.append(LCMachOCompatibilityFinding(
-                id: "tweakloader",
+                id: "moduleloader",
                 severity: .ok,
-                title: "TweakLoader Linked",
-                detail: "TweakLoader.dylib is linked into this binary for tweak injection, spoof profiles, and live debugging."
+                title: "ModuleLoader Linked",
+                detail: "ModuleLoader.dylib is linked into this binary for module injection, spoof profiles, and live debugging."
             ))
-        } else if header.hasDisabledTweakLoaderMarker {
+        } else if header.hasDisabledModuleLoaderMarker {
             findings.append(LCMachOCompatibilityFinding(
-                id: "tweakloader",
+                id: "moduleloader",
                 severity: .warning,
-                title: "TweakLoader Injection Disabled",
-                detail: "Detected LiveContainer disabled-TweakLoader marker (0x114514). Tweaks, spoof profiles, and debug hooks are bypassed."
+                title: "ModuleLoader Injection Disabled",
+                detail: "Detected LiveContainer disabled-ModuleLoader marker (0x114514). Modules, spoof profiles, and debug hooks are bypassed."
             ))
         }
 
@@ -1670,7 +1707,7 @@ enum LCMachOParser {
         case UInt32(LC_BUILD_VERSION): return "LC_BUILD_VERSION"
         case UInt32(LC_DYLD_EXPORTS_TRIE): return "LC_DYLD_EXPORTS_TRIE"
         case UInt32(LC_DYLD_CHAINED_FIXUPS): return "LC_DYLD_CHAINED_FIXUPS"
-        case lcDisabledTweakLoaderCmd: return "LC_DISABLED_TWEAKLOADER"
+        case lcDisabledModuleLoaderCmd: return "LC_DISABLED_MODULELOADER"
         default: return String(format: "LC_0x%X", cmd)
         }
     }

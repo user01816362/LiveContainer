@@ -15,7 +15,7 @@ final class LCPackageEditorStore {
     var snapshot: LCPackageBundleSnapshot?
     var metadata: LCPackageMetadataDraft?
     var components: [LCPackageComponentItem] = []
-    var queuedTweaks: [LCPackageQueuedTweak] = []
+    var queuedModules: [LCPackageQueuedModule] = []
 
     var isLoading = true
     var isProcessing = false
@@ -25,15 +25,15 @@ final class LCPackageEditorStore {
     var actionError: String?
     var didHandOffSession = false
 
-    private(set) var activeAppTweakURLs: [URL] = []
+    private(set) var activeAppModuleURLs: [URL] = []
     private var didStartLoad = false
 
     init(session: LCPackageStagingSession) {
         self.session = session
     }
 
-    var activeAppTweaksCount: Int {
-        activeAppTweakURLs.count
+    var activeAppModulesCount: Int {
+        activeAppModuleURLs.count
     }
 
     var removedComponentsCount: Int {
@@ -48,7 +48,7 @@ final class LCPackageEditorStore {
         let hasEnabledSubstrate = components.contains {
             $0.isEnabled && ($0.name == "CydiaSubstrate.framework" || $0.name == "ElleKit.framework")
         }
-        return !hasEnabledSubstrate && queuedTweaks.contains(where: { $0.needsElleKit })
+        return !hasEnabledSubstrate && queuedModules.contains(where: { $0.needsElleKit })
     }
 
     func loadIfNeeded() async {
@@ -58,24 +58,24 @@ final class LCPackageEditorStore {
         loadError = nil
 
         do {
-            let folder = session.appTweakFolder
+            let folder = session.appModuleFolder
             async let snapshotTask = LCPackageStagingManager.inspectStagedBundle(
                 at: session.stagedAppURL,
                 mode: session.mode
             )
-            async let appTweaksTask = lcRunOffMain {
+            async let appModulesTask = lcRunOffMain {
                 guard let folder, !folder.isEmpty else { return [URL]() }
-                return LCTweakDependencyResolver.discoverLiveContainerTweaks(appTweakFolder: folder)
+                return LCModuleDependencyResolver.discoverLiveContainerModules(appModuleFolder: folder)
                     .filter { $0.isAppFolder }
                     .flatMap(\.urls)
             }
 
             let loaded = try await snapshotTask
-            let discoveredAppTweaks = try? await appTweaksTask
+            let discoveredAppModules = try? await appModulesTask
             self.snapshot = loaded
             self.metadata = loaded.metadata
             self.components = loaded.components
-            self.activeAppTweakURLs = discoveredAppTweaks ?? []
+            self.activeAppModuleURLs = discoveredAppModules ?? []
             self.isLoading = false
         } catch {
             self.loadError = error.localizedDescription
@@ -83,9 +83,9 @@ final class LCPackageEditorStore {
         }
     }
 
-    func addTweaks(from urls: [URL], sourceLabel: String) async {
+    func addModules(from urls: [URL], sourceLabel: String) async {
         let fm = FileManager.default
-        let queuedDir = session.stagingRootURL.appendingPathComponent("QueuedTweaks", isDirectory: true)
+        let queuedDir = session.stagingRootURL.appendingPathComponent("QueuedModules", isDirectory: true)
         for originalURL in urls {
             let targetURL: URL
             if sourceLabel == "Files" {
@@ -99,7 +99,7 @@ final class LCPackageEditorStore {
                     try fm.createDirectory(at: queuedDir, withIntermediateDirectories: true)
                     let destURL = queuedDir.appendingPathComponent(originalURL.lastPathComponent)
                     let stdDest = destURL.standardizedFileURL.path
-                    if queuedTweaks.contains(where: { $0.sourceURL.standardizedFileURL.path == stdDest }) {
+                    if queuedModules.contains(where: { $0.sourceURL.standardizedFileURL.path == stdDest }) {
                         continue
                     }
                     if fm.fileExists(atPath: destURL.path) {
@@ -116,29 +116,29 @@ final class LCPackageEditorStore {
             }
 
             let stdPath = targetURL.standardizedFileURL.path
-            if queuedTweaks.contains(where: { $0.sourceURL.standardizedFileURL.path == stdPath }) {
+            if queuedModules.contains(where: { $0.sourceURL.standardizedFileURL.path == stdPath }) {
                 continue
             }
             do {
-                let inspected = try await LCTweakDependencyResolver.inspectTweakFile(at: targetURL, sourceLabel: sourceLabel)
-                queuedTweaks.append(inspected)
+                let inspected = try await LCModuleDependencyResolver.inspectModuleFile(at: targetURL, sourceLabel: sourceLabel)
+                queuedModules.append(inspected)
             } catch {
                 actionError = error.localizedDescription
             }
         }
     }
 
-    func addAppActiveTweaks() async {
-        guard !activeAppTweakURLs.isEmpty else { return }
-        await addTweaks(from: activeAppTweakURLs, sourceLabel: "App Tweak")
+    func addAppActiveModules() async {
+        guard !activeAppModuleURLs.isEmpty else { return }
+        await addModules(from: activeAppModuleURLs, sourceLabel: "App Module")
     }
 
-    func removeTweaks(at offsets: IndexSet) {
-        queuedTweaks.remove(atOffsets: offsets)
+    func removeModules(at offsets: IndexSet) {
+        queuedModules.remove(atOffsets: offsets)
     }
 
-    func removeTweak(id: UUID) {
-        queuedTweaks.removeAll { $0.id == id }
+    func removeModule(id: UUID) {
+        queuedModules.removeAll { $0.id == id }
     }
 
     func removeAllExtensionsAndWatchApps() {
@@ -163,7 +163,7 @@ final class LCPackageEditorStore {
             metadata: metadata,
             removedComponentIDs: removedIDs,
             allComponents: components,
-            queuedTweaks: queuedTweaks
+            queuedModules: queuedModules
         )
     }
 
@@ -208,7 +208,7 @@ final class LCPackageEditorStore {
             progressStage = "Packaging unsigned IPA…"
 
             let baseName = plan.metadata.displayName.isEmpty ? (snapshot?.executableName ?? "App") : plan.metadata.displayName
-            let suffix = queuedTweaks.isEmpty ? "Standalone" : "Tweaked"
+            let suffix = queuedModules.isEmpty ? "Standalone" : "Modular"
             let ipaURL = try await LCPackagePatchPipeline.packageStandaloneIPA(
                 stagedAppURL: session.stagedAppURL,
                 outputFileName: "\(baseName)-\(suffix).ipa"
@@ -231,8 +231,8 @@ struct LCPackageEditorView: View {
     let onPreInstallReady: ((LCPackageStagingSession) -> Void)?
     let onStandaloneExportReady: ((URL) -> Void)?
 
-    @State private var showTweakFileImporter = false
-    @State private var showLiveContainerTweaksPicker = false
+    @State private var showModuleFileImporter = false
+    @State private var showLiveContainerModulesPicker = false
 
     init(
         session: LCPackageStagingSession,
@@ -296,22 +296,22 @@ struct LCPackageEditorView: View {
                 Text(store.actionError ?? "")
             }
             .betterFileImporter(
-                isPresented: $showTweakFileImporter,
+                isPresented: $showModuleFileImporter,
                 types: [.dylib, .deb, .lcFramework, .zipArchive, .ipa, .tipa, .tarArchiveCompat, .gzArchive, .tgzArchive, .xzArchive, .bz2Archive],
                 multiple: true,
                 callback: { urls in
-                    Task { await store.addTweaks(from: urls, sourceLabel: "Files") }
+                    Task { await store.addModules(from: urls, sourceLabel: "Files") }
                 },
                 onDismiss: {
-                    showTweakFileImporter = false
+                    showModuleFileImporter = false
                 }
             )
-            .sheet(isPresented: $showLiveContainerTweaksPicker) {
-                LCLiveContainerTweakPickerSheet(
-                    appTweakFolder: store.session.appTweakFolder,
-                    alreadySelectedURLs: Set(store.queuedTweaks.map { $0.sourceURL.standardizedFileURL.path }),
+            .sheet(isPresented: $showLiveContainerModulesPicker) {
+                LCLiveContainerModulePickerSheet(
+                    appModuleFolder: store.session.appModuleFolder,
+                    alreadySelectedURLs: Set(store.queuedModules.map { $0.sourceURL.standardizedFileURL.path }),
                     onSelect: { urls, sourceLabel in
-                        Task { await store.addTweaks(from: urls, sourceLabel: sourceLabel) }
+                        Task { await store.addModules(from: urls, sourceLabel: sourceLabel) }
                     }
                 )
             }
@@ -329,36 +329,36 @@ struct LCPackageEditorView: View {
 
             Section {
                 NavigationLink {
-                    LCPackageTweaksSectionView(
+                    LCPackageModulesSectionView(
                         store: store,
-                        onPickFromLiveContainer: { showLiveContainerTweaksPicker = true },
-                        onPickFromFiles: { showTweakFileImporter = true }
+                        onPickFromLiveContainer: { showLiveContainerModulesPicker = true },
+                        onPickFromFiles: { showModuleFileImporter = true }
                     )
                 } label: {
                     LabeledContent {
-                        Text(store.queuedTweaks.isEmpty ? "None" : "\(store.queuedTweaks.count)")
+                        Text(store.queuedModules.isEmpty ? "None" : "\(store.queuedModules.count)")
                             .foregroundStyle(.secondary)
                     } label: {
-                        Label("Tweaks & Dylibs to Inject", systemImage: "syringe")
+                        Label("Modules & Dylibs to Inject", systemImage: "syringe")
                     }
                 }
 
-                if store.session.mode == .standaloneExport && store.activeAppTweaksCount > 0 {
+                if store.session.mode == .standaloneExport && store.activeAppModulesCount > 0 {
                     Button {
-                        Task { await store.addAppActiveTweaks() }
+                        Task { await store.addAppActiveModules() }
                     } label: {
-                        Label("Add App's Active Tweaks (\(store.activeAppTweaksCount))", systemImage: "wand.and.stars")
+                        Label("Add App's Active Modules (\(store.activeAppModulesCount))", systemImage: "wand.and.stars")
                     }
                 }
 
                 Button {
-                    showLiveContainerTweaksPicker = true
+                    showLiveContainerModulesPicker = true
                 } label: {
-                    Label("Add from LiveContainer Tweaks", systemImage: "folder.badge.plus")
+                    Label("Add from LiveContainer Modules", systemImage: "folder.badge.plus")
                 }
 
                 Button {
-                    showTweakFileImporter = true
+                    showModuleFileImporter = true
                 } label: {
                     Label("Import .dylib / .framework / .deb", systemImage: "doc.badge.plus")
                 }
@@ -369,7 +369,7 @@ struct LCPackageEditorView: View {
                         .foregroundStyle(.green)
                 }
             } header: {
-                Text("Inject Tweaks")
+                Text("Inject Modules")
             }
 
             Section {

@@ -1608,6 +1608,7 @@ struct LCAgentSessionThread: Identifiable, Codable, Equatable, Sendable {
     var totalOutputTokens: Int
     var lastError: String?
     var wasInterrupted: Bool
+    var loadedToolGroups: Set<LCAgentToolGroup>
 
     init(
         id: UUID = UUID(),
@@ -1620,7 +1621,8 @@ struct LCAgentSessionThread: Identifiable, Codable, Equatable, Sendable {
         totalInputTokens: Int = 0,
         totalOutputTokens: Int = 0,
         lastError: String? = nil,
-        wasInterrupted: Bool = false
+        wasInterrupted: Bool = false,
+        loadedToolGroups: Set<LCAgentToolGroup> = []
     ) {
         self.id = id
         self.title = title
@@ -1633,6 +1635,38 @@ struct LCAgentSessionThread: Identifiable, Codable, Equatable, Sendable {
         self.totalOutputTokens = totalOutputTokens
         self.lastError = lastError
         self.wasInterrupted = wasInterrupted
+        self.loadedToolGroups = loadedToolGroups
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case projectId
+        case createdAt
+        case updatedAt
+        case messages
+        case fileChanges
+        case totalInputTokens
+        case totalOutputTokens
+        case lastError
+        case wasInterrupted
+        case loadedToolGroups
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.projectId = try container.decodeIfPresent(String.self, forKey: .projectId)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        self.messages = try container.decode([LCAgentMessage].self, forKey: .messages)
+        self.fileChanges = try container.decodeIfPresent([LCAgentFileChangeSummary].self, forKey: .fileChanges) ?? []
+        self.totalInputTokens = try container.decodeIfPresent(Int.self, forKey: .totalInputTokens) ?? 0
+        self.totalOutputTokens = try container.decodeIfPresent(Int.self, forKey: .totalOutputTokens) ?? 0
+        self.lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
+        self.wasInterrupted = try container.decodeIfPresent(Bool.self, forKey: .wasInterrupted) ?? false
+        self.loadedToolGroups = try container.decodeIfPresent(Set<LCAgentToolGroup>.self, forKey: .loadedToolGroups) ?? []
     }
 
     var summary: LCAgentSessionSummary {
@@ -1816,15 +1850,42 @@ enum LCJSONValue: Codable, Equatable, Sendable {
     }
 }
 
+enum LCAgentToolExecutionMode: String, Codable, Equatable, Hashable, Sendable {
+    case parallelReadOnly
+    case serialMutating
+    case interactive
+}
+
+enum LCAgentToolGroup: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case core
+    case binaryRE = "binary_re"
+    case debugRuntime = "debug_runtime"
+    case appOpsContainers = "app_ops_containers"
+    case studioIDE = "studio_ide"
+}
+
 struct LCAgentToolDefinition: Sendable {
     let name: String
     let description: String
     let inputSchema: [String: LCJSONValue]
+    let executionMode: LCAgentToolExecutionMode
+    let group: LCAgentToolGroup
+    let deferLoading: Bool
 
-    init(name: String, description: String, inputSchema: [String: LCJSONValue]) {
+    init(
+        name: String,
+        description: String,
+        inputSchema: [String: LCJSONValue],
+        executionMode: LCAgentToolExecutionMode = .serialMutating,
+        group: LCAgentToolGroup = .core,
+        deferLoading: Bool = false
+    ) {
         self.name = name
         self.description = description
         self.inputSchema = inputSchema
+        self.executionMode = executionMode
+        self.group = group
+        self.deferLoading = deferLoading
     }
 }
 

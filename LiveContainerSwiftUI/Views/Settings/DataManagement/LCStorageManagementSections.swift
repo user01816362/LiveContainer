@@ -4,7 +4,7 @@ private enum LCStorageSummaryCategory {
     case appBundle
     case containers
     case appGroup
-    case tweaks
+    case modules
     case dumps
     case temporaryFiles
     case other
@@ -24,8 +24,8 @@ private struct LCStorageSummaryDisplayItem: Identifiable {
             return "lc.storage.containers".loc
         case .appGroup:
             return "lc.storage.appGroupData".loc
-        case .tweaks:
-            return "lc.storage.tweaks".loc
+        case .modules:
+            return "lc.storage.modules".loc
         case .dumps:
             return "Binary Dumps"
         case .temporaryFiles:
@@ -43,7 +43,7 @@ private struct LCStorageSummaryDisplayItem: Identifiable {
             return .green
         case .appGroup:
             return .purple
-        case .tweaks:
+        case .modules:
             return .pink
         case .dumps:
             return .indigo
@@ -184,8 +184,8 @@ struct LCStorageSummarySection: View {
         if breakdown.appGroupSize > 0 {
             items.append(LCStorageSummaryDisplayItem(category: .appGroup, size: breakdown.appGroupSize))
         }
-        if breakdown.tweaksSize > 0 {
-            items.append(LCStorageSummaryDisplayItem(category: .tweaks, size: breakdown.tweaksSize))
+        if breakdown.modulesSize > 0 {
+            items.append(LCStorageSummaryDisplayItem(category: .modules, size: breakdown.modulesSize))
         }
         if breakdown.dumpsSize > 0 {
             items.append(LCStorageSummaryDisplayItem(category: .dumps, size: breakdown.dumpsSize))
@@ -429,7 +429,7 @@ private struct LCAppStorageDetailView: View {
                     Task { await cleanAppCache() }
                 } label: {
                     HStack {
-                        Label("Clean Cache & Temp", systemImage: "sparkles")
+                        Label("Clean Cache & Temp", systemImage: "eraser.line.dashed")
                         Spacer()
                         if isCleaning {
                             ProgressView()

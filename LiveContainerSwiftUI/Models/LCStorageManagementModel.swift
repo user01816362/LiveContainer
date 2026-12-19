@@ -28,7 +28,7 @@ struct LCStorageBreakdown: Sendable {
     let containersSize: Int64
     let temporaryFilesSize: Int64
     let appGroupSize: Int64
-    let tweaksSize: Int64
+    let modulesSize: Int64
     let dumpsSize: Int64
     let otherSize: Int64
     let reclaimableCacheAndTempSize: Int64
@@ -125,7 +125,7 @@ final class LCStorageManagementModel: ObservableObject {
         case containers
         case temporaryFiles
         case appGroup
-        case tweaks
+        case modules
         case dumps
     }
 
@@ -140,7 +140,7 @@ final class LCStorageManagementModel: ObservableObject {
 
         let knownRoots = uniquePaths([LCPath.docPath, LCPath.lcGroupDocPath])
         let appGroupRoots = uniquePaths([LCPath.appGroupPath, LCPath.lcGroupAppGroupPath])
-        let tweakRoots = uniquePaths([LCPath.tweakPath, LCPath.lcGroupTweakPath])
+        let moduleRoots = uniquePaths([LCPath.modulePath, LCPath.lcGroupModulePath])
         let dumpRoots = uniquePaths([LCPath.dumpsPath, LCPath.lcGroupDumpsPath])
 
         sizesByCategory[.appBundle] = 0
@@ -186,8 +186,8 @@ final class LCStorageManagementModel: ObservableObject {
             }
 
             group.addTask(priority: .utility) {
-                // Surface tweaks as a top-level bucket so managed tweak storage does not disappear into Other.
-                (.tweaks, try await calculateCombinedSize(of: tweakRoots))
+                // Surface modules as a top-level bucket so managed module storage does not disappear into Other.
+                (.modules, try await calculateCombinedSize(of: moduleRoots))
             }
 
             group.addTask(priority: .utility) {
@@ -203,7 +203,7 @@ final class LCStorageManagementModel: ObservableObject {
         let containersSize = sizesByCategory[.containers] ?? 0
         let temporaryFilesSize = sizesByCategory[.temporaryFiles] ?? 0
         let appGroupSize = sizesByCategory[.appGroup] ?? 0
-        let tweaksSize = sizesByCategory[.tweaks] ?? 0
+        let modulesSize = sizesByCategory[.modules] ?? 0
         let dumpsSize = sizesByCategory[.dumps] ?? 0
         let knownRootsSize = try await calculateCombinedSize(of: knownRoots)
         var librarySize: Int64 = 0
@@ -212,7 +212,7 @@ final class LCStorageManagementModel: ObservableObject {
         }
 
         // Subtract only container bytes located inside knownRoots (excluding host-tmp bytes) so residual Other stays exact.
-        let residualOtherSize = max(0, knownRootsSize - appBundleSize - containersOnDocRootsSize - appGroupSize - tweaksSize - dumpsSize)
+        let residualOtherSize = max(0, knownRootsSize - appBundleSize - containersOnDocRootsSize - appGroupSize - modulesSize - dumpsSize)
         let otherSize = residualOtherSize + librarySize
 
         let deviceAvailableBytes: Int64? = {
@@ -221,12 +221,12 @@ final class LCStorageManagementModel: ObservableObject {
         }()
 
         return LCStorageBreakdown(
-            totalSize: appBundleSize + containersSize + temporaryFilesSize + appGroupSize + tweaksSize + dumpsSize + otherSize,
+            totalSize: appBundleSize + containersSize + temporaryFilesSize + appGroupSize + modulesSize + dumpsSize + otherSize,
             appBundleSize: appBundleSize,
             containersSize: containersSize,
             temporaryFilesSize: temporaryFilesSize,
             appGroupSize: appGroupSize,
-            tweaksSize: tweaksSize,
+            modulesSize: modulesSize,
             dumpsSize: dumpsSize,
             otherSize: otherSize,
             reclaimableCacheAndTempSize: reclaimableCacheAndTempSize,

@@ -66,8 +66,8 @@ struct LCTabView: View {
             .badge(sharedModel.multiLCStatus == 2 ? 0 : sourcesViewModel.availableUpdates.count)
 
             if sharedModel.multiLCStatus != 2 {
-                Tab("lc.tabView.tweaks".loc, systemImage: "wrench.and.screwdriver", value: LCTabIdentifier.tweaks) {
-                    LCTweaksView()
+                Tab("lc.tabView.modules".loc, systemImage: "wrench.and.screwdriver", value: LCTabIdentifier.modules) {
+                    LCModulesView()
                         .safeAreaInset(edge: .bottom, spacing: 0) {
                             LCDownloadPillBar()
                         }
@@ -102,6 +102,7 @@ struct LCTabView: View {
                 }
         }
         .onChange(of: sharedModel.isStudioPresented) { _, isPresented in
+            LCAgentOverlayManager.shared.setTemporarilyHiddenForStudio(isPresented)
             if isPresented {
                 agentManager.ensureLoaded()
                 if sharedModel.activeStudioSection != .agent || agentManager.statusSummary.hasPendingQuestions {
@@ -207,6 +208,7 @@ struct LCTabView: View {
         }
         .onAppear {
             MultitaskWindowManager.openWindowAction = openWindow
+            LCAgentOverlayManager.shared.setTemporarilyHiddenForStudio(sharedModel.isStudioPresented)
         }
         .task {
             MultitaskWindowManager.openWindowAction = openWindow

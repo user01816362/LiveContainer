@@ -9,7 +9,7 @@
 import Foundation
 
 /// High-level semantic classification for a filesystem item inside an app bundle,
-/// data container, or tweaks folder.
+/// data container, or modules folder.
 enum LCFileKind: String, Hashable, Sendable {
     case directory
     case bundle          // .app, .framework, .appex, .bundle
@@ -164,4 +164,38 @@ struct LCHexPage: Sendable {
     let offset: UInt64
     let fileSize: UInt64
     let data: Data
+}
+
+/// Structured forensic inspection report for compiled resources (`Assets.car`, `.nib`,
+/// `.zst`/`.deb`) and cross-platform runtime payloads (Unity IL2CPP, Hermes `.hbc`,
+/// Flutter AOT, Capacitor/Cordova, Xamarin/.NET, CoreData, Realm, MMKV).
+struct LCResourceInspectionReport: Hashable, Sendable {
+    let format: String
+    let summary: String
+    let metadata: [String: String]
+    let items: [String]
+
+    /// Renders this inspection report as a clean, readable text summary for File Explorer previewing.
+    var formattedReportText: String {
+        var lines: [String] = []
+        lines.append("=== \(format) ===")
+        lines.append(summary)
+        if !metadata.isEmpty {
+            lines.append("")
+            lines.append("Metadata:")
+            for key in metadata.keys.sorted() {
+                if let value = metadata[key], !value.isEmpty {
+                    lines.append("  \(key): \(value)")
+                }
+            }
+        }
+        if !items.isEmpty {
+            lines.append("")
+            lines.append("Items (\(items.count)):")
+            for item in items {
+                lines.append("  • \(item)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
 }

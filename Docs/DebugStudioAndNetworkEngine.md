@@ -1,13 +1,13 @@
 # LiveContainer Debug Studio & JIT-Less Network Engine
 
-LiveContainer includes an in-process **JIT-Less Developer Instrumentation Agent** inside `TweakLoader` paired with a modular **iOS 27 Liquid Glass Debug Studio** (`LiveContainerSwiftUI/Views/DebugMode/`). Everything operates without JIT, debugserver attachment, or Man-in-the-Middle proxy configuration.
+LiveContainer includes an in-process **JIT-Less Developer Instrumentation Agent** inside `ModuleLoader` paired with a modular **iOS 27 Liquid Glass Debug Studio** (`LiveContainerSwiftUI/Views/DebugMode/`). Everything operates without JIT, debugserver attachment, or Man-in-the-Middle proxy configuration.
 
 ---
 
 ## Architecture Overview
 
 ```text
-TweakLoader/
+ModuleLoader/
 ├── LCDebugAgent.m                # HTTP + SSE server, Mac LAN Console, UI/Log/Crash/OSLog hooks
 └── NetworkEngine/
     ├── LCDebugNetworkTypes.h/.m      # Runtime class safety, swizzle helpers, compression, cURL, models

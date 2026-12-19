@@ -30,6 +30,7 @@ struct LCBinaryHeadersSection: View {
     let errorMessage: String?
     let onReload: () -> Void
     let onShareHeaderFile: (URL) -> Void
+    var onJumpToDisassembly: ((UInt64) -> Void)? = nil
 
     @State private var subtab: LCBinaryHeadersSubtab = .classes
     @State private var searchQuery = ""
@@ -80,35 +81,46 @@ struct LCBinaryHeadersSection: View {
                         classes: filteredClasses,
                         allClasses: objcDump?.classes ?? [],
                         allProtocols: objcDump?.protocols ?? [],
-                        onShareHeaderFile: onShareHeaderFile
+                        onShareHeaderFile: onShareHeaderFile,
+                        onJumpToDisassembly: onJumpToDisassembly
                     )
                 case .protocols:
                     LCObjCProtocolsListView(
                         protocols: filteredProtocols,
                         allClasses: objcDump?.classes ?? [],
                         allProtocols: objcDump?.protocols ?? [],
-                        onShareHeaderFile: onShareHeaderFile
+                        onShareHeaderFile: onShareHeaderFile,
+                        onJumpToDisassembly: onJumpToDisassembly
                     )
                 case .categories:
                     LCObjCCategoriesListView(
                         categories: filteredCategories,
                         allClasses: objcDump?.classes ?? [],
                         allProtocols: objcDump?.protocols ?? [],
-                        onShareHeaderFile: onShareHeaderFile
+                        onShareHeaderFile: onShareHeaderFile,
+                        onJumpToDisassembly: onJumpToDisassembly
                     )
                 case .swift:
-                    LCSwiftTypesListView(types: filteredSwiftTypes)
+                    LCSwiftTypesListView(
+                        types: filteredSwiftTypes,
+                        conformances: filteredSwiftConformances,
+                        associatedTypes: filteredSwiftAssociatedTypes,
+                        allConformances: swiftMetadata?.conformances ?? [],
+                        allAssociatedTypes: swiftMetadata?.associatedTypes ?? [],
+                        searchQuery: searchQuery
+                    )
                 case .hierarchy:
                     LCObjCHierarchyListView(
                         classes: objcDump?.classes ?? [],
                         allProtocols: objcDump?.protocols ?? [],
                         searchQuery: searchQuery,
-                        onShareHeaderFile: onShareHeaderFile
+                        onShareHeaderFile: onShareHeaderFile,
+                        onJumpToDisassembly: onJumpToDisassembly
                     )
                 }
             }
         }
-        .searchable(text: $searchQuery, prompt: "Search classes, methods, Swift types")
+        .searchable(text: $searchQuery, prompt: "Search classes, methods, Swift types & conformances")
     }
 
     private func badgeTitle(for tab: LCBinaryHeadersSubtab) -> String {
@@ -116,7 +128,10 @@ struct LCBinaryHeadersSection: View {
         case .classes: return "Classes (\(objcDump?.classes.count ?? 0))"
         case .protocols: return "Protocols (\(objcDump?.protocols.count ?? 0))"
         case .categories: return "Categories (\(objcDump?.categories.count ?? 0))"
-        case .swift: return "Swift (\(swiftMetadata?.types.count ?? 0))"
+        case .swift:
+            let typeCount = swiftMetadata?.types.count ?? 0
+            let totalSwift = typeCount + (swiftMetadata?.conformances.count ?? 0) + (swiftMetadata?.associatedTypes.count ?? 0)
+            return "Swift (\(typeCount > 0 ? typeCount : totalSwift))"
         case .hierarchy: return "Hierarchy"
         }
     }
@@ -165,6 +180,30 @@ struct LCBinaryHeadersSection: View {
                 || type.fields.contains { $0.name.localizedCaseInsensitiveContains(q) }
         }
     }
+
+    private var filteredSwiftConformances: [LCSwiftConformanceInfo] {
+        let items = swiftMetadata?.conformances ?? []
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return items }
+        return items.filter { conf in
+            conf.typeName.localizedCaseInsensitiveContains(q)
+                || conf.protocolName.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    private var filteredSwiftAssociatedTypes: [LCSwiftAssociatedTypeInfo] {
+        let items = swiftMetadata?.associatedTypes ?? []
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return items }
+        return items.filter { assoc in
+            assoc.conformingTypeName.localizedCaseInsensitiveContains(q)
+                || assoc.protocolName.localizedCaseInsensitiveContains(q)
+                || assoc.mappings.contains { key, value in
+                    key.localizedCaseInsensitiveContains(q)
+                        || value.localizedCaseInsensitiveContains(q)
+                }
+        }
+    }
 }
 
 // MARK: - Nominal Subviews for ObjC & Swift Lists
@@ -174,6 +213,7 @@ private struct LCObjCClassesListView: View {
     let allClasses: [LCObjCClassInfo]
     let allProtocols: [LCObjCProtocolInfo]
     let onShareHeaderFile: (URL) -> Void
+    let onJumpToDisassembly: ((UInt64) -> Void)?
 
     var body: some View {
         if classes.isEmpty {
@@ -193,7 +233,8 @@ private struct LCObjCClassesListView: View {
                         memberSummary: "\(cls.properties.count) props · \(cls.instanceMethods.count + cls.classMethods.count) methods · \(cls.ivars.count) ivars",
                         allClasses: allClasses,
                         allProtocols: allProtocols,
-                        onShareHeaderFile: onShareHeaderFile
+                        onShareHeaderFile: onShareHeaderFile,
+                        onJumpToDisassembly: onJumpToDisassembly
                     )
                 } label: {
                     VStack(alignment: .leading, spacing: 3) {
@@ -235,6 +276,7 @@ private struct LCObjCProtocolsListView: View {
     let allClasses: [LCObjCClassInfo]
     let allProtocols: [LCObjCProtocolInfo]
     let onShareHeaderFile: (URL) -> Void
+    let onJumpToDisassembly: ((UInt64) -> Void)?
 
     var body: some View {
         if protocols.isEmpty {
@@ -252,7 +294,8 @@ private struct LCObjCProtocolsListView: View {
                         memberSummary: "\(proto.properties.count) props · \(count) methods",
                         allClasses: allClasses,
                         allProtocols: allProtocols,
-                        onShareHeaderFile: onShareHeaderFile
+                        onShareHeaderFile: onShareHeaderFile,
+                        onJumpToDisassembly: onJumpToDisassembly
                     )
                 } label: {
                     VStack(alignment: .leading, spacing: 3) {
@@ -275,6 +318,7 @@ private struct LCObjCCategoriesListView: View {
     let allClasses: [LCObjCClassInfo]
     let allProtocols: [LCObjCProtocolInfo]
     let onShareHeaderFile: (URL) -> Void
+    let onJumpToDisassembly: ((UInt64) -> Void)?
 
     var body: some View {
         if categories.isEmpty {
@@ -290,7 +334,8 @@ private struct LCObjCCategoriesListView: View {
                         memberSummary: "\(cat.properties.count) props · \(cat.instanceMethods.count + cat.classMethods.count) methods",
                         allClasses: allClasses,
                         allProtocols: allProtocols,
-                        onShareHeaderFile: onShareHeaderFile
+                        onShareHeaderFile: onShareHeaderFile,
+                        onJumpToDisassembly: onJumpToDisassembly
                     )
                 } label: {
                     VStack(alignment: .leading, spacing: 3) {
@@ -308,39 +353,165 @@ private struct LCObjCCategoriesListView: View {
     }
 }
 
+private enum LCSwiftMetadataScope: String, CaseIterable, Identifiable {
+    case all = "All"
+    case types = "Types"
+    case conformances = "Conformances"
+    case associatedTypes = "Assoc Types"
+
+    var id: String { rawValue }
+}
+
 private struct LCSwiftTypesListView: View {
     let types: [LCSwiftTypeInfo]
+    let conformances: [LCSwiftConformanceInfo]
+    let associatedTypes: [LCSwiftAssociatedTypeInfo]
+    let allConformances: [LCSwiftConformanceInfo]
+    let allAssociatedTypes: [LCSwiftAssociatedTypeInfo]
+    let searchQuery: String
+
+    @State private var scope: LCSwiftMetadataScope = .all
+
+    private var hasAnyFilteredContent: Bool {
+        switch scope {
+        case .all:
+            return !types.isEmpty || !conformances.isEmpty || !associatedTypes.isEmpty
+        case .types:
+            return !types.isEmpty
+        case .conformances:
+            return !conformances.isEmpty
+        case .associatedTypes:
+            return !associatedTypes.isEmpty
+        }
+    }
+
+    private var shownTypes: [LCSwiftTypeInfo] {
+        guard scope == .all || scope == .types else { return [] }
+        let cap = scope == .all ? 400 : 2000
+        return types.count > cap ? Array(types.prefix(cap)) : types
+    }
+
+    private var shownConformances: [LCSwiftConformanceInfo] {
+        guard scope == .all || scope == .conformances else { return [] }
+        let cap = scope == .all ? 250 : 2000
+        return conformances.count > cap ? Array(conformances.prefix(cap)) : conformances
+    }
+
+    private var shownAssociatedTypes: [LCSwiftAssociatedTypeInfo] {
+        guard scope == .all || scope == .associatedTypes else { return [] }
+        let cap = scope == .all ? 250 : 2000
+        return associatedTypes.count > cap ? Array(associatedTypes.prefix(cap)) : associatedTypes
+    }
 
     var body: some View {
-        if types.isEmpty {
-            ContentUnavailableView("No Swift Metadata", systemImage: "swift", description: Text("No __swift5_types or __swift5_proto descriptors found in this binary."))
-        } else {
-            List(types) { type in
-                NavigationLink {
-                    LCSwiftTypeDetailView(type: type)
-                } label: {
-                    HStack(spacing: 8) {
-                        Text(type.kind.rawValue)
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(kindColor(type.kind))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(kindColor(type.kind).opacity(0.14), in: .capsule)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(type.name)
-                                .font(.system(.subheadline, design: .monospaced))
-                                .lineLimit(1)
-                            if !type.fields.isEmpty {
-                                Text("\(type.fields.count) \(type.kind == .enumType ? "cases" : "fields")")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+            if !allConformances.isEmpty || !allAssociatedTypes.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(LCSwiftMetadataScope.allCases) { item in
+                            Button(scopeLabel(for: item)) {
+                                scope = item
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.mini)
+                            .tint(scope == item ? .accentColor : .secondary)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 4)
+                }
+            }
+
+            if !hasAnyFilteredContent {
+                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ContentUnavailableView.search(text: searchQuery)
+                } else {
+                    ContentUnavailableView(
+                        "No Swift Metadata",
+                        systemImage: "swift",
+                        description: Text("No __swift5_types, __swift5_protos, __swift5_proto, or __swift5_assocty descriptors found in this binary.")
+                    )
+                }
+            } else {
+                List {
+                    let visibleTypes = shownTypes
+                    if !visibleTypes.isEmpty {
+                        Section("Types (\(visibleTypes.count == types.count ? "\(types.count)" : "\(visibleTypes.count) of \(types.count)"))") {
+                            ForEach(visibleTypes) { type in
+                                NavigationLink {
+                                    LCSwiftTypeDetailView(
+                                        type: type,
+                                        conformances: matchingConformances(for: type.name),
+                                        associatedTypes: matchingAssociatedTypes(for: type.name)
+                                    )
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(type.kind.rawValue)
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(kindColor(type.kind))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(kindColor(type.kind).opacity(0.14), in: .capsule)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(type.name)
+                                                .font(.system(.subheadline, design: .monospaced))
+                                                .lineLimit(1)
+                                            if !type.fields.isEmpty {
+                                                Text("\(type.fields.count) \(type.kind == .enumType ? "cases" : "fields")")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                }
                             }
                         }
                     }
-                    .padding(.vertical, 2)
+
+                    let visibleConformances = shownConformances
+                    if !visibleConformances.isEmpty {
+                        Section("Protocol Conformances (\(visibleConformances.count == conformances.count ? "\(conformances.count)" : "\(visibleConformances.count) of \(conformances.count)"))") {
+                            ForEach(visibleConformances) { conf in
+                                LCSwiftConformanceRow(conformance: conf)
+                            }
+                        }
+                    }
+
+                    let visibleAssoc = shownAssociatedTypes
+                    if !visibleAssoc.isEmpty {
+                        Section("Associated Types (\(visibleAssoc.count == associatedTypes.count ? "\(associatedTypes.count)" : "\(visibleAssoc.count) of \(associatedTypes.count)"))") {
+                            ForEach(visibleAssoc) { assoc in
+                                LCSwiftAssociatedTypeRow(associatedType: assoc)
+                            }
+                        }
+                    }
                 }
+                .listStyle(.insetGrouped)
             }
-            .listStyle(.insetGrouped)
+        }
+    }
+
+    private func scopeLabel(for item: LCSwiftMetadataScope) -> String {
+        switch item {
+        case .all: return "All"
+        case .types: return "Types (\(types.count))"
+        case .conformances: return "Conformances (\(conformances.count))"
+        case .associatedTypes: return "Assoc Types (\(associatedTypes.count))"
+        }
+    }
+
+    private func matchingConformances(for typeName: String) -> [LCSwiftConformanceInfo] {
+        allConformances.filter { conf in
+            conf.typeName == typeName || typeName.hasSuffix(".\(conf.typeName)") || conf.typeName.hasSuffix(".\(typeName)")
+        }
+    }
+
+    private func matchingAssociatedTypes(for typeName: String) -> [LCSwiftAssociatedTypeInfo] {
+        allAssociatedTypes.filter { assoc in
+            assoc.conformingTypeName == typeName
+                || typeName.hasSuffix(".\(assoc.conformingTypeName)")
+                || assoc.conformingTypeName.hasSuffix(".\(typeName)")
         }
     }
 
@@ -350,6 +521,79 @@ private struct LCSwiftTypesListView: View {
         case .classType: return .purple
         case .enumType: return .orange
         case .protocolType: return .teal
+        }
+    }
+}
+
+private struct LCSwiftConformanceRow: View {
+    let conformance: LCSwiftConformanceInfo
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Text(conformance.typeName)
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    .lineLimit(1)
+                Text(":")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                Text(conformance.protocolName)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.teal)
+                    .lineLimit(1)
+            }
+            Text(String(format: "0x%llX", conformance.vmAddress))
+                .font(.caption2.monospaced())
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 2)
+        .contextMenu {
+            Button("Copy Conformance", systemImage: "doc.on.doc") {
+                UIPasteboard.general.string = "extension \(conformance.typeName): \(conformance.protocolName) {}"
+            }
+        }
+    }
+}
+
+private struct LCSwiftAssociatedTypeRow: View {
+    let associatedType: LCSwiftAssociatedTypeInfo
+
+    private var sortedMappings: [(key: String, value: String)] {
+        associatedType.mappings
+            .map { (key: $0.key, value: $0.value) }
+            .sorted { $0.key < $1.key }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Text(associatedType.conformingTypeName)
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    .lineLimit(1)
+                Text(":")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                Text(associatedType.protocolName)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.purple)
+                    .lineLimit(1)
+            }
+
+            ForEach(sortedMappings, id: \.key) { pair in
+                Text("typealias \(pair.key) = \(pair.value)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(.vertical, 2)
+        .contextMenu {
+            Button("Copy Associated Types", systemImage: "doc.on.doc") {
+                let body = sortedMappings
+                    .map { "    typealias \($0.key) = \($0.value)" }
+                    .joined(separator: "\n")
+                UIPasteboard.general.string = "extension \(associatedType.conformingTypeName): \(associatedType.protocolName) {\n\(body)\n}"
+            }
         }
     }
 }
@@ -365,6 +609,7 @@ private struct LCObjCHierarchyListView: View {
     let allProtocols: [LCObjCProtocolInfo]
     let searchQuery: String
     let onShareHeaderFile: (URL) -> Void
+    let onJumpToDisassembly: ((UInt64) -> Void)?
 
     private var flattenedRows: [LCObjCHierarchyRow] {
         let byName = Dictionary(classes.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
@@ -414,7 +659,8 @@ private struct LCObjCHierarchyListView: View {
                         memberSummary: "\(row.cls.properties.count) props · \(row.cls.instanceMethods.count + row.cls.classMethods.count) methods",
                         allClasses: classes,
                         allProtocols: allProtocols,
-                        onShareHeaderFile: onShareHeaderFile
+                        onShareHeaderFile: onShareHeaderFile,
+                        onJumpToDisassembly: onJumpToDisassembly
                     )
                 } label: {
                     HStack(spacing: 6) {
@@ -459,7 +705,7 @@ private enum LCObjCHeaderTarget: Sendable {
 }
 
 /// Objective-C `.h` header viewer with lazy rendering, copy, single-file export,
-/// and superclass/protocol cross-navigation.
+/// superclass/protocol cross-navigation, and per-method IMP disassembly jump.
 private struct LCObjCHeaderDetailView: View {
     let title: String
     let target: LCObjCHeaderTarget
@@ -469,22 +715,69 @@ private struct LCObjCHeaderDetailView: View {
     let allClasses: [LCObjCClassInfo]
     let allProtocols: [LCObjCProtocolInfo]
     let onShareHeaderFile: (URL) -> Void
+    var onJumpToDisassembly: ((UInt64) -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
 
     @State private var headerCode = ""
     @State private var isRendering = true
     @State private var copied = false
     @State private var exportError: String?
+    @State private var showMethodsSheet = false
 
     private var superclassMatch: LCObjCClassInfo? {
         guard let superclassName else { return nil }
         return allClasses.first { $0.name == superclassName }
     }
 
+    private var disassembleableMethods: [LCObjCMethodInfo] {
+        switch target {
+        case let .objcClass(cls):
+            return (cls.classMethods + cls.instanceMethods).filter { $0.implementationAddress != 0 }
+        case let .objcCategory(cat):
+            return (cat.classMethods + cat.instanceMethods).filter { $0.implementationAddress != 0 }
+        case .objcProtocol:
+            return []
+        }
+    }
+
+    private func jumpToMethodIMP(_ address: UInt64) {
+        guard let onJumpToDisassembly else { return }
+        onJumpToDisassembly(address)
+        dismiss()
+    }
+
     var body: some View {
+        let methods = disassembleableMethods
+        let canDisassemble = onJumpToDisassembly != nil && !methods.isEmpty
+
         VStack(spacing: 0) {
-            if superclassMatch != nil || !protocols.isEmpty {
+            if superclassMatch != nil || !protocols.isEmpty || canDisassemble {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
+                        if canDisassemble {
+                            Menu {
+                                ForEach(methods.prefix(25)) { method in
+                                    Button {
+                                        jumpToMethodIMP(method.implementationAddress)
+                                    } label: {
+                                        Text("\(method.isClassMethod ? "+" : "-")\(method.name)  (\(String(format: "0x%llX", method.implementationAddress)))")
+                                    }
+                                }
+                                if methods.count > 12 {
+                                    Divider()
+                                    Button("Browse All \(methods.count) Methods…", systemImage: "magnifyingglass") {
+                                        showMethodsSheet = true
+                                    }
+                                }
+                            } label: {
+                                Label("Disassemble Methods (\(methods.count))", systemImage: "cpu")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.small)
+                        }
+
                         if let sup = superclassMatch {
                             NavigationLink {
                                 LCObjCHeaderDetailView(
@@ -495,7 +788,8 @@ private struct LCObjCHeaderDetailView: View {
                                     memberSummary: "\(sup.properties.count) props · \(sup.instanceMethods.count + sup.classMethods.count) methods",
                                     allClasses: allClasses,
                                     allProtocols: allProtocols,
-                                    onShareHeaderFile: onShareHeaderFile
+                                    onShareHeaderFile: onShareHeaderFile,
+                                    onJumpToDisassembly: onJumpToDisassembly
                                 )
                             } label: {
                                 Label("Super: \(sup.name)", systemImage: "arrow.up.right")
@@ -515,7 +809,8 @@ private struct LCObjCHeaderDetailView: View {
                                         memberSummary: "\(proto.properties.count) props",
                                         allClasses: allClasses,
                                         allProtocols: allProtocols,
-                                        onShareHeaderFile: onShareHeaderFile
+                                        onShareHeaderFile: onShareHeaderFile,
+                                        onJumpToDisassembly: onJumpToDisassembly
                                     )
                                 } label: {
                                     Text("<\(protoName)>")
@@ -595,6 +890,16 @@ private struct LCObjCHeaderDetailView: View {
         } message: {
             Text(exportError ?? "")
         }
+        .sheet(isPresented: $showMethodsSheet) {
+            LCObjCMethodIMPJumpSheet(
+                headerTitle: title,
+                methods: disassembleableMethods,
+                onSelectIMP: { addr in
+                    showMethodsSheet = false
+                    jumpToMethodIMP(addr)
+                }
+            )
+        }
         .task(id: title) {
             guard headerCode.isEmpty else {
                 isRendering = false
@@ -613,12 +918,91 @@ private struct LCObjCHeaderDetailView: View {
     }
 }
 
+private struct LCObjCMethodIMPJumpSheet: View {
+    let headerTitle: String
+    let methods: [LCObjCMethodInfo]
+    let onSelectIMP: (UInt64) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var filteredMethods: [LCObjCMethodInfo] = []
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if filteredMethods.isEmpty {
+                    ContentUnavailableView.search(text: query)
+                } else {
+                    List(filteredMethods) { method in
+                        Button {
+                            onSelectIMP(method.implementationAddress)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(method.isClassMethod ? "+" : "-")
+                                    .font(.caption.monospaced().weight(.bold))
+                                    .foregroundStyle(method.isClassMethod ? .purple : .accentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(method.name)
+                                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                    Text(String(format: "IMP 0x%llX", method.implementationAddress))
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: "cpu")
+                                    .font(.caption)
+                                    .foregroundStyle(.tint)
+                            }
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .listStyle(.insetGrouped)
+                }
+            }
+            .navigationTitle("Method IMPs")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, prompt: "Filter \(headerTitle) methods")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Close") { dismiss() }
+                }
+            }
+            .onAppear {
+                recomputeFilter()
+            }
+            .onChange(of: query) {
+                recomputeFilter()
+            }
+        }
+    }
+
+    private func recomputeFilter() {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            filteredMethods = methods
+            return
+        }
+        filteredMethods = methods.filter { method in
+            method.name.localizedCaseInsensitiveContains(q)
+                || String(format: "0x%llX", method.implementationAddress).localizedCaseInsensitiveContains(q)
+        }
+    }
+}
+
 private struct LCSwiftTypeDetailView: View {
     let type: LCSwiftTypeInfo
+    var conformances: [LCSwiftConformanceInfo] = []
+    var associatedTypes: [LCSwiftAssociatedTypeInfo] = []
     @State private var copied = false
 
     private var declarationText: String {
-        var lines = ["\(type.kind.rawValue) \(type.name) {"]
+        let protoList = Array(Set(conformances.map(\.protocolName))).sorted()
+        let headerSuffix = protoList.isEmpty ? "" : ": \(protoList.joined(separator: ", "))"
+        var lines = ["\(type.kind.rawValue) \(type.name)\(headerSuffix) {"]
         for field in type.fields {
             if type.kind == .enumType {
                 let ind = field.isIndirect ? "indirect " : ""
@@ -627,20 +1011,47 @@ private struct LCSwiftTypeDetailView: View {
                 lines.append("    \(field.isMutable ? "var" : "let") \(field.name): \(field.typeName)")
             }
         }
+        for assoc in associatedTypes {
+            let sorted = assoc.mappings.sorted { $0.key < $1.key }
+            for (k, v) in sorted {
+                lines.append("    typealias \(k) = \(v) // \(assoc.protocolName)")
+            }
+        }
         lines.append("}")
         return lines.joined(separator: "\n")
     }
 
     var body: some View {
-        ScrollView([.vertical, .horizontal]) {
-            Text(declarationText)
-                .font(.system(size: 12, design: .monospaced))
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: true, vertical: false)
-                .textSelection(.enabled)
-                .padding()
+        List {
+            Section("Declaration") {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    Text(declarationText)
+                        .font(.system(size: 12, design: .monospaced))
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .textSelection(.enabled)
+                        .padding(.vertical, 4)
+                }
+                .environment(\.layoutDirection, .leftToRight)
+            }
+
+            if !conformances.isEmpty {
+                Section("Protocol Conformances (\(conformances.count))") {
+                    ForEach(conformances) { conf in
+                        LCSwiftConformanceRow(conformance: conf)
+                    }
+                }
+            }
+
+            if !associatedTypes.isEmpty {
+                Section("Associated Types (\(associatedTypes.count))") {
+                    ForEach(associatedTypes) { assoc in
+                        LCSwiftAssociatedTypeRow(associatedType: assoc)
+                    }
+                }
+            }
         }
-        .environment(\.layoutDirection, .leftToRight)
+        .listStyle(.insetGrouped)
         .navigationTitle(type.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

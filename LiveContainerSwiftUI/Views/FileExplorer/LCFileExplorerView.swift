@@ -3,7 +3,7 @@
 //  LiveContainerSwiftUI
 //
 //  Native iOS 27 Liquid Glass in-app File Explorer for navigating app bundles,
-//  private/shared/external data containers, and tweaks folders without leaving
+//  private/shared/external data containers, and modules folders without leaving
 //  LiveContainer.
 //
 
@@ -11,7 +11,7 @@ import SwiftUI
 import UIKit
 
 /// Recursive directory browser rooted at an ``LCFileExplorerRoot`` (app bundle,
-/// data container, tweaks folder, or LiveContainer root).
+/// data container, modules folder, or LiveContainer root).
 struct LCFileExplorerView: View {
     let root: LCFileExplorerRoot
     let directoryURL: URL

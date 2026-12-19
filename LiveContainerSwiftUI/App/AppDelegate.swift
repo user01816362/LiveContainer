@@ -82,13 +82,16 @@ class SceneDelegate: NSObject, UIWindowSceneDelegate, ObservableObject { // Make
             }
         
         for scene in windowScenes {
-            if let keyWindow = scene.keyWindow {
+            if let keyWindow = scene.keyWindow, !(keyWindow is LCAgentOverlayWindow) {
                 return keyWindow
             }
-            if let keyWindow = scene.windows.first(where: { $0.isKeyWindow }) {
+            if let keyWindow = scene.windows.first(where: { $0.isKeyWindow && !($0 is LCAgentOverlayWindow) }) {
                 return keyWindow
             }
-            if let firstWindow = scene.windows.first {
+            if let normalWindow = scene.windows.first(where: { !$0.isHidden && $0.windowLevel == .normal && !($0 is LCAgentOverlayWindow) }) {
+                return normalWindow
+            }
+            if let firstWindow = scene.windows.first(where: { !($0 is LCAgentOverlayWindow) }) {
                 return firstWindow
             }
         }

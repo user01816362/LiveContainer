@@ -1008,7 +1008,7 @@ enum LCAgentExtendedAppTools {
         case "telemetry":
             return profileTelemetry(container: container)
         case "audit":
-            let report = LCProfileLeakAnalyzer.analyze(container: container, dontInjectTweakLoader: app.uiDontInjectTweakLoader)
+            let report = LCProfileLeakAnalyzer.analyze(container: container, dontInjectModuleLoader: app.uiDontInjectModuleLoader)
             return LCAgentToolExecutionOutcome(content: LCAgentKeychain.scrubSecrets(from: formatAuditReport(report, container: container)))
         case "save_preset":
             let presetName = trimmedArg(args, "preset_name")
@@ -1030,14 +1030,14 @@ enum LCAgentExtendedAppTools {
         case "update":
             return profileUpdate(args: args, app: app, container: container)
         case "autofix":
-            let before = LCProfileLeakAnalyzer.analyze(container: container, dontInjectTweakLoader: app.uiDontInjectTweakLoader)
+            let before = LCProfileLeakAnalyzer.analyze(container: container, dontInjectModuleLoader: app.uiDontInjectModuleLoader)
             LCProfileLeakAnalyzer.autoFixCoherence(for: container)
             do {
                 try persistContainerProfile(app: app, container: container)
             } catch {
                 return errorOutcome(error.localizedDescription)
             }
-            let after = LCProfileLeakAnalyzer.analyze(container: container, dontInjectTweakLoader: app.uiDontInjectTweakLoader)
+            let after = LCProfileLeakAnalyzer.analyze(container: container, dontInjectModuleLoader: app.uiDontInjectModuleLoader)
             let summary = "Auto-fixed coherence for '\(container.name)'.\nBefore: \(before.status.title) (\(before.findings.count) finding(s))\nAfter:  \(after.status.title) (\(after.findings.count) finding(s))\n\n\(formatAuditReport(after, container: container))"
             return LCAgentToolExecutionOutcome(content: LCAgentKeychain.scrubSecrets(from: summary))
         case "apply_hardware":
@@ -1098,7 +1098,7 @@ enum LCAgentExtendedAppTools {
         var dict: [String: Any] = [:]
         dict["app"] = app.displayName
         dict["bundleIdentifier"] = app.bundleIdentifier
-        dict["dontInjectTweakLoader"] = app.uiDontInjectTweakLoader
+        dict["dontInjectModuleLoader"] = app.uiDontInjectModuleLoader
         dict["folderName"] = container.folderName
         dict["name"] = container.name
         dict["isShared"] = container.isShared
@@ -2354,7 +2354,7 @@ enum LCAgentExtendedAppTools {
         .init(key: "LCMultitaskEmulateSpoofViewport", suite: .appGroup, category: "multitask", kind: .bool(defaultValue: false)),
 
         // Developer (UserDefaults.standard)
-        .init(key: "LCLoadTweaksToSelf", suite: .standard, category: "dev", kind: .bool(defaultValue: false)),
+        .init(key: "LCLoadModulesToSelf", suite: .standard, category: "dev", kind: .bool(defaultValue: false)),
         .init(key: "LCIgnoreJITOnLaunch", suite: .standard, category: "dev", kind: .bool(defaultValue: false)),
         .init(key: "LCKeepSelectedWhenQuit", suite: .standard, category: "dev", kind: .bool(defaultValue: false)),
         .init(key: "LCWaitForDebugger", suite: .standard, category: "dev", kind: .bool(defaultValue: false)),
@@ -2741,7 +2741,7 @@ enum LCAgentExtendedAppTools {
         do {
             let moved = try await LCDataManagementView.performMoveDanglingFolders(sharedModel: model)
             return LCAgentToolExecutionOutcome(
-                content: "Moved \(moved.dataFolders) dangling data folder(s) and \(moved.tweakFolders) dangling tweak folder(s) from App Group to private storage."
+                content: "Moved \(moved.dataFolders) dangling data folder(s) and \(moved.moduleFolders) dangling module folder(s) from App Group to private storage."
             )
         } catch {
             return errorOutcome("Failed to move dangling folders: \(error.localizedDescription)")

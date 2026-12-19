@@ -295,7 +295,7 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
 
         let linkedOutputURL: URL
         switch settings.targetType {
-        case .tweakDylib:
+        case .moduleDylib:
             linkedOutputURL = buildDir.appendingPathComponent("\(moduleName).dylib")
         case .app, .swiftTests:
             linkedOutputURL = buildDir.appendingPathComponent(moduleName)
@@ -351,7 +351,7 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
                 outputAppPath: appBundleURL.path
             )
 
-        case .tweakDylib:
+        case .moduleDylib:
             return LCStudioBuildResult(
                 projectId: project.id,
                 succeeded: true,
@@ -468,7 +468,7 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
             "-ObjC",
         ]
 
-        if settings.targetType == .tweakDylib {
+        if settings.targetType == .moduleDylib {
             args.append("-dylib")
             args.append(contentsOf: ["-install_name", "@rpath/\(moduleName).dylib"])
             args.append(contentsOf: ["-rpath", "@loader_path"])
@@ -1589,7 +1589,7 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
                         "backendUsed": f"Mac Xcode Builder (SDK {sdk_ver})",
                     }
 
-                is_dylib = target_type == "tweak_dylib"
+                is_dylib = target_type in ("module_dylib", "tweak_dylib")
                 out_bin = out_dir / (f"{exec_name}.dylib" if is_dylib else exec_name)
 
                 cmd = [
@@ -2044,8 +2044,8 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
                 settings.buildNumber = max(1, settings.buildNumber) + 1
                 self.saveSettings(settings, for: projectId)
 
-                if effectiveSettings.targetType == .tweakDylib, let dylibPath = buildResult.outputDylibPath {
-                    buildResult = await self.installCompiledTweakDylib(
+                if effectiveSettings.targetType == .moduleDylib, let dylibPath = buildResult.outputDylibPath {
+                    buildResult = await self.installCompiledModuleDylib(
                         dylibPath: dylibPath,
                         priorResult: buildResult
                     )
@@ -2099,13 +2099,13 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         }
     }
 
-    private func installCompiledTweakDylib(
+    private func installCompiledModuleDylib(
         dylibPath: String,
         priorResult: LCStudioBuildResult
     ) async -> LCStudioBuildResult {
-        buildStatus = "Signing & installing tweak dylib…"
+        buildStatus = "Signing & installing module dylib…"
         let sourceURL = URL(fileURLWithPath: dylibPath)
-        let tweaksRoot = LCPath.tweakPath
+        let modulesRoot = LCPath.modulePath
 
         var updatedDiagnostics = priorResult.diagnostics
         var updatedLog = priorResult.rawLog
@@ -2113,8 +2113,8 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         do {
             let installedURL: URL = try await lcRunOffMain {
                 let fm = FileManager.default
-                try fm.createDirectory(at: tweaksRoot, withIntermediateDirectories: true)
-                let destURL = tweaksRoot.appendingPathComponent(sourceURL.lastPathComponent)
+                try fm.createDirectory(at: modulesRoot, withIntermediateDirectories: true)
+                let destURL = modulesRoot.appendingPathComponent(sourceURL.lastPathComponent)
                 if fm.fileExists(atPath: destURL.path) {
                     try fm.removeItem(at: destURL)
                 }
@@ -2123,16 +2123,16 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
             }
 
             do {
-                let patchWarnings = try await LCTweakInstallService.patchAndSignCopiedTweaks(
+                let patchWarnings = try await LCModuleInstallService.patchAndSignCopiedModules(
                     at: [installedURL],
-                    in: tweaksRoot
+                    in: modulesRoot
                 )
                 for warning in patchWarnings {
                     updatedDiagnostics.append(LCStudioDiagnostic(severity: .warning, message: warning))
                 }
-                updatedLog += "\nInstalled & signed tweak dylib at Tweaks/\(installedURL.lastPathComponent)\n"
+                updatedLog += "\nInstalled & signed module dylib at Modules/\(installedURL.lastPathComponent)\n"
             } catch {
-                let warnMsg = "Copied tweak to Tweaks/\(installedURL.lastPathComponent), but signing reported: \(error.localizedDescription)"
+                let warnMsg = "Copied module to Modules/\(installedURL.lastPathComponent), but signing reported: \(error.localizedDescription)"
                 updatedDiagnostics.append(LCStudioDiagnostic(severity: .warning, message: warnMsg))
                 updatedLog += "\n\(warnMsg)\n"
             }
@@ -2154,7 +2154,7 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
                 timestamp: priorResult.timestamp
             )
         } catch {
-            let errMsg = "Failed to install tweak dylib into Tweaks/: \(error.localizedDescription)"
+            let errMsg = "Failed to install module dylib into Modules/: \(error.localizedDescription)"
             updatedDiagnostics.append(LCStudioDiagnostic(severity: .error, message: errMsg))
             updatedLog += "\n\(errMsg)\n"
             return LCStudioBuildResult(
@@ -2403,7 +2403,7 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
             lines.append("App Bundle: \(appPath)")
         }
         if let dylibPath = result.outputDylibPath {
-            lines.append("Tweak Dylib: \(dylibPath)")
+            lines.append("Module Dylib: \(dylibPath)")
         }
         if !result.diagnostics.isEmpty {
             lines.append("Diagnostics (\(result.errorCount) error(s), \(result.warningCount) warning(s)):")

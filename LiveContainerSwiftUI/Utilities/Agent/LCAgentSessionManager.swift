@@ -1778,220 +1778,19 @@ final class LCAgentSessionManager {
 
     // MARK: - Non-Destructive Context Compaction
 
-    private nonisolated static let cachedToolsEstimatedTokens: Int = estimateToolDefinitionsTokens(
-        LCAgentToolRegistry.allDefinitions
-    )
-
     /// Returns a compacted copy of `messages` ready for provider transmission without
-    /// ever mutating `currentThread.messages`. Keeps recent turns intact while stripping
-    /// old thinking blocks, old base64 screenshots, and oversized historical file payloads.
+    /// ever mutating `currentThread.messages` (two-stage sliding tool-output protection
+    /// + structured `<session_handoff>` synthesis via `LCAgentContextCompactor`).
     nonisolated static func compactMessagesForAPI(
         _ messages: [LCAgentMessage],
         contextWindow: Int,
         reservedOverheadTokens: Int = 0
     ) -> [LCAgentMessage] {
-        guard !messages.isEmpty else { return [] }
-
-        let available = max(512, max(0, contextWindow) - max(0, reservedOverheadTokens))
-        let targetTokenBudget = max(512, Int(Double(available) * 0.78))
-        let recentFullCount = 6
-
-        var compacted = compactPass(
+        LCAgentContextCompactor.compactMessagesForAPI(
             messages,
-            keepRecentFullCount: recentFullCount,
-            aggressive: false
+            contextWindow: contextWindow,
+            reservedOverheadTokens: reservedOverheadTokens
         )
-
-        if estimateTokenCount(compacted) <= targetTokenBudget {
-            return compacted
-        }
-
-        // Second pass: aggressively compact older tool outputs/inputs down to 1-line summaries.
-        compacted = compactPass(
-            messages,
-            keepRecentFullCount: 2,
-            aggressive: true
-        )
-
-        if estimateTokenCount(compacted) <= targetTokenBudget {
-            return compacted
-        }
-
-        // Final pass: drop oldest complete turn groups while keeping the first user prompt
-        // and never splitting an assistant tool_use from its matching tool_result message.
-        let groups = groupAtomicTurns(compacted)
-        guard groups.count > 2 else { return compacted }
-
-        let firstGroup = groups[0]
-        var keptTailGroups: [[LCAgentMessage]] = []
-        var usedTokens = estimateTokenCount(firstGroup) + 80
-
-        for group in groups.dropFirst().reversed() {
-            let groupTokens = estimateTokenCount(group)
-            if usedTokens + groupTokens <= targetTokenBudget || keptTailGroups.isEmpty {
-                keptTailGroups.insert(group, at: 0)
-                usedTokens += groupTokens
-            } else {
-                break
-            }
-        }
-
-        let droppedGroupCount = groups.count - 1 - keptTailGroups.count
-        var finalMessages: [LCAgentMessage] = firstGroup
-        if droppedGroupCount > 0 {
-            finalMessages.append(
-                LCAgentMessage(
-                    role: .user,
-                    blocks: [.text("[Earlier conversation context compacted: \(droppedGroupCount) older turn group(s) omitted to fit context window.]")]
-                )
-            )
-        }
-        for group in keptTailGroups {
-            finalMessages.append(contentsOf: group)
-        }
-        return finalMessages
-    }
-
-    private nonisolated static func compactPass(
-        _ messages: [LCAgentMessage],
-        keepRecentFullCount: Int,
-        aggressive: Bool
-    ) -> [LCAgentMessage] {
-        let cutoffIndex = max(0, messages.count - keepRecentFullCount)
-        let toolOutputThreshold = aggressive ? 320 : 1_200
-        let toolInputThreshold = aggressive ? 320 : 1_000
-
-        return messages.enumerated().map { index, message in
-            let isOlder = index < cutoffIndex
-            var newBlocks: [LCAgentContentBlock] = []
-            newBlocks.reserveCapacity(message.blocks.count)
-
-            for block in message.blocks {
-                switch block {
-                case .thinking:
-                    // Always strip thinking blocks from outbound history for cache stability.
-                    continue
-
-                case .providerReasoning(let provider, let text, let signature, let opaqueData):
-                    // Keep provider reasoning (with cryptographic signatures/opaque data) intact
-                    // in recent tail turns for multi-turn tool loops; omit from older compacted turns
-                    // to strip opaque signatures/data without breaking provider verification.
-                    if isOlder {
-                        continue
-                    } else {
-                        newBlocks.append(
-                            .providerReasoning(
-                                provider: provider,
-                                text: text,
-                                signature: signature,
-                                opaqueData: opaqueData
-                            )
-                        )
-                    }
-
-                case .text(let text):
-                    if isOlder && aggressive && text.count > 2_000 {
-                        let head = String(text.prefix(600))
-                        newBlocks.append(.text("\(head)\n… [Compacted earlier text: \(text.count) chars]"))
-                    } else {
-                        newBlocks.append(.text(text))
-                    }
-
-                case .toolUse(let call):
-                    if isOlder && call.inputJSON.count > toolInputThreshold &&
-                        (call.name == "write_file" || call.name == "edit_file") {
-                        let path = call.decodedArguments()?["path"]?.stringValue ?? ""
-                        let summaryObj: [String: String] = [
-                            "path": path,
-                            "_compacted": "Earlier \(call.name) payload (\(call.inputJSON.count) chars) omitted"
-                        ]
-                        let compactJSON: String
-                        if let data = try? JSONSerialization.data(withJSONObject: summaryObj, options: [.sortedKeys]),
-                           let str = String(data: data, encoding: .utf8) {
-                            compactJSON = str
-                        } else {
-                            compactJSON = "{}"
-                        }
-                        newBlocks.append(.toolUse(LCAgentToolCall(
-                            id: call.id,
-                            name: call.name,
-                            inputJSON: compactJSON
-                        )))
-                    } else {
-                        newBlocks.append(.toolUse(call))
-                    }
-
-                case .toolResult(let payload):
-                    if isOlder {
-                        var compactedContent = payload.content
-                        if payload.imageBase64 != nil {
-                            let firstLine = compactedContent
-                                .split(separator: "\n", maxSplits: 1)
-                                .first
-                                .map(String.init) ?? ""
-                            compactedContent = firstLine.isEmpty
-                                ? "[Earlier screenshot image omitted to save context]"
-                                : "\(firstLine) [Earlier screenshot image omitted]"
-                        } else if compactedContent.count > toolOutputThreshold {
-                            let firstLine = compactedContent
-                                .split(separator: "\n", maxSplits: 1)
-                                .first
-                                .map { String($0.prefix(180)) } ?? ""
-                            compactedContent = "\(firstLine) … [Compacted \(payload.name) output: \(payload.content.count) chars]"
-                        }
-                        newBlocks.append(.toolResult(LCAgentToolResultPayload(
-                            toolUseId: payload.toolUseId,
-                            name: payload.name,
-                            content: compactedContent,
-                            isError: payload.isError,
-                            imageBase64: nil
-                        )))
-                    } else {
-                        newBlocks.append(.toolResult(payload))
-                    }
-
-                case .image(let dataBase64, let mimeType, let caption):
-                    if isOlder {
-                        newBlocks.append(.text("[Earlier image omitted during compaction]"))
-                    } else {
-                        newBlocks.append(.image(dataBase64: dataBase64, mimeType: mimeType, caption: caption))
-                    }
-                }
-            }
-
-            if newBlocks.isEmpty {
-                newBlocks.append(.text(""))
-            }
-
-            return LCAgentMessage(
-                id: message.id,
-                role: message.role,
-                blocks: newBlocks,
-                createdAt: message.createdAt,
-                usage: message.usage,
-                attachedContextLabels: message.attachedContextLabels
-            )
-        }
-    }
-
-    private nonisolated static func groupAtomicTurns(_ messages: [LCAgentMessage]) -> [[LCAgentMessage]] {
-        var groups: [[LCAgentMessage]] = []
-        var idx = 0
-        while idx < messages.count {
-            let msg = messages[idx]
-            let hasToolUse = msg.blocks.contains {
-                if case .toolUse = $0 { return true }
-                return false
-            }
-            if msg.role == .assistant, hasToolUse, idx + 1 < messages.count, messages[idx + 1].role == .tool {
-                groups.append([msg, messages[idx + 1]])
-                idx += 2
-            } else {
-                groups.append([msg])
-                idx += 1
-            }
-        }
-        return groups
     }
 
     private nonisolated static func estimateTextTokens(_ text: String) -> Int {
@@ -2017,28 +1816,7 @@ final class LCAgentSessionManager {
     }
 
     private nonisolated static func estimateTokenCount(_ messages: [LCAgentMessage]) -> Int {
-        var chars = 0
-        for msg in messages {
-            for block in msg.blocks {
-                switch block {
-                case .text(let t): chars += t.count
-                case .thinking(let t): chars += t.count
-                case .providerReasoning(_, let text, _, _):
-                    // Count only human-readable reasoning text (~4 chars/token); never count opaque encrypted signature bytes.
-                    chars += text?.count ?? 0
-                case .toolUse(let c): chars += c.name.count + c.inputJSON.count + 24
-                case .toolResult(let r):
-                    chars += r.name.count + r.content.count + 24
-                    if r.imageBase64 != nil {
-                        chars += 6_000
-                    }
-                case .image(_, _, let caption):
-                    // Estimate ~1,200 tokens per image (4 chars/token heuristic) rather than base64 length.
-                    chars += 4_800 + (caption?.count ?? 0)
-                }
-            }
-        }
-        return max(1, chars / 4)
+        LCAgentContextCompactor.estimateTokenCount(messages)
     }
 
     // MARK: - Streaming Token Coalescing (~60 ms)
@@ -2223,10 +2001,39 @@ final class LCAgentSessionManager {
                 updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: phaseText)
 
                 let isAppleOnDevice = isAppleOnDeviceMode
-                let systemPrompt = buildSystemPrompt(compactForOnDevice: isAppleOnDevice)
-                let toolsToSend = isAppleOnDevice ? [] : LCAgentToolRegistry.allDefinitions
-                let reservedOverheadTokens = Self.estimateTextTokens(systemPrompt)
-                    + (toolsToSend.isEmpty ? 0 : Self.cachedToolsEstimatedTokens)
+                let activeDumpIDs = LCAgentContextCompactor.extractActiveDumpIDs(from: currentThread.messages)
+                let isDebugStudioActive = DataManager.shared.model.activeDebugManager != nil
+                let autoGroups = LCAgentToolsetRouter.autoPreActivatedGroups(
+                    hasActiveDump: !activeDumpIDs.isEmpty,
+                    isDebugStudioActive: isDebugStudioActive
+                )
+                if !autoGroups.isSubset(of: currentThread.loadedToolGroups) {
+                    currentThread.loadedToolGroups.formUnion(autoGroups)
+                }
+
+                let dumpREMemorySummary: String?
+                if !activeDumpIDs.isEmpty && !isAppleOnDevice {
+                    dumpREMemorySummary = await Task.detached(priority: .utility) {
+                        LCAgentContextCompactor.loadDumpREMemorySummary(forActiveDumpIDs: activeDumpIDs)
+                    }.value
+                } else {
+                    dumpREMemorySummary = nil
+                }
+
+                let systemPrompt = buildSystemPrompt(
+                    compactForOnDevice: isAppleOnDevice,
+                    dumpREMemorySummary: dumpREMemorySummary
+                )
+                let toolsToSend = LCAgentToolsetRouter.selectToolsForTurn(
+                    allTools: LCAgentToolRegistry.allDefinitions,
+                    config: config,
+                    loadedGroups: currentThread.loadedToolGroups,
+                    isAppleOnDevice: isAppleOnDevice
+                )
+                let activeToolsOverhead = toolsToSend.isEmpty
+                    ? 0
+                    : Self.estimateToolDefinitionsTokens(toolsToSend.filter { !$0.deferLoading })
+                let reservedOverheadTokens = Self.estimateTextTokens(systemPrompt) + activeToolsOverhead
                 let apiMessages = Self.compactMessagesForAPI(
                     currentThread.messages,
                     contextWindow: resolvedContextWindow(),
@@ -2466,120 +2273,177 @@ final class LCAgentSessionManager {
         }
     }
 
-    /// Executes a batch of tool calls sequentially. Returns `true` if execution paused on `ask_user`.
+    /// Executes a batch of tool calls using contiguous parallel read-only runs and
+    /// strictly sequential mutating/interactive runs. Returns `true` if execution paused on `ask_user`.
     private func executeToolCallBatch(
         _ toolCalls: [LCAgentToolCall],
         priorResults: inout [LCAgentContentBlock]
     ) async -> Bool? {
-        for (idx, call) in toolCalls.enumerated() {
+        let runs = LCAgentParallelExecutor.partition(toolCalls)
+
+        for run in runs {
             if Task.isCancelled {
                 return nil
             }
 
-            phaseText = "Running \(call.name)…"
-            detailText = Self.summarizeToolCallDetail(call)
-            refreshStatusSummary()
-            updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: phaseText)
-
-            // Take a lazy automatic APFS snapshot right before the first mutating project edit in this run.
-            if config.autoCheckpoint && !didAutoCheckpointThisRun && Self.isMutatingProjectTool(call.name) {
-                let targetProjectId = call.decodedArguments()?["project_id"]?.stringValue ?? activeRunProjectId
-                if let targetProjectId, !targetProjectId.isEmpty {
-                    let projectDir = LCStudioProjectStore.projectDirectory(id: targetProjectId)
-                    if FileManager.default.fileExists(atPath: projectDir.path) {
-                        _ = try? LCAgentCheckpointStore.createCheckpoint(
-                            projectId: targetProjectId,
-                            projectDir: projectDir,
-                            label: "Before Agent Edit"
-                        )
-                        didAutoCheckpointThisRun = true
-                    }
-                }
-            }
-
-            let pinnedProjectId = activeRunProjectId
-            let bridge = buildBridge
-            let outcome = await LCAgentToolRegistry.execute(
-                call: call,
-                activeProjectId: pinnedProjectId,
-                buildBridge: bridge,
-                progressHandler: { [weak self] phase, detail in
-                    guard let self, self.isRunning else { return }
-                    var didChange = false
-                    if !phase.isEmpty && self.phaseText != phase {
-                        self.phaseText = phase
-                        didChange = true
-                    }
-                    if self.detailText != detail {
-                        self.detailText = detail
-                        didChange = true
-                    }
-                    if didChange {
-                        self.refreshStatusSummary()
-                        let subtitle = detail.isEmpty ? phase : "\(phase) — \(detail)"
-                        self.updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: subtitle)
-                    }
-                }
-            )
-
-            if Task.isCancelled {
-                return nil
-            }
-
-            if call.name == "create_project" && !outcome.isError {
-                let beforeIds = Set(projects.map(\.id))
-                projects = LCStudioProjectStore.listProjects()
-                if let newest = projects.first(where: { !beforeIds.contains($0.id) }) {
-                    activeRunProjectId = newest.id
-                    activeProjectId = newest.id
-                    currentThread.projectId = newest.id
-                }
-            }
-
-            if let fileChange = outcome.fileChange {
-                currentThread.fileChanges.append(fileChange)
-                projects = LCStudioProjectStore.listProjects()
-            }
-
-            if let questions = outcome.pendingQuestions, !questions.isEmpty {
-                pendingQuestions = questions
-                pendingQuestionToolCall = call
-                pendingPartialToolResults = priorResults
-                pendingRemainingToolCalls = Array(toolCalls.dropFirst(idx + 1))
-
-                isRunning = false
-                activeRunProjectId = nil
-                runStartedAt = nil
-                currentTurnIndex = 0
-                activeRunTask = nil
-                currentThread.wasInterrupted = false
-                currentThread.updatedAt = Date()
-                resetLiveStreamingBuffers()
-                liveText = ""
-                liveThinking = ""
-                liveWritePreview = nil
-                phaseText = "Waiting for your answer"
-                detailText = "\(questions.count) question\(questions.count == 1 ? "" : "s")"
-                persistCurrentThread(saveEvenIfEmpty: true, immediate: true)
+            switch run {
+            case .parallelReadOnly(let entries):
+                let namesPreview = entries.map { $0.call.name }.prefix(4).joined(separator: ", ")
+                phaseText = "Running \(entries.count) tools in parallel…"
+                detailText = entries.count > 4 ? "\(namesPreview)…" : namesPreview
                 refreshStatusSummary()
-                finishContinuedProcessingTask(success: true)
+                updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: phaseText)
 
-                postLocalNotificationIfBackgrounded(
-                    title: "LiveContainer Agent Needs Input",
-                    body: questions.first?.prompt ?? "Open LiveContainer to answer the agent's question."
+                let pinnedProjectId = activeRunProjectId
+                let bridge = buildBridge
+                let mergedOutcomes = await LCAgentParallelExecutor.executeParallelRun(entries) { call in
+                    await LCAgentToolRegistry.execute(
+                        call: call,
+                        activeProjectId: pinnedProjectId,
+                        buildBridge: bridge,
+                        progressHandler: nil
+                    )
+                }
+
+                if Task.isCancelled {
+                    return nil
+                }
+
+                for (_, call, outcome) in mergedOutcomes {
+                    let finalContent = await LCAgentToolSpilloverStore.shared.spillIfNeeded(
+                        toolName: call.name,
+                        content: outcome.content
+                    )
+                    let payload = LCAgentToolResultPayload(
+                        toolUseId: call.id,
+                        name: call.name,
+                        content: finalContent,
+                        isError: outcome.isError,
+                        imageBase64: outcome.imageBase64
+                    )
+                    priorResults.append(.toolResult(payload))
+                    pendingPartialToolResults = priorResults
+                }
+
+            case .serial(let idx, let call):
+                phaseText = "Running \(call.name)…"
+                detailText = Self.summarizeToolCallDetail(call)
+                refreshStatusSummary()
+                updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: phaseText)
+
+                let outcome: LCAgentToolExecutionOutcome
+                if call.name == LCAgentToolsetRouter.toolDefinition.name {
+                    outcome = LCAgentToolsetRouter.executeLoadToolset(
+                        call: call,
+                        allTools: LCAgentToolRegistry.allDefinitions,
+                        loadedGroups: &currentThread.loadedToolGroups
+                    )
+                } else {
+                    // Take a lazy automatic APFS snapshot right before the first mutating project edit in this run.
+                    if config.autoCheckpoint && !didAutoCheckpointThisRun && Self.isMutatingProjectTool(call.name) {
+                        let targetProjectId = call.decodedArguments()?["project_id"]?.stringValue ?? activeRunProjectId
+                        if let targetProjectId, !targetProjectId.isEmpty {
+                            let projectDir = LCStudioProjectStore.projectDirectory(id: targetProjectId)
+                            if FileManager.default.fileExists(atPath: projectDir.path) {
+                                _ = try? LCAgentCheckpointStore.createCheckpoint(
+                                    projectId: targetProjectId,
+                                    projectDir: projectDir,
+                                    label: "Before Agent Edit"
+                                )
+                                didAutoCheckpointThisRun = true
+                            }
+                        }
+                    }
+
+                    let pinnedProjectId = activeRunProjectId
+                    let bridge = buildBridge
+                    outcome = await LCAgentToolRegistry.execute(
+                        call: call,
+                        activeProjectId: pinnedProjectId,
+                        buildBridge: bridge,
+                        progressHandler: { [weak self] phase, detail in
+                            guard let self, self.isRunning else { return }
+                            var didChange = false
+                            if !phase.isEmpty && self.phaseText != phase {
+                                self.phaseText = phase
+                                didChange = true
+                            }
+                            if self.detailText != detail {
+                                self.detailText = detail
+                                didChange = true
+                            }
+                            if didChange {
+                                self.refreshStatusSummary()
+                                let subtitle = detail.isEmpty ? phase : "\(phase) — \(detail)"
+                                self.updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: subtitle)
+                            }
+                        }
+                    )
+                }
+
+                if Task.isCancelled {
+                    return nil
+                }
+
+                if call.name == "create_project" && !outcome.isError {
+                    let beforeIds = Set(projects.map(\.id))
+                    projects = LCStudioProjectStore.listProjects()
+                    if let newest = projects.first(where: { !beforeIds.contains($0.id) }) {
+                        activeRunProjectId = newest.id
+                        activeProjectId = newest.id
+                        currentThread.projectId = newest.id
+                    }
+                }
+
+                if let fileChange = outcome.fileChange {
+                    currentThread.fileChanges.append(fileChange)
+                    projects = LCStudioProjectStore.listProjects()
+                }
+
+                if let questions = outcome.pendingQuestions, !questions.isEmpty {
+                    pendingQuestions = questions
+                    pendingQuestionToolCall = call
+                    pendingPartialToolResults = priorResults
+                    pendingRemainingToolCalls = Array(toolCalls.dropFirst(idx + 1))
+
+                    isRunning = false
+                    activeRunProjectId = nil
+                    runStartedAt = nil
+                    currentTurnIndex = 0
+                    activeRunTask = nil
+                    currentThread.wasInterrupted = false
+                    currentThread.updatedAt = Date()
+                    resetLiveStreamingBuffers()
+                    liveText = ""
+                    liveThinking = ""
+                    liveWritePreview = nil
+                    phaseText = "Waiting for your answer"
+                    detailText = "\(questions.count) question\(questions.count == 1 ? "" : "s")"
+                    persistCurrentThread(saveEvenIfEmpty: true, immediate: true)
+                    refreshStatusSummary()
+                    finishContinuedProcessingTask(success: true)
+
+                    postLocalNotificationIfBackgrounded(
+                        title: "LiveContainer Agent Needs Input",
+                        body: questions.first?.prompt ?? "Open LiveContainer to answer the agent's question."
+                    )
+                    return true
+                }
+
+                let finalContent = await LCAgentToolSpilloverStore.shared.spillIfNeeded(
+                    toolName: call.name,
+                    content: outcome.content
                 )
-                return true
+                let payload = LCAgentToolResultPayload(
+                    toolUseId: call.id,
+                    name: call.name,
+                    content: finalContent,
+                    isError: outcome.isError,
+                    imageBase64: outcome.imageBase64
+                )
+                priorResults.append(.toolResult(payload))
+                pendingPartialToolResults = priorResults
             }
-
-            let payload = LCAgentToolResultPayload(
-                toolUseId: call.id,
-                name: call.name,
-                content: outcome.content,
-                isError: outcome.isError,
-                imageBase64: outcome.imageBase64
-            )
-            priorResults.append(.toolResult(payload))
-            pendingPartialToolResults = priorResults
         }
 
         return false
@@ -2630,7 +2494,10 @@ final class LCAgentSessionManager {
         return "LiveContainer State: \(sharedModel.apps.count) installed app(s), \(hiddenSummary), \(runningVirtualCount + runningNativeCount) running Multitask window(s), \(sourcesSummary), \(activeDownloadsCount) active download(s), \(dumpsSummary), instance=\(sharedModel.multiLCStatus == 2 ? "secondary" : "primary")."
     }
 
-    private func buildSystemPrompt(compactForOnDevice: Bool = false) -> String {
+    private func buildSystemPrompt(
+        compactForOnDevice: Bool = false,
+        dumpREMemorySummary: String? = nil
+    ) -> String {
         let promptProjectId = isRunning ? activeRunProjectId : activeProjectId
 
         if compactForOnDevice {
@@ -2665,25 +2532,31 @@ final class LCAgentSessionManager {
             3. Data Containers, Profiles, SQLite, Cleanup & Settings (`app_list_containers`, `app_manage_container`, `container_profile_manage`, `app_query_sqlite`, `app_clear_cache`, `app_write_data_file`, `app_delete_data_file`, `livecontainer_settings`, `livecontainer_diagnostics`):
                - Create/select/set-default/clear/delete containers, clean up orphan data folders, clear per-app or global caches/temp with exact MB freed, safely read/write/delete files inside data containers (`LCContainerInfo.plist` protected), and diagnose LiveContainer version, store, JIT-less/signing certificate health, multitask state, and full storage breakdown.
                - `container_profile_manage`: privacy/spoof profiles, leak audit/autofix, telemetry, hardware catalog, presets, default policy. `app_query_sqlite`: read-only SQLite tables/rows/queries in app containers. `livecontainer_settings`: global/multitask settings, sort order, multi-LC priority & IPA build, notifications, symbol offsets, dangling/AppGroup folders, guest keychain wipe.
-            4. Tweaks, AltStore/SideStore Sources & Download Queue (`tweaks_list`, `tweak_manage`, `sources_manage`, `downloads_manage`):
-               - List/enable/disable/create/assign/sign/install/delete tweaks (protecting `TweakLoader.dylib` and `TweakInfo.plist`), browse/search/refresh/add/remove AltStore/SideStore sources, check app updates, and manage background IPA/tweak downloads.
+            4. Modules, AltStore/SideStore Sources & Download Queue (`modules_list`, `module_manage`, `sources_manage`, `downloads_manage`):
+               - List/enable/disable/create/assign/sign/install/delete modules (protecting `ModuleLoader.dylib` and `ModuleInfo.plist`), browse/search/refresh/add/remove AltStore/SideStore sources, check app updates, and manage background IPA/module downloads.
             5. Native Mach-O Binary Patching, Dylib Injection, IPA Repacking & Signing (`binary_inspect_macho`, `binary_patch_macho`, `ipa_repack_and_sign`, `patched_ipas_list`):
                - Inspect 64-bit/FAT ARM64 Mach-O headers, `LC_UUID`, FairPlay `cryptid`, `vmaddr <-> file_offset` mapping, hex/ARM64 bytes, and `__TEXT` hex patterns.
                - Apply atomic, UUID- and `expected_hex`-verified ARM64 byte patches (`ret`, `nop`, `return_0`/`return_1`, or custom hex, with `dry_run` & stock `.lc_patch_backup` revert).
                - Repack any installed app or local `.ipa`/`.app` into `Documents/PatchedIPAs/<name>.ipa` with composed binary patches, `.dylib`/`.framework`/`.deb` injection (auto ElleKit/Substrate & `@rpath` remapping), Mach-O load-command edits, component removal, Info.plist metadata edits, signing (`livecontainer_cert` / `unsigned` / `adhoc`), and optional direct install into LiveContainer.
-            6. Studio IDE, Multi-SDK Build/Export & Live Debug Studio (`list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `build_project`, `studio_manage`, `open_app_debug_studio`, `debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`, `debug_inspect`, `apple_docs_lookup`, `ask_user`):
+            6. Studio IDE, Multi-SDK Build/Export & Live Debug Studio (`list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `build_project`, `studio_manage`, `open_app_debug_studio`, `debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`, `debug_inspect`, `debug_script`, `apple_docs_lookup`, `ask_user`):
                - `studio_manage`: Studio projects delete, settings, toolchain, remote builder test, build/cancel, diagnostics, zip/GitHub import/export, SDKs.
-               - `debug_inspect`: network body/replay/HAR, export logs, events, dylibs, ObjC, sandbox, Frida, X-Ray, tap-inspect, notifications, memory warning, clear, network settings, Mac LAN, JIT attach, close.
+               - `debug_inspect`: FLEX-style rich UI tree (`ui_tree_rich` with `obj_N` handles/constraints/gestures/targets), live object & KVC inspection (`object_inspect`, `object_kvc`), heap tools (`heap_choose`, `heap_snapshot`, `heap_refs`), notification observers & leak detector (`notifications_observers`), live sandbox SQLite & FS (`db_list`, `db_query`, `fs_list`, `fs_read`), network body/replay/HAR, export logs, events, dylibs, ObjC, JIT-less method trace, memory peek, runtime diagnostics, sandbox, Frida, overlays, memory warning, clear, network settings, Mac LAN, JIT attach, close.
+               - `debug_script`: 100% JIT-less `JavaScriptCore` + ObjC runtime bridge inside the live guest app (`ObjC.choose`, `ObjC.inspect`, `ObjC.trace`, `UI.*`, `Memory.read`, `Modules.*`, `Net.*`, `Notifications.*`, `DB.*`, `Console.*`) with `eval`, `start`, `list`, and `stop` — no JIT needed.
                - `debug_capture_screenshot` / `debug_drive_ui`: supports `tap_xy`, `enter`, and `clear`, automatic screen-settling, `ScreenTrust` batch guard (stops on layout change), and requires `confirm_risky: true` for flagged risky UI actions (send/pay/buy/delete/confirm).
 
             Guidelines:
-            - Static analysis first: when asked to inspect, reverse-engineer, security-audit, or dump any installed app, ALWAYS call `dump_create_from_app` (and/or `app_get_details`, `app_list_files`, `app_read_file`) FIRST — zero Debug Mode needed, runs in background with realtime progress into Organized Dumps. Only call `open_app_debug_studio` when live runtime console logs, network capture, screenshots, or automated UI driving are specifically needed.
-            - Prefer `run_app` with `mode: "multitask"` when running an installed app so Agent Chat stays open realtime unless the user explicitly asks for fullscreen.
-            - Safety rule for destructive actions: BEFORE calling `uninstall_app`, `app_manage_container` (`clear_data`, `delete`, or `cleanup_unused`), `app_delete_data_file`, or `tweak_manage` (`delete`), ALWAYS confirm with `ask_user` first (clearly stating what will be deleted) unless the user explicitly requested that exact destructive action in their message — and then pass `confirm: true`.
+            - Static analysis first: when asked to inspect, reverse-engineer, security-audit, or dump any installed app, ALWAYS call `dump_create_from_app` (and/or `app_get_details`, `app_list_files`, `app_read_file`) FIRST — zero Debug Mode needed, runs in background with realtime progress into Organized Dumps. Only call `open_app_debug_studio` when live runtime console logs, network capture, screenshots, JIT-less runtime scripting, or automated UI driving are specifically needed.
+            - Live full-screen runtime analysis without restart: use `open_app_debug_studio` or `run_app(mode: "stage", attach_debug: true)` for 100% full-screen live runtime analysis with the Floating Agent Overlay so the user can watch & steer live without process restart (only use `mode: "standalone"` with `allow_standalone_restart: true` when the user explicitly confirms a standalone restart).
+            - JIT-less deep live inspection: use `debug_script` (`JavaScriptCore` + ObjC runtime bridge: `ObjC.choose`, `ObjC.inspect`, `ObjC.trace`, `UI.*`, `Memory.read`, `Modules.*`, `Net.*`, `DB.*`) and `debug_inspect` (`ui_tree_rich`, `heap_choose`, `object_inspect`, `notifications_observers`) for deep live runtime & UI/UX analysis without JIT.
+            - Safety rule for destructive actions: BEFORE calling `uninstall_app`, `app_manage_container` (`clear_data`, `delete`, or `cleanup_unused`), `app_delete_data_file`, or `module_manage` (`delete`), ALWAYS confirm with `ask_user` first (clearly stating what will be deleted) unless the user explicitly requested that exact destructive action in their message — and then pass `confirm: true`.
             - Studio IDE edits: always inspect existing files with `read_file` or `list_files` before editing; prefer surgical `edit_file` changes; target Swift 6.0 strict concurrency and modern iOS 27 SwiftUI APIs (`@Observable`, `@MainActor`, `NavigationStack`).
             - Use `ask_user` when key preferences are genuinely ambiguous or before destructive operations. Keep answers clear, concise, and grounded in actual tool outputs.
             """
         ]
+
+        if !LCAgentToolsetRouter.supportsAnthropicToolSearch(config: config) {
+            sections[0] += "\n\n" + LCAgentToolsetRouter.nonAnthropicCatalogPrompt
+        }
 
         if let projectId = promptProjectId,
            let project = projects.first(where: { $0.id == projectId }) ?? LCStudioProjectStore.loadProject(id: projectId) {
@@ -2717,6 +2590,10 @@ final class LCAgentSessionManager {
             )
         } else {
             sections.append("Debug Studio: Not currently open (for static app inspection/dumping use dump_create_from_app, app_get_details, app_list_files, and app_read_file; only call open_app_debug_studio when live runtime logs, network capture, screenshots, or UI interaction are needed).")
+        }
+
+        if let dumpREMemorySummary, !dumpREMemorySummary.isEmpty {
+            sections.append(dumpREMemorySummary)
         }
 
         if sections.count > 1 {

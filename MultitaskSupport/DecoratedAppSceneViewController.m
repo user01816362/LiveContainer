@@ -100,7 +100,6 @@
 @property(nonatomic) bool isAppTerminationRequested;
 @property(nonatomic) BOOL isObservingDefaults;
 @property(nonatomic) BOOL isObservingKeyboard;
-@property(nonatomic) BOOL isMinimized;
 @property(nonatomic) BOOL didRemoveFromHierarchy;
 @property(nonatomic) BOOL didShowTerminatedLabel;
 @property(nonatomic) CGFloat keyboardShiftY;
@@ -127,6 +126,11 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
 @implementation DecoratedAppSceneViewController
 @dynamic view;
 - (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC {
+    BOOL defaultMaximized = [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
+    return [self initWindowName:windowName bundleId:bundleId dataUUID:dataUUID debugMode:NO maximized:defaultMaximized rootVC:rootVC];
+}
+
+- (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID debugMode:(BOOL)debugMode maximized:(BOOL)maximized rootVC:(UIViewController*)rootVC {
     self = [super initWithNibName:nil bundle:nil];
     self.view = [[LCDecoratedWindowStackView alloc] initWithFrame:self.view.frame];
     UIView *preferredRootView = rootVC.view ?: MultitaskDockManager.shared.keyWindow.rootViewController.view;
@@ -142,8 +146,8 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
     
     _dataUUID = dataUUID;
     _scaleRatio = 1.0;
-    _isMaximized = [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
-    _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self];
+    _isMaximized = maximized;
+    _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID debugMode:debugMode delegate:self];
     self.title = windowName;
     [self setupDecoratedView];
     
@@ -358,6 +362,22 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
     if (_isMaximized || self.view.hidden || !self.view.window || !self.view.superview) {
         return;
     }
+    Class overlayClass = NSClassFromString(@"LCAgentOverlayWindow");
+    UIWindowScene *windowScene = self.view.window.windowScene;
+    if (overlayClass != Nil && windowScene) {
+        UIWindow *activeKeyWindow = windowScene.keyWindow;
+        if (!activeKeyWindow) {
+            for (UIWindow *candidate in windowScene.windows) {
+                if (candidate.isKeyWindow) {
+                    activeKeyWindow = candidate;
+                    break;
+                }
+            }
+        }
+        if (activeKeyWindow && [activeKeyWindow isKindOfClass:overlayClass]) {
+            return;
+        }
+    }
     NSValue *endFrameValue = notification.userInfo[UIKeyboardFrameEndUserInfoKey];
     if (!endFrameValue) {
         return;
@@ -536,11 +556,15 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
 }
 
 - (void)minimizeWindow {
-    if (self.view.hidden && self.isMinimized) return;
+    if (self.view.hidden && self.isMinimized) {
+        [[MultitaskDockManager shared] updateAutoHideForWindowVisibility];
+        return;
+    }
     self.isMinimized = YES;
     if ([self shouldPauseWhenMinimized]) {
         [self.appSceneVC setBackgroundNotificationEnabled:YES];
     }
+    [[MultitaskDockManager shared] updateAutoHideForWindowVisibility];
     if (self.view.hidden) return;
     [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         self.view.alpha = 0;
@@ -550,6 +574,7 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
         self.view.hidden = YES;
         self.view.transform = CGAffineTransformIdentity;
         [self.view.superview sendSubviewToBack:self.view];
+        [[MultitaskDockManager shared] updateAutoHideForWindowVisibility];
     }];
 }
 
@@ -566,7 +591,9 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
         self.view.alpha = 0;
     } completion:^(BOOL finished) {
         self.view.hidden = YES;
+        [[MultitaskDockManager shared] updateAutoHideForWindowVisibility];
     }];
+    [[MultitaskDockManager shared] updateAutoHideForWindowVisibility];
 }
 
 - (void)unminimizeWindowPiP {
@@ -575,7 +602,9 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
     [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         self.view.hidden = NO;
         self.view.alpha = 1;
-    } completion:nil];
+    } completion:^(__unused BOOL finished) {
+        [[MultitaskDockManager shared] updateAutoHideForWindowVisibility];
+    }];
 }
 
 - (void)maximizeWindow {
@@ -624,6 +653,7 @@ static UIInterfaceOrientation LCCurrentInterfaceOrientation(void) {
 }
 
 - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
+    [LCLiveRuntimeObjCBridge handleGuestExitedWithDataUUID:(self.dataUUID ?: @"") pid:self.pid];
     void (^pendingHandler)(NSNumber * _Nullable, NSError * _Nullable) = self.pidAvailableHandler;
     if (pendingHandler) {
         self.pidAvailableHandler = nil;

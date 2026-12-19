@@ -12,8 +12,26 @@ import Foundation
 
 enum LCStudioTargetType: String, CaseIterable, Identifiable, Codable, Sendable {
     case app = "app"
-    case tweakDylib = "tweak_dylib"
+    case moduleDylib = "module_dylib"
     case swiftTests = "swift_tests"
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        switch raw {
+        case "app":
+            self = .app
+        case "module_dylib", "tweak_dylib":
+            self = .moduleDylib
+        case "swift_tests":
+            self = .swiftTests
+        default:
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown LCStudioTargetType value: \(raw)"
+            )
+        }
+    }
 
     var id: String { rawValue }
 
@@ -21,8 +39,8 @@ enum LCStudioTargetType: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .app:
             return "iOS App (.app / .ipa)"
-        case .tweakDylib:
-            return "LiveContainer Tweak (.dylib)"
+        case .moduleDylib:
+            return "LiveContainer Module (.dylib)"
         case .swiftTests:
             return "Swift Tests"
         }
@@ -32,7 +50,7 @@ enum LCStudioTargetType: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .app:
             return "app.badge.checkmark"
-        case .tweakDylib:
+        case .moduleDylib:
             return "wrench.and.screwdriver"
         case .swiftTests:
             return "checkmark.diamond"

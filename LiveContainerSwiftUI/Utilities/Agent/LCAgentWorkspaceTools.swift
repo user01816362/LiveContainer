@@ -167,28 +167,70 @@ enum LCStudioProjectStore {
 
         let typePrefix = makeSwiftIdentifier(from: trimmedName)
         let normalizedTemplate = template.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isModuleDylib = normalizedTemplate == "module_dylib" || normalizedTemplate == "module"
 
-        let appSwift = makeStarterAppSwift(typePrefix: typePrefix, appName: trimmedName)
-        let contentViewSwift = makeStarterContentViewSwift(
-            appName: trimmedName,
-            template: normalizedTemplate
-        )
-        let starterTestSwift = makeStarterTestsSwift(typePrefix: typePrefix, appName: trimmedName)
-        let notesMarkdown = """
-        # \(trimmedName) — Agent Notes
+        if isModuleDylib {
+            let moduleEntrySwift = """
+            //
+            //  ModuleEntry.swift
+            //  \(trimmedName) (LiveContainer Module .dylib)
+            //
 
-        - Bundle Identifier: `\(resolvedBundleId)`
-        - Template: `\(normalizedTemplate.isEmpty ? "swiftui" : normalizedTemplate)`
-        - Target SDK: iOS \(info.sdkVersion) (min iOS \(info.minimumIOSVersion))
+            import Foundation
+            import ObjectiveC.runtime
 
-        ## Architecture & Decisions
-        - Initial SwiftUI app scaffold created.
-        """
+            @_cdecl("LCModuleInitialize")
+            public func LCModuleInitialize() {
+                let bundleId = Bundle.main.bundleIdentifier ?? "unknown"
+                NSLog("[\\(bundleId)] \(trimmedName) module loaded via LiveContainer Studio.")
+            }
+            """
+            let notesMarkdown = """
+            # \(trimmedName) — Agent Notes
 
-        try appSwift.write(to: sourcesDir.appendingPathComponent("App.swift"), atomically: true, encoding: .utf8)
-        try contentViewSwift.write(to: sourcesDir.appendingPathComponent("ContentView.swift"), atomically: true, encoding: .utf8)
-        try starterTestSwift.write(to: testsDir.appendingPathComponent("\(typePrefix)Tests.swift"), atomically: true, encoding: .utf8)
-        try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+            - Bundle Identifier: `\(resolvedBundleId)`
+            - Template: `module_dylib`
+            - Target Type: `module_dylib` (LiveContainer Module `.dylib`)
+            - Target SDK: iOS \(info.sdkVersion) (min iOS \(info.minimumIOSVersion))
+
+            ## Architecture & Decisions
+            - Initial LiveContainer module `.dylib` scaffold created with `@_cdecl("LCModuleInitialize")` entry point.
+            """
+            try moduleEntrySwift.write(to: sourcesDir.appendingPathComponent("ModuleEntry.swift"), atomically: true, encoding: .utf8)
+            try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+
+            let moduleSettings = LCStudioBuildSettings(
+                sdkVersion: info.sdkVersion,
+                minimumIOSVersion: info.minimumIOSVersion,
+                targetType: .moduleDylib
+            )
+            let settingsEncoder = JSONEncoder()
+            settingsEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let settingsData = try settingsEncoder.encode(moduleSettings)
+            try settingsData.write(to: projectDir.appendingPathComponent("build-settings.json"), options: .atomic)
+        } else {
+            let appSwift = makeStarterAppSwift(typePrefix: typePrefix, appName: trimmedName)
+            let contentViewSwift = makeStarterContentViewSwift(
+                appName: trimmedName,
+                template: normalizedTemplate
+            )
+            let starterTestSwift = makeStarterTestsSwift(typePrefix: typePrefix, appName: trimmedName)
+            let notesMarkdown = """
+            # \(trimmedName) — Agent Notes
+
+            - Bundle Identifier: `\(resolvedBundleId)`
+            - Template: `\(normalizedTemplate.isEmpty ? "swiftui" : normalizedTemplate)`
+            - Target SDK: iOS \(info.sdkVersion) (min iOS \(info.minimumIOSVersion))
+
+            ## Architecture & Decisions
+            - Initial SwiftUI app scaffold created.
+            """
+
+            try appSwift.write(to: sourcesDir.appendingPathComponent("App.swift"), atomically: true, encoding: .utf8)
+            try contentViewSwift.write(to: sourcesDir.appendingPathComponent("ContentView.swift"), atomically: true, encoding: .utf8)
+            try starterTestSwift.write(to: testsDir.appendingPathComponent("\(typePrefix)Tests.swift"), atomically: true, encoding: .utf8)
+            try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+        }
         try saveProjectInfo(info, to: projectDir.appendingPathComponent("project.json"))
 
         return info
@@ -540,7 +582,7 @@ enum LCAgentToolRegistry {
 
     // MARK: - Tool Definitions (All LiveContainer-Native Tools)
 
-    static let allDefinitions: [LCAgentToolDefinition] = [
+    static let allDefinitions: [LCAgentToolDefinition] = ([
         // 1. Workspace / Project (8 tools)
         LCAgentToolDefinition(
             name: "list_projects",
@@ -549,12 +591,12 @@ enum LCAgentToolRegistry {
         ),
         LCAgentToolDefinition(
             name: "create_project",
-            description: "Create a new SwiftUI Studio project with starter Sources/App.swift, Sources/ContentView.swift, Tests/, Resources/, and agent/notes.md.",
+            description: "Create a new Studio project: SwiftUI app ('swiftui'/'tabbed') or LiveContainer Module dylib ('module_dylib' with Sources/ModuleEntry.swift and @_cdecl(\"LCModuleInitialize\")).",
             inputSchema: schema(
                 properties: [
                     "name": prop("string", "Display name for the new project."),
                     "bundle_identifier": prop("string", "Optional bundle identifier (e.g., com.example.myapp)."),
-                    "template": prop("string", "Starter template: 'swiftui' (default) or 'tabbed'.")
+                    "template": prop("string", "Starter template: 'swiftui' (default), 'tabbed', or 'module_dylib'.")
                 ],
                 required: ["name"]
             )
@@ -640,7 +682,7 @@ enum LCAgentToolRegistry {
         // 2. LiveContainer Apps, Forensic Inspection & Multitask (4 tools)
         LCAgentToolDefinition(
             name: "list_installed_apps",
-            description: "List apps installed in LiveContainer with display name, bundle ID, version, running status, containers, and cached update/source/tweak metadata.",
+            description: "List apps installed in LiveContainer with display name, bundle ID, version, running status, containers, and cached update/source/module metadata.",
             inputSchema: schema(
                 properties: [
                     "query": prop("string", "Optional case-insensitive filter on name or bundle ID."),
@@ -690,17 +732,7 @@ enum LCAgentToolRegistry {
                 required: ["path"]
             )
         ),
-        LCAgentToolDefinition(
-            name: "open_app_debug_studio",
-            description: "Open an installed LiveContainer app in Debug Studio so debug_* runtime tools can inspect live logs, network, screenshots, and UI. Not needed for static reverse-engineering (use dump_create_from_app / app_list_files / app_read_file instead).",
-            inputSchema: schema(
-                properties: [
-                    "bundle_id": prop("string", "Installed app bundle identifier."),
-                    "name": prop("string", "Installed app display name (used if bundle_id is omitted).")
-                ],
-                required: []
-            )
-        ),
+        LCAgentLiveContainerTools.openAppDebugStudioDefinition,
 
         // 3. Live LCDebugAgent Runtime Inspection & QA Driving (7 tools)
         LCAgentToolDefinition(
@@ -819,7 +851,7 @@ enum LCAgentToolRegistry {
                 properties: [
                     "bundle_id": prop("string", "Bundle identifier or folder name of the installed app."),
                     "name": prop("string", "Display name of the installed app (used if bundle_id is omitted)."),
-                    "source_path": prop("string", "Optional allowed local path to an .ipa, .tipa, .app, or Mach-O binary inside Documents/, Tweaks/, StudioProjects/, AppGroup/, or tmp/."),
+                    "source_path": prop("string", "Optional allowed local path to an .ipa, .tipa, .app, or Mach-O binary inside Documents/, Modules/, StudioProjects/, AppGroup/, or tmp/."),
                     "profile": .object([
                         "type": .string("string"),
                         "enum": .array([.string("quick_triage"), .string("standard"), .string("full_bundle")]),
@@ -892,13 +924,28 @@ enum LCAgentToolRegistry {
         ),
         LCAgentToolDefinition(
             name: "dump_write_note",
-            description: "Write or append reverse-engineering research findings into a dump's notes directory (defaults to notes/findings.md).",
+            description: "Write or append reverse-engineering research findings into a dump's notes directory (defaults to notes/findings.md) and merge structured address bookmarks into notes/re_bookmarks.json.",
             inputSchema: schema(
                 properties: [
                     "dump_id": prop("string", "Dump identifier."),
                     "content": prop("string", "Markdown note content to save."),
                     "file_name": prop("string", "Optional note file name (default 'findings.md')."),
-                    "append": prop("boolean", "Append to existing note when true (default true), or overwrite when false.")
+                    "append": prop("boolean", "Append to existing note when true (default true), or overwrite when false."),
+                    "bookmarks": .object([
+                        "type": .string("array"),
+                        "description": .string("Optional structured RE address bookmarks to persist in notes/re_bookmarks.json."),
+                        "items": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "label": prop("string", "Short bookmark label."),
+                                "vmaddr": prop("string", "Hex virtual address (e.g. 0x10004a200)."),
+                                "file_offset": prop("string", "Hex file offset."),
+                                "symbol": prop("string", "Symbol or ObjC/Swift selector name."),
+                                "macho_uuid": prop("string", "Mach-O LC_UUID."),
+                                "note": prop("string", "Brief verification note.")
+                            ])
+                        ])
+                    ])
                 ],
                 required: ["dump_id", "content"]
             )
@@ -976,10 +1023,16 @@ enum LCAgentToolRegistry {
                 required: []
             )
         )
+    ] + [
+        LCAgentToolSpilloverStore.toolDefinition,
+        LCAgentToolsetRouter.toolDefinition
     ] + LCAgentLiveContainerTools.toolDefinitions
       + LCAgentBinaryPatchTools.toolDefinitions
       + LCAgentExtendedAppTools.toolDefinitions
       + LCAgentExtendedDevTools.toolDefinitions
+      + LCAgentARM64RETools.toolDefinitions
+      + LCAgentForensicsTools.toolDefinitions
+    ).map(LCAgentToolMetadata.classify(tool:))
 
     // MARK: - Execution Dispatcher
 
@@ -1018,7 +1071,7 @@ enum LCAgentToolRegistry {
         case "app_read_file":
             return await executeAppReadFile(args: args)
         case "open_app_debug_studio":
-            return await executeOpenAppDebugStudio(args: args)
+            return await LCAgentLiveContainerTools.executeOpenAppDebugStudio(args: args, progressHandler: progressHandler)
 
         // Live LCDebugAgent Runtime Inspection & QA Driving
         case "debug_status":
@@ -1069,6 +1122,15 @@ enum LCAgentToolRegistry {
                 progressHandler: progressHandler
             )
 
+        // Core Engine Meta-Tools
+        case "read_tool_output":
+            return await LCAgentToolSpilloverStore.execute(toolCall: call)
+        case "load_toolset":
+            return LCAgentToolExecutionOutcome(
+                content: "load_toolset must be handled by the active agent session manager.",
+                isError: true
+            )
+
         default:
             if let liveContainerOutcome = await LCAgentLiveContainerTools.execute(
                 toolCall: call,
@@ -1094,6 +1156,18 @@ enum LCAgentToolRegistry {
                 progressHandler: progressHandler
             ) {
                 return extendedDevOutcome
+            }
+            if let arm64Outcome = await LCAgentARM64RETools.execute(
+                toolCall: call,
+                progressHandler: progressHandler
+            ) {
+                return arm64Outcome
+            }
+            if let forensicsOutcome = await LCAgentForensicsTools.execute(
+                toolCall: call,
+                progressHandler: progressHandler
+            ) {
+                return forensicsOutcome
             }
             return LCAgentToolExecutionOutcome(
                 content: "Unknown tool '\(call.name)'.",
@@ -1152,6 +1226,8 @@ enum LCAgentToolRegistry {
         }
         let bundleId = args["bundle_identifier"]?.stringValue
         let template = args["template"]?.stringValue ?? "swiftui"
+        let normalizedTemplate = template.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isModuleDylib = normalizedTemplate == "module_dylib" || normalizedTemplate == "module"
         do {
             let project = try LCStudioProjectStore.createProject(
                 name: name,
@@ -1163,6 +1239,7 @@ enum LCAgentToolRegistry {
             Created Studio project '\(project.name)'.
             - id: \(project.id)
             - bundleIdentifier: \(project.bundleIdentifier)
+            - targetType: \(isModuleDylib ? "module_dylib" : "app")
             - sdkVersion: \(project.sdkVersion) (min iOS \(project.minimumIOSVersion))
             - files:
             \(files.map { "  - \($0)" }.joined(separator: "\n"))
@@ -1635,9 +1712,9 @@ enum LCAgentToolRegistry {
                 let sourceLabel = URL(string: rawSource)?.host.flatMap { $0.isEmpty ? nil : $0 } ?? rawSource
                 parts.append("source=\(sourceLabel)")
             }
-            if let tweaks = (app.uiTweakFolder ?? app.appInfo.tweakFolder)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !tweaks.isEmpty {
-                parts.append("tweaks=\(tweaks)")
+            if let modules = (app.uiModuleFolder ?? app.appInfo.moduleFolder)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !modules.isEmpty {
+                parts.append("modules=\(modules)")
             }
             if let ignored = app.appInfo.ignoredUpdateVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
                !ignored.isEmpty {
@@ -3208,7 +3285,7 @@ enum LCAgentToolRegistry {
         if !sourcePath.isEmpty {
             let resolvedURL: URL
             do {
-                resolvedURL = try LCAgentBinaryPatchTools.resolveAllowedLocalPath(sourcePath, preferTweaks: false)
+                resolvedURL = try LCAgentBinaryPatchTools.resolveAllowedLocalPath(sourcePath, preferModules: false)
                 try await LCAgentBinaryPatchTools.requireUnlockedIfPathInsideInstalledApp(resolvedURL)
             } catch {
                 return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
@@ -3644,6 +3721,7 @@ enum LCAgentToolRegistry {
         let fileName = args["file_name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = (fileName?.isEmpty == false) ? fileName! : "findings.md"
         let append = args["append"]?.boolValue ?? true
+        let explicitBookmarks = args["bookmarks"]?.arrayValue
 
         do {
             try await LCDumpStore.shared.saveNote(
@@ -3652,8 +3730,16 @@ enum LCAgentToolRegistry {
                 content: content,
                 append: append
             )
+            let savedBookmarks = await Task.detached(priority: .utility) {
+                LCAgentContextCompactor.mergeBookmarksForDump(
+                    dumpId: dumpId,
+                    noteContent: content,
+                    explicitBookmarks: explicitBookmarks
+                )
+            }.value
+            let bmSuffix = savedBookmarks > 0 ? " Merged \(savedBookmarks) RE bookmark(s) into notes/re_bookmarks.json." : ""
             return LCAgentToolExecutionOutcome(
-                content: "\(append ? "Appended to" : "Saved") note 'notes/\(resolvedName)' in dump '\(dumpId)'."
+                content: "\(append ? "Appended to" : "Saved") note 'notes/\(resolvedName)' in dump '\(dumpId)'.\(bmSuffix)"
             )
         } catch {
             return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)

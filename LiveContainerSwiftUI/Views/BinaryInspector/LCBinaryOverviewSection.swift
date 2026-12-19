@@ -33,6 +33,8 @@ struct LCBinaryOverviewSection: View {
                 onOpenRawXML: {
                     if let xml = overview.codeSign.entitlementsXML {
                         rawEntitlementsItem = LCRawTextItem(title: "Entitlements XML", text: xml)
+                    } else if let derXML = overview.codeSign.derEntitlementsXML {
+                        rawEntitlementsItem = LCRawTextItem(title: "DER Entitlements", text: derXML)
                     }
                 },
                 onCopy: { label, value in
@@ -282,6 +284,22 @@ private struct LCBinaryCodeSignSection: View {
                 LabeledContent("CMS Certificate Blob", value: "\(codeSign.cmsSignatureSize) B")
             }
 
+            if !codeSign.cmsSignerCertificates.isEmpty {
+                DisclosureGroup("CMS Signer Certificates (\(codeSign.cmsSignerCertificates.count))") {
+                    ForEach(codeSign.cmsSignerCertificates) { cert in
+                        LCBinaryCMSSignerCertRow(cert: cert, onCopy: onCopy)
+                    }
+                }
+            }
+
+            if !codeSign.codeDirectorySlotChecks.isEmpty {
+                DisclosureGroup("CodeDirectory Slot Hashes (\(codeSign.codeDirectorySlotChecks.count))") {
+                    ForEach(codeSign.codeDirectorySlotChecks) { check in
+                        LCBinaryCodeDirectorySlotRow(check: check)
+                    }
+                }
+            }
+
             if !codeSign.entitlementsSummary.isEmpty {
                 DisclosureGroup("Entitlements (\(codeSign.entitlementsSummary.count))") {
                     ForEach(Array(codeSign.entitlementsSummary.enumerated()), id: \.offset) { _, pair in
@@ -298,12 +316,131 @@ private struct LCBinaryCodeSignSection: View {
                 }
             }
 
-            if codeSign.entitlementsXML != nil {
-                Button("View Raw Entitlements XML", systemImage: "chevron.left.forwardslash.chevron.right") {
+            if (codeSign.entitlementsXML ?? codeSign.derEntitlementsXML) != nil {
+                Button(
+                    codeSign.entitlementsXML != nil ? "View Raw Entitlements XML" : "View DER Entitlements",
+                    systemImage: "chevron.left.forwardslash.chevron.right"
+                ) {
                     onOpenRawXML()
                 }
             }
         }
+    }
+}
+
+private struct LCBinaryCMSSignerCertRow: View {
+    let cert: LCMachOCMSSignerCert
+    let onCopy: (String, String) -> Void
+
+    private var validityWindow: String? {
+        switch (cert.notBefore, cert.notAfter) {
+        case let (start?, end?) where !start.isEmpty && !end.isEmpty:
+            return "\(start) → \(end)"
+        case let (start?, _) where !start.isEmpty:
+            return "From \(start)"
+        case let (_, end?) where !end.isEmpty:
+            return "Until \(end)"
+        default:
+            return nil
+        }
+    }
+
+    private var sha256Prefix: String {
+        let fp = cert.sha256Fingerprint
+        return fp.count > 24 ? "\(fp.prefix(24))…" : fp
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(cert.commonName)
+                .font(.caption.weight(.semibold))
+                .lineLimit(2)
+
+            if cert.organization != nil || cert.organizationalUnit != nil {
+                HStack(spacing: 6) {
+                    if let org = cert.organization, !org.isEmpty {
+                        Text(org)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let ou = cert.organizationalUnit, !ou.isEmpty {
+                        Text("OU: \(ou)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(.secondary.opacity(0.14), in: .capsule)
+                    }
+                }
+            }
+
+            if let validityWindow {
+                Text(validityWindow)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
+            if !cert.sha256Fingerprint.isEmpty {
+                Button {
+                    onCopy("Cert SHA-256", cert.sha256Fingerprint)
+                } label: {
+                    Text("SHA-256: \(sha256Prefix)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+private struct LCBinaryCodeDirectorySlotRow: View {
+    let check: LCMachOCodeDirectorySlotCheck
+
+    private var badgeTint: Color {
+        switch check.status.lowercased() {
+        case "matched": return .green
+        case "mismatch": return .red
+        default: return .orange
+        }
+    }
+
+    private var badgeLabel: String {
+        switch check.status.lowercased() {
+        case "matched": return "Matched"
+        case "mismatch": return "Mismatch"
+        default: return "Unverified"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Text(check.slotName)
+                    .font(.caption.monospaced().weight(.semibold))
+                Spacer(minLength: 4)
+                Text(badgeLabel)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(badgeTint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(badgeTint.opacity(0.14), in: .capsule)
+            }
+
+            if !check.expectedHashPrefix.isEmpty {
+                Text("Expected: \(check.expectedHashPrefix)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+
+            if let actual = check.actualHashPrefix, !actual.isEmpty, actual != check.expectedHashPrefix {
+                Text("Actual: \(actual)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(check.status.lowercased() == "mismatch" ? .red : .secondary)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 

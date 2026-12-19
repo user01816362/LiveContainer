@@ -1637,6 +1637,13 @@ enum LCAgentLLMClient {
         let modelID = config.selectedModelID
         let thinkingConfig = claudeThinkingConfiguration(for: modelID, config: config)
         let enablePromptCaching = config.enableAnthropicPromptCaching
+        let useAnthropicToolSearch = LCAgentToolsetRouter.supportsAnthropicToolSearch(config: config)
+            && tools.contains(where: { $0.deferLoading })
+
+        var anthropicBetas = thinkingConfig?.betaHeaders ?? []
+        if useAnthropicToolSearch {
+            anthropicBetas.append(LCAgentToolsetRouter.anthropicToolSearchBetaHeader)
+        }
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -1647,7 +1654,7 @@ enum LCAgentLLMClient {
             config: config,
             credential: credential,
             isStreaming: true,
-            anthropicBetas: thinkingConfig?.betaHeaders ?? []
+            anthropicBetas: anthropicBetas
         )
 
         var body: [String: Any] = [
@@ -1687,12 +1694,24 @@ enum LCAgentLLMClient {
         }
 
         if !tools.isEmpty {
-            var mappedTools: [[String: Any]] = tools.map { tool in
-                [
+            var mappedTools: [[String: Any]] = []
+            mappedTools.reserveCapacity(tools.count + (useAnthropicToolSearch ? 1 : 0))
+            if useAnthropicToolSearch {
+                mappedTools.append([
+                    "type": LCAgentToolsetRouter.anthropicToolSearchType,
+                    "name": LCAgentToolsetRouter.anthropicToolSearchName
+                ])
+            }
+            for tool in tools {
+                var entry: [String: Any] = [
                     "name": tool.name,
                     "description": tool.description,
                     "input_schema": tool.inputSchema.mapValues { $0.toFoundationObject() }
                 ]
+                if useAnthropicToolSearch && tool.deferLoading {
+                    entry["defer_loading"] = true
+                }
+                mappedTools.append(entry)
             }
             if enablePromptCaching, !mappedTools.isEmpty {
                 mappedTools[mappedTools.count - 1]["cache_control"] = ["type": "ephemeral"]

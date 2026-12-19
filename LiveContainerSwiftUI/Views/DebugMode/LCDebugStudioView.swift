@@ -312,12 +312,10 @@ struct LCDebugStudioView: View {
             await prepareAndLaunchDebugSession()
         }
         .onAppear {
-            DataManager.shared.model.activeDebugManager = manager
+            LCLiveRuntimeSessionManager.shared.registerDebugStudioSession(app: appModel, manager: manager)
         }
         .onDisappear {
-            if DataManager.shared.model.activeDebugManager === manager {
-                DataManager.shared.model.activeDebugManager = nil
-            }
+            LCLiveRuntimeSessionManager.shared.unregisterDebugStudioSession(manager: manager)
             terminateSignal = true
             manager.disconnect()
         }
@@ -361,6 +359,7 @@ struct LCDebugStudioView: View {
                     launchError = error.localizedDescription
                 } else {
                     manager.startConnecting(expectedPID: pid)
+                    LCLiveRuntimeSessionManager.shared.updateDebugStudioPID(pid, for: manager)
                     #if !targetEnvironment(simulator)
                     if appModel.appInfo.isJITNeeded && pid > 0 {
                         Task {
@@ -851,7 +850,7 @@ private struct LCDebugSelectedViewPill: View {
     }
 }
 
-private struct LCDebugInspectorTrayView: View {
+struct LCDebugInspectorTrayView: View {
     let manager: LCDebugStudioManager
     @Binding var selectedTab: LCDebugInspectorTab
     @Binding var drawerDetent: LCDebugDrawerDetent

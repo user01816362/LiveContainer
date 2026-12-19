@@ -39,7 +39,7 @@ enum LCMachOInspectorError: LocalizedError, Sendable {
     }
 }
 
-/// Kind of inspectable Mach-O target inside an app bundle or tweaks directory.
+/// Kind of inspectable Mach-O target inside an app bundle or modules directory.
 enum LCMachOTargetKind: String, Sendable {
     case appExecutable = "Main Executable"
     case framework = "Framework"
@@ -116,7 +116,7 @@ struct LCMachOHeaderInfo: Sendable {
     let usesARC: Bool
     let hasStackCanary: Bool
     let isRestricted: Bool
-    let hasDisabledTweakLoaderMarker: Bool
+    let hasDisabledModuleLoaderMarker: Bool
 }
 
 /// Summary of a single Mach-O load command.
@@ -181,6 +181,26 @@ struct LCMachODylibDependency: Identifiable, Sendable {
     let isPotentiallyBroken: Bool
 }
 
+/// Extracted X.509 signer certificate metadata from a CMS (`PKCS#7 SignedData`) signature blob.
+struct LCMachOCMSSignerCert: Identifiable, Hashable, Codable, Sendable {
+    let id: String
+    let commonName: String
+    let organization: String?
+    let organizationalUnit: String?
+    let sha256Fingerprint: String
+    let notBefore: String?
+    let notAfter: String?
+}
+
+/// Verification result for a single negative special-slot hash in a Mach-O `CodeDirectory`.
+struct LCMachOCodeDirectorySlotCheck: Identifiable, Hashable, Codable, Sendable {
+    let id: String
+    let slotName: String
+    let expectedHashPrefix: String
+    let actualHashPrefix: String?
+    let status: String // "matched", "mismatch", "unverified"
+}
+
 /// Parsed `LC_CODE_SIGNATURE` SuperBlob, CodeDirectory, and Entitlements metadata.
 struct LCMachOCodeSignInfo: Sendable {
     let isSigned: Bool
@@ -199,6 +219,8 @@ struct LCMachOCodeSignInfo: Sendable {
     let hasCMSSignature: Bool
     let cmsSignatureSize: Int
     let kernelSignatureValid: Bool?
+    var cmsSignerCertificates: [LCMachOCMSSignerCert]
+    var codeDirectorySlotChecks: [LCMachOCodeDirectorySlotCheck]
 
     init(
         isSigned: Bool,
@@ -216,7 +238,9 @@ struct LCMachOCodeSignInfo: Sendable {
         derEntitlementsXML: String? = nil,
         hasCMSSignature: Bool,
         cmsSignatureSize: Int,
-        kernelSignatureValid: Bool?
+        kernelSignatureValid: Bool?,
+        cmsSignerCertificates: [LCMachOCMSSignerCert] = [],
+        codeDirectorySlotChecks: [LCMachOCodeDirectorySlotCheck] = []
     ) {
         self.isSigned = isSigned
         self.isAdHoc = isAdHoc
@@ -234,6 +258,8 @@ struct LCMachOCodeSignInfo: Sendable {
         self.hasCMSSignature = hasCMSSignature
         self.cmsSignatureSize = cmsSignatureSize
         self.kernelSignatureValid = kernelSignatureValid
+        self.cmsSignerCertificates = cmsSignerCertificates
+        self.codeDirectorySlotChecks = codeDirectorySlotChecks
     }
 
     static let unsigned = LCMachOCodeSignInfo(

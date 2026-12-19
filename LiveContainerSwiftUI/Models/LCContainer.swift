@@ -7,7 +7,7 @@
 
 import Foundation
 
-/// Runtime interception telemetry recorded inside a container by `TweakLoader` hooks.
+/// Runtime interception telemetry recorded inside a container by `ModuleLoader` hooks.
 struct LCProfileRuntimeTelemetry: Equatable, Sendable {
     let spoofProfileEnabled: Bool
     let blockDeviceInfoReads: Bool

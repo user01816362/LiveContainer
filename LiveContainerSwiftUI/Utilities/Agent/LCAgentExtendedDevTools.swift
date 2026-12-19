@@ -8,8 +8,13 @@
 //  - `dumps_manage`: Binary dump header listing, cache pruning, retention,
 //    ZIP export, and cancellation.
 //  - `debug_inspect`: Deep Debug Studio inspection (network bodies, replay, HAR/log
-//    export, UI events, dylibs, ObjC runtime, sandbox snapshot, Frida/LLDB info,
-//    overlays, memory warning, clearing, network settings, Mac LAN, JIT, close).
+//    export, UI events, rich FLEX UI hierarchy, live object/KVC inspection, heap
+//    choose/snapshot/refs, NSNotificationCenter observers & leak detection, live
+//    sandbox SQLite/FS explorer, dylibs, ObjC runtime, method tracing, memory
+//    peek, runtime diagnostics, sandbox snapshot, Frida/LLDB info, overlays,
+//    memory warning, clearing, network settings, Mac LAN, JIT, close).
+//  - `debug_script`: 100% JIT-less JavaScriptCore live scripting inside the guest
+//    app with ObjC, UI, Memory, Modules, Net, Notifications, DB, and Console APIs.
 //
 
 import Foundation
@@ -41,14 +46,15 @@ enum LCAgentExtendedDevTools {
         [
             studioManageDefinition,
             dumpsManageDefinition,
-            debugInspectDefinition
+            debugInspectDefinition,
+            debugScriptDefinition
         ]
     }
 
     private static var studioManageDefinition: LCAgentToolDefinition {
         LCAgentToolDefinition(
             name: "studio_manage",
-            description: "Manage Studio projects, build settings (non-secret; remote builder tokens are set in UI), toolchain/remote builder, builds with launch mode, diagnostics, ZIP/GitHub import-export, and iOS SDKs. Destructive actions require confirm=true.",
+            description: "Manage Studio projects, build settings (non-secret; remote builder tokens are set in UI), toolchain/remote builder, builds with launch mode, module_dylib build+install handoff, diagnostics, ZIP/GitHub import-export, and iOS SDKs. Destructive actions require confirm=true.",
             inputSchema: schema(
                 properties: [
                     "action": enumProp(
@@ -59,6 +65,7 @@ enum LCAgentExtendedDevTools {
                             "toolchain_status",
                             "test_remote_builder",
                             "build_with_mode",
+                            "build_and_install_module",
                             "cancel_build",
                             "diagnostics",
                             "export_zip",
@@ -79,8 +86,10 @@ enum LCAgentExtendedDevTools {
                     ),
                     "configuration": enumProp(
                         ["debug", "release"],
-                        "Optional optimization override for build_with_mode."
+                        "Optional optimization override for build_with_mode / build_and_install_module."
                     ),
+                    "bundle_id": prop("string", "Optional target installed app bundle ID to assign moduleFolder for build_and_install_module."),
+                    "module_folder": prop("string", "Optional folder name inside Documents/Modules/ for build_and_install_module."),
                     "file_path": prop("string", "Optional relative file filter for diagnostics."),
                     "severity": enumProp(
                         ["all", "error", "warning", "note"],
@@ -100,7 +109,7 @@ enum LCAgentExtendedDevTools {
                             "swift_language_version": enumProp(["5", "6"], "Swift language version."),
                             "strict_concurrency": enumProp(["minimal", "targeted", "complete"], "Strict concurrency level."),
                             "optimization_level": enumProp(["debug", "release"], "Default optimization level."),
-                            "target_type": enumProp(["app", "tweak_dylib", "swift_tests"], "Build target kind."),
+                            "target_type": enumProp(["app", "module_dylib", "swift_tests"], "Build target kind."),
                             "marketing_version": prop("string", "CFBundleShortVersionString (e.g. '1.0')."),
                             "build_number": prop("integer", "CFBundleVersion (1-99999)."),
                             "custom_compilation_conditions": .object([
@@ -166,11 +175,22 @@ enum LCAgentExtendedDevTools {
     private static var debugInspectDefinition: LCAgentToolDefinition {
         LCAgentToolDefinition(
             name: "debug_inspect",
-            description: "Inspect and control the active Debug Studio session: network bodies/replay/settings, HAR/log export, UI events, dylibs, ObjC runtime, sandbox snapshot, Frida/LLDB info, overlays, memory warning, clear buffers (confirm=true), Mac LAN toggle, JIT attach, or close session. Outputs are secret-scrubbed and capped.",
+            description: "Inspect and control the active Debug Studio session: rich FLEX-style UI/UX hierarchy with obj_N handles/constraints/gestures/targets (ui_tree_rich), live object ivars/properties (object_inspect), safe read-only KVC (object_kvc), live heap search/snapshot/retainers (heap_choose/heap_snapshot/heap_refs), NSNotificationCenter observers & leak detector (notifications_observers), live sandbox SQLite/CoreData read-only queries (db_list/db_query), live sandbox file explorer (fs_list/fs_read), network bodies/replay/settings, HAR/log export, UI events, dylibs (with ASLR slide & UUID), ObjC runtime, JIT-less ObjC method tracing (trace_start/trace_stop/trace_read), safe read-only memory peek (mempeek), runtime diagnostics (runtime_diag), sandbox snapshot, Frida/LLDB info, overlays, memory warning, clear buffers (confirm=true), Mac LAN toggle, JIT attach, or close session. Outputs are secret-scrubbed and capped.",
             inputSchema: schema(
                 properties: [
                     "action": enumProp(
                         [
+                            "ui_tree_rich",
+                            "object_inspect",
+                            "object_kvc",
+                            "heap_choose",
+                            "heap_snapshot",
+                            "heap_refs",
+                            "notifications_observers",
+                            "db_list",
+                            "db_query",
+                            "fs_list",
+                            "fs_read",
                             "network_body",
                             "replay_network",
                             "export_har",
@@ -179,6 +199,11 @@ enum LCAgentExtendedDevTools {
                             "dylibs",
                             "objc_search",
                             "objc_inspect",
+                            "trace_start",
+                            "trace_stop",
+                            "trace_read",
+                            "mempeek",
+                            "runtime_diag",
                             "sandbox",
                             "frida_info",
                             "toggle_xray",
@@ -193,19 +218,33 @@ enum LCAgentExtendedDevTools {
                         ],
                         "Debug Studio action."
                     ),
+                    "max_depth": prop("integer", "Max view hierarchy traversal depth for ui_tree_rich (default 16, max 32)."),
+                    "handle_or_addr": prop("string", "Live object handle (e.g. 'obj_12') or hex pointer address ('0x...') for object_inspect, object_kvc, or heap_refs."),
+                    "key_path": prop("string", "Read-only Key-Value Coding path (e.g. 'view.frame', 'delegate') for object_kvc."),
+                    "include_subclasses": prop("boolean", "Include subclasses when searching live heap instances with heap_choose (default true)."),
+                    "app_only": prop("boolean", "Restrict to non-system app classes/observers for heap_snapshot or notifications_observers (default true)."),
+                    "leaked_only": prop("boolean", "Only report likely leaked/dangling observers for notifications_observers (default false)."),
+                    "sql": prop("string", "Read-only SQLite query (SELECT/PRAGMA/EXPLAIN) for db_query."),
+                    "max_rows": prop("integer", "Max rows returned by db_query (default 100, max 500)."),
+                    "relative_path": prop("string", "Sandbox-relative directory or file path for fs_list (default '') or fs_read."),
                     "request_id": prop("string", "Network transaction ID or unique prefix (network_body, replay_network)."),
                     "part": enumProp(["both", "request", "response"], "Payload part for network_body (default both)."),
-                    "max_bytes": prop("integer", "Max UTF-8 output bytes for network_body (default 16384, max 24576)."),
-                    "redact": prop("boolean", "Redact sensitive headers/bodies (network_body, export_har; default true)."),
+                    "max_bytes": prop("integer", "Max UTF-8 output bytes for network_body (default 16384, max 24576) or fs_read (default 32768, max 65536)."),
+                    "redact": prop("boolean", "Redact sensitive headers/bodies/cookies/keychain (network_body, export_har, runtime_diag; default true)."),
                     "level": enumProp(["all", "error", "warning", "info", "debug", "fault"], "Optional log level filter for export_logs."),
                     "kind": prop("string", "Optional UI event kind filter for events."),
-                    "query": prop("string", "Search query (objc_search, events)."),
+                    "query": prop("string", "Search query (objc_search, events, trace_read)."),
                     "filter": prop("string", "Substring filter on dylib name/path (dylibs)."),
                     "include_system": prop("boolean", "Include system images in dylibs (default false unless filter is set)."),
-                    "class_name": prop("string", "Objective-C class name for objc_inspect."),
-                    "path": prop("string", "Optional substring/prefix filter on sandbox snapshot files."),
-                    "section": enumProp(["all", "files", "defaults", "keychain"], "Sandbox snapshot section (default all)."),
-                    "limit": prop("integer", "Max items returned (events: 50/200; dylibs/objc_search: 100/500; sandbox: 150/500)."),
+                    "class_name": prop("string", "Objective-C class name for objc_inspect, heap_choose, trace_start, or trace_stop."),
+                    "selector": prop("string", "Objective-C selector name (optionally prefixed with '-' or '+') for trace_start or trace_stop."),
+                    "image": prop("string", "Image/dylib substring filter (objc_search; pass '@app' for non-system images) or target image name (mempeek)."),
+                    "address": prop("string", "Absolute memory address in hex (0x...) or decimal for mempeek."),
+                    "unslid_offset": prop("string", "Unslid virtual address or image-relative hex/decimal offset for mempeek when 'image' is set."),
+                    "length": prop("integer", "Bytes to read for mempeek (1-4096, default 64)."),
+                    "path": prop("string", "Database path for db_query, or optional substring/prefix filter on sandbox snapshot files."),
+                    "section": enumProp(["all", "files", "defaults", "keychain", "cookies", "cache", "pasteboard", "bundle", "process"], "Snapshot section for sandbox or runtime_diag (default all)."),
+                    "limit": prop("integer", "Max items returned (heap_choose/heap_refs: 50/200; heap_snapshot/notifications_observers: 100/500; events: 50/200; dylibs/objc_search: 100/500; trace_read: 50/250; sandbox/runtime_diag: 150/500)."),
                     "enabled": prop("boolean", "Target state (required for set_mac_lan; optional for toggle_*)."),
                     "target": enumProp(["logs", "network", "events", "all"], "Buffer to clear (clear)."),
                     "confirm": prop("boolean", "Must be true for clear."),
@@ -234,6 +273,27 @@ enum LCAgentExtendedDevTools {
         )
     }
 
+    private static var debugScriptDefinition: LCAgentToolDefinition {
+        LCAgentToolDefinition(
+            name: "debug_script",
+            description: "Execute 100% JIT-less JavaScriptCore scripts inside the live guest app with access to ObjC (choose, inspect, trace, classes), UI, Memory, Modules, Net, Notifications, DB, and Console globals. Use 'eval' for one-shot evaluation (optionally persisting hooks), 'start' for a persistent script/hook session, 'list' to view active scripts and recent logs, and 'stop' to tear down one or all scripts.",
+            inputSchema: schema(
+                properties: [
+                    "action": enumProp(
+                        ["eval", "start", "list", "stop"],
+                        "Script engine action: 'eval', 'start', 'list', or 'stop'."
+                    ),
+                    "source": prop("string", "JavaScript source code to evaluate or start inside the guest app (required for 'eval' and 'start')."),
+                    "persist_hooks": prop("boolean", "When true during 'eval', keep any registered ObjC hooks/traces active after evaluation returns (default false)."),
+                    "timeout_seconds": prop("number", "Execution timeout in seconds for 'eval' or 'start' (default 5, range 0.5-30)."),
+                    "script_id": prop("string", "Identifier of a persistent script to stop (for 'stop' when stop_all is false)."),
+                    "stop_all": prop("boolean", "When true during 'stop', stop all active persistent scripts and remove their hooks (default false).")
+                ],
+                required: ["action"]
+            )
+        )
+    }
+
     // MARK: - Execution Dispatcher
 
     static func execute(
@@ -254,6 +314,8 @@ enum LCAgentExtendedDevTools {
             return await executeDumpsManage(args: args)
         case "debug_inspect":
             return await executeDebugInspect(args: args)
+        case "debug_script":
+            return await executeDebugScript(args: args)
         default:
             return nil
         }
@@ -285,6 +347,12 @@ enum LCAgentExtendedDevTools {
             return await studioTestRemoteBuilder(args: args, activeProjectId: activeProjectId)
         case "build_with_mode":
             return await studioBuildWithMode(
+                args: args,
+                activeProjectId: activeProjectId,
+                progressHandler: progressHandler
+            )
+        case "build_and_install_module":
+            return await studioBuildAndInstallModule(
                 args: args,
                 activeProjectId: activeProjectId,
                 progressHandler: progressHandler
@@ -517,7 +585,7 @@ enum LCAgentExtendedDevTools {
             case "target_type":
                 guard let raw = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                       let parsed = LCStudioTargetType(rawValue: raw) else {
-                    errors.append("target_type: expected 'app', 'tweak_dylib', or 'swift_tests'.")
+                    errors.append("target_type: expected 'app', 'module_dylib', or 'swift_tests'.")
                     continue
                 }
                 let before = settings.targetType.rawValue
@@ -892,6 +960,235 @@ enum LCAgentExtendedDevTools {
         }
 
         return scrubbedCappedOutcome(lines.joined(separator: "\n"), isError: !result.succeeded)
+    }
+
+    @MainActor
+    private static func studioBuildAndInstallModule(
+        args: [String: LCJSONValue],
+        activeProjectId: String?,
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)?
+    ) async -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: activeProjectId, allowActiveDefault: true) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        guard let project = LCStudioProjectStore.loadProject(id: projectId) else {
+            return errorOutcome("Studio project '\(projectId)' was not found.")
+        }
+
+        let buildManager = LCStudioBuildManager.shared
+        let settings = buildManager.loadSettings(for: projectId)
+        guard settings.targetType == .moduleDylib else {
+            return errorOutcome("Studio project '\(project.name)' has target_type='\(settings.targetType.rawValue)'. Update target_type to 'module_dylib' via studio_manage(action: 'update_settings') before calling build_and_install_module.")
+        }
+
+        let rawConfig = trimmedArg(args, "configuration").lowercased()
+        let optimizationOverride: String?
+        switch rawConfig {
+        case "":
+            optimizationOverride = nil
+        case "debug", "release":
+            optimizationOverride = rawConfig
+        default:
+            return errorOutcome("Invalid configuration '\(rawConfig)'. Allowed: debug, release.")
+        }
+
+        let requestedFolder = trimmedArg(args, "module_folder")
+        if !requestedFolder.isEmpty && !isSafeSingleComponent(requestedFolder) {
+            return errorOutcome("Invalid 'module_folder' value '\(requestedFolder)'. Must be a single safe folder name.")
+        }
+
+        let targetBundleId = trimmedArg(args, "bundle_id")
+        var targetApp: LCAppModel? = nil
+        if !targetBundleId.isEmpty {
+            let model = DataManager.shared.model
+            let allApps = model.apps + model.hiddenApps
+            targetApp = allApps.first { app in
+                let bid = app.appInfo.bundleIdentifier() ?? ""
+                let rel = app.appInfo.relativeBundlePath ?? ""
+                return bid.caseInsensitiveCompare(targetBundleId) == .orderedSame
+                    || rel.caseInsensitiveCompare(targetBundleId) == .orderedSame
+            }
+            guard targetApp != nil else {
+                return errorOutcome("Installed app matching bundle_id '\(targetBundleId)' was not found.")
+            }
+        }
+
+        let progressTask: Task<Void, Never>?
+        if let progressHandler {
+            progressHandler("Building module \(project.name)…", "Compiling module_dylib…")
+            progressTask = Task { @MainActor in
+                var lastStatus = ""
+                while !Task.isCancelled {
+                    let status = buildManager.buildStatus
+                    if !status.isEmpty && status != lastStatus {
+                        lastStatus = status
+                        progressHandler("Building module \(project.name)…", status)
+                    }
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+            }
+        } else {
+            progressTask = nil
+        }
+        defer { progressTask?.cancel() }
+
+        let result = await buildManager.performBuild(
+            projectId: projectId,
+            launchMode: .buildOnly,
+            optimizationOverride: optimizationOverride
+        )
+
+        guard result.succeeded else {
+            progressHandler?("Module build failed", result.summaryText)
+            var lines: [String] = [
+                result.summaryText,
+                "- project_id: \(result.projectId)",
+                "- succeeded: false",
+                "- backend: \(result.backendUsed)",
+                "- sdk: iOS \(result.sdkVersion) (min iOS \(result.minimumIOSVersion))"
+            ]
+            if !result.diagnostics.isEmpty {
+                lines.append("- diagnostics (\(result.errorCount) error(s), \(result.warningCount) warning(s)):")
+                for diag in result.diagnostics.prefix(40) {
+                    let loc = diag.locationText.map { "\($0): " } ?? ""
+                    lines.append("  [\(diag.severity.rawValue)] \(loc)\(diag.message)")
+                }
+            } else if !result.rawLog.isEmpty {
+                lines.append("")
+                lines.append("Build log tail:")
+                lines.append(tailLines(of: result.rawLog, maxLines: 60))
+            }
+            return scrubbedCappedOutcome(lines.joined(separator: "\n"), isError: true)
+        }
+
+        guard let outputDylibPath = result.outputDylibPath, !outputDylibPath.isEmpty else {
+            return errorOutcome("Module build succeeded, but no output .dylib artifact path was produced.")
+        }
+
+        let sourceURL = URL(fileURLWithPath: outputDylibPath)
+        guard FileManager.default.fileExists(atPath: sourceURL.path) else {
+            return errorOutcome("Compiled module dylib was not found at '\(outputDylibPath)'.")
+        }
+
+        let assignedFolder: String? = {
+            if !requestedFolder.isEmpty {
+                return requestedFolder
+            } else if let app = targetApp {
+                let existing = (app.uiModuleFolder ?? app.appInfo.moduleFolder ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !existing.isEmpty && isSafeSingleComponent(existing) {
+                    return existing
+                }
+                return sanitizeModuleFolderName(project.name)
+            }
+            return nil
+        }()
+
+        let modulesRoot = LCPath.modulePath
+        let destDir: URL
+        if let assignedFolder {
+            destDir = modulesRoot.appendingPathComponent(assignedFolder, isDirectory: true)
+        } else {
+            destDir = modulesRoot
+        }
+        let destURL = destDir.appendingPathComponent(sourceURL.lastPathComponent)
+
+        progressHandler?("Installing module…", "Copying & signing \(sourceURL.lastPathComponent)…")
+        var patchWarnings: [String] = []
+        do {
+            let canonicalSrc = sourceURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let canonicalDest = destURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let canonicalGlobalRoot = modulesRoot.resolvingSymlinksInPath().standardizedFileURL.path
+
+            if canonicalSrc != canonicalDest {
+                try await lcRunOffMain {
+                    let fm = FileManager.default
+                    try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: destURL.path) {
+                        try fm.removeItem(at: destURL)
+                    }
+                    try fm.copyItem(at: sourceURL, to: destURL)
+                    // If performBuild already installed a copy directly in Modules/ root while we
+                    // targeted a specific subfolder, remove the duplicate global copy to avoid double-injection.
+                    if assignedFolder != nil,
+                       sourceURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path == canonicalGlobalRoot {
+                        try? fm.removeItem(at: sourceURL)
+                    }
+                }
+                patchWarnings = try await LCModuleInstallService.patchAndSignCopiedModules(
+                    at: [destURL],
+                    in: destDir
+                )
+            } else {
+                patchWarnings = try await LCModuleInstallService.patchAndSignCopiedModules(
+                    at: [destURL],
+                    in: destDir
+                )
+            }
+
+            if let app = targetApp, let assignedFolder {
+                app.uiModuleFolder = assignedFolder
+                app.appInfo.save()
+            }
+
+            // Refresh shared module folder catalog and notify Modules UI.
+            if let entries = try? FileManager.default.contentsOfDirectory(atPath: modulesRoot.path) {
+                var folders: [String] = []
+                for entry in entries {
+                    var isDir: ObjCBool = false
+                    let full = modulesRoot.appendingPathComponent(entry)
+                    if FileManager.default.fileExists(atPath: full.path, isDirectory: &isDir),
+                       isDir.boolValue,
+                       !entry.hasPrefix(".") {
+                        folders.append(entry)
+                    }
+                }
+                DataManager.shared.model.moduleFolderNames = folders.sorted {
+                    $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+                }
+            }
+            NotificationCenter.default.post(name: LCModuleInstallService.modulesNotificationName, object: nil)
+        } catch {
+            return errorOutcome("Module built, but failed to install/sign into \(destDir.path): \(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))")
+        }
+
+        progressHandler?("Module installed", destURL.lastPathComponent)
+
+        let relInstalledPath = assignedFolder.map { "Modules/\($0)/\(destURL.lastPathComponent)" }
+            ?? "Modules/\(destURL.lastPathComponent)"
+        var lines: [String] = [
+            "Built and installed module dylib '\(destURL.lastPathComponent)':",
+            "- project_id: \(result.projectId)",
+            "- backend: \(result.backendUsed)",
+            "- sdk: iOS \(result.sdkVersion) (min iOS \(result.minimumIOSVersion))",
+            "- duration_seconds: \(String(format: "%.2f", max(0, result.durationSeconds)))",
+            "- installed_path: \(destURL.path)",
+            "- modules_relative_path: \(relInstalledPath)",
+            "- size: \(formatBytes(fileByteSize(at: destURL)))"
+        ]
+        if let assignedFolder {
+            lines.append("- module_folder: \(assignedFolder)")
+        } else {
+            lines.append("- module_folder: (global Modules/)")
+        }
+        if let app = targetApp, let assignedFolder {
+            let bid = app.appInfo.bundleIdentifier() ?? targetBundleId
+            lines.append("- assigned_app: \(app.displayName) (\(bid)) -> moduleFolder='\(assignedFolder)'")
+        }
+        if !patchWarnings.isEmpty {
+            lines.append("- signing_warnings: \(patchWarnings.joined(separator: "; "))")
+        }
+        return scrubbedCappedOutcome(lines.joined(separator: "\n"))
+    }
+
+    private static func sanitizeModuleFolderName(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let collapsed = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "_-. "))
+        return collapsed.isEmpty ? "StudioModule" : String(collapsed.prefix(48))
     }
 
     @MainActor
@@ -1539,6 +1836,28 @@ enum LCAgentExtendedDevTools {
         }
 
         switch action {
+        case "ui_tree_rich":
+            return await debugUITreeRich(manager: manager, args: args)
+        case "object_inspect":
+            return await debugObjectInspect(manager: manager, args: args)
+        case "object_kvc":
+            return await debugObjectKVC(manager: manager, args: args)
+        case "heap_choose":
+            return await debugHeapChoose(manager: manager, args: args)
+        case "heap_snapshot":
+            return await debugHeapSnapshot(manager: manager, args: args)
+        case "heap_refs":
+            return await debugHeapRefs(manager: manager, args: args)
+        case "notifications_observers":
+            return await debugNotificationObservers(manager: manager, args: args)
+        case "db_list":
+            return await debugDBList(manager: manager)
+        case "db_query":
+            return await debugDBQuery(manager: manager, args: args)
+        case "fs_list":
+            return await debugFSList(manager: manager, args: args)
+        case "fs_read":
+            return await debugFSRead(manager: manager, args: args)
         case "network_body":
             return await debugNetworkBody(manager: manager, args: args)
         case "replay_network":
@@ -1555,6 +1874,16 @@ enum LCAgentExtendedDevTools {
             return await debugObjCSearch(manager: manager, args: args)
         case "objc_inspect":
             return await debugObjCInspect(manager: manager, args: args)
+        case "trace_start":
+            return await debugTraceStart(manager: manager, args: args)
+        case "trace_stop":
+            return await debugTraceStop(manager: manager, args: args)
+        case "trace_read":
+            return await debugTraceRead(manager: manager, args: args)
+        case "mempeek":
+            return await debugMemPeek(manager: manager, args: args)
+        case "runtime_diag":
+            return await debugRuntimeDiagnostics(manager: manager, args: args)
         case "sandbox":
             return await debugSandbox(manager: manager, args: args)
         case "frida_info":
@@ -1923,12 +2252,40 @@ enum LCAgentExtendedDevTools {
         args: [String: LCJSONValue]
     ) async -> LCAgentToolExecutionOutcome {
         guard manager.isConnected else { return notConnectedOutcome }
-        await manager.loadDylibs()
 
         let filter = trimmedArg(args, "filter")
         let includeSystem = args["include_system"]?.boolValue ?? !filter.isEmpty
         let limit = min(max(1, args["limit"]?.intValue ?? 100), 500)
 
+        if let richAll = try? await manager.fetchDylibsRich() {
+            let filtered = richAll.filter { img in
+                if !includeSystem && img.isSystem { return false }
+                guard !filter.isEmpty else { return true }
+                return img.name.localizedCaseInsensitiveContains(filter)
+                    || img.path.localizedCaseInsensitiveContains(filter)
+                    || (img.uuid?.localizedCaseInsensitiveContains(filter) ?? false)
+            }
+            let slice = Array(filtered.prefix(limit))
+            let systemCount = richAll.reduce(into: 0) { if $1.isSystem { $0 += 1 } }
+            var lines: [String] = [
+                "Loaded Dylibs/Images (showing \(slice.count) of \(filtered.count) matched; total=\(richAll.count), app=\(richAll.count - systemCount), system=\(systemCount), include_system=\(includeSystem)):"
+            ]
+            if slice.isEmpty {
+                lines.append("(none matched)")
+            } else {
+                for img in slice {
+                    let slidePart = (img.slide?.isEmpty == false) ? " slide=\(img.slide!)" : ""
+                    let uuidPart = (img.uuid?.isEmpty == false) ? " uuid=\(img.uuid!)" : ""
+                    lines.append("- [\(img.index)] \(img.name) @ \(img.base)\(slidePart)\(uuidPart) | \(img.path) [\(img.isSystem ? "system" : "app")]")
+                }
+                if filtered.count > slice.count {
+                    lines.append("… (\(filtered.count - slice.count) more omitted)")
+                }
+            }
+            return scrubbedCappedOutcome(lines.joined(separator: "\n"))
+        }
+
+        await manager.loadDylibs()
         let all = manager.inspectorStore.dylibs
         let filtered = all.filter { img in
             if !includeSystem && img.isSystem { return false }
@@ -1962,13 +2319,19 @@ enum LCAgentExtendedDevTools {
     ) async -> LCAgentToolExecutionOutcome {
         guard manager.isConnected else { return notConnectedOutcome }
         let query = trimmedArg(args, "query")
+        let imageFilter = trimmedArg(args, "image")
         let limit = min(max(1, args["limit"]?.intValue ?? 100), 500)
 
-        await manager.searchObjCClasses(query: query)
+        await manager.searchObjCClasses(
+            query: query,
+            image: imageFilter.isEmpty ? nil : imageFilter,
+            limit: limit
+        )
         let matches = manager.inspectorStore.objcClasses
         let slice = Array(matches.prefix(limit))
 
-        var lines: [String] = ["ObjC classes matching '\(query)' (showing \(slice.count) of \(matches.count)):"]
+        let imageNote = imageFilter.isEmpty ? "" : ", image='\(imageFilter)'"
+        var lines: [String] = ["ObjC classes matching '\(query)'\(imageNote) (showing \(slice.count) of \(matches.count)):"]
         if slice.isEmpty {
             lines.append("(none)")
         } else {
@@ -1989,6 +2352,71 @@ enum LCAgentExtendedDevTools {
         let className = trimmedArg(args, "class_name")
         guard !className.isEmpty else {
             return errorOutcome("Missing required parameter 'class_name' for objc_inspect.")
+        }
+
+        if let rich = try? await manager.fetchObjCClassDetailRich(className) {
+            if let err = rich.error, !err.isEmpty {
+                return errorOutcome("ObjC class '\(className)': \(err)")
+            }
+            let resolvedName = (rich.className?.isEmpty == false) ? rich.className! : className
+            let superName = (rich.superclassName?.isEmpty == false) ? rich.superclassName! : "(none)"
+            var lines: [String] = [
+                "ObjC Class: \(resolvedName)",
+                "- superclass: \(superName)"
+            ]
+            if let img = rich.image, !img.isEmpty {
+                lines.append("- image: \(img)")
+            }
+            if let sz = rich.instanceSize {
+                lines.append("- instance_size: \(sz) bytes")
+            }
+            if let protos = rich.protocols, !protos.isEmpty {
+                lines.append("- protocols (\(protos.count)): \(protos.joined(separator: ", "))")
+            }
+
+            if let propDetails = rich.propertyDetails, !propDetails.isEmpty {
+                lines.append("- properties (\(propDetails.count)):")
+                for p in propDetails.prefix(150) {
+                    let attrs = (p.attributes?.isEmpty == false) ? " [\(p.attributes!)]" : ""
+                    lines.append("  - \(p.name)\(attrs)")
+                }
+            } else if let props = rich.properties {
+                lines.append("- properties (\(props.count)):")
+                lines.append(contentsOf: props.prefix(150).map { "  - \($0)" })
+            }
+
+            if let ivarDetails = rich.ivarDetails, !ivarDetails.isEmpty {
+                lines.append("- ivars (\(ivarDetails.count)):")
+                for iv in ivarDetails.prefix(150) {
+                    let enc = (iv.typeEncoding?.isEmpty == false) ? " (\(iv.typeEncoding!))" : ""
+                    let off = (iv.offsetHex?.isEmpty == false) ? " @ \(iv.offsetHex!)" : ""
+                    lines.append("  - \(iv.name)\(enc)\(off)")
+                }
+            } else if let ivars = rich.ivars {
+                lines.append("- ivars (\(ivars.count)):")
+                lines.append(contentsOf: ivars.prefix(150).map { "  - \($0)" })
+            }
+
+            let cMethods = rich.classMethods ?? []
+            if !cMethods.isEmpty {
+                lines.append("- class methods + (\(cMethods.count)):")
+                for m in cMethods.prefix(150) {
+                    lines.append("  - \(formatMethodDetailLine(m, defaultPrefix: "+"))")
+                }
+            }
+
+            let iMethods = rich.instanceMethods ?? []
+            if !iMethods.isEmpty {
+                lines.append("- instance methods - (\(iMethods.count)):")
+                for m in iMethods.prefix(200) {
+                    lines.append("  - \(formatMethodDetailLine(m, defaultPrefix: "-"))")
+                }
+            } else if cMethods.isEmpty, let methods = rich.methods {
+                lines.append("- methods (\(methods.count)):")
+                lines.append(contentsOf: methods.prefix(250).map { "  - \($0)" })
+            }
+
+            return scrubbedCappedOutcome(lines.joined(separator: "\n"))
         }
 
         let previous = manager.inspectorStore.selectedClassDetail
@@ -2018,6 +2446,306 @@ enum LCAgentExtendedDevTools {
             lines.append("  … (\(detail.methods.count - 300) more methods omitted)")
         }
         return scrubbedCappedOutcome(lines.joined(separator: "\n"))
+    }
+
+    private static func formatMethodDetailLine(_ m: LCDebugMethodDetail, defaultPrefix: String) -> String {
+        let sig = (m.signature?.isEmpty == false) ? m.signature! : "\(defaultPrefix)\(m.selector)"
+        var parts: [String] = [sig]
+        if let enc = m.typeEncoding, !enc.isEmpty {
+            parts.append("enc=\(enc)")
+        }
+        if let imp = m.imp, !imp.isEmpty {
+            parts.append("imp=\(imp)")
+        }
+        if let img = m.image, !img.isEmpty {
+            let shortImg = URL(fileURLWithPath: img).lastPathComponent
+            let offPart = (m.offset?.isEmpty == false) ? "+\(m.offset!)" : ""
+            parts.append("\(shortImg)\(offPart)")
+        }
+        return parts.joined(separator: " | ")
+    }
+
+    @MainActor
+    private static func debugTraceStart(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let className = trimmedArg(args, "class_name")
+        let selector = trimmedArg(args, "selector")
+        guard !className.isEmpty, !selector.isEmpty else {
+            return errorOutcome("Missing required parameters 'class_name' and 'selector' for trace_start.")
+        }
+
+        do {
+            let res = try await manager.startMethodTrace(className: className, selectorName: selector)
+            if !res.ok {
+                return errorOutcome("Failed to start method trace on \(className).\(selector): \(res.error ?? "unknown error")")
+            }
+            var lines: [String] = []
+            if let hook = res.trace {
+                lines.append("Started JIT-less read-only method trace: \(hook.signature)")
+                lines.append("- type_encoding: \(hook.typeEncoding)")
+                lines.append("- hit_count: \(hook.hitCount)")
+            } else {
+                lines.append("Started JIT-less read-only method trace on \(className) \(selector).")
+            }
+            let activeCount = res.activeTraces?.count ?? 0
+            lines.append("- active_traces (\(activeCount)/16): \((res.activeTraces ?? []).map(\.signature).joined(separator: ", "))")
+            return scrubbedCappedOutcome(lines.joined(separator: "\n"))
+        } catch {
+            return errorOutcome("Failed to start method trace: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugTraceStop(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let className = trimmedArg(args, "class_name")
+        let selector = trimmedArg(args, "selector")
+        if (!className.isEmpty && selector.isEmpty) || (className.isEmpty && !selector.isEmpty) {
+            return errorOutcome("Provide both 'class_name' and 'selector' to stop one trace, or omit both to stop all active traces.")
+        }
+
+        do {
+            let res = try await manager.stopMethodTrace(
+                className: className.isEmpty ? nil : className,
+                selectorName: selector.isEmpty ? nil : selector
+            )
+            let stopped = res.stopped ?? 0
+            let remaining = res.activeTraces ?? []
+            let scope = className.isEmpty ? "all traces" : "\(className) \(selector)"
+            let lines: [String] = [
+                "Stopped \(stopped) method trace hook(s) for \(scope).",
+                "- remaining_active_traces (\(remaining.count)): \(remaining.isEmpty ? "(none)" : remaining.map(\.signature).joined(separator: ", "))"
+            ]
+            return scrubbedCappedOutcome(lines.joined(separator: "\n"))
+        } catch {
+            return errorOutcome("Failed to stop method trace: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugTraceRead(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let query = trimmedArg(args, "query")
+        let limit = min(max(1, args["limit"]?.intValue ?? 50), 250)
+
+        do {
+            let snap = try await manager.fetchTraceSnapshot()
+            let active = snap.activeTraces ?? []
+            let allEvents = snap.events ?? []
+            let filtered = allEvents.filter { ev in
+                guard !query.isEmpty else { return true }
+                return ev.signature.localizedCaseInsensitiveContains(query)
+                    || ev.className.localizedCaseInsensitiveContains(query)
+                    || ev.selector.localizedCaseInsensitiveContains(query)
+                    || ev.returnValue.localizedCaseInsensitiveContains(query)
+                    || ev.args.contains(where: { $0.localizedCaseInsensitiveContains(query) })
+            }
+            let recent = Array(filtered.suffix(limit).reversed())
+
+            var lines: [String] = [
+                "ObjC Method Tracer Snapshot (active_hooks=\(active.count), total_events=\(allEvents.count), showing=\(recent.count)):"
+            ]
+            if active.isEmpty {
+                lines.append("Active Hooks: (none)")
+            } else {
+                lines.append("Active Hooks:")
+                for hook in active {
+                    lines.append("- \(hook.signature) | hits=\(hook.hitCount) | enc=\(hook.typeEncoding)")
+                }
+            }
+            lines.append("")
+            if recent.isEmpty {
+                lines.append("Trace Events: (none matched)")
+            } else {
+                lines.append("Recent Trace Events (newest first):")
+                for ev in recent {
+                    let ts = LCDebugFormatting.formatTimestamp(ev.timestamp)
+                    let tsPrefix = ts.isEmpty ? "" : "[\(ts)] "
+                    let argsText = ev.args.isEmpty ? "" : " args=[\(ev.args.joined(separator: ", "))]"
+                    let durText = String(format: "%.3fms", ev.durationMs)
+                    lines.append("- \(tsPrefix)[\(ev.thread)] \(ev.signature)\(argsText) -> \(ev.returnValue) (\(durText))")
+                    if !ev.backtrace.isEmpty {
+                        for frame in ev.backtrace.prefix(3) {
+                            lines.append("    \(frame)")
+                        }
+                    }
+                }
+            }
+            return scrubbedCappedOutcome(lines.joined(separator: "\n"))
+        } catch {
+            return errorOutcome("Failed to read trace events: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugMemPeek(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let addrArg = trimmedArg(args, "address")
+        let imageArg = trimmedArg(args, "image")
+        let offsetArg = trimmedArg(args, "unslid_offset")
+        let length = min(max(1, args["length"]?.intValue ?? 64), 4096)
+
+        guard !addrArg.isEmpty || !imageArg.isEmpty else {
+            return errorOutcome("Provide either 'address' (hex/decimal) or 'image' (with optional 'unslid_offset') for mempeek.")
+        }
+
+        do {
+            let res = try await manager.peekMemory(
+                address: addrArg.isEmpty ? nil : addrArg,
+                image: imageArg.isEmpty ? nil : imageArg,
+                unslidOffset: offsetArg.isEmpty ? nil : offsetArg,
+                length: length
+            )
+            guard res.ok else {
+                return errorOutcome("Memory peek failed: \(res.error ?? "unreadable address")")
+            }
+            var lines: [String] = [
+                "Read-Only Memory Peek:",
+                "- address: \(res.address ?? "?") | bytes_read: \(res.bytesRead ?? 0)/\(res.length ?? length)"
+            ]
+            if let slide = res.slide, !slide.isEmpty {
+                lines.append("- aslr_slide: \(slide)")
+            }
+            if let img = res.image, !img.isEmpty {
+                let offPart = (res.imageOffset?.isEmpty == false) ? " +\(res.imageOffset!)" : ""
+                let basePart = (res.imageBase?.isEmpty == false) ? " (base=\(res.imageBase!))" : ""
+                lines.append("- image: \(img)\(offPart)\(basePart)")
+            }
+            if let sym = res.symbol, !sym.isEmpty {
+                let offPart = (res.symbolOffset?.isEmpty == false) ? " +\(res.symbolOffset!)" : ""
+                lines.append("- symbol: \(sym)\(offPart)")
+            }
+            if let dump = res.hexdump, !dump.isEmpty {
+                lines.append("")
+                lines.append(dump)
+            } else if let hex = res.hex, !hex.isEmpty {
+                lines.append("- hex: \(hex)")
+                if let ascii = res.ascii, !ascii.isEmpty {
+                    lines.append("- ascii: \(ascii)")
+                }
+            }
+            return scrubbedCappedOutcome(lines.joined(separator: "\n"))
+        } catch {
+            return errorOutcome("Memory peek failed: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugRuntimeDiagnostics(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let redact = args["redact"]?.boolValue ?? true
+        let section = trimmedArg(args, "section").lowercased()
+        let allowedSections: Set<String> = ["", "all", "keychain", "cookies", "cache", "pasteboard", "bundle", "process"]
+        guard allowedSections.contains(section) else {
+            return errorOutcome("Invalid section '\(section)' for runtime_diag. Allowed: all, keychain, cookies, cache, pasteboard, bundle, process.")
+        }
+        let limit = min(max(1, args["limit"]?.intValue ?? 80), 200)
+
+        do {
+            let diag = try await manager.fetchRuntimeDiagnostics(redact: redact)
+            let showAll = section.isEmpty || section == "all"
+            var lines: [String] = [
+                "Runtime Diagnostics (redacted=\(diag.redacted ?? redact), home=\(diag.sandboxHome ?? ""), userDefaultsKeys=\(diag.userDefaultsCount ?? 0)):"
+            ]
+
+            if showAll || section == "process", let p = diag.processInfo {
+                lines.append("")
+                lines.append("Process Info:")
+                lines.append("- name: \(p.processName ?? "?") | pid: \(p.processIdentifier.map(String.init) ?? "?")")
+                lines.append("- os: \(p.operatingSystemVersionString ?? "?")")
+                lines.append("- thermal: \(p.thermalState ?? "?") | low_power: \(p.lowPowerModeEnabled.map(String.init) ?? "?")")
+                if let memMB = p.physicalMemoryMB {
+                    lines.append("- physical_memory: \(String(format: "%.1f MB", memMB)) | active_cpus: \(p.activeProcessorCount ?? 0)/\(p.processorCount ?? 0)")
+                }
+            }
+
+            if showAll || section == "bundle", let b = diag.bundleInfo {
+                lines.append("")
+                lines.append("Bundle Info:")
+                lines.append("- bundle_id: \(b.bundleIdentifier ?? "") | name: \(b.displayName?.isEmpty == false ? b.displayName! : (b.bundleName ?? ""))")
+                lines.append("- version: \(b.shortVersion ?? "") (\(b.bundleVersion ?? "")) | min_os: \(b.minimumOSVersion ?? "") | sdk: \(b.sdkName ?? "")")
+                if let schemes = b.urlSchemes, !schemes.isEmpty {
+                    lines.append("- url_schemes: \(schemes.joined(separator: ", "))")
+                }
+                if let total = b.totalKeyCount {
+                    lines.append("- info_plist_keys (\(total)): \((b.keys ?? []).prefix(40).joined(separator: ", "))")
+                }
+            }
+
+            if showAll || section == "keychain" {
+                let items = diag.keychainItems ?? []
+                let countsDesc = (diag.keychainCountsByClass ?? [:]).keys.sorted().map { k in
+                    "\(k)=\(diag.keychainCountsByClass?[k] ?? 0)"
+                }.joined(separator: ", ")
+                lines.append("")
+                lines.append("Keychain (all 5 classes; \(countsDesc.isEmpty ? "empty" : countsDesc); showing \(min(items.count, limit)) of \(items.count)):")
+                if items.isEmpty {
+                    lines.append("  (none)")
+                } else {
+                    for item in items.prefix(limit) {
+                        var parts: [String] = ["[\(item.secClass ?? "item")]"]
+                        if let svc = item.service, !svc.isEmpty { parts.append("service=\(svc)") }
+                        if let acct = item.account, !acct.isEmpty { parts.append("account=\(acct)") }
+                        if let lbl = item.label, !lbl.isEmpty { parts.append("label=\(lbl)") }
+                        if let acc = item.accessible, !acc.isEmpty { parts.append("accessible=\(acc)") }
+                        if let sync = item.synchronizable, sync { parts.append("sync=true") }
+                        if let created = item.creationDate, !created.isEmpty { parts.append("created=\(created)") }
+                        if let val = item.value, !val.isEmpty {
+                            parts.append("value=\(redact ? "[REDACTED]" : val)")
+                        }
+                        lines.append("  - \(parts.joined(separator: " | "))")
+                    }
+                }
+            }
+
+            if showAll || section == "cookies" {
+                let cookies = diag.cookies ?? []
+                lines.append("")
+                lines.append("HTTP Cookies (showing \(min(cookies.count, limit)) of \(cookies.count)):")
+                if cookies.isEmpty {
+                    lines.append("  (none)")
+                } else {
+                    for c in cookies.prefix(limit) {
+                        let flags = "\(c.isSecure ? "Secure" : "Plain")/\(c.isHTTPOnly ? "HttpOnly" : "JS")"
+                        let exp = (c.expiresDate?.isEmpty == false) ? " exp=\(c.expiresDate!)" : " session"
+                        let valPart = redact ? "" : " val=\(c.value ?? "")"
+                        lines.append("  - \(c.domain)\(c.path) \(c.name) [\(flags)]\(exp)\(valPart)")
+                    }
+                }
+            }
+
+            if showAll || section == "cache", let cache = diag.urlCache {
+                lines.append("")
+                lines.append("URLCache:")
+                lines.append("- memory: \(formatBytes(cache.memoryUsage)) / \(formatBytes(cache.memoryCapacity))")
+                lines.append("- disk: \(formatBytes(cache.diskUsage)) / \(formatBytes(cache.diskCapacity))")
+            }
+
+            if showAll || section == "pasteboard", let pb = diag.pasteboard {
+                lines.append("")
+                lines.append("Pasteboard Metadata (read-only metadata; content not accessed):")
+                lines.append("- items: \(pb.numberOfItems) | hasStrings=\(pb.hasStrings) | hasURLs=\(pb.hasURLs) | hasImages=\(pb.hasImages)")
+            }
+
+            return scrubbedCappedOutcome(lines.joined(separator: "\n"))
+        } catch {
+            return errorOutcome("Failed to load runtime diagnostics: \(error.localizedDescription)")
+        }
     }
 
     @MainActor
@@ -2341,14 +3069,412 @@ enum LCAgentExtendedDevTools {
     @MainActor
     private static func debugClose() -> LCAgentToolExecutionOutcome {
         let model = DataManager.shared.model
-        guard model.activeDebugApp != nil || model.activeDebugManager != nil else {
+        let runtimeSession = LCLiveRuntimeSessionManager.shared
+        guard model.activeDebugApp != nil || model.activeDebugManager != nil || runtimeSession.managedDebugManager != nil else {
             return LCAgentToolExecutionOutcome(content: "No active Debug Studio session is open.")
         }
-        let appName = model.activeDebugApp?.displayName ?? "Debug Studio"
+        let appName = model.activeDebugApp?.displayName ?? runtimeSession.activeAppName ?? "Debug Studio"
+        runtimeSession.disconnectManagedDebugSession()
         model.activeDebugManager?.disconnect()
         model.activeDebugManager = nil
         model.activeDebugApp = nil
         return LCAgentToolExecutionOutcome(content: "Closed Debug Studio session for '\(appName)'.")
+    }
+
+    // MARK: - 3b. Rich FLEX Runtime, Heap, Notifications, DB/FS Handlers
+
+    private static func resolveHandleOrAddr(_ args: [String: LCJSONValue]) -> String {
+        let primary = trimmedArg(args, "handle_or_addr")
+        if !primary.isEmpty { return primary }
+        let handle = trimmedArg(args, "handle")
+        if !handle.isEmpty { return handle }
+        return trimmedArg(args, "address")
+    }
+
+    private static func formatJSONValuePretty(_ value: LCJSONValue) -> String {
+        let obj = value.toFoundationObject()
+        if JSONSerialization.isValidJSONObject(obj),
+           let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+           let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        return compactJSONScalar(value)
+    }
+
+    private static func compactJSONScalar(_ value: LCJSONValue) -> String {
+        switch value {
+        case .string(let s): return s
+        case .int(let i): return String(i)
+        case .double(let d):
+            if d.rounded() == d, d >= Double(Int64.min), d <= Double(Int64.max) {
+                return String(Int64(d))
+            }
+            return String(d)
+        case .bool(let b): return b ? "true" : "false"
+        case .null: return "null"
+        case .array(let arr):
+            return "[" + arr.map { compactJSONScalar($0) }.joined(separator: ", ") + "]"
+        case .object(let dict):
+            let pairs = dict.keys.sorted().map { "\($0)=\(compactJSONScalar(dict[$0] ?? .null))" }
+            return "{" + pairs.joined(separator: ", ") + "}"
+        }
+    }
+
+    private static func jsonFailureOutcomeIfNeeded(_ value: LCJSONValue, context: String) -> LCAgentToolExecutionOutcome? {
+        guard let obj = value.objectValue else { return nil }
+        if obj["ok"]?.boolValue == false {
+            let err = obj["error"]?.stringValue
+                ?? obj["message"]?.stringValue
+                ?? "request failed"
+            return scrubbedCappedOutcome("\(context): \(err)", isError: true)
+        }
+        if let err = obj["error"]?.stringValue, !err.isEmpty, obj["ok"] == nil {
+            return scrubbedCappedOutcome("\(context): \(err)", isError: true)
+        }
+        return nil
+    }
+
+    @MainActor
+    private static func debugUITreeRich(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let maxDepth = min(max(1, args["max_depth"]?.intValue ?? 16), 32)
+        do {
+            let payload = try await manager.fetchRichViewHierarchy(maxDepth: maxDepth)
+            if let failure = jsonFailureOutcomeIfNeeded(payload, context: "Rich UI hierarchy failed") {
+                return failure
+            }
+            let header = "Rich UI Hierarchy (maxDepth=\(maxDepth)):\n"
+            return scrubbedCappedOutcome(header + formatJSONValuePretty(payload))
+        } catch {
+            return errorOutcome("Failed to fetch rich UI hierarchy: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugObjectInspect(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let target = resolveHandleOrAddr(args)
+        guard !target.isEmpty else {
+            return errorOutcome("Missing required parameter 'handle_or_addr' (e.g. 'obj_12' or '0x...') for object_inspect.")
+        }
+        do {
+            let payload = try await manager.inspectRuntimeObject(handleOrAddr: target)
+            if let failure = jsonFailureOutcomeIfNeeded(payload, context: "Object inspection failed for '\(target)'") {
+                return failure
+            }
+            let header = "Runtime Object Inspection (\(target)):\n"
+            return scrubbedCappedOutcome(header + formatJSONValuePretty(payload))
+        } catch {
+            return errorOutcome("Failed to inspect runtime object '\(target)': \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugObjectKVC(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let target = resolveHandleOrAddr(args)
+        let keyPath = trimmedArg(args, "key_path")
+        guard !target.isEmpty, !keyPath.isEmpty else {
+            return errorOutcome("Missing required parameters 'handle_or_addr' and 'key_path' for object_kvc.")
+        }
+        do {
+            let payload = try await manager.evaluateRuntimeKVC(handleOrAddr: target, keyPath: keyPath)
+            if let failure = jsonFailureOutcomeIfNeeded(payload, context: "KVC read failed for '\(target).\(keyPath)'") {
+                return failure
+            }
+            let header = "Runtime KVC (\(target).\(keyPath)):\n"
+            return scrubbedCappedOutcome(header + formatJSONValuePretty(payload))
+        } catch {
+            return errorOutcome("Failed to evaluate KVC '\(keyPath)' on '\(target)': \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugHeapChoose(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let className = trimmedArg(args, "class_name")
+        guard !className.isEmpty else {
+            return errorOutcome("Missing required parameter 'class_name' for heap_choose.")
+        }
+        let includeSubclasses = args["include_subclasses"]?.boolValue ?? true
+        let limit = min(max(1, args["limit"]?.intValue ?? 50), 200)
+        do {
+            let payload = try await manager.chooseHeapInstances(
+                className: className,
+                includeSubclasses: includeSubclasses,
+                limit: limit
+            )
+            if let failure = jsonFailureOutcomeIfNeeded(payload, context: "Heap choose failed for '\(className)'") {
+                return failure
+            }
+            let header = "Heap Instances (class='\(className)', subclasses=\(includeSubclasses), limit=\(limit)):\n"
+            return scrubbedCappedOutcome(header + formatJSONValuePretty(payload))
+        } catch {
+            return errorOutcome("Failed to search heap instances for '\(className)': \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugHeapSnapshot(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let appOnly = args["app_only"]?.boolValue ?? true
+        let limit = min(max(1, args["limit"]?.intValue ?? 100), 500)
+        do {
+            let payload = try await manager.fetchHeapSnapshot(appOnly: appOnly, limit: limit)
+            if let failure = jsonFailureOutcomeIfNeeded(payload, context: "Heap snapshot failed") {
+                return failure
+            }
+            let header = "Heap Snapshot (appOnly=\(appOnly), limit=\(limit)):\n"
+            return scrubbedCappedOutcome(header + formatJSONValuePretty(payload))
+        } catch {
+            return errorOutcome("Failed to capture heap snapshot: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugHeapRefs(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let target = resolveHandleOrAddr(args)
+        guard !target.isEmpty else {
+            return errorOutcome("Missing required parameter 'handle_or_addr' for heap_refs.")
+        }
+        let limit = min(max(1, args["limit"]?.intValue ?? 50), 200)
+        do {
+            let payload = try await manager.findHeapReferences(handleOrAddr: target, limit: limit)
+            if let failure = jsonFailureOutcomeIfNeeded(payload, context: "Heap references lookup failed for '\(target)'") {
+                return failure
+            }
+            let header = "Heap References Retaining '\(target)' (limit=\(limit)):\n"
+            return scrubbedCappedOutcome(header + formatJSONValuePretty(payload))
+        } catch {
+            return errorOutcome("Failed to find heap references for '\(target)': \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugNotificationObservers(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let appOnly = args["app_only"]?.boolValue ?? true
+        let leakedOnly = args["leaked_only"]?.boolValue ?? false
+        let limit = min(max(1, args["limit"]?.intValue ?? 100), 500)
+        do {
+            let payload = try await manager.fetchNotificationObservers(
+                appOnly: appOnly,
+                leakedOnly: leakedOnly,
+                limit: limit
+            )
+            if let failure = jsonFailureOutcomeIfNeeded(payload, context: "Notification observers inspection failed") {
+                return failure
+            }
+            let header = "NSNotificationCenter Observers (appOnly=\(appOnly), leakedOnly=\(leakedOnly), limit=\(limit)):\n"
+            return scrubbedCappedOutcome(header + formatJSONValuePretty(payload))
+        } catch {
+            return errorOutcome("Failed to inspect NSNotificationCenter observers: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugDBList(manager: LCDebugStudioManager) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        do {
+            let payload = try await manager.listRuntimeDatabases()
+            if let failure = jsonFailureOutcomeIfNeeded(payload, context: "Runtime database listing failed") {
+                return failure
+            }
+            let header = "Live Sandbox SQLite / CoreData Databases:\n"
+            return scrubbedCappedOutcome(header + formatJSONValuePretty(payload))
+        } catch {
+            return errorOutcome("Failed to list runtime databases: \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugDBQuery(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let path = trimmedArg(args, "path")
+        let sql = trimmedArg(args, "sql")
+        guard !path.isEmpty, !sql.isEmpty else {
+            return errorOutcome("Missing required parameters 'path' and 'sql' for db_query.")
+        }
+        let maxRows = min(max(1, args["max_rows"]?.intValue ?? 100), 500)
+        do {
+            let payload = try await manager.queryRuntimeDatabase(path: path, sql: sql, maxRows: maxRows)
+            if let failure = jsonFailureOutcomeIfNeeded(payload, context: "SQLite query failed") {
+                return failure
+            }
+            let header = "Live SQLite Query (\(path), maxRows=\(maxRows)):\n"
+            return scrubbedCappedOutcome(header + formatJSONValuePretty(payload))
+        } catch {
+            return errorOutcome("Failed to query runtime database '\(path)': \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugFSList(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let relPath = trimmedArg(args, "relative_path").isEmpty ? trimmedArg(args, "path") : trimmedArg(args, "relative_path")
+        do {
+            let payload = try await manager.listRuntimeSandboxFiles(relativePath: relPath)
+            if let failure = jsonFailureOutcomeIfNeeded(payload, context: "Sandbox directory listing failed") {
+                return failure
+            }
+            let displayPath = relPath.isEmpty ? "/" : relPath
+            let header = "Live Sandbox Files (\(displayPath)):\n"
+            return scrubbedCappedOutcome(header + formatJSONValuePretty(payload))
+        } catch {
+            return errorOutcome("Failed to list live sandbox directory '\(relPath)': \(error.localizedDescription)")
+        }
+    }
+
+    @MainActor
+    private static func debugFSRead(
+        manager: LCDebugStudioManager,
+        args: [String: LCJSONValue]
+    ) async -> LCAgentToolExecutionOutcome {
+        guard manager.isConnected else { return notConnectedOutcome }
+        let relPath = trimmedArg(args, "relative_path").isEmpty ? trimmedArg(args, "path") : trimmedArg(args, "relative_path")
+        guard !relPath.isEmpty else {
+            return errorOutcome("Missing required parameter 'relative_path' for fs_read.")
+        }
+        let maxBytes = min(max(256, args["max_bytes"]?.intValue ?? 32768), 65536)
+        do {
+            let payload = try await manager.readRuntimeSandboxFile(relativePath: relPath, maxBytes: maxBytes)
+            if let failure = jsonFailureOutcomeIfNeeded(payload, context: "Sandbox file read failed for '\(relPath)'") {
+                return failure
+            }
+            let header = "Live Sandbox File (\(relPath), maxBytes=\(maxBytes)):\n"
+            return scrubbedCappedOutcome(header + formatJSONValuePretty(payload), maxBytes: max(maxOutputBytes, min(maxBytes, 40_960)))
+        } catch {
+            return errorOutcome("Failed to read live sandbox file '\(relPath)': \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - 4. debug_script (JIT-Less JavaScriptCore Live Runtime Scripting)
+
+    @MainActor
+    private static func executeDebugScript(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let action = trimmedArg(args, "action").lowercased()
+        guard !action.isEmpty else {
+            return errorOutcome("Missing required parameter 'action' (eval, start, list, or stop).")
+        }
+
+        guard let manager = DataManager.shared.model.activeDebugManager else {
+            return noDebugSessionOutcome
+        }
+        guard manager.isConnected else {
+            return notConnectedOutcome
+        }
+
+        switch action {
+        case "eval":
+            let source = args["source"]?.stringValue ?? ""
+            guard !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return errorOutcome("Missing required parameter 'source' for debug_script action='eval'.")
+            }
+            let persistHooks = args["persist_hooks"]?.boolValue ?? false
+            let timeoutSeconds = min(max(0.5, args["timeout_seconds"]?.doubleValue ?? 5.0), 30.0)
+            do {
+                let payload = try await manager.evaluateDebugScript(
+                    source: source,
+                    persistHooks: persistHooks,
+                    timeoutSeconds: timeoutSeconds
+                )
+                let isErr = payload.objectValue?["ok"]?.boolValue == false
+                let header = "JIT-Less JS Script Eval (persistHooks=\(persistHooks), timeout=\(timeoutSeconds)s):\n"
+                return scrubbedCappedOutcome(header + formatJSONValuePretty(payload), isError: isErr)
+            } catch {
+                return errorOutcome("Failed to evaluate debug script: \(error.localizedDescription)")
+            }
+
+        case "start":
+            let source = args["source"]?.stringValue ?? ""
+            guard !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return errorOutcome("Missing required parameter 'source' for debug_script action='start'.")
+            }
+            let timeoutSeconds = min(max(0.5, args["timeout_seconds"]?.doubleValue ?? 5.0), 30.0)
+            do {
+                let payload = try await manager.startDebugScript(
+                    source: source,
+                    timeoutSeconds: timeoutSeconds
+                )
+                let isErr = payload.objectValue?["ok"]?.boolValue == false
+                let header = "Started Persistent JIT-Less JS Script (timeout=\(timeoutSeconds)s):\n"
+                return scrubbedCappedOutcome(header + formatJSONValuePretty(payload), isError: isErr)
+            } catch {
+                return errorOutcome("Failed to start persistent debug script: \(error.localizedDescription)")
+            }
+
+        case "list":
+            do {
+                let payload = try await manager.listDebugScripts()
+                let isErr = payload.objectValue?["ok"]?.boolValue == false
+                var text = "Active JIT-Less JS Scripts & Recent Logs:\n" + formatJSONValuePretty(payload)
+                let sseEvents = manager.inspectorStore.scriptEvents
+                if !sseEvents.isEmpty {
+                    let recent = sseEvents.suffix(25)
+                    let eventLines = recent.map { ev -> String in
+                        let ts = LCDebugFormatting.formatTimestamp(ev.timestamp)
+                        let tsPart = ts.isEmpty ? "" : "[\(ts)] "
+                        let sid = (ev.scriptId?.isEmpty == false) ? "[\(ev.scriptId!)] " : ""
+                        let detailPart = (ev.detail?.isEmpty == false) ? " — \(ev.detail!)" : ""
+                        return "- \(tsPart)\(sid)[\(ev.level.uppercased())] \(ev.message)\(detailPart)"
+                    }
+                    text += "\n\nRecent Streamed Script Events (\(recent.count) of \(sseEvents.count)):\n" + eventLines.joined(separator: "\n")
+                }
+                return scrubbedCappedOutcome(text, isError: isErr)
+            } catch {
+                return errorOutcome("Failed to list debug scripts: \(error.localizedDescription)")
+            }
+
+        case "stop":
+            let stopAll = args["stop_all"]?.boolValue ?? false
+            let scriptId = trimmedArg(args, "script_id")
+            guard stopAll || !scriptId.isEmpty else {
+                return errorOutcome("Provide 'script_id' or pass stop_all=true for debug_script action='stop'.")
+            }
+            do {
+                let payload = try await manager.stopDebugScript(
+                    id: scriptId.isEmpty ? nil : scriptId,
+                    stopAll: stopAll
+                )
+                let isErr = payload.objectValue?["ok"]?.boolValue == false
+                let scope = stopAll ? "all scripts" : "script '\(scriptId)'"
+                let header = "Stopped JIT-Less JS Script (\(scope)):\n"
+                return scrubbedCappedOutcome(header + formatJSONValuePretty(payload), isError: isErr)
+            } catch {
+                return errorOutcome("Failed to stop debug script: \(error.localizedDescription)")
+            }
+
+        default:
+            return errorOutcome("Unknown debug_script action '\(action)'. Allowed: eval, start, list, stop.")
+        }
     }
 
     // MARK: - Path, URL & Formatting Helpers

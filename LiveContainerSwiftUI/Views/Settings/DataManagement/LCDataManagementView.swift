@@ -47,7 +47,7 @@ struct LCDataManagementView: View {
                 } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Label("Clean Cache & Temp", systemImage: "sparkles")
+                            Label("Clean Cache & Temp", systemImage: "eraser.line.dashed")
                             if let reclaimableBytes {
                                 Text("Reclaimable: \(LCAppStorageSizeStore.formatBytes(reclaimableBytes))")
                                     .font(.caption)
@@ -350,7 +350,7 @@ struct LCDataManagementView: View {
     func moveDanglingFolders() async {
         do {
             let moved = try await Self.performMoveDanglingFolders(sharedModel: sharedModel)
-            successInfo = "lc.settings.moveDanglingFolderComplete %lld %lld".localizeWithFormat(moved.dataFolders, moved.tweakFolders)
+            successInfo = "lc.settings.moveDanglingFolderComplete %lld %lld".localizeWithFormat(moved.dataFolders, moved.moduleFolders)
             successShow = true
         } catch {
             errorInfo = error.localizedDescription
@@ -358,20 +358,20 @@ struct LCDataManagementView: View {
         }
     }
 
-    static func performMoveDanglingFolders(sharedModel: SharedModel) async throws -> (dataFolders: Int, tweakFolders: Int) {
+    static func performMoveDanglingFolders(sharedModel: SharedModel) async throws -> (dataFolders: Int, moduleFolders: Int) {
         var appDataFoldersInUse: Set<String> = []
-        var tweakFoldersInUse: Set<String> = []
+        var moduleFoldersInUse: Set<String> = []
         for app in sharedModel.apps + sharedModel.hiddenApps where app.appInfo.isShared {
             for container in app.appInfo.containers {
                 appDataFoldersInUse.insert(container.folderName)
             }
-            if let folder = app.appInfo.tweakFolder {
-                tweakFoldersInUse.insert(folder)
+            if let folder = app.appInfo.moduleFolder {
+                moduleFoldersInUse.insert(folder)
             }
         }
 
         let inUseData = appDataFoldersInUse
-        let inUseTweaks = tweakFoldersInUse
+        let inUseModules = moduleFoldersInUse
         return try await lcRunOffMain {
             let fm = FileManager()
             var movedDataFolderCount = 0
@@ -387,19 +387,21 @@ struct LCDataManagementView: View {
                 }
             }
 
-            var movedTweakFolderCount = 0
-            if fm.fileExists(atPath: LCPath.lcGroupTweakPath.path) {
-                try fm.createDirectory(at: LCPath.tweakPath, withIntermediateDirectories: true)
-                let sharedTweakFolders = try fm.contentsOfDirectory(atPath: LCPath.lcGroupTweakPath.path)
-                for tweakFolder in sharedTweakFolders where !inUseTweaks.contains(tweakFolder) && tweakFolder != "TweakLoader.dylib" {
+            var movedModuleFolderCount = 0
+            if fm.fileExists(atPath: LCPath.lcGroupModulePath.path) {
+                try fm.createDirectory(at: LCPath.modulePath, withIntermediateDirectories: true)
+                let sharedModuleFolders = try fm.contentsOfDirectory(atPath: LCPath.lcGroupModulePath.path)
+                for moduleFolder in sharedModuleFolders where !inUseModules.contains(moduleFolder)
+                    && moduleFolder != "ModuleLoader.dylib"
+                    && moduleFolder != "TweakLoader.dylib" {
                     try fm.moveItem(
-                        at: LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder),
-                        to: LCPath.tweakPath.appendingPathComponent(tweakFolder)
+                        at: LCPath.lcGroupModulePath.appendingPathComponent(moduleFolder),
+                        to: LCPath.modulePath.appendingPathComponent(moduleFolder)
                     )
-                    movedTweakFolderCount += 1
+                    movedModuleFolderCount += 1
                 }
             }
-            return (movedDataFolderCount, movedTweakFolderCount)
+            return (movedDataFolderCount, movedModuleFolderCount)
         }
     }
 

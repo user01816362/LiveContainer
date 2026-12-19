@@ -13,6 +13,7 @@ struct LiveContainerSwiftUIApp : SwiftUI.App {
     init() {
         LCSharedUtils.migrateCertificateToHostKeychainIfNeeded()
         let fm = FileManager()
+        Self.migrateLegacyTweaksToModulesIfNeeded(fileManager: fm)
         var tempApps: [LCAppModel] = []
         var tempArm32EmuApps: [LCAppModel] = []
         var tempHiddenApps: [LCAppModel] = []
@@ -79,29 +80,87 @@ struct LiveContainerSwiftUIApp : SwiftUI.App {
         }
 
         let dataPath = LCPath.dataPath
-        let tweakPath = LCPath.tweakPath
+        let modulePath = LCPath.modulePath
         Task.detached(priority: .utility) {
             let bgFM = FileManager()
             cleanupStaleExportArtifacts(fileManager: bgFM)
-            let (dataFolderNames, tweakFolderNames) = Self.scanDataAndTweakFolders(
+            let (dataFolderNames, moduleFolderNames) = Self.scanDataAndModuleFolders(
                 fileManager: bgFM,
                 dataPath: dataPath,
-                tweakPath: tweakPath
+                modulePath: modulePath
             )
             await MainActor.run {
                 DataManager.shared.model.appDataFolderNames = dataFolderNames
-                DataManager.shared.model.tweakFolderNames = tweakFolderNames
+                DataManager.shared.model.moduleFolderNames = moduleFolderNames
             }
         }
     }
 
-    private nonisolated static func scanDataAndTweakFolders(
+    private nonisolated static func migrateLegacyTweaksToModulesIfNeeded(fileManager fm: FileManager) {
+        let docRoots: [URL] = {
+            if LCPath.lcGroupDocPath.standardizedFileURL == LCPath.docPath.standardizedFileURL {
+                return [LCPath.docPath]
+            }
+            return [LCPath.docPath, LCPath.lcGroupDocPath]
+        }()
+
+        for root in docRoots {
+            let legacyTweaksDir = root.appendingPathComponent("Tweaks", isDirectory: true)
+            let modulesDir = root.appendingPathComponent("Modules", isDirectory: true)
+
+            if fm.fileExists(atPath: legacyTweaksDir.path) {
+                if !fm.fileExists(atPath: modulesDir.path) {
+                    do {
+                        try fm.moveItem(at: legacyTweaksDir, to: modulesDir)
+                    } catch {
+                        NSLog("[LC] Failed to move Tweaks to Modules at \(root.path): \(error)")
+                    }
+                } else {
+                    let legacyItems = (try? fm.contentsOfDirectory(
+                        at: legacyTweaksDir,
+                        includingPropertiesForKeys: nil,
+                        options: []
+                    )) ?? []
+                    for itemURL in legacyItems {
+                        let name = itemURL.lastPathComponent
+                        if name.lowercased() == "tweakloader.dylib" {
+                            try? fm.removeItem(at: itemURL)
+                            continue
+                        }
+                        let destURL = modulesDir.appendingPathComponent(name)
+                        if !fm.fileExists(atPath: destURL.path) {
+                            try? fm.moveItem(at: itemURL, to: destURL)
+                        }
+                    }
+                    let remaining = (try? fm.contentsOfDirectory(atPath: legacyTweaksDir.path)) ?? []
+                    if remaining.isEmpty {
+                        try? fm.removeItem(at: legacyTweaksDir)
+                    }
+                }
+            }
+
+            // Delete stale TweakLoader.dylib symlink/file inside Modules/ if present.
+            let staleTweakLoader = modulesDir.appendingPathComponent("TweakLoader.dylib")
+            if (try? fm.attributesOfItem(atPath: staleTweakLoader.path)) != nil {
+                try? fm.removeItem(at: staleTweakLoader)
+            }
+        }
+
+        for defaults in [UserDefaults.standard, LCUtils.appGroupUserDefault] {
+            if defaults.object(forKey: "LCLoadModulesToSelf") == nil,
+               let legacyValue = defaults.object(forKey: "LCLoadTweaksToSelf") {
+                defaults.set(legacyValue, forKey: "LCLoadModulesToSelf")
+            }
+        }
+    }
+
+    private nonisolated static func scanDataAndModuleFolders(
         fileManager fm: FileManager,
         dataPath: URL,
-        tweakPath: URL
+        modulePath: URL
     ) -> ([String], [String]) {
         var tempAppDataFolderNames: [String] = []
-        var tempTweakFolderNames: [String] = []
+        var tempModuleFolderNames: [String] = []
         do {
             try fm.createDirectory(at: dataPath, withIntermediateDirectories: true)
             let dataDirs = try fm.contentsOfDirectory(atPath: dataPath.path)
@@ -113,24 +172,24 @@ struct LiveContainerSwiftUIApp : SwiftUI.App {
                 tempAppDataFolderNames.append(dataDir)
             }
 
-            try fm.createDirectory(at: tweakPath, withIntermediateDirectories: true)
-            let tweakDirs = try fm.contentsOfDirectory(atPath: tweakPath.path)
-            for tweakDir in tweakDirs {
-                let tweakDirUrl = tweakPath.appendingPathComponent(tweakDir)
-                if !tweakDirUrl.hasDirectoryPath {
+            try fm.createDirectory(at: modulePath, withIntermediateDirectories: true)
+            let moduleDirs = try fm.contentsOfDirectory(atPath: modulePath.path)
+            for moduleDir in moduleDirs {
+                let moduleDirUrl = modulePath.appendingPathComponent(moduleDir)
+                if !moduleDirUrl.hasDirectoryPath {
                     continue
                 }
-                let folderName = tweakDir.hasSuffix(".disabled") ? String(tweakDir.dropLast(".disabled".count)) : tweakDir
+                let folderName = moduleDir.hasSuffix(".disabled") ? String(moduleDir.dropLast(".disabled".count)) : moduleDir
                 let lowerName = folderName.lowercased()
                 if lowerName.hasSuffix(".framework") || lowerName.hasSuffix(".bundle") {
                     continue
                 }
-                tempTweakFolderNames.append(folderName)
+                tempModuleFolderNames.append(folderName)
             }
         } catch {
             NSLog("[LC] error:\(error)")
         }
-        return (tempAppDataFolderNames, tempTweakFolderNames)
+        return (tempAppDataFolderNames, tempModuleFolderNames)
     }
     
     var body: some Scene {
@@ -158,12 +217,13 @@ private nonisolated func cleanupStaleExportArtifacts(fileManager: FileManager) {
         try? fileManager.removeItem(at: exportDirectoryURL)
     }
     LCPackageStagingManager.cleanupStaleStagingDirectories(fileManager: fileManager)
-    LCTweakArchiveUnpacker.cleanupStaleStagingDirectories(fileManager: fileManager)
+    LCModuleArchiveUnpacker.cleanupStaleStagingDirectories(fileManager: fileManager)
     LCDownloadManager.cleanupOrphanedDownloads(fileManager: fileManager)
 
     // Legacy staging folders used during export and install creation.
     let legacyPrefixes = [
         "LCAppExport-", "LCDataExport-", "LCBinaryExport-", "LCInstall-",
+        "LCModuleImport-", "LCModuleDL-", "LCModuleProbe-", "LCModuleWork-",
         "LCTweakImport-", "LCTweakDL-", "LCTweakProbe-", "LCTweakWork-"
     ]
     let tempRoot = fileManager.temporaryDirectory

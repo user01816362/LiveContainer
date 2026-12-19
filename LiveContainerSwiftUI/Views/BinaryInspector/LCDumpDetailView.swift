@@ -586,8 +586,8 @@ struct LCDumpDetailView: View {
                 LCPath.bundlePath,
                 LCPath.lcGroupDocPath,
                 LCPath.lcGroupBundlePath,
-                LCPath.tweakPath,
-                LCPath.lcGroupTweakPath
+                LCPath.modulePath,
+                LCPath.lcGroupModulePath
             ]
             for base in baseCandidates {
                 let candidate = base.appendingPathComponent(sourceRel)

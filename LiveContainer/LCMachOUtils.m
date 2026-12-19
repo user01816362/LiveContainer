@@ -182,7 +182,7 @@ static void insertRPathCommand(const char *path, struct mach_header_64 *header) 
 }
 
 void LCPatchAddRPath(const char *path, struct mach_header_64 *header) {
-    insertRPathCommand("@executable_path/../../Tweaks", header);
+    insertRPathCommand("@executable_path/../../Modules", header);
     insertRPathCommand("@loader_path", header);
 }
 
@@ -199,7 +199,8 @@ int LCPatchExecSlice(const char *path, struct mach_header_64 *header, bool doInj
 
     BOOL hasDylibCommand = NO;
     struct dylib_command *dylibLoaderCommand = NULL;
-    const char *tweakLoaderPath = "@loader_path/../../Tweaks/TweakLoader.dylib";
+    const char *moduleLoaderPath = "@loader_path/../../Modules/ModuleLoader.dylib";
+    const char *legacyTweakLoaderPath = "@loader_path/../../Tweaks/TweakLoader.dylib";
     const char *libCppPath = "/usr/lib/libc++.1.dylib";
     struct load_command *command = (struct load_command *)imageHeaderPtr;
     uint8_t *cmdEnd = imageHeaderPtr + header->sizeofcmds;
@@ -216,7 +217,9 @@ int LCPatchExecSlice(const char *path, struct mach_header_64 *header, bool doInj
             struct dylib_command *dylib = (struct dylib_command *)command;
             if (dylib->dylib.name.offset >= sizeof(struct dylib_command) && dylib->dylib.name.offset < dylib->cmdsize) {
                 char *dylibName = (char *)dylib + dylib->dylib.name.offset;
-                if (!strncmp(dylibName, tweakLoaderPath, dylib->cmdsize - dylib->dylib.name.offset)) {
+                size_t maxNameLen = dylib->cmdsize - dylib->dylib.name.offset;
+                if (!strncmp(dylibName, moduleLoaderPath, maxNameLen) ||
+                    !strncmp(dylibName, legacyTweakLoaderPath, maxNameLen)) {
                     dylibLoaderCommand = dylib;
                 }
             }
@@ -256,9 +259,9 @@ int LCPatchExecSlice(const char *path, struct mach_header_64 *header, bool doInj
     if (minDataOffset != UINT32_MAX && minDataOffset >= currentCmdEndOffset) {
         freeLoadCommandCountLeft = (long)(minDataOffset - currentCmdEndOffset);
     }
-    size_t tweakLoaderLoadDylibCmdSize = sizeof(struct dylib_command) + rnd32((uint32_t)strlen(tweakLoaderPath) + 1, 8);
-    if (tweakLoaderLoadDylibCmdSize < 0x48) {
-        tweakLoaderLoadDylibCmdSize = 0x48;
+    size_t moduleLoaderLoadDylibCmdSize = sizeof(struct dylib_command) + rnd32((uint32_t)strlen(moduleLoaderPath) + 1, 8);
+    if (moduleLoaderLoadDylibCmdSize < 0x48) {
+        moduleLoaderLoadDylibCmdSize = 0x48;
     }
 
     // Insert command priority: LC_CODE_SIGNATURE > LC_ID_DYLIB > LC_LOAD_DYLIB
@@ -281,7 +284,7 @@ int LCPatchExecSlice(const char *path, struct mach_header_64 *header, bool doInj
         }
     }
 
-    const char *targetLoaderPath = doInject ? tweakLoaderPath : libCppPath;
+    const char *targetLoaderPath = doInject ? moduleLoaderPath : libCppPath;
     size_t targetLoaderPathLen = strlen(targetLoaderPath) + 1;
     bool handledLoaderCommand = false;
     if (dylibLoaderCommand) {
@@ -297,17 +300,17 @@ int LCPatchExecSlice(const char *path, struct mach_header_64 *header, bool doInj
         }
     }
     if (!handledLoaderCommand) {
-        // Reserve full TweakLoader command size even when initially disabled so toggling injection later never overflows
-        if (freeLoadCommandCountLeft >= (long)tweakLoaderLoadDylibCmdSize) {
-            freeLoadCommandCountLeft -= (long)tweakLoaderLoadDylibCmdSize;
-            insertDylibCommandWithMinSize(doInject ? LC_LOAD_DYLIB : 0x114514, targetLoaderPath, header, tweakLoaderLoadDylibCmdSize);
+        // Reserve full ModuleLoader command size even when initially disabled so toggling injection later never overflows
+        if (freeLoadCommandCountLeft >= (long)moduleLoaderLoadDylibCmdSize) {
+            freeLoadCommandCountLeft -= (long)moduleLoaderLoadDylibCmdSize;
+            insertDylibCommandWithMinSize(doInject ? LC_LOAD_DYLIB : 0x114514, targetLoaderPath, header, moduleLoaderLoadDylibCmdSize);
         } else {
-            // Not enough free space for injecting tweak loader!
-            ans |= PATCH_EXEC_RESULT_NO_SPACE_FOR_TWEAKLOADER;
+            // Not enough free space for injecting module loader!
+            ans |= PATCH_EXEC_RESULT_NO_SPACE_FOR_MODULELOADER;
         }
     }
 
-    // Ensure no duplicated dylibs, often caused by incorrect tweak injection
+    // Ensure no duplicated dylibs, often caused by incorrect module injection
     // https://github.com/LiveContainer/LiveContainer/issues/582
     // https://github.com/apple-oss-distributions/dyld/blob/93bd81f9d7fcf004fcebcb66ec78983882b41e71/mach_o/Header.cpp#L678
     struct load_command *command2 = (struct load_command *)imageHeaderPtr;
@@ -393,8 +396,10 @@ static void LCUnpatchExecSliceBounded(const char *path, struct mach_header_64 *h
 
     uint8_t *imageHeaderPtr = (uint8_t *)header + sizeof(struct mach_header_64);
     uint8_t *cmdEnd = imageHeaderPtr + header->sizeofcmds;
-    const char *tweakLoaderPath = "@loader_path/../../Tweaks/TweakLoader.dylib";
-    const char *tweaksRPath = "@executable_path/../../Tweaks";
+    const char *moduleLoaderPath = "@loader_path/../../Modules/ModuleLoader.dylib";
+    const char *legacyTweakLoaderPath = "@loader_path/../../Tweaks/TweakLoader.dylib";
+    const char *modulesRPath = "@executable_path/../../Modules";
+    const char *legacyTweaksRPath = "@executable_path/../../Tweaks";
     const char *dyldPath = "/usr/lib/dyld";
 
     // Pass 1: inspect load commands with strict bounds checks to confirm this slice is an
@@ -433,7 +438,7 @@ static void LCUnpatchExecSliceBounded(const char *path, struct mach_header_64 *h
     header->flags |= MH_PIE;
 
     // Pass 2: restore __PAGEZERO, revert #1042 LC_ID_DYLIB -> LC_LOAD_DYLINKER if needed,
-    // drop injected TweakLoader/marker commands, and compact remaining commands safely.
+    // drop injected ModuleLoader/marker commands, and compact remaining commands safely.
     uint8_t *readPtr = imageHeaderPtr;
     uint8_t *writePtr = imageHeaderPtr;
     uint32_t newNcmds = 0;
@@ -471,9 +476,11 @@ static void LCUnpatchExecSliceBounded(const char *path, struct mach_header_64 *h
             }
         } else if (cmdType == 0x114514 || cmdType == 0x114515) {
             keepCommand = false;
-        } else if (cmdType == LC_LOAD_DYLIB && lcIsLoadCommandPathEqual(cmd, tweakLoaderPath)) {
+        } else if (cmdType == LC_LOAD_DYLIB &&
+                   (lcIsLoadCommandPathEqual(cmd, moduleLoaderPath) || lcIsLoadCommandPathEqual(cmd, legacyTweakLoaderPath))) {
             keepCommand = false;
-        } else if (cmdType == LC_RPATH && lcIsLoadCommandPathEqual(cmd, tweaksRPath)) {
+        } else if (cmdType == LC_RPATH &&
+                   (lcIsLoadCommandPathEqual(cmd, modulesRPath) || lcIsLoadCommandPathEqual(cmd, legacyTweaksRPath))) {
             keepCommand = false;
         }
 

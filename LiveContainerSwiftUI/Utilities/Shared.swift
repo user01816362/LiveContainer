@@ -19,7 +19,7 @@ struct LCPath {
     public static let bundlePath = docPath.appendingPathComponent("Applications")
     public static let dataPath = docPath.appendingPathComponent("Data/Application")
     public static let appGroupPath = docPath.appendingPathComponent("Data/AppGroup")
-    public static let tweakPath = docPath.appendingPathComponent("Tweaks")
+    public static let modulePath = docPath.appendingPathComponent("Modules")
     public static let dumpsPath = docPath.appendingPathComponent("Dumps")
     public static let studioProjectsPath = docPath.appendingPathComponent("StudioProjects")
     public static let studioSDKsPath = docPath.appendingPathComponent("StudioSDKs")
@@ -41,7 +41,7 @@ struct LCPath {
     public static let lcGroupBundlePath = lcGroupDocPath.appendingPathComponent("Applications")
     public static let lcGroupDataPath = lcGroupDocPath.appendingPathComponent("Data/Application")
     public static let lcGroupAppGroupPath = lcGroupDocPath.appendingPathComponent("Data/AppGroup")
-    public static let lcGroupTweakPath = lcGroupDocPath.appendingPathComponent("Tweaks")
+    public static let lcGroupModulePath = lcGroupDocPath.appendingPathComponent("Modules")
     public static let lcGroupDumpsPath = lcGroupDocPath.appendingPathComponent("Dumps")
     
     public static func ensureAppGroupPaths() throws {
@@ -52,8 +52,8 @@ struct LCPath {
         if !fm.fileExists(atPath: LCPath.lcGroupDataPath.path) {
             try fm.createDirectory(at: LCPath.lcGroupDataPath, withIntermediateDirectories: true)
         }
-        if !fm.fileExists(atPath: LCPath.lcGroupTweakPath.path) {
-            try fm.createDirectory(at: LCPath.lcGroupTweakPath, withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: LCPath.lcGroupModulePath.path) {
+            try fm.createDirectory(at: LCPath.lcGroupModulePath, withIntermediateDirectories: true)
         }
     }
 }
@@ -73,7 +73,7 @@ class SharedModel: ObservableObject {
     @Published var enableMultipleWindow = false
 
     @Published var appDataFolderNames: [String] = []
-    @Published var tweakFolderNames: [String] = []
+    @Published var moduleFolderNames: [String] = []
     
     @Published var apps : [LCAppModel] = []
     @Published var arm32EmuApps : [LCAppModel] = []
@@ -148,7 +148,7 @@ class SharedModel: ObservableObject {
     @Published var isStudioPresented = false
     @Published var activeStudioSection: LCStudioSection = .agent
     @Published var studioInitialPrompt: String? = nil
-    weak var activeDebugManager: LCDebugStudioManager? = nil
+    @Published var activeDebugManager: LCDebugStudioManager? = nil
     
     static let isPhone: Bool = {
         UIDevice.current.userInterfaceIdiom == .phone
@@ -391,7 +391,7 @@ extension NSNotification {
 public enum LCTabIdentifier: Hashable, Sendable {
     case sources
     case apps
-    case tweaks
+    case modules
     case settings
 }
 

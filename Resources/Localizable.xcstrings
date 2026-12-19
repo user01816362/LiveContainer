@@ -6407,204 +6407,204 @@
         }
       }
     },
-    "lc.appSettings.dontInjectTweakLoader" : {
+    "lc.appSettings.dontInjectModuleLoader" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "لا تقوم بأدخال مشغل التعديلات (TweakLoader)"
+            "value" : "لا تقم بحقن مشغل الوحدات (ModuleLoader)"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "TweakLoader nicht injizieren"
+            "value" : "ModuleLoader nicht injizieren"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Don’t Inject TweakLoader"
+            "value" : "Don’t Inject ModuleLoader"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No inyectar TweakLoader"
+            "value" : "No inyectar ModuleLoader"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ne pas injecter TweakLoader"
+            "value" : "Ne pas injecter ModuleLoader"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Non iniettare TweakLoader"
+            "value" : "Non iniettare ModuleLoader"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "TweakLoaderを注入しない"
+            "value" : "ModuleLoaderを注入しない"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "TweakLoader 적용 해제"
+            "value" : "ModuleLoader 적용 해제"
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nie wstrzykuj TweakLoader"
+            "value" : "Nie wstrzykuj ModuleLoader"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Não injetar TweakLoader"
+            "value" : "Não injetar ModuleLoader"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Не встраивать TweakLoader"
+            "value" : "Не встраивать ModuleLoader"
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Injektera inte TweakLoader"
+            "value" : "Injektera inte ModuleLoader"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "TweakLoader'ı enjekte etmeyin"
+            "value" : "ModuleLoader'ı enjekte etmeyin"
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Đừng Inject TweakLoader"
+            "value" : "Đừng Inject ModuleLoader"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "不注入TweakLoader"
+            "value" : "不注入ModuleLoader"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "不要加載補丁"
+            "value" : "不要注入ModuleLoader"
           }
         }
       }
     },
-    "lc.appSettings.dontLoadTweakLoader" : {
+    "lc.appSettings.dontLoadModuleLoader" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "لا تشغل مشغل التعديلات TweakLoader"
+            "value" : "لا تشغل مشغل الوحدات ModuleLoader"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "TweakLoader nicht laden"
+            "value" : "ModuleLoader nicht laden"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Don’t Load TweakLoader"
+            "value" : "Don’t Load ModuleLoader"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No cargar TweakLoader"
+            "value" : "No cargar ModuleLoader"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ne pas charger TweakLoader"
+            "value" : "Ne pas charger ModuleLoader"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Non caricare TweakLoader"
+            "value" : "Non caricare ModuleLoader"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "TweakLoaderを読み込まない"
+            "value" : "ModuleLoaderを読み込まない"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "TweakLoader 사용 안 함"
+            "value" : "ModuleLoader 사용 안 함"
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nie Wczytuj Tweakloader'a"
+            "value" : "Nie Wczytuj ModuleLoader'a"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Não carregar 'TweakLoader'"
+            "value" : "Não carregar 'ModuleLoader'"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Не загружать TweakLoader"
+            "value" : "Не загружать ModuleLoader"
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ladda inte TweakLoader"
+            "value" : "Ladda inte ModuleLoader"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "TweakLoader'ı yüklemeyin"
+            "value" : "ModuleLoader'ı yüklemeyin"
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Đừng load TweakLoader"
+            "value" : "Đừng load ModuleLoader"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "不加载TweakLoader"
+            "value" : "不加载ModuleLoader"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "不要載入TweakLoader"
+            "value" : "不要載入ModuleLoader"
           }
         }
       }
@@ -7761,7 +7761,7 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "يمكن ان يعبر بعض مكتشفات التعديلات لدى بعض البرامج."
+            "value" : "يمكن ان يتجاوز بعض مكتشفات الحقن لدى بعض التطبيقات."
           }
         },
         "de" : {
@@ -7791,7 +7791,7 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Potrebbe aiutare a bypassare il rilevamento d'iniezione dei tweak in alcune app."
+            "value" : "Potrebbe aiutare a bypassare il rilevamento d'iniezione di alcune app."
           }
         },
         "ja" : {
@@ -7803,7 +7803,7 @@
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "일부 앱 트윅 감지를 우회할 수 있습니다."
+            "value" : "일부 앱의 인젝션 감지를 우회할 수 있습니다."
           }
         },
         "pl" : {
@@ -9115,85 +9115,85 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "بنقل هذا البرنامَج إلى ملفات مستندات خاصة سوف يمنحك هذا صلاحية أضافه التعديلات والتحكم بملفات البرنامَج في برنامَج الملفات، لكن لا يمكن تشغيله من تطبيقات LiveContainers  الاخرى."
+            "value" : "نقل هذا التطبيق إلى مجلد المستندات الخاص يمنحك صلاحية الوصول إلى بياناته ووحداته في تطبيق الملفات، لكن لا يمكن تشغيله من تطبيقات LiveContainer الأخرى."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wenn Sie diese App in den privaten Dokumentenordner verschieben, können Sie in der Dateien-App auf ihre Daten und Tweaks zugreifen, aber sie kann nicht von anderen LiveContainern ausgeführt werden."
+            "value" : "Wenn Sie diese App in den privaten Dokumentenordner verschieben, können Sie in der Dateien-App auf ihre Daten und Module zugreifen, aber sie kann nicht von anderen LiveContainern ausgeführt werden."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Moving this app to Private Document Folder allows you to access its data and tweaks in the Files app, but it can not be run by other LiveContainers."
+            "value" : "Moving this app to Private Document Folder allows you to access its data and modules in the Files app, but it can not be run by other LiveContainers."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mover esta app a la carpeta de documentos privada te permite acceder a sus datos y tweaks en la app Archivos, pero no podrá ser ejecutada por otros LiveContainers."
+            "value" : "Mover esta app a la carpeta de documentos privada te permite acceder a sus datos y módulos en la app Archivos, pero no podrá ser ejecutada por otros LiveContainers."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "En déplaçant cette application vers le dossier de documents privés, vous pouvez accéder à ses données et à ses tweaks dans l'application Fichiers, mais elle ne peut pas être lancée par d'autres LiveContainers."
+            "value" : "En déplaçant cette application vers le dossier de documents privés, vous pouvez accéder à ses données et à ses modules dans l'application Fichiers, mais elle ne peut pas être lancée par d'autres LiveContainers."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Spostando l'app nella Cartella Documenti Privati ti permette di accedere ai suoi dati e tweak nell'Applicazione File, ma non può essere eseguito da altri LiveContainer."
+            "value" : "Spostando l'app nella Cartella Documenti Privati ti permette di accedere ai suoi dati e moduli nell'Applicazione File, ma non può essere eseguito da altri LiveContainer."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "このアプリをプライベートドキュメントフォルダに移動すると、ファイルアプリでそのデータや調整にアクセスできますが、他のLiveContainerでは実行できません。"
+            "value" : "このアプリをプライベートドキュメントフォルダに移動すると、ファイルアプリでそのデータやモジュールにアクセスできますが、他のLiveContainerでは実行できません。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "비공개 앱으로 전환 시, 파일 앱에서 데이터 및 트윅 접근이 다시 가능해집니다. 다만, 다른 LiveContainer에서 실행은 불가능해집니다."
+            "value" : "비공개 앱으로 전환 시, 파일 앱에서 데이터 및 모듈 접근이 다시 가능해집니다. 다만, 다른 LiveContainer에서 실행은 불가능해집니다."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Przenoszenie tej aplikacji do Prywatnego Katalogu Dokumentów pozwala na dostęp do danych oraz modyfikacji w aplikacji \"Pliki\", za to tracisz możliwość uruchomienia aplikacji używających innego LiveContainer."
+            "value" : "Przenoszenie tej aplikacji do Prywatnego Katalogu Dokumentów pozwala na dostęp do danych oraz modułów w aplikacji \"Pliki\", za to tracisz możliwość uruchomienia aplikacji używających innego LiveContainer."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mover a Pasta de Documentos Privada deste aplicativo permite você acessar os arquivos e modificações no aplicativo 'Arquivos', mas não se poderá mais abrir este aplicativo em outros contêineres."
+            "value" : "Mover a Pasta de Documentos Privada deste aplicativo permite você acessar os arquivos e módulos no aplicativo 'Arquivos', mas não se poderá mais abrir este aplicativo em outros contêineres."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Перемещение данного приложения в папку личных документов даст доступ к его данным и твикам в приложении \"Файлы\", но вы потеряете возможность запустить это приложение в других LiveContainer."
+            "value" : "Перемещение данного приложения в папку личных документов даст доступ к его данным и модулям в приложении \"Файлы\", но вы потеряете возможность запустить это приложение в других LiveContainer."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Genom att flytta denna app till privat dokumentmapp kan du komma åt dess data och tweaks i appen Filer, men det kan inte köras av andra LiveContainers."
+            "value" : "Genom att flytta denna app till privat dokumentmapp kan du komma åt dess data och moduler i appen Filer, men det kan inte köras av andra LiveContainers."
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bu uygulamayı Özel Belge Klasörüne taşıyarak, Dosyalar uygulamasında uygulamanın verilerine ve ayarlarına erişebilirsiniz, ancak diğer LiveContainer'lar tarafından çalıştırılamaz."
+            "value" : "Bu uygulamayı Özel Belge Klasörüne taşıyarak, Dosyalar uygulamasında uygulamanın verilerine ve modüllerine erişebilirsiniz, ancak diğer LiveContainer'lar tarafından çalıştırılamaz."
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Di chuyển app này sang Thư mục Riêng tư cho phép bạn truy cập dữ liệu và tweak trong app Tệp, nhưng nó không thể được mở bởi các LiveContainer khác."
+            "value" : "Di chuyển app này sang Thư mục Riêng tư cho phép bạn truy cập dữ liệu và module trong app Tệp, nhưng nó không thể được mở bởi các LiveContainer khác."
           }
         },
         "zh-Hans" : {
@@ -9205,7 +9205,7 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "將此應用程式移動到私人文件資料夾允許您在檔案應用程式中訪問其資料和補訂，但其他LiveContainers無法執行它。"
+            "value" : "將此應用程式移動到私人文件資料夾允許您在檔案應用程式中存取其資料和模組，但其他LiveContainers無法執行它。"
           }
         }
       }
@@ -9317,85 +9317,85 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "نقل هذا التطبيق إلى مجموعة التطبيقات يسمح للحاويات الأخرى بتشغيل هذا التطبيق مع جميع بياناته وتعديلاتك محفوظة. إذا كنت ترغب في الوصول إلى بياناته وتعديلاتك مرة أخرى من تطبيق الملفات، قم بنقله مرة أخرى."
+            "value" : "نقل هذا التطبيق إلى مجموعة التطبيقات يسمح للحاويات الأخرى بتشغيل هذا التطبيق مع جميع بياناته ووحداته محفوظة. إذا كنت ترغب في الوصول إلى بياناته ووحداته مرة أخرى من تطبيق الملفات، قم بنقله مرة أخرى."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Das Verschieben dieser App in die App-Gruppe ermöglicht es anderen LiveContainern, diese App mit allen Daten und Einstellungen auszuführen. Wenn Sie von der Datei-App aus wieder auf die Daten und Einstellungen zugreifen möchten, verschieben Sie sie zurück."
+            "value" : "Das Verschieben dieser App in die App-Gruppe ermöglicht es anderen LiveContainern, diese App mit allen Daten und Modulen auszuführen. Wenn Sie von der Datei-App aus wieder auf die Daten und Module zugreifen möchten, verschieben Sie sie zurück."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Moving this app to App Group allows other LiveContainers to run this app with all its data and tweak preserved. If you want to access its data and tweak again from the file app, move it back."
+            "value" : "Moving this app to App Group allows other LiveContainers to run this app with all its data and modules preserved. If you want to access its data and modules again from the Files app, move it back."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mover esta app al grupo de apps permite que otros LiveContainers la ejecuten conservando todos sus datos y tweaks. Si quieres volver a acceder a sus datos y tweaks desde la app Archivos, muévela de nuevo."
+            "value" : "Mover esta app al grupo de apps permite que otros LiveContainers la ejecuten conservando todos sus datos y módulos. Si quieres volver a acceder a sus datos y módulos desde la app Archivos, muévela de nuevo."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Déplacer cette application vers un groupe d'apps permet à d'autres LiveContainers de lancer cette application en conservant toutes ses données et ses tweaks. Si vous voulez accéder à nouveau à ses données et à ses tweaks à partir de l'application Fichiers, déplacez-la à nouveau."
+            "value" : "Déplacer cette application vers un groupe d'apps permet à d'autres LiveContainers de lancer cette application en conservant toutes ses données et ses modules. Si vous voulez accéder à nouveau à ses données et à ses modules à partir de l'application Fichiers, déplacez-la à nouveau."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Spostando quest'app nel Gruppo App permette ad altri LiveContainer di eseguire quest'app con tutti i i suoi dati e tweak preservati. Se vuoi accedere di nuovo ai suoi dati e tweak dai file dell'app, spostali indietro."
+            "value" : "Spostando quest'app nel Gruppo App permette ad altri LiveContainer di eseguire quest'app con tutti i suoi dati e moduli preservati. Se vuoi accedere di nuovo ai suoi dati e moduli dall'app File, spostala indietro."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "このアプリをアプリグループに移動すると、他のLiveContainerからもこのアプリをデータや調整を保持したまま実行できるようになります。ファイルアプリから再びデータや調整にアクセスしたい場合は元に戻してください。"
+            "value" : "このアプリをアプリグループに移動すると、他のLiveContainerからもこのアプリをデータやモジュールを保持したまま実行できるようになります。ファイルアプリから再びデータやモジュールにアクセスしたい場合は元に戻してください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "공유 앱으로 전환 시, 다른 LiveContainer에서도 실행이 가능해집니다. 다만, 파일 앱에서 데이터 및 트윅 접근이 제한됩니다."
+            "value" : "공유 앱으로 전환 시, 다른 LiveContainer에서도 실행이 가능해집니다. 다만, 파일 앱에서 데이터 및 모듈 접근이 제한됩니다."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Przenoszenie tej aplikacji do Grupy Aplikacji pozwala innym LiveContainer’om uruchamiać tę aplikację z wszystkimi danymi oraz modyfikacjami. Jeżeli chcesz mieć dostęp do aplikacji oraz modyfikacji z aplikacji \"Pliki\", przenieś ją z powrotem."
+            "value" : "Przenoszenie tej aplikacji do Grupy Aplikacji pozwala innym LiveContainer’om uruchamiać tę aplikację z wszystkimi danymi oraz modułami. Jeżeli chcesz mieć dostęp do aplikacji oraz modułów z aplikacji \"Pliki\", przenieś ją z powrotem."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mover este aplicativo para os Aplicativos Agrupados irá permitir outros que outros contêineres executem o aplicativo com todos os seus dados e ajustes preservados. Se você quer acessar os dados e os ajustes do aplicativo novamente por meio do aplicativo de arquivos, por favor, mova-o de volta."
+            "value" : "Mover este aplicativo para os Aplicativos Agrupados irá permitir que outros contêineres executem o aplicativo com todos os seus dados e módulos preservados. Se você quer acessar os dados e os módulos do aplicativo novamente por meio do aplicativo Arquivos, por favor, mova-o de volta."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Перемещение данного приложения в App Group позволит другим LiveContainer запускать это приложение, сохранив все данные и твики. Если вам снова понадобится доступ к данным и твикам приложения, переместите его обратно."
+            "value" : "Перемещение данного приложения в App Group позволит другим LiveContainer запускать это приложение, сохранив все данные и модули. Если вам снова понадобится доступ к данным и модулям приложения, переместите его обратно."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Genom att flytta denna app till App Group kan andra LiveContainers köra denna app med alla dess data och tweaks bevarade. Om du vill komma åt dess data och justera igen från filappen, flytta den tillbaka."
+            "value" : "Genom att flytta denna app till App Group kan andra LiveContainers köra denna app med alla dess data och moduler bevarade. Om du vill komma åt dess data och moduler igen från filappen, flytta den tillbaka."
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bu uygulamayı Uygulama Grubuna taşıyarak, diğer LiveContainer'ların tüm verileri ve ayarları korunarak bu uygulamayı çalıştırmasını sağlayabilirsiniz. Verilerine ve ayarlarına dosya uygulamasından tekrar erişmek istiyorsanız, uygulamayı geri taşıyın."
+            "value" : "Bu uygulamayı Uygulama Grubuna taşıyarak, diğer LiveContainer'ların tüm verileri ve modülleri korunarak bu uygulamayı çalıştırmasını sağlayabilirsiniz. Verilerine ve modüllerine dosya uygulamasından tekrar erişmek istiyorsanız, uygulamayı geri taşıyın."
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Di chuyển app này sang App Group cho phép các LiveContainer khác mở app này với dữ liệu và tweak như cũ. Nếu bạn muốn truy cập dữ liệu và tweak từ app tệp thì di chuyển nó lại."
+            "value" : "Di chuyển app này sang App Group cho phép các LiveContainer khác mở app này với dữ liệu và module như cũ. Nếu bạn muốn truy cập dữ liệu và module từ app tệp thì di chuyển nó lại."
           }
         },
         "zh-Hans" : {
@@ -9407,96 +9407,96 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "將此應用程式移動到應用程式組允許其他LiveContainers執行此應用程式，並保留其所有資料和補訂。 如果您想訪問其資料並從檔案應用程式中再次調整，請將其移回。"
+            "value" : "將此應用程式移動到應用程式群組允許其他LiveContainers執行此應用程式，並保留其所有資料和模組。如果您想從檔案應用程式再次存取其資料和模組，請將其移回。"
           }
         }
       }
     },
-    "lc.appSettings.tweakFolder" : {
+    "lc.appSettings.moduleFolder" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "مِلَفّ التعديل"
+            "value" : "مجلد الوحدات"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweak-Ordner"
+            "value" : "Modul-Ordner"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweak Folder"
+            "value" : "Module Folder"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Carpeta de Tweak"
+            "value" : "Carpeta de Módulos"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Dossier de tweak"
+            "value" : "Dossier de modules"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Cartella Tweak"
+            "value" : "Cartella Moduli"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "調整フォルダ"
+            "value" : "モジュールフォルダ"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "트윅 폴더"
+            "value" : "모듈 폴더"
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Katalog Modyfikacji"
+            "value" : "Katalog Modułów"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Pasta de Ajustes"
+            "value" : "Pasta de Módulos"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Папка твиков"
+            "value" : "Папка модулей"
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweak mapp"
+            "value" : "Modulmapp"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweak Klasörü"
+            "value" : "Modül Klasörü"
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Thư mục Tweak"
+            "value" : "Thư mục Module"
           }
         },
         "zh-Hans" : {
@@ -9508,7 +9508,7 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "補丁資料夾"
+            "value" : "模組資料夾"
           }
         }
       }
@@ -15307,7 +15307,7 @@
         }
       }
     },
-    "lc.guestTweak.appSwitchTip %@" : {
+    "lc.guestModule.appSwitchTip %@" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
@@ -15408,7 +15408,7 @@
         }
       }
     },
-    "lc.guestTweak.error.bundleNotFound %@" : {
+    "lc.guestModule.error.bundleNotFound %@" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
@@ -15509,7 +15509,7 @@
         }
       }
     },
-    "lc.guestTweak.openInCurrentApp" : {
+    "lc.guestModule.openInCurrentApp" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
@@ -15610,7 +15610,7 @@
         }
       }
     },
-    "lc.guestTweak.openInLc %@" : {
+    "lc.guestModule.openInLc %@" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
@@ -15711,7 +15711,7 @@
         }
       }
     },
-    "lc.guestTweak.openWebPageTip" : {
+    "lc.guestModule.openWebPageTip" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
@@ -15812,7 +15812,7 @@
         }
       }
     },
-    "lc.guestTweak.restartToInstall" : {
+    "lc.guestModule.restartToInstall" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
@@ -22050,43 +22050,43 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "حمل التعديلات ألى LiveContainer ذات نفسه"
+            "value" : "تحميل الوحدات إلى LiveContainer نفسه"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweaks selber in LiveContainer laden"
+            "value" : "Module selbst in LiveContainer laden"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Load Tweaks to LiveContainer Itself"
+            "value" : "Load Modules to LiveContainer Itself"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Charger les tweaks dans LiveContainer lui-même"
+            "value" : "Charger les modules dans LiveContainer lui-même"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Carregar Modificações no próprio LiveContainer"
+            "value" : "Carregar Módulos no próprio LiveContainer"
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ladda Tweaks till LiveContainer själv"
+            "value" : "Ladda moduler till LiveContainer själv"
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tải Tweak vào LiveContainer"
+            "value" : "Tải Module vào LiveContainer"
           }
         },
         "zh-Hans" : {
@@ -22109,25 +22109,25 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ضع تعديلاتك على مِلَفّ التعديلات العالمي و LiveContainer سوف يأخذهم."
+            "value" : "ضع وحداتك في مجلد \"Modules\" العام وسيلتقطها LiveContainer."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Legen Sie Ihre Tweaks in den globalen Tweak-Ordner und LiveContainer wird sie aufnehmen."
+            "value" : "Legen Sie Ihre Module in den globalen „Modules“-Ordner und LiveContainer wird sie aufnehmen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Place your tweaks into the global “Tweaks” folder and LiveContainer will pick them up."
+            "value" : "Place your modules into the global “Modules” folder and LiveContainer will pick them up."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Placez vos tweaks dans le dossier global \"Tweaks\" et LiveContainer les récupérera."
+            "value" : "Placez vos modules dans le dossier global « Modules » et LiveContainer les récupérera."
           }
         },
         "ja" : {
@@ -22139,19 +22139,19 @@
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Coloque seus ajustes na pasta global com nome de \"Ajustes\" e o LiveContainer irá identificá-los."
+            "value" : "Coloque seus módulos na pasta global \"Modules\" e o LiveContainer irá identificá-los."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Placera din tweaks i den globala “Tweaks” mappen och LiveContainer kommer att plocka upp dem."
+            "value" : "Placera dina moduler i den globala “Modules”-mappen och LiveContainer kommer att plocka upp dem."
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bỏ các tweak vào thư mục công cộng “Tweaks” và LiveContainer sẽ dùng chúng."
+            "value" : "Bỏ các module vào thư mục công cộng “Modules” và LiveContainer sẽ dùng chúng."
           }
         },
         "zh-Hans" : {
@@ -23233,37 +23233,37 @@
                   "few" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg ملفات التعديل"
+                      "value" : "%arg مجلدات الوحدات"
                     }
                   },
                   "many" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg ملفات التعديل"
+                      "value" : "%arg مجلدات الوحدات"
                     }
                   },
                   "one" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg مِلَف التعديل"
+                      "value" : "%arg مجلد الوحدات"
                     }
                   },
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg ملفات التعديل"
+                      "value" : "%arg مجلدات الوحدات"
                     }
                   },
                   "two" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg ملفين التعديل"
+                      "value" : "%arg مجلدي الوحدات"
                     }
                   },
                   "zero" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg مِلَف التعديل"
+                      "value" : "%arg مجلد الوحدات"
                     }
                   }
                 }
@@ -23305,13 +23305,13 @@
                   "one" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg Tweak-Ordner"
+                      "value" : "%arg Modul-Ordner"
                     }
                   },
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg Tweak-Ordner"
+                      "value" : "%arg Modul-Ordner"
                     }
                   }
                 }
@@ -23353,13 +23353,13 @@
                   "one" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg tweak folder"
+                      "value" : "%arg module folder"
                     }
                   },
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg tweak folders"
+                      "value" : "%arg module folders"
                     }
                   }
                 }
@@ -23401,13 +23401,13 @@
                   "one" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "Carpeta de ajustes %arg"
+                      "value" : "%arg carpeta de módulos"
                     }
                   },
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg carpetas de ajustes"
+                      "value" : "%arg carpetas de módulos"
                     }
                   }
                 }
@@ -23449,13 +23449,13 @@
                   "one" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg dossier de tweak"
+                      "value" : "%arg dossier de modules"
                     }
                   },
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg dossiers de tweak"
+                      "value" : "%arg dossiers de modules"
                     }
                   }
                 }
@@ -23497,13 +23497,13 @@
                   "one" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg cartella tweak"
+                      "value" : "%arg cartella moduli"
                     }
                   },
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg cartelle tweak"
+                      "value" : "%arg cartelle moduli"
                     }
                   }
                 }
@@ -23539,7 +23539,7 @@
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg 調整フォルダ"
+                      "value" : "%arg モジュールフォルダ"
                     }
                   }
                 }
@@ -23575,7 +23575,7 @@
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg 트윅 폴더"
+                      "value" : "%arg 모듈 폴더"
                     }
                   }
                 }
@@ -23629,25 +23629,25 @@
                   "few" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg Katalogi Modyfikacji"
+                      "value" : "%arg Katalogi Modułów"
                     }
                   },
                   "many" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg Katalogów Modyfikacji"
+                      "value" : "%arg Katalogów Modułów"
                     }
                   },
                   "one" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg Katalog modyfikacji"
+                      "value" : "%arg Katalog Modułów"
                     }
                   },
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg Katalogów Modyfikacji"
+                      "value" : "%arg Katalogów Modułów"
                     }
                   }
                 }
@@ -23689,13 +23689,13 @@
                   "one" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg pasta de ajustes"
+                      "value" : "%arg pasta de módulos"
                     }
                   },
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg pastas de ajustes"
+                      "value" : "%arg pastas de módulos"
                     }
                   }
                 }
@@ -23749,25 +23749,25 @@
                   "few" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg папки с твиками"
+                      "value" : "%arg папки с модулями"
                     }
                   },
                   "many" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg папок с твиками"
+                      "value" : "%arg папок с модулями"
                     }
                   },
                   "one" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg папка с твиками"
+                      "value" : "%arg папка с модулями"
                     }
                   },
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg папок с твиками"
+                      "value" : "%arg папок с модулями"
                     }
                   }
                 }
@@ -23809,13 +23809,13 @@
                   "one" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg tweak mapp"
+                      "value" : "%arg modulmapp"
                     }
                   },
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg tweak mappar"
+                      "value" : "%arg modulmappar"
                     }
                   }
                 }
@@ -23857,13 +23857,13 @@
                   "one" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg tweak klasörü"
+                      "value" : "%arg modül klasörü"
                     }
                   },
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg tweak klasörü"
+                      "value" : "%arg modül klasörü"
                     }
                   }
                 }
@@ -23899,7 +23899,7 @@
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg thư mục tweak"
+                      "value" : "%arg thư mục module"
                     }
                   }
                 }
@@ -23971,7 +23971,7 @@
                   "other" : {
                     "stringUnit" : {
                       "state" : "translated",
-                      "value" : "%arg 補丁資料夾"
+                      "value" : "%arg 模組資料夾"
                     }
                   }
                 }
@@ -30086,67 +30086,67 @@
         }
       }
     },
-    "lc.storage.tweaks" : {
+    "lc.storage.modules" : {
       "extractionState" : "stale",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "تعديلات"
+            "value" : "الوحدات"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweaks"
+            "value" : "Module"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweaks"
+            "value" : "Modules"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweaks"
+            "value" : "Módulos"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweaks"
+            "value" : "Modules"
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweaks"
+            "value" : "Moduły"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Твики"
+            "value" : "Модули"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweak'ler"
+            "value" : "Modüller"
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweak"
+            "value" : "Module"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweaks"
+            "value" : "模块"
           }
         }
       }
@@ -30449,91 +30449,91 @@
         }
       }
     },
-    "lc.tabView.tweaks" : {
+    "lc.tabView.modules" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : " تعديلات"
+            "value" : "الوحدات"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweaks"
+            "value" : "Module"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweaks"
+            "value" : "Modules"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweaks"
+            "value" : "Módulos"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweaks"
+            "value" : "Modules"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweak"
+            "value" : "Moduli"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "調整"
+            "value" : "モジュール"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "트윅"
+            "value" : "모듈"
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Modyfikacje"
+            "value" : "Moduły"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ajustes"
+            "value" : "Módulos"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Твики"
+            "value" : "Модули"
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweaks"
+            "value" : "Moduler"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweakler"
+            "value" : "Modüller"
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweak"
+            "value" : "Module"
           }
         },
         "zh-Hans" : {
@@ -30545,96 +30545,96 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "補丁"
+            "value" : "模組"
           }
         }
       }
     },
-    "lc.tweakView.appFolderDesc" : {
+    "lc.moduleView.appFolderDesc" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "هذا المِلَفّ يستعمل في تطبيق محدد. ضع مِلَفّ التعديل والتطبيق سوف يلتقط مِلَفّ التعديل بتكرار."
+            "value" : "هذا المجلد خاص بتطبيق محدد. عيّن مجلد الوحدات وسيلتقطها التطبيق الضيف بشكل متكرر."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Dies ist der appspezifische Ordner. Legen Sie den Tweak-Ordner fest, und die Gast-App übernimmt dessen Inhalt rekursiv."
+            "value" : "Dies ist der appspezifische Ordner. Legen Sie den Modul-Ordner fest, und die Gast-App übernimmt dessen Inhalt rekursiv."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This is the app-specific folder. Set the tweak folder and the guest app will pick them up recursively."
+            "value" : "This is the app-specific folder. Set the module folder and the guest app will pick them up recursively."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esta es la carpeta específica de la app. Configura la carpeta de tweaks y la app invitada los detectará recursivamente."
+            "value" : "Esta es la carpeta específica de la app. Configura la carpeta de módulos y la app invitada los detectará recursivamente."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Il s'agit du dossier spécifique à l'application. Définissez le dossier tweaks et l'application invitée les récupérera de manière récursive."
+            "value" : "Il s'agit du dossier spécifique à l'application. Définissez le dossier de modules et l'application invitée les récupérera de manière récursive."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Questa è la cartella specifica per le applicazioni. Imposta la cartella tweak e l'app guest li raccoglierà ricorsivamente."
+            "value" : "Questa è la cartella specifica per le applicazioni. Imposta la cartella moduli e l'app guest li raccoglierà ricorsivamente."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "これはアプリ固有のフォルダです。調整フォルダを選択すると、ゲストアプリが自動的に取得します。"
+            "value" : "これはアプリ固有のフォルダです。モジュールフォルダを選択すると、ゲストアプリが自動的に取得します。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "이 폴더는 개별 폴더입니다. 이곳에 트윅을 추가하고, 앱 설정에서 생성한 폴더를 선택하면, 해당 앱에만 트윅이 적용됩니다."
+            "value" : "이 폴더는 개별 폴더입니다. 이곳에 모듈을 추가하고, 앱 설정에서 생성한 폴더를 선택하면, 해당 앱에만 모듈이 적용됩니다."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tutaj jest katalog z wybranymi aplikacjami. Skonfiguruj katalog z modyfikacjami, wtedy aplikacja gościnna rekurencyjnie je odbierze."
+            "value" : "Tutaj jest katalog dla wybranej aplikacji. Skonfiguruj katalog z modułami, wtedy aplikacja gościnna rekurencyjnie je odbierze."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esta é a pasta específica do aplicativo. Configure a página de ajustes e o aplicativo do usuário vai selecioná-los recursivamente."
+            "value" : "Esta é a pasta específica do aplicativo. Configure a pasta de módulos e o aplicativo convidado irá selecioná-los recursivamente."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Это папка твиков для отдельного приложения. Выберите его в настройках приложения, и оно применит их рекурсивно."
+            "value" : "Это папка модулей для отдельного приложения. Выберите её в настройках приложения, и оно применит их рекурсивно."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Detta är den app-specifik mapp. Ange tweak mapp och gäst-appen kommer att plocka upp dem rekursivt."
+            "value" : "Detta är den appspecifika mappen. Ange modulmapp så kommer gästappen att plocka upp dem rekursivt."
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bu, uygulamaya özgü klasördür. Tweak klasörünü ayarlayın, konuk uygulama bunları yinelemeli olarak alacaktır."
+            "value" : "Bu, uygulamaya özgü klasördür. Modül klasörünü ayarlayın, konuk uygulama bunları yinelemeli olarak alacaktır."
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Đây là thư mục riêng cho một app. Đặt thư mục tweak và app sẽ tải từ ngoài vào trong."
+            "value" : "Đây là thư mục riêng cho một app. Đặt thư mục module và app sẽ tải từ ngoài vào trong."
           }
         },
         "zh-Hans" : {
@@ -30646,96 +30646,96 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這是特定於應用程式的資料夾。 設定補丁資料夾，來賓應用程式將遞迴地拾取它們。"
+            "value" : "這是特定於應用程式的資料夾。設定模組資料夾，來賓應用程式將遞迴地載入它們。"
           }
         }
       }
     },
-    "lc.tweakView.globalFolderDesc" : {
+    "lc.moduleView.globalFolderDesc" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "هذا هو المِلَفّ العام. جميع التعديلات الموجودة هنا سوف تُشغل في جميع التطبيقات. أنشئ مِلَفّ جديد أذا ترغب بتفعيل تعديل معين إلى تطبيق معين."
+            "value" : "هذا هو المجلد العام. جميع الوحدات الموجودة هنا سوف تُحقن في جميع التطبيقات. أنشئ مجلدًا جديدًا إذا كنت تستخدم وحدات خاصة بتطبيق معين."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Dies ist der globale Ordner. Alle hier abgelegten Tweaks werden in alle Gast-Apps injiziert. Erstellen Sie einen neuen Ordner, wenn Sie appspezifische Tweaks verwenden."
+            "value" : "Dies ist der globale Ordner. Alle hier abgelegten Module werden in alle Gast-Apps injiziert. Erstellen Sie einen neuen Ordner, wenn Sie appspezifische Module verwenden."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This is the global folder. All tweaks put here will be injected to all guest apps. Create a new folder if you use app-specific tweaks."
+            "value" : "This is the global folder. All modules put here will be injected to all guest apps. Create a new folder if you use app-specific modules."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esta es la carpeta global. Todos los tweaks colocados aquí se inyectarán en todas las apps invitadas. Crea una nueva carpeta si usas tweaks específicos de una app."
+            "value" : "Esta es la carpeta global. Todos los módulos colocados aquí se inyectarán en todas las apps invitadas. Crea una nueva carpeta si usas módulos específicos de una app."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Il s'agit du dossier global. Tous les tweaks placés ici seront injectés dans toutes les applications invitées. Créez un nouveau dossier si vous utilisez des tweaks spécifiques à une application."
+            "value" : "Il s'agit du dossier global. Tous les modules placés ici seront injectés dans toutes les applications invitées. Créez un nouveau dossier si vous utilisez des modules spécifiques à une application."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Questa è la cartella globale. Tutti i tweak messi qui saranno iniettati a tutte le app ospite. Crea una nuova cartella se usi tweak specifici per le app."
+            "value" : "Questa è la cartella globale. Tutti i moduli messi qui saranno iniettati a tutte le app ospite. Crea una nuova cartella se usi moduli specifici per le app."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "これはグローバルフォルダです。ここに置かれたすべての調整は、すべてのゲストアプリに注入されます。アプリ固有の調整を使用する場合は、新規フォルダを作成してください。"
+            "value" : "これはグローバルフォルダです。ここに置かれたすべてのモジュールは、すべてのゲストアプリに注入されます。アプリ固有のモジュールを使用する場合は、新規フォルダを作成してください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "이 폴더는 글로벌 폴더입니다. 이곳에 트윅을 추가할 경우 트윅이 모든 앱에 적용됩니다. 앱별로 트윅을 적용하고 싶으면 새로운 폴더를 만드세요."
+            "value" : "이 폴더는 글로벌 폴더입니다. 이곳에 모듈을 추가할 경우 모듈이 모든 앱에 적용됩니다. 앱별로 모듈을 적용하고 싶으면 새로운 폴더를 만드세요."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tutaj jest katalog globalny. Wszystkie modyfikacje znajdujące się tutaj będą wstrzykiwane do każdej aplikacji gościnnej. Stwórz nowy katalog, jeżeli chcesz używać modyfikacji tylko z wybranymi aplikacjami."
+            "value" : "Tutaj jest katalog globalny. Wszystkie moduły znajdujące się tutaj będą wstrzykiwane do każdej aplikacji gościnnej. Stwórz nowy katalog, jeżeli chcesz używać modułów tylko z wybranymi aplikacjami."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esta é a pasta global. Todas as configurações colocadas aqui vão ser injetadas para todos os aplicativos do usuário. Crie uma pasta nova se você quer usar ajustes específicos para o aplicativo."
+            "value" : "Esta é a pasta global. Todos os módulos colocados aqui vão ser injetados para todos os aplicativos convidados. Crie uma pasta nova se você quer usar módulos específicos para o aplicativo."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Это глобальная папка. Все твики, расположенные в ней, будут применяться ко всем гостевым приложениям. Создайте новую папку для добавления твиков к отдельному приложению."
+            "value" : "Это глобальная папка. Все модули, расположенные в ней, будут применяться ко всем гостевым приложениям. Создайте новую папку для добавления модулей к отдельному приложению."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Detta är den globala mappen. Alla tweaks som läggs här kommer att injiceras till alla gästappar. Skapa en ny mapp om du använder app-specifika tweaks."
+            "value" : "Detta är den globala mappen. Alla moduler som läggs här kommer att injiceras till alla gästappar. Skapa en ny mapp om du använder appspecifika moduler."
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bu, genel klasördür. Buraya eklenen tüm tweakler tüm konuk uygulamalara uygulanacaktır. Uygulamaya özgü tweak kullanacaksanız yeni bir klasör oluşturun."
+            "value" : "Bu, genel klasördür. Buraya eklenen tüm modüller tüm konuk uygulamalara uygulanacaktır. Uygulamaya özgü modül kullanacaksanız yeni bir klasör oluşturun."
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Đây là thư mục công cộng. Tất cả tweak để ở đây sẽ được inject vào tất cả app. Tạo thư mục mới nếu bạn dùng tweak dành riêng cho app nào đó."
+            "value" : "Đây là thư mục công cộng. Tất cả module để ở đây sẽ được inject vào tất cả app. Tạo thư mục mới nếu bạn dùng module dành riêng cho app nào đó."
           }
         },
         "zh-Hans" : {
@@ -30747,12 +30747,12 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這是全域性資料夾。 這裡的所有補丁都將注入到所有來賓應用程式中。 如果您使用特定於應用程式的補訂，請建立一個新資料夾。"
+            "value" : "這是全域資料夾。這裡的所有模組都將注入到所有來賓應用程式中。如果您使用特定於應用程式的模組，請建立一個新資料夾。"
           }
         }
       }
     },
-    "lc.tweakView.error.cannotMoveIntoSelf" : {
+    "lc.moduleView.error.cannotMoveIntoSelf" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
@@ -30847,7 +30847,7 @@
         }
       }
     },
-    "lc.tweakView.error.destinationExists %@" : {
+    "lc.moduleView.error.destinationExists %@" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
@@ -30942,91 +30942,91 @@
         }
       }
     },
-    "lc.tweakView.importTweak" : {
+    "lc.moduleView.importModule" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "استيراد تعديل"
+            "value" : "استيراد وحدة"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweak importieren"
+            "value" : "Modul importieren"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Import Tweak"
+            "value" : "Import Module"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Importar tweak"
+            "value" : "Importar módulo"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Importer un tweak"
+            "value" : "Importer un module"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Importa Tweak"
+            "value" : "Importa Modulo"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "調整をインポート"
+            "value" : "モジュールをインポート"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "트윅 가져오기"
+            "value" : "모듈 가져오기"
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Zaimportuj Modyfikację"
+            "value" : "Zaimportuj Moduł"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Importar Ajuste"
+            "value" : "Importar Módulo"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Импортировать твик"
+            "value" : "Импортировать модуль"
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Importera Tweak"
+            "value" : "Importera Modul"
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tweak içe aktar"
+            "value" : "Modül içe aktar"
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nhập Tweak"
+            "value" : "Nhập Module"
           }
         },
         "zh-Hans" : {
@@ -31038,12 +31038,12 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "載入補丁"
+            "value" : "匯入模組"
           }
         }
       }
     },
-    "lc.tweakView.newFolder" : {
+    "lc.moduleView.newFolder" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
@@ -31144,7 +31144,7 @@
         }
       }
     },
-    "lc.tweakView.notFileError %@" : {
+    "lc.moduleView.notFileError %@" : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {

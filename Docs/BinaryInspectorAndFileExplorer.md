@@ -1,6 +1,6 @@
 # LiveContainer Native File Explorer & Mach-O Binary Inspector
 
-LiveContainer includes a built-in, crash-guarded **File Explorer** and a modern **Mach-O Binary & Tweak Inspector** designed natively for iOS 27 and Swift 6. Both subsystems operate strictly read-only during inspection, perform all I/O off the main actor via bounded POSIX `pread(2)` reads, and integrate directly across installed apps, data containers, and tweak folders.
+LiveContainer includes a built-in, crash-guarded **File Explorer** and a modern **Mach-O Binary & Module Inspector** designed natively for iOS 27 and Swift 6. Both subsystems operate strictly read-only during inspection, perform all I/O off the main actor via bounded POSIX `pread(2)` reads, and integrate directly across installed apps, data containers, and module folders.
 
 ---
 
@@ -43,7 +43,7 @@ LiveContainerSwiftUI/
 - **App Settings → Browse App Bundle**
 - **Container Settings → Browse Container Files** (supports private, shared App Group, and external security-scoped bookmarked containers; automatically switches to read-only while the container is actively running)
 - **Settings → Data Management → Built-In File Explorer** (Private Container, App Group Container, and read-only LiveContainer Bundle)
-- **Tweaks Tab → Long-Press any folder or `.framework` → Browse Folder / Browse Framework Files**
+- **Modules Tab → Long-Press any folder or `.framework` → Browse Folder / Browse Framework Files**
 
 ### Built-In Viewers & Safety Guarantees
 - **Property Lists (`.plist`, `.strings`, `.stringsdict`, `.entitlements`, `.mobileprovision`)**: Decoded off-main-thread (4 MiB safety cap) into a searchable collapsible tree with one-tap Raw XML toggle.
@@ -55,12 +55,12 @@ LiveContainerSwiftUI/
 
 ---
 
-## Modern Mach-O Binary & Tweak Inspector
+## Modern Mach-O Binary & Module Inspector
 
 ### Entry Points
 - **App Long-Press Context Menu → Inspect & Files → Inspect Binary & Dump** (opens with target switcher across main executable, embedded `.framework`s, `.dylib`s, and `PlugIns/*.appex`)
 - **App Settings → Inspect App Binaries**
-- **Tweaks Tab**: Tap any `.dylib` or `.framework` directly, or long-press → **Inspect & Dump Binary** (works for both enabled and `.disabled` tweaks)
+- **Modules Tab**: Tap any `.dylib` or `.framework` directly, or long-press → **Inspect & Dump Binary** (works for both enabled and `.disabled` modules)
 - **Export Dylibs & Frameworks Sheet**: Tap the CPU inspect icon on any row to inspect before exporting
 - **File Explorer**: Automatically detects Mach-O binaries via 4-byte magic probe (with Java `.class` exclusion) and offers **Inspect & Dump Binary** in the context menu and preview banner
 
@@ -69,7 +69,7 @@ LiveContainerSwiftUI/
    - Detects FairPlay encryption (`cryptid != 0`) and blocks unsafe metadata decoding with a clear explanation.
    - Evaluates architecture (`arm64`, `arm64e` PAC ABI, 32-bit emulator requirements).
    - Identifies `MH_EXECUTE` vs `MH_DYLIB` LiveContainer guest patch state.
-   - Checks `TweakLoader.dylib` linkage vs disabled marker (`0x114514`).
+   - Checks `ModuleLoader.dylib` linkage vs disabled marker (`0x114514`).
    - Audits linked dylibs and `@rpath`/`@executable_path`/`@loader_path` resolution, highlighting missing embedded frameworks and jailbreak substrate dependencies (`CydiaSubstrate`, `ElleKit`, `libhooker`, `/var/jb`).
    - Parses `LC_CODE_SIGNATURE` (`CS_SuperBlob`, `CS_CodeDirectory`, Team ID, CDHash, CS flags, XML & DER entitlements, CMS blob) and cross-checks live device signature validity.
 2. **Modern iOS 15–27 Objective-C & Swift Metadata Engine**

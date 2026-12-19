@@ -6,7 +6,7 @@
 //  installed app inspection & settings, multitask execution & window control,
 //  IPA/.app installation, safe uninstallation, re-signing, data container
 //  lifecycle, cache/temp cleanup, sandboxed container file write/delete,
-//  tweaks management, AltStore/SideStore sources, download queue control,
+//  modules management, AltStore/SideStore sources, download queue control,
 //  and system/certificate/storage diagnostics.
 //
 
@@ -28,8 +28,10 @@ enum LCAgentLiveContainerToolError: LocalizedError, Sendable {
 }
 
 enum LCAgentLiveContainerTools {
-    private static let protectedTweakNames: Set<String> = [
+    private static let protectedModuleNames: Set<String> = [
+        "moduleloader.dylib",
         "tweakloader.dylib",
+        "moduleinfo.plist",
         "tweakinfo.plist"
     ]
     private static let protectedContainerFiles: Set<String> = [
@@ -162,10 +164,10 @@ enum LCAgentLiveContainerTools {
                             "type": .string("object"),
                             "description": .string("Map of per-app settings to update."),
                             "properties": .object([
-                                "tweak_folder": prop("string", "Subfolder under Tweaks/, or 'none'/'' to clear."),
-                                "dont_inject_tweak_loader": prop("boolean", "Skip injecting TweakLoader."),
-                                "dont_load_tweak_loader": prop("boolean", "Skip loading TweakLoader at launch."),
-                                "export_tweak_symbols_globally": prop("boolean", "Export tweak symbols globally."),
+                                "module_folder": prop("string", "Subfolder under Modules/, or 'none'/'' to clear."),
+                                "dont_inject_module_loader": prop("boolean", "Skip injecting ModuleLoader."),
+                                "dont_load_module_loader": prop("boolean", "Skip loading ModuleLoader at launch."),
+                                "export_module_symbols_globally": prop("boolean", "Export module symbols globally."),
                                 "dont_sign": prop("boolean", "Skip code signing."),
                                 "use_lc_bundle_id": prop("boolean", "Use LiveContainer's bundle ID."),
                                 "do_use_lc_bundle_id": prop("boolean", "Alias for use_lc_bundle_id."),
@@ -196,15 +198,18 @@ enum LCAgentLiveContainerTools {
             // 2. App execution & multitask window control
             LCAgentToolDefinition(
                 name: "run_app",
-                description: "Launch an installed LiveContainer app. Defaults to 'multitask' mode so Agent Chat remains open with realtime feedback unless 'fullscreen' or 'default' is requested.",
+                description: "Smart-launch an installed LiveContainer app without unnecessarily restarting LiveContainer. Supports 'auto' (recommended), 'stage' (100% full-screen with Floating Agent Overlay & zero restart), 'multitask', 'debug_studio', 'standalone' (requires allow_standalone_restart=true), plus legacy 'fullscreen'/'default'. Optional attach_debug enables live LCDebugAgent inspection/scripting.",
                 inputSchema: schema(
                     properties: [
                         "bundle_id": prop("string", "Bundle identifier or relative .app folder name of the installed app."),
                         "name": prop("string", "Display name of the installed app (used if bundle_id is omitted)."),
-                        "mode": enumProp(["multitask", "fullscreen", "default"], "Launch mode: 'multitask' (default, keeps Chat open), 'fullscreen', or 'default' (uses app's configured setting)."),
-                        "container_folder_name": prop("string", "Optional container folderName or display name to launch with."),
-                        "url": prop("string", "Optional URL scheme string to hand off on launch."),
-                        "force_jit": prop("boolean", "Optional override forcing JIT on or off for this launch.")
+                        "mode": enumProp(["auto", "stage", "multitask", "debug_studio", "standalone", "fullscreen", "default"], "Launch mode: 'auto' (default), 'stage' (full-screen without restart), 'multitask', 'debug_studio', 'standalone' (restarts host; guarded by allow_standalone_restart), or legacy 'fullscreen'/'default'."),
+                        "attach_debug": prop("boolean", "Attach LCDebugAgent for live telemetry, logs, network, UI inspection, and JIT-less JS scripting (default false)."),
+                        "allow_standalone_restart": prop("boolean", "Explicitly allow a standalone launch that restarts LiveContainer and interrupts the active Agent session (default false)."),
+                        "show_floating_overlay": prop("boolean", "Show the Floating Agent Overlay so the user can watch and steer live (default true)."),
+                        "container_folder_name": prop("string", "Optional container folderName or display name to select before launch."),
+                        "url": prop("string", "Optional URL scheme string to hand off on launch (legacy compatibility)."),
+                        "force_jit": prop("boolean", "Optional override forcing JIT on or off for this launch (legacy compatibility).")
                     ],
                     required: []
                 )
@@ -261,7 +266,7 @@ enum LCAgentLiveContainerTools {
             ),
             LCAgentToolDefinition(
                 name: "resign_app",
-                description: "Re-patch and code-sign an installed LiveContainer app (and its assigned/global tweaks) with realtime signing progress.",
+                description: "Re-patch and code-sign an installed LiveContainer app (and its assigned/global modules) with realtime signing progress.",
                 inputSchema: schema(
                     properties: [
                         "bundle_id": prop("string", "Bundle identifier or relative .app folder name of the app."),
@@ -346,28 +351,28 @@ enum LCAgentLiveContainerTools {
                 )
             ),
 
-            // 5. Tweaks management
+            // 5. Modules management
             LCAgentToolDefinition(
-                name: "tweaks_list",
-                description: "List tweak folders, .dylib tweaks, and .framework bundles in Tweaks/ (and optionally shared App Group tweaks) with enabled state, size, signature status, and assigned apps.",
+                name: "modules_list",
+                description: "List module folders, .dylib modules, and .framework bundles in Modules/ (and optionally shared App Group modules) with enabled state, size, signature status, and assigned apps.",
                 inputSchema: schema(
                     properties: [
-                        "folder": prop("string", "Optional tweak subfolder name inside Tweaks/ to inspect."),
-                        "include_shared": prop("boolean", "Also include shared App Group tweaks discovered by LCTweakDependencyResolver (default false).")
+                        "folder": prop("string", "Optional module subfolder name inside Modules/ to inspect."),
+                        "include_shared": prop("boolean", "Also include shared App Group modules discovered by LCModuleDependencyResolver (default false).")
                     ],
                     required: []
                 )
             ),
             LCAgentToolDefinition(
-                name: "tweak_manage",
-                description: "Manage tweaks: create_folder, assign_to_app, enable, disable, sign_folder, install_local, delete (confirm=true), inspect, rename, move, copy, or extract_from_app. Protects TweakLoader.dylib & TweakInfo.plist.",
+                name: "module_manage",
+                description: "Manage modules: create_folder, assign_to_app, enable, disable, sign_folder, install_local, delete (confirm=true), inspect, rename, move, copy, or extract_from_app. Protects ModuleLoader.dylib & ModuleInfo.plist.",
                 inputSchema: schema(
                     properties: [
-                        "action": enumProp(["create_folder", "assign_to_app", "enable", "disable", "sign_folder", "install_local", "delete", "inspect", "rename", "move", "copy", "extract_from_app"], "Tweak management action."),
-                        "folder": prop("string", "Tweak subfolder name (omit for global root; '' or 'none' with assign_to_app to unassign)."),
-                        "name": prop("string", "Tweak file/framework/folder name (or folder name for create_folder)."),
+                        "action": enumProp(["create_folder", "assign_to_app", "enable", "disable", "sign_folder", "install_local", "delete", "inspect", "rename", "move", "copy", "extract_from_app"], "Module management action."),
+                        "folder": prop("string", "Module subfolder name (omit for global root; '' or 'none' with assign_to_app to unassign)."),
+                        "name": prop("string", "Module file/framework/folder name (or folder name for create_folder)."),
                         "new_name": prop("string", "New single-component name for 'rename'."),
-                        "destination_folder": prop("string", "Destination tweak subfolder for 'move'/'copy'/'extract_from_app' ('' for global root)."),
+                        "destination_folder": prop("string", "Destination module subfolder for 'move'/'copy'/'extract_from_app' ('' for global root)."),
                         "items": arrayProp("string", "Specific .dylib/.framework names or relative paths for 'extract_from_app' (omit for all)."),
                         "bundle_id": prop("string", "App bundle ID for 'assign_to_app' or 'extract_from_app'."),
                         "app_name": prop("string", "App display name (if bundle_id omitted)."),
@@ -400,17 +405,17 @@ enum LCAgentLiveContainerTools {
             ),
             LCAgentToolDefinition(
                 name: "downloads_manage",
-                description: "Inspect and control the background download/install queue: list, download_ipa (http/https), download_tweak, update_app, update_all, pause, resume, cancel, retry, or clear_completed.",
+                description: "Inspect and control the background download/install queue: list, download_ipa (http/https), download_module, update_app, update_all, pause, resume, cancel, retry, or clear_completed.",
                 inputSchema: schema(
                     properties: [
-                        "action": enumProp(["list", "download_ipa", "download_tweak", "update_app", "update_all", "pause", "resume", "cancel", "retry", "clear_completed"], "Download queue action."),
-                        "url": prop("string", "HTTP/HTTPS download URL (for 'download_ipa' or 'download_tweak')."),
+                        "action": enumProp(["list", "download_ipa", "download_module", "update_app", "update_all", "pause", "resume", "cancel", "retry", "clear_completed"], "Download queue action."),
+                        "url": prop("string", "HTTP/HTTPS download URL (for 'download_ipa' or 'download_module')."),
                         "display_name": prop("string", "Optional display label for the download task."),
                         "bundle_id": prop("string", "Target app bundle ID (for 'update_app' or in-place 'download_ipa')."),
                         "source_url": prop("string", "Optional HTTP/HTTPS AltStore source URL metadata for 'download_ipa'."),
                         "version": prop("string", "Optional marketing version metadata for 'download_ipa'."),
                         "build_version": prop("string", "Optional build version metadata for 'download_ipa'."),
-                        "tweak_folder": prop("string", "Optional destination subfolder inside Tweaks/ for 'download_tweak'."),
+                        "module_folder": prop("string", "Optional destination subfolder inside Modules/ for 'download_module'."),
                         "task_id": prop("string", "Download task UUID or prefix (for 'pause', 'resume', 'cancel', 'retry').")
                     ],
                     required: ["action"]
@@ -434,6 +439,26 @@ enum LCAgentLiveContainerTools {
         ]
     }
 
+    /// Upgraded Smart Launch definition for `open_app_debug_studio` (exposed for tool registry wiring).
+    static var openAppDebugStudioDefinition: LCAgentToolDefinition {
+        LCAgentToolDefinition(
+            name: "open_app_debug_studio",
+            description: "Launch an installed LiveContainer app with LCDebugAgent attached for live runtime inspection, logs, network capture, screenshots, UI driving, and JIT-less JS scripting. Defaults to Smart Launch ('auto'/'stage') with the Floating Agent Overlay so the user can watch and steer live without a process restart.",
+            inputSchema: schema(
+                properties: [
+                    "bundle_id": prop("string", "Installed app bundle identifier or relative .app folder name."),
+                    "name": prop("string", "Installed app display name (used if bundle_id is omitted)."),
+                    "mode": enumProp(["auto", "stage", "multitask", "debug_studio", "standalone", "fullscreen", "default"], "Launch mode: 'auto' (default), 'stage' (full-screen with Floating Agent Overlay), 'multitask', 'debug_studio', 'standalone', or legacy 'fullscreen'/'default'."),
+                    "attach_debug": prop("boolean", "Attach LCDebugAgent for live runtime tools (default true)."),
+                    "allow_standalone_restart": prop("boolean", "Explicitly allow standalone restart (default false)."),
+                    "show_floating_overlay": prop("boolean", "Show the Floating Agent Overlay while running (default true)."),
+                    "container_folder_name": prop("string", "Optional container folderName or display name to select before launch.")
+                ],
+                required: []
+            )
+        )
+    }
+
     // MARK: - Execution Dispatcher
 
     static func execute(
@@ -449,6 +474,8 @@ enum LCAgentLiveContainerTools {
             return await executeAppUpdateSettings(args: args)
         case "run_app":
             return await executeRunApp(args: args, progressHandler: progressHandler)
+        case "open_app_debug_studio":
+            return await executeOpenAppDebugStudio(args: args, progressHandler: progressHandler)
         case "list_running_apps":
             return await executeListRunningApps(args: args)
         case "control_running_app":
@@ -469,10 +496,10 @@ enum LCAgentLiveContainerTools {
             return await executeAppWriteDataFile(args: args)
         case "app_delete_data_file":
             return await executeAppDeleteDataFile(args: args)
-        case "tweaks_list":
-            return await executeTweaksList(args: args)
-        case "tweak_manage":
-            return await executeTweakManage(args: args, progressHandler: progressHandler)
+        case "modules_list":
+            return await executeModulesList(args: args)
+        case "module_manage":
+            return await executeModuleManage(args: args, progressHandler: progressHandler)
         case "sources_manage":
             return await executeSourcesManage(args: args, progressHandler: progressHandler)
         case "downloads_manage":
@@ -616,10 +643,10 @@ enum LCAgentLiveContainerTools {
             }
 
             let settingsLines: [String] = [
-                "  - tweak_folder: \(app.uiTweakFolder ?? "(none)")",
-                "  - dont_inject_tweak_loader: \(app.uiDontInjectTweakLoader)",
-                "  - dont_load_tweak_loader: \(app.uiDontLoadTweakLoader)",
-                "  - export_tweak_symbols_globally: \(app.uiExportTweakSymbolsGlobally)",
+                "  - module_folder: \(app.uiModuleFolder ?? "(none)")",
+                "  - dont_inject_module_loader: \(app.uiDontInjectModuleLoader)",
+                "  - dont_load_module_loader: \(app.uiDontLoadModuleLoader)",
+                "  - export_module_symbols_globally: \(app.uiExportModuleSymbolsGlobally)",
                 "  - dont_sign: \(app.uiDontSign)",
                 "  - use_lc_bundle_id: \(app.uiUseLCBundleId)",
                 "  - hide_live_container: \(app.uiHideLiveContainer)",
@@ -827,53 +854,53 @@ enum LCAgentLiveContainerTools {
             let normalizedKey = normalizeSettingKey(key)
 
             switch normalizedKey {
-            case "tweak_folder":
+            case "module_folder":
                 if app.uiIsShared {
-                    errors.append("tweak_folder: cannot change tweak folder on shared apps via settings tool; convert to private or manage in App Settings.")
+                    errors.append("module_folder: cannot change module folder on shared apps via settings tool; convert to private or manage in App Settings.")
                     continue
                 }
-                let before = app.uiTweakFolder ?? "(none)"
+                let before = app.uiModuleFolder ?? "(none)"
                 if case .null = value {
-                    if app.uiTweakFolder == nil {
-                        unchanged.append("tweak_folder: (none)")
+                    if app.uiModuleFolder == nil {
+                        unchanged.append("module_folder: (none)")
                     } else {
-                        app.uiTweakFolder = nil
-                        changes.append("tweak_folder: \(before) -> (none)")
+                        app.uiModuleFolder = nil
+                        changes.append("module_folder: \(before) -> (none)")
                     }
                 } else if let str = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) {
                     if str.isEmpty || str.lowercased() == "none" {
-                        if app.uiTweakFolder == nil {
-                            unchanged.append("tweak_folder: (none)")
+                        if app.uiModuleFolder == nil {
+                            unchanged.append("module_folder: (none)")
                         } else {
-                            app.uiTweakFolder = nil
-                            changes.append("tweak_folder: \(before) -> (none)")
+                            app.uiModuleFolder = nil
+                            changes.append("module_folder: \(before) -> (none)")
                         }
                     } else if !isSafeSingleComponent(str) {
-                        errors.append("tweak_folder: invalid folder name '\(str)'.")
+                        errors.append("module_folder: invalid folder name '\(str)'.")
                     } else {
-                        let folderURL = LCPath.tweakPath.appendingPathComponent(str, isDirectory: true)
+                        let folderURL = LCPath.modulePath.appendingPathComponent(str, isDirectory: true)
                         var isDir: ObjCBool = false
                         guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDir), isDir.boolValue else {
-                            errors.append("tweak_folder: folder '\(str)' does not exist under Tweaks/. Create it first with tweak_manage(action: 'create_folder').")
+                            errors.append("module_folder: folder '\(str)' does not exist under Modules/. Create it first with module_manage(action: 'create_folder').")
                             continue
                         }
-                        if app.uiTweakFolder == str {
-                            unchanged.append("tweak_folder: \(str)")
+                        if app.uiModuleFolder == str {
+                            unchanged.append("module_folder: \(str)")
                         } else {
-                            app.uiTweakFolder = str
-                            changes.append("tweak_folder: \(before) -> \(str)")
+                            app.uiModuleFolder = str
+                            changes.append("module_folder: \(before) -> \(str)")
                         }
                     }
                 } else {
-                    errors.append("tweak_folder: expected string or null.")
+                    errors.append("module_folder: expected string or null.")
                 }
 
-            case "dont_inject_tweak_loader":
-                applyBoolSetting(key: normalizedKey, value: value, current: app.uiDontInjectTweakLoader, set: { app.uiDontInjectTweakLoader = $0 }, changes: &changes, unchanged: &unchanged, errors: &errors)
-            case "dont_load_tweak_loader":
-                applyBoolSetting(key: normalizedKey, value: value, current: app.uiDontLoadTweakLoader, set: { app.uiDontLoadTweakLoader = $0 }, changes: &changes, unchanged: &unchanged, errors: &errors)
-            case "export_tweak_symbols_globally":
-                applyBoolSetting(key: normalizedKey, value: value, current: app.uiExportTweakSymbolsGlobally, set: { app.uiExportTweakSymbolsGlobally = $0 }, changes: &changes, unchanged: &unchanged, errors: &errors)
+            case "dont_inject_module_loader":
+                applyBoolSetting(key: normalizedKey, value: value, current: app.uiDontInjectModuleLoader, set: { app.uiDontInjectModuleLoader = $0 }, changes: &changes, unchanged: &unchanged, errors: &errors)
+            case "dont_load_module_loader":
+                applyBoolSetting(key: normalizedKey, value: value, current: app.uiDontLoadModuleLoader, set: { app.uiDontLoadModuleLoader = $0 }, changes: &changes, unchanged: &unchanged, errors: &errors)
+            case "export_module_symbols_globally":
+                applyBoolSetting(key: normalizedKey, value: value, current: app.uiExportModuleSymbolsGlobally, set: { app.uiExportModuleSymbolsGlobally = $0 }, changes: &changes, unchanged: &unchanged, errors: &errors)
             case "dont_sign":
                 applyBoolSetting(key: normalizedKey, value: value, current: app.uiDontSign, set: { app.uiDontSign = $0 }, changes: &changes, unchanged: &unchanged, errors: &errors)
             case "use_lc_bundle_id", "do_use_lc_bundle_id":
@@ -1077,11 +1104,56 @@ enum LCAgentLiveContainerTools {
         )
     }
 
-    // MARK: - 3. run_app
+    // MARK: - 3. run_app & open_app_debug_studio (Smart Launch via LCLiveRuntimeLauncher)
+
+    private static func positivePID(_ value: Int32?) -> Int? {
+        guard let value, value > 0 else { return nil }
+        return Int(value)
+    }
+
+    private static func positivePID(_ value: Int?) -> Int? {
+        guard let value, value > 0 else { return nil }
+        return value
+    }
+
+    private static func nonEmptyLaunchMessage(_ value: String?) -> String {
+        value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
 
     @MainActor
     private static func executeRunApp(
         args: [String: LCJSONValue],
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)?
+    ) async -> LCAgentToolExecutionOutcome {
+        await executeSmartLaunch(
+            args: args,
+            defaultAttachDebug: false,
+            defaultMode: .auto,
+            toolLabel: "run_app",
+            progressHandler: progressHandler
+        )
+    }
+
+    @MainActor
+    static func executeOpenAppDebugStudio(
+        args: [String: LCJSONValue],
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)? = nil
+    ) async -> LCAgentToolExecutionOutcome {
+        await executeSmartLaunch(
+            args: args,
+            defaultAttachDebug: true,
+            defaultMode: .auto,
+            toolLabel: "open_app_debug_studio",
+            progressHandler: progressHandler
+        )
+    }
+
+    @MainActor
+    private static func executeSmartLaunch(
+        args: [String: LCJSONValue],
+        defaultAttachDebug: Bool,
+        defaultMode: LCLiveLaunchMode,
+        toolLabel: String,
         progressHandler: (@MainActor @Sendable (String, String) -> Void)?
     ) async -> LCAgentToolExecutionOutcome {
         let bundleId = trimmedArg(args, "bundle_id")
@@ -1090,19 +1162,35 @@ enum LCAgentLiveContainerTools {
             return errorOutcome("Provide either 'bundle_id' or 'name' to launch an installed app.")
         }
 
-        let modeRaw = (args["mode"]?.stringValue ?? "multitask")
+        let attachDebug = args["attach_debug"]?.boolValue ?? defaultAttachDebug
+        let allowStandaloneRestart = args["allow_standalone_restart"]?.boolValue ?? false
+        let showFloatingOverlay = args["show_floating_overlay"]?.boolValue ?? true
+        let modeRaw = (args["mode"]?.stringValue ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        let multitaskOverride: Bool?
+
+        let launchMode: LCLiveLaunchMode
         switch modeRaw {
-        case "", "multitask":
-            multitaskOverride = true
+        case "", "auto", "default":
+            launchMode = defaultMode
+        case "stage":
+            launchMode = .stage
+        case "multitask":
+            launchMode = .multitask
+        case "debug_studio", "debugstudio":
+            launchMode = .debugStudio
+        case "standalone":
+            launchMode = .standalone
         case "fullscreen":
-            multitaskOverride = false
-        case "default":
-            multitaskOverride = nil
+            if attachDebug && !allowStandaloneRestart {
+                launchMode = .stage
+            } else {
+                launchMode = .standalone
+            }
         default:
-            return errorOutcome("Invalid mode '\(modeRaw)'. Allowed values: 'multitask', 'fullscreen', or 'default'.")
+            return errorOutcome(
+                "Invalid mode '\(modeRaw)'. Allowed values: 'auto', 'stage', 'multitask', 'debug_studio', 'standalone', 'fullscreen', or 'default'."
+            )
         }
 
         let containerArg = trimmedArg(args, "container_folder_name")
@@ -1118,9 +1206,6 @@ enum LCAgentLiveContainerTools {
         } catch {
             return errorOutcome(error.localizedDescription)
         }
-        if app.isAppRunning {
-            return errorOutcome("'\(app.displayName)' is already launching or busy (isAppRunning=true).")
-        }
 
         var resolvedContainerFolder: String? = nil
         if !containerArg.isEmpty {
@@ -1128,71 +1213,68 @@ enum LCAgentLiveContainerTools {
                 let available = app.uiContainers.map { "\($0.name) [\($0.folderName)]" }.joined(separator: ", ")
                 return errorOutcome("Container '\(containerArg)' not found on '\(app.displayName)'. Available: \(available.isEmpty ? "(none)" : available)")
             }
+            app.uiSelectedContainer = matched
             resolvedContainerFolder = matched.folderName
         }
 
-        let classicMode = app.appInfo.defaultClassicMode
-        let effectiveMultitask = classicMode == 0 ? (multitaskOverride ?? app.shouldLaunchInMultitaskMode) : false
-        let effectiveModeLabel: String
-        if classicMode != 0 {
-            effectiveModeLabel = "Fullscreen (classicMode=\(classicMode))"
-        } else {
-            effectiveModeLabel = effectiveMultitask ? "Multitask" : "Fullscreen"
+        let modeDesc = launchMode.rawValue
+        progressHandler?("Launching \(app.displayName)…", "\(modeDesc)\(attachDebug ? " + debug" : "")")
+
+        let result = await LCLiveRuntimeLauncher.launch(
+            app: app,
+            mode: launchMode,
+            attachDebug: attachDebug,
+            allowStandaloneRestart: allowStandaloneRestart,
+            showFloatingAgentOverlay: showFloatingOverlay
+        )
+
+        let modeUsedLabel = result.modeUsed
+        let messageText = nonEmptyLaunchMessage(result.message)
+
+        if result.requiresStandaloneConfirmation && !result.ok {
+            var lines: [String] = [
+                "Standalone launch confirmation required for '\(app.displayName)' (\(app.bundleIdentifier)):"
+            ]
+            if !messageText.isEmpty {
+                lines.append("- detail: \(messageText)")
+            }
+            lines.append("- mode_requested: \(modeDesc) | mode_used: \(modeUsedLabel)")
+            lines.append("- recommendation: Use mode='stage' (with attach_debug=\(attachDebug)) for 100% full-screen live execution with the Floating Agent Overlay and zero process restart, OR ask the user for confirmation and re-run with allow_standalone_restart=true.")
+            return LCAgentToolExecutionOutcome(content: lines.joined(separator: "\n"), isError: true)
         }
 
-        let wasMultitasking = MultitaskManager.isMultitasking()
-        let targetFolderBefore = resolvedContainerFolder ?? app.uiSelectedContainer?.folderName
-        let alreadyInMultitask = targetFolderBefore.map { MultitaskManager.isUsing(container: $0) } ?? false
-        let alreadyInOtherLC = targetFolderBefore.flatMap { LCSharedUtils.getContainerUsingLCScheme(withFolderName: $0) }
-        let hadDelegate = app.delegate != nil
-        let isBuiltInSideStore = app.appInfo is BuiltInSideStoreAppInfo
-        let prevLastLaunched = app.appInfo.lastLaunched
-
-        progressHandler?("Launching \(app.displayName)…", "\(effectiveModeLabel) mode")
-
-        do {
-            try await app.runApp(
-                multitask: multitaskOverride,
-                containerFolderName: resolvedContainerFolder,
-                bundleIdOverride: nil,
-                urlStr: urlStr.isEmpty ? nil : urlStr,
-                forceJIT: forceJIT
-            )
-            let activeContainer = resolvedContainerFolder ?? app.uiSelectedContainer?.folderName ?? "(auto)"
-            let didUpdateLastLaunched = !isBuiltInSideStore && (app.appInfo.lastLaunched != prevLastLaunched)
-
-            var note: String
-            if alreadyInMultitask && (wasMultitasking || effectiveMultitask) {
-                note = "Brought existing Multitask window for '\(app.displayName)' (\(app.bundleIdentifier)) to front (container: \(activeContainer))."
-            } else if let otherLC = alreadyInOtherLC {
-                note = "Handed off '\(app.displayName)' (\(app.bundleIdentifier)) to its already-running instance in \(otherLC) (container: \(activeContainer))."
-            } else if wasMultitasking && !effectiveMultitask {
-                if didUpdateLastLaunched {
-                    note = "Launched '\(app.displayName)' (\(app.bundleIdentifier)) in \(effectiveModeLabel) mode (container: \(activeContainer)) after Multitask confirmation."
-                } else if !hadDelegate && !app.uiIsShared {
-                    return errorOutcome("Did not launch '\(app.displayName)' in \(effectiveModeLabel) mode while Multitask apps are running: no confirmation prompt delegate is attached. Close running Multitask apps first or pass mode='multitask'.")
-                } else if app.uiIsShared {
-                    note = "Requested launch of shared app '\(app.displayName)' (\(app.bundleIdentifier)) in \(effectiveModeLabel) mode while Multitask is active (routed to a free LiveContainer if available, or gated by the Multitask confirmation prompt; container: \(activeContainer))."
-                } else {
-                    return errorOutcome("Did not launch '\(app.displayName)' in \(effectiveModeLabel) mode: other Multitask apps are running and the confirmation prompt was declined or unavailable.")
-                }
-            } else {
-                note = "Launched '\(app.displayName)' (\(app.bundleIdentifier)) in \(effectiveModeLabel) mode (container: \(activeContainer))."
-            }
-
-            if classicMode != 0 && multitaskOverride == true {
-                note += "\n- note: requested 'multitask' mode was overridden because classicMode=\(classicMode) forces non-multitask launch."
-            }
-            if !urlStr.isEmpty {
-                note += "\n- handoff URL: \(urlStr)"
-            }
-            if let forceJIT {
-                note += "\n- force_jit: \(forceJIT)"
-            }
-            return LCAgentToolExecutionOutcome(content: note)
-        } catch {
-            return errorOutcome("Failed to launch '\(app.displayName)': \(error.localizedDescription)")
+        if !result.ok {
+            let reason = messageText.isEmpty ? "Unknown launch failure (mode=\(modeUsedLabel))." : messageText
+            return errorOutcome("Failed to launch '\(app.displayName)' via \(toolLabel): \(reason)")
         }
+
+        let activeContainer = resolvedContainerFolder ?? app.uiSelectedContainer?.folderName ?? "(auto)"
+        var lines: [String] = [
+            "Launched '\(app.displayName)' (\(app.bundleIdentifier)) via Smart Launch:",
+            "- mode_used: \(modeUsedLabel)",
+            "- attach_debug: \(attachDebug)",
+            "- floating_overlay: \(showFloatingOverlay)",
+            "- container: \(activeContainer)"
+        ]
+        if let pid = positivePID(result.pid) {
+            lines.append("- pid: \(pid)")
+        }
+        if !messageText.isEmpty {
+            lines.append("- status: \(messageText)")
+        }
+        if modeRaw == "fullscreen" && launchMode == .stage {
+            lines.append("- note: Mapped legacy mode='fullscreen' to 'stage' because attach_debug=true and allow_standalone_restart=false (full-screen without restarting LiveContainer).")
+        }
+        if !urlStr.isEmpty {
+            lines.append("- note: Legacy handoff url='\(urlStr)' was supplied; Smart Launch manages the live runtime session directly.")
+        }
+        if let forceJIT {
+            lines.append("- note: Legacy force_jit=\(forceJIT) was supplied; configure per-app JIT in app_update_settings or attach JIT live via debug_inspect(action: 'attach_jit').")
+        }
+        if attachDebug {
+            lines.append("- next: Use debug_status, debug_inspect (ui_tree_rich, heap_choose, object_inspect, notifications_observers, db_list/db_query, fs_list/fs_read), debug_script (JIT-less JS), debug_capture_screenshot, or debug_drive_ui.")
+        }
+        return LCAgentToolExecutionOutcome(content: lines.joined(separator: "\n"))
     }
 
     // MARK: - 4. list_running_apps
@@ -1829,16 +1911,16 @@ enum LCAgentLiveContainerTools {
             } else {
                 try await app.signApp(force: false)
             }
-            let tweakNote: String
-            if let folder = app.appInfo.tweakFolder, !folder.isEmpty {
-                tweakNote = " + tweak folder '\(folder)' & global tweaks"
-            } else if app.appInfo.tweakFolder != nil {
-                tweakNote = " + global tweaks"
+            let moduleNote: String
+            if let folder = app.appInfo.moduleFolder, !folder.isEmpty {
+                moduleNote = " + module folder '\(folder)' & global modules"
+            } else if app.appInfo.moduleFolder != nil {
+                moduleNote = " + global modules"
             } else {
-                tweakNote = " (global tweaks not re-signed because no tweak folder is assigned; run tweak_manage(action: 'sign_folder') if needed)"
+                moduleNote = " (global modules not re-signed because no module folder is assigned; run module_manage(action: 'sign_folder') if needed)"
             }
             return LCAgentToolExecutionOutcome(
-                content: "Successfully re-signed '\(app.displayName)' (\(app.bundleIdentifier), force=\(force))\(tweakNote)."
+                content: "Successfully re-signed '\(app.displayName)' (\(app.bundleIdentifier), force=\(force))\(moduleNote)."
             )
         } catch {
             var hint = ""
@@ -3060,13 +3142,13 @@ enum LCAgentLiveContainerTools {
         }.value
     }
 
-    // MARK: - 14. tweaks_list
+    // MARK: - 14. modules_list
 
-    private static func executeTweaksList(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+    private static func executeModulesList(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
         let folderArg = trimmedArg(args, "folder")
         let includeShared = args["include_shared"]?.boolValue ?? false
         if !folderArg.isEmpty && !isSafeSingleComponent(folderArg) {
-            return errorOutcome("Invalid tweak folder name '\(folderArg)'.")
+            return errorOutcome("Invalid module folder name '\(folderArg)'.")
         }
 
         let assignedAppsByFolder: [String: [String]] = await MainActor.run {
@@ -3074,7 +3156,7 @@ enum LCAgentLiveContainerTools {
             let model = DataManager.shared.model
             let apps = model.isHiddenAppUnlocked ? (model.apps + model.hiddenApps) : model.apps
             for app in apps {
-                if let folder = app.uiTweakFolder, !folder.isEmpty {
+                if let folder = app.uiModuleFolder, !folder.isEmpty {
                     map[folder, default: []].append("\(app.displayName) (\(app.bundleIdentifier))")
                 }
             }
@@ -3087,17 +3169,17 @@ enum LCAgentLiveContainerTools {
             var privateFound = true
 
             if folderArg.isEmpty {
-                let baseURL = LCPath.tweakPath
+                let baseURL = LCPath.modulePath
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: baseURL.path, isDirectory: &isDir), isDir.boolValue {
-                    lines.append("LiveContainer Tweaks (Global root: Tweaks/):")
-                    Self.appendTweakDirectoryListing(at: baseURL, assignedAppsByFolder: assignedAppsByFolder, to: &lines)
+                    lines.append("LiveContainer Modules (Global root: Modules/):")
+                    Self.appendModuleDirectoryListing(at: baseURL, assignedAppsByFolder: assignedAppsByFolder, to: &lines)
                 } else {
-                    lines.append("Tweaks directory is currently empty (no private tweaks installed yet).")
+                    lines.append("Modules directory is currently empty (no private modules installed yet).")
                 }
             } else {
-                let enabledURL = LCPath.tweakPath.appendingPathComponent(folderArg, isDirectory: true)
-                let disabledURL = LCPath.tweakPath.appendingPathComponent(folderArg + Self.disabledSuffix, isDirectory: true)
+                let enabledURL = LCPath.modulePath.appendingPathComponent(folderArg, isDirectory: true)
+                let disabledURL = LCPath.modulePath.appendingPathComponent(folderArg + Self.disabledSuffix, isDirectory: true)
                 let baseURL: URL?
                 if fm.fileExists(atPath: enabledURL.path) {
                     baseURL = enabledURL
@@ -3109,26 +3191,26 @@ enum LCAgentLiveContainerTools {
                 if let baseURL {
                     let assigned = assignedAppsByFolder[folderArg] ?? []
                     let assignedText = assigned.isEmpty ? "none" : assigned.joined(separator: ", ")
-                    lines.append("Tweak Folder 'Tweaks/\(baseURL.lastPathComponent)/' (assigned apps: \(assignedText)):")
-                    Self.appendTweakDirectoryListing(at: baseURL, assignedAppsByFolder: assignedAppsByFolder, to: &lines)
+                    lines.append("Module Folder 'Modules/\(baseURL.lastPathComponent)/' (assigned apps: \(assignedText)):")
+                    Self.appendModuleDirectoryListing(at: baseURL, assignedAppsByFolder: assignedAppsByFolder, to: &lines)
                 } else {
                     privateFound = false
                 }
             }
 
             if includeShared {
-                let privRoot = LCPath.tweakPath.standardizedFileURL.path
-                let sharedRoot = LCPath.lcGroupTweakPath.standardizedFileURL.path
+                let privRoot = LCPath.modulePath.standardizedFileURL.path
+                let sharedRoot = LCPath.lcGroupModulePath.standardizedFileURL.path
                 let sharedPrefix = sharedRoot.hasSuffix("/") ? sharedRoot : sharedRoot + "/"
                 if privRoot == sharedRoot {
                     if !privateFound {
-                        return .failure(Self.errorOutcome("Tweak folder '\(folderArg)' was not found in Tweaks/."))
+                        return .failure(Self.errorOutcome("Module folder '\(folderArg)' was not found in Modules/."))
                     }
                     lines.append("")
-                    lines.append("Shared App Group Tweaks: (same path as private Tweaks/ — no separate App Group)")
+                    lines.append("Shared App Group Modules: (same path as private Modules/ — no separate App Group)")
                 } else {
-                    let discovered = LCTweakDependencyResolver.discoverLiveContainerTweaks(
-                        appTweakFolder: folderArg.isEmpty ? nil : folderArg
+                    let discovered = LCModuleDependencyResolver.discoverLiveContainerModules(
+                        appModuleFolder: folderArg.isEmpty ? nil : folderArg
                     )
                     let sharedSections = discovered.filter { section in
                         let path = section.folderPath
@@ -3141,10 +3223,10 @@ enum LCAgentLiveContainerTools {
                         return true
                     }
                     if !privateFound && sharedSections.isEmpty {
-                        return .failure(Self.errorOutcome("Tweak folder '\(folderArg)' was not found in private or shared Tweaks/."))
+                        return .failure(Self.errorOutcome("Module folder '\(folderArg)' was not found in private or shared Modules/."))
                     }
                     if !lines.isEmpty { lines.append("") }
-                    lines.append("Shared App Group Tweaks (\(sharedSections.count) section(s)):")
+                    lines.append("Shared App Group Modules (\(sharedSections.count) section(s)):")
                     if sharedSections.isEmpty {
                         lines.append("  (none)")
                     } else {
@@ -3165,7 +3247,7 @@ enum LCAgentLiveContainerTools {
                     }
                 }
             } else if !privateFound {
-                return .failure(Self.errorOutcome("Tweak folder '\(folderArg)' was not found in Tweaks/."))
+                return .failure(Self.errorOutcome("Module folder '\(folderArg)' was not found in Modules/."))
             }
 
             return .success(lines.joined(separator: "\n"))
@@ -3179,10 +3261,10 @@ enum LCAgentLiveContainerTools {
         }
     }
 
-    // MARK: - 15. tweak_manage
+    // MARK: - 15. module_manage
 
     @MainActor
-    private static func executeTweakManage(
+    private static func executeModuleManage(
         args: [String: LCJSONValue],
         progressHandler: (@MainActor @Sendable (String, String) -> Void)?
     ) async -> LCAgentToolExecutionOutcome {
@@ -3201,7 +3283,7 @@ enum LCAgentLiveContainerTools {
         let confirm = args["confirm"]?.boolValue ?? false
 
         let fm = FileManager.default
-        try? fm.createDirectory(at: LCPath.tweakPath, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: LCPath.modulePath, withIntermediateDirectories: true)
 
         switch action {
         case "create_folder":
@@ -3209,19 +3291,19 @@ enum LCAgentLiveContainerTools {
             guard !targetName.isEmpty, isSafeSingleComponent(targetName) else {
                 return errorOutcome("Provide a valid single-component 'folder' name for create_folder.")
             }
-            guard !protectedTweakNames.contains(targetName.lowercased()) else {
+            guard !protectedModuleNames.contains(targetName.lowercased()) else {
                 return errorOutcome("Cannot use protected name '\(targetName)'.")
             }
-            let dest = LCPath.tweakPath.appendingPathComponent(targetName, isDirectory: true)
+            let dest = LCPath.modulePath.appendingPathComponent(targetName, isDirectory: true)
             if fm.fileExists(atPath: dest.path) {
-                return LCAgentToolExecutionOutcome(content: "Tweak folder '\(targetName)' already exists.")
+                return LCAgentToolExecutionOutcome(content: "Module folder '\(targetName)' already exists.")
             }
             do {
                 try fm.createDirectory(at: dest, withIntermediateDirectories: false)
-                syncTweakFoldersAndNotify()
-                return LCAgentToolExecutionOutcome(content: "Created tweak folder 'Tweaks/\(targetName)/'.")
+                syncModuleFoldersAndNotify()
+                return LCAgentToolExecutionOutcome(content: "Created module folder 'Modules/\(targetName)/'.")
             } catch {
-                return errorOutcome("Failed to create tweak folder '\(targetName)': \(error.localizedDescription)")
+                return errorOutcome("Failed to create module folder '\(targetName)': \(error.localizedDescription)")
             }
 
         case "assign_to_app":
@@ -3240,43 +3322,43 @@ enum LCAgentLiveContainerTools {
                 return errorOutcome(error.localizedDescription)
             }
             if app.uiIsShared {
-                return errorOutcome("Cannot assign a private tweak folder to shared app '\(app.displayName)'. Convert to private or manage in App Settings.")
+                return errorOutcome("Cannot assign a private module folder to shared app '\(app.displayName)'. Convert to private or manage in App Settings.")
             }
 
             if folderArg.isEmpty || folderArg.lowercased() == "none" {
-                let prev = app.uiTweakFolder ?? "(none)"
-                app.uiTweakFolder = nil
+                let prev = app.uiModuleFolder ?? "(none)"
+                app.uiModuleFolder = nil
                 app.appInfo.save()
-                syncTweakFoldersAndNotify()
+                syncModuleFoldersAndNotify()
                 return LCAgentToolExecutionOutcome(
-                    content: "Cleared tweak folder assignment on '\(app.displayName)' (was: \(prev))."
+                    content: "Cleared module folder assignment on '\(app.displayName)' (was: \(prev))."
                 )
             }
 
             guard isSafeSingleComponent(folderArg) else {
-                return errorOutcome("Invalid tweak folder name '\(folderArg)'.")
+                return errorOutcome("Invalid module folder name '\(folderArg)'.")
             }
-            let folderURL = LCPath.tweakPath.appendingPathComponent(folderArg, isDirectory: true)
+            let folderURL = LCPath.modulePath.appendingPathComponent(folderArg, isDirectory: true)
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: folderURL.path, isDirectory: &isDir), isDir.boolValue else {
-                return errorOutcome("Tweak folder '\(folderArg)' does not exist under Tweaks/. Create it first with tweak_manage(action: 'create_folder').")
+                return errorOutcome("Module folder '\(folderArg)' does not exist under Modules/. Create it first with module_manage(action: 'create_folder').")
             }
 
-            let prev = app.uiTweakFolder ?? "(none)"
-            app.uiTweakFolder = folderArg
+            let prev = app.uiModuleFolder ?? "(none)"
+            app.uiModuleFolder = folderArg
             app.appInfo.save()
-            syncTweakFoldersAndNotify()
+            syncModuleFoldersAndNotify()
             return LCAgentToolExecutionOutcome(
-                content: "Assigned tweak folder '\(folderArg)' to '\(app.displayName)' (\(app.bundleIdentifier)) (was: \(prev))."
+                content: "Assigned module folder '\(folderArg)' to '\(app.displayName)' (\(app.bundleIdentifier)) (was: \(prev))."
             )
 
         case "enable", "disable":
             let wantEnabled = (action == "enable")
-            guard let target = resolveTweakTargetURL(folder: folderArg, name: nameArg) else {
-                return errorOutcome("Could not locate tweak item/folder matching folder='\(folderArg)' name='\(nameArg)'.")
+            guard let target = resolveModuleTargetURL(folder: folderArg, name: nameArg) else {
+                return errorOutcome("Could not locate module item/folder matching folder='\(folderArg)' name='\(nameArg)'.")
             }
             let baseName = target.displayName
-            if protectedTweakNames.contains(baseName.lowercased()) {
+            if protectedModuleNames.contains(baseName.lowercased()) {
                 return errorOutcome("Refusing to \(action) protected LiveContainer file '\(baseName)'.")
             }
             if target.isEnabled == wantEnabled {
@@ -3291,7 +3373,7 @@ enum LCAgentLiveContainerTools {
             }
             do {
                 try fm.moveItem(at: target.actualURL, to: newURL)
-                syncTweakFoldersAndNotify()
+                syncModuleFoldersAndNotify()
                 return LCAgentToolExecutionOutcome(
                     content: "\(wantEnabled ? "Enabled" : "Disabled") '\(baseName)' in '\(target.parentURL.lastPathComponent)/'."
                 )
@@ -3303,35 +3385,35 @@ enum LCAgentLiveContainerTools {
             let targetURL: URL
             let label: String
             if folderArg.isEmpty {
-                targetURL = LCPath.tweakPath
-                label = "Tweaks/ (global)"
+                targetURL = LCPath.modulePath
+                label = "Modules/ (global)"
             } else {
                 guard isSafeSingleComponent(folderArg) else {
-                    return errorOutcome("Invalid tweak folder name '\(folderArg)'.")
+                    return errorOutcome("Invalid module folder name '\(folderArg)'.")
                 }
-                targetURL = LCPath.tweakPath.appendingPathComponent(folderArg, isDirectory: true)
-                label = "Tweaks/\(folderArg)/"
+                targetURL = LCPath.modulePath.appendingPathComponent(folderArg, isDirectory: true)
+                label = "Modules/\(folderArg)/"
             }
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: targetURL.path, isDirectory: &isDir), isDir.boolValue else {
-                return errorOutcome("Tweak folder '\(label)' does not exist.")
+                return errorOutcome("Module folder '\(label)' does not exist.")
             }
             guard LCUtils.certificateData() != nil && LCSharedUtils.certificatePassword() != nil else {
-                return errorOutcome("Cannot sign tweaks: JIT-less signing certificate data or password is missing.")
+                return errorOutcome("Cannot sign modules: JIT-less signing certificate data or password is missing.")
             }
 
-            progressHandler?("Signing tweaks…", label)
+            progressHandler?("Signing modules…", label)
             do {
-                try await LCUtils.signTweaks(tweakFolderUrl: targetURL, force: true) { progress in
+                try await LCUtils.signModules(moduleFolderUrl: targetURL, force: true) { progress in
                     let pct = Int((min(max(progress.fractionCompleted, 0), 1) * 100).rounded())
                     Task { @MainActor in
-                        progressHandler?("Signing tweaks…", "\(pct)% · \(label)")
+                        progressHandler?("Signing modules…", "\(pct)% · \(label)")
                     }
                 }
-                NotificationCenter.default.post(name: LCTweakInstallService.tweaksNotificationName, object: nil)
+                NotificationCenter.default.post(name: LCModuleInstallService.modulesNotificationName, object: nil)
                 return LCAgentToolExecutionOutcome(content: "Signed all eligible .dylib/.framework binaries in '\(label)'.")
             } catch {
-                return errorOutcome("Failed to sign tweaks in '\(label)': \(error.localizedDescription)")
+                return errorOutcome("Failed to sign modules in '\(label)': \(error.localizedDescription)")
             }
 
         case "install_local":
@@ -3345,26 +3427,26 @@ enum LCAgentLiveContainerTools {
             case .failure(let err): return err
             }
             guard fm.fileExists(atPath: sourceURL.path) else {
-                return errorOutcome("Local tweak artifact does not exist at '\(rawPath)'.")
+                return errorOutcome("Local module artifact does not exist at '\(rawPath)'.")
             }
 
             let destFolder: URL
             let destLabel: String
             if folderArg.isEmpty {
-                destFolder = LCPath.tweakPath
-                destLabel = "Tweaks/ (global)"
+                destFolder = LCPath.modulePath
+                destLabel = "Modules/ (global)"
             } else {
                 guard isSafeSingleComponent(folderArg) else {
-                    return errorOutcome("Invalid destination tweak folder '\(folderArg)'.")
+                    return errorOutcome("Invalid destination module folder '\(folderArg)'.")
                 }
-                destFolder = LCPath.tweakPath.appendingPathComponent(folderArg, isDirectory: true)
+                destFolder = LCPath.modulePath.appendingPathComponent(folderArg, isDirectory: true)
                 try? fm.createDirectory(at: destFolder, withIntermediateDirectories: true)
-                destLabel = "Tweaks/\(folderArg)/"
+                destLabel = "Modules/\(folderArg)/"
             }
 
-            progressHandler?("Installing tweak…", sourceURL.lastPathComponent)
+            progressHandler?("Installing module…", sourceURL.lastPathComponent)
             do {
-                let result = try await LCTweakInstallService.installDownloadedTweak(
+                let result = try await LCModuleInstallService.installDownloadedModule(
                     at: sourceURL,
                     resolvedFileName: sourceURL.lastPathComponent,
                     destinationFolder: destFolder,
@@ -3372,13 +3454,13 @@ enum LCAgentLiveContainerTools {
                         let pct = Int((min(max(prog.fraction, 0), 1) * 100).rounded())
                         let status = prog.status
                         Task { @MainActor in
-                            progressHandler?("Installing tweak…", "\(pct)% · \(status)")
+                            progressHandler?("Installing module…", "\(pct)% · \(status)")
                         }
                     }
                 )
-                syncTweakFoldersAndNotify()
+                syncModuleFoldersAndNotify()
                 var lines: [String] = [
-                    "Installed local tweak into '\(destLabel)':",
+                    "Installed local module into '\(destLabel)':",
                     "- installed (\(result.installedNames.count)): \(result.installedNames.joined(separator: ", "))"
                 ]
                 if !result.skippedNames.isEmpty {
@@ -3392,7 +3474,7 @@ enum LCAgentLiveContainerTools {
                 }
                 return LCAgentToolExecutionOutcome(content: lines.joined(separator: "\n"))
             } catch {
-                return errorOutcome("Failed to install local tweak '\(sourceURL.lastPathComponent)': \(error.localizedDescription)")
+                return errorOutcome("Failed to install local module '\(sourceURL.lastPathComponent)': \(error.localizedDescription)")
             }
 
         case "inspect":
@@ -3408,11 +3490,11 @@ enum LCAgentLiveContainerTools {
                     return err
                 }
                 guard fm.fileExists(atPath: sourceURL.path) else {
-                    return errorOutcome("Tweak artifact does not exist at '\(rawPath)'.")
+                    return errorOutcome("Module artifact does not exist at '\(rawPath)'.")
                 }
             } else {
-                guard let target = resolveTweakTargetURL(folder: folderArg, name: nameArg) else {
-                    return errorOutcome("Provide 'path' or valid 'folder'/'name' for tweak_manage(action: 'inspect').")
+                guard let target = resolveModuleTargetURL(folder: folderArg, name: nameArg) else {
+                    return errorOutcome("Provide 'path' or valid 'folder'/'name' for module_manage(action: 'inspect').")
                 }
                 sourceURL = target.actualURL
                 displayLabel = target.displayName
@@ -3432,11 +3514,11 @@ enum LCAgentLiveContainerTools {
                     let siblingNames = Set(((try? FileManager.default.contentsOfDirectory(atPath: parentURL.path)) ?? []).map {
                         $0.hasSuffix(Self.disabledSuffix) ? String($0.dropLast(Self.disabledSuffix.count)) : $0
                     })
-                    let report = LCTweakMachOInspector.inspectBinary(at: sourceURL, siblingKeys: siblingNames)
+                    let report = LCModuleMachOInspector.inspectBinary(at: sourceURL, siblingKeys: siblingNames)
                     let size = (try? lcCalculateItemSize(at: sourceURL)) ?? 0
                     let sig = Self.signatureSummary(for: sourceURL, isFramework: isFramework)
                     var lines: [String] = [
-                        "Tweak Inspection: \(displayLabel)",
+                        "Module Inspection: \(displayLabel)",
                         "- kind: \(isFramework ? "FRAMEWORK" : "DYLIB") | size=\(Self.formatBytes(size)) | signed=\(sig)",
                         "- valid_macho: \(report.isMachOValid) | arm64_ios: \(report.hasArm64iOSSlice) | simulator_or_mac_only: \(report.isSimulatorOrMacOnly)",
                         "- architectures: \(report.architectures.isEmpty ? "(none)" : report.architectures.joined(separator: ", "))",
@@ -3458,9 +3540,9 @@ enum LCAgentLiveContainerTools {
             }
 
             do {
-                let queued = try await LCTweakDependencyResolver.inspectTweakFile(at: sourceURL, sourceLabel: displayLabel)
+                let queued = try await LCModuleDependencyResolver.inspectModuleFile(at: sourceURL, sourceLabel: displayLabel)
                 var lines: [String] = [
-                    "Tweak Package Inspection: \(queued.displayName)",
+                    "Module Package Inspection: \(queued.displayName)",
                     "- kind: \(queued.kind.badgeText) | payloads=\(queued.payloadCount) | size=\(formatBytes(queued.fileSize))",
                     "- arm64_ios_valid: \(queued.hasValidArm64Slice) | needs_ellekit: \(queued.needsElleKit)"
                 ]
@@ -3469,12 +3551,12 @@ enum LCAgentLiveContainerTools {
                 }
                 return LCAgentToolExecutionOutcome(content: LCAgentToolRegistry.truncateOutput(lines.joined(separator: "\n")))
             } catch {
-                return errorOutcome("Failed to inspect tweak '\(displayLabel)': \(error.localizedDescription)")
+                return errorOutcome("Failed to inspect module '\(displayLabel)': \(error.localizedDescription)")
             }
 
         case "rename":
-            guard let target = resolveTweakTargetURL(folder: folderArg, name: nameArg) else {
-                return errorOutcome("Could not locate tweak item/folder matching folder='\(folderArg)' name='\(nameArg)'.")
+            guard let target = resolveModuleTargetURL(folder: folderArg, name: nameArg) else {
+                return errorOutcome("Could not locate module item/folder matching folder='\(folderArg)' name='\(nameArg)'.")
             }
             let rawNewName = trimmedArg(args, "new_name")
             guard isSafeSingleComponent(rawNewName) else {
@@ -3486,8 +3568,8 @@ enum LCAgentLiveContainerTools {
             guard isSafeSingleComponent(cleanNewBase) else {
                 return errorOutcome("Invalid 'new_name' '\(rawNewName)'.")
             }
-            if protectedTweakNames.contains(target.displayName.lowercased()) || protectedTweakNames.contains(cleanNewBase.lowercased()) {
-                return errorOutcome("Refusing to rename protected LiveContainer tweak file.")
+            if protectedModuleNames.contains(target.displayName.lowercased()) || protectedModuleNames.contains(cleanNewBase.lowercased()) {
+                return errorOutcome("Refusing to rename protected LiveContainer module file.")
             }
             let newFileName = target.isEnabled ? cleanNewBase : (cleanNewBase + disabledSuffix)
             let newURL = target.parentURL.appendingPathComponent(newFileName)
@@ -3497,17 +3579,17 @@ enum LCAgentLiveContainerTools {
             guard !fm.fileExists(atPath: newURL.path) else {
                 return errorOutcome("Destination '\(newFileName)' already exists in '\(target.parentURL.lastPathComponent)/'.")
             }
-            let isTopDir = isTopLevelTweakDirectory(target, fileManager: fm)
+            let isTopDir = isTopLevelModuleDirectory(target, fileManager: fm)
             do {
                 try fm.moveItem(at: target.actualURL, to: newURL)
                 if isTopDir {
                     let model = DataManager.shared.model
-                    for app in model.apps + model.hiddenApps where app.uiTweakFolder == target.displayName {
-                        app.uiTweakFolder = cleanNewBase
+                    for app in model.apps + model.hiddenApps where app.uiModuleFolder == target.displayName {
+                        app.uiModuleFolder = cleanNewBase
                         app.appInfo.save()
                     }
                 }
-                syncTweakFoldersAndNotify()
+                syncModuleFoldersAndNotify()
                 return LCAgentToolExecutionOutcome(
                     content: "Renamed '\(target.actualURL.lastPathComponent)' -> '\(newFileName)' in '\(target.parentURL.lastPathComponent)/'."
                 )
@@ -3517,10 +3599,10 @@ enum LCAgentLiveContainerTools {
 
         case "move", "copy":
             let isMove = (action == "move")
-            guard let target = resolveTweakTargetURL(folder: folderArg, name: nameArg) else {
-                return errorOutcome("Could not locate tweak item/folder matching folder='\(folderArg)' name='\(nameArg)'.")
+            guard let target = resolveModuleTargetURL(folder: folderArg, name: nameArg) else {
+                return errorOutcome("Could not locate module item/folder matching folder='\(folderArg)' name='\(nameArg)'.")
             }
-            if isMove && protectedTweakNames.contains(target.displayName.lowercased()) {
+            if isMove && protectedModuleNames.contains(target.displayName.lowercased()) {
                 return errorOutcome("Refusing to move protected LiveContainer file '\(target.displayName)'.")
             }
             let hasExplicitDest = args["destination_folder"] != nil
@@ -3531,19 +3613,19 @@ enum LCAgentLiveContainerTools {
                 destFolderURL = target.parentURL
                 destLabel = "\(target.parentURL.lastPathComponent)/"
             } else if destArg.isEmpty || destArg.lowercased() == "root" {
-                destFolderURL = LCPath.tweakPath
-                destLabel = "Tweaks/ (global)"
+                destFolderURL = LCPath.modulePath
+                destLabel = "Modules/ (global)"
             } else {
                 guard isSafeSingleComponent(destArg) else {
                     return errorOutcome("Invalid 'destination_folder' '\(destArg)'.")
                 }
-                let candidate = LCPath.tweakPath.appendingPathComponent(destArg, isDirectory: true)
+                let candidate = LCPath.modulePath.appendingPathComponent(destArg, isDirectory: true)
                 var destIsDir: ObjCBool = false
                 guard fm.fileExists(atPath: candidate.path, isDirectory: &destIsDir), destIsDir.boolValue else {
-                    return errorOutcome("Destination folder 'Tweaks/\(destArg)/' does not exist. Create it first with create_folder.")
+                    return errorOutcome("Destination folder 'Modules/\(destArg)/' does not exist. Create it first with create_folder.")
                 }
                 destFolderURL = candidate
-                destLabel = "Tweaks/\(destArg)/"
+                destLabel = "Modules/\(destArg)/"
             }
 
             let srcStd = target.actualURL.standardizedFileURL.path
@@ -3560,17 +3642,17 @@ enum LCAgentLiveContainerTools {
                 guard !fm.fileExists(atPath: destURL.path) else {
                     return errorOutcome("Destination '\(target.actualURL.lastPathComponent)' already exists in '\(destLabel)'.")
                 }
-                let wasTopDir = isTopLevelTweakDirectory(target, fileManager: fm)
+                let wasTopDir = isTopLevelModuleDirectory(target, fileManager: fm)
                 do {
                     try fm.moveItem(at: target.actualURL, to: destURL)
-                    if wasTopDir && destDirStd != LCPath.tweakPath.standardizedFileURL.path {
+                    if wasTopDir && destDirStd != LCPath.modulePath.standardizedFileURL.path {
                         let model = DataManager.shared.model
-                        for app in model.apps + model.hiddenApps where app.uiTweakFolder == target.displayName {
-                            app.uiTweakFolder = nil
+                        for app in model.apps + model.hiddenApps where app.uiModuleFolder == target.displayName {
+                            app.uiModuleFolder = nil
                             app.appInfo.save()
                         }
                     }
-                    syncTweakFoldersAndNotify()
+                    syncModuleFoldersAndNotify()
                     return LCAgentToolExecutionOutcome(
                         content: "Moved '\(target.actualURL.lastPathComponent)' to '\(destLabel)'."
                     )
@@ -3590,7 +3672,7 @@ enum LCAgentLiveContainerTools {
                         try localFM.copyItem(at: srcURL, to: uniqueDest)
                         return uniqueDest
                     }
-                    syncTweakFoldersAndNotify()
+                    syncModuleFoldersAndNotify()
                     return LCAgentToolExecutionOutcome(
                         content: "Copied '\(srcURL.lastPathComponent)' -> '\(finalURL.lastPathComponent)' in '\(destLabel)'."
                     )
@@ -3622,14 +3704,14 @@ enum LCAgentLiveContainerTools {
             let destFolderURL: URL
             let destLabel: String
             if destArg.isEmpty {
-                destFolderURL = LCPath.tweakPath
-                destLabel = "Tweaks/ (global)"
+                destFolderURL = LCPath.modulePath
+                destLabel = "Modules/ (global)"
             } else {
                 guard isSafeSingleComponent(destArg) else {
                     return errorOutcome("Invalid 'destination_folder' '\(destArg)'.")
                 }
-                destFolderURL = LCPath.tweakPath.appendingPathComponent(destArg, isDirectory: true)
-                destLabel = "Tweaks/\(destArg)/"
+                destFolderURL = LCPath.modulePath.appendingPathComponent(destArg, isDirectory: true)
+                destLabel = "Modules/\(destArg)/"
             }
 
             let requestedItems: [String] = (args["items"]?.arrayValue ?? [])
@@ -3637,11 +3719,11 @@ enum LCAgentLiveContainerTools {
                 .filter { !$0.isEmpty }
             let appDisplayName = app.displayName
 
-            progressHandler?("Extracting tweaks…", appDisplayName)
+            progressHandler?("Extracting modules…", appDisplayName)
             do {
                 let copiedURLs: [URL] = try await lcRunOffMain {
                     let allExportable = try lcListExportableBinaries(bundlePath: bundlePath).filter {
-                        !Self.protectedTweakNames.contains($0.url.lastPathComponent.lowercased())
+                        !Self.protectedModuleNames.contains($0.url.lastPathComponent.lowercased())
                     }
                     guard !allExportable.isEmpty else {
                         throw "No extractable .dylib or .framework binaries were found in '\(appDisplayName)'."
@@ -3689,8 +3771,8 @@ enum LCAgentLiveContainerTools {
                     return copied
                 }
 
-                let patchWarnings = try await LCTweakInstallService.patchAndSignCopiedTweaks(at: copiedURLs, in: destFolderURL)
-                syncTweakFoldersAndNotify()
+                let patchWarnings = try await LCModuleInstallService.patchAndSignCopiedModules(at: copiedURLs, in: destFolderURL)
+                syncModuleFoldersAndNotify()
                 var lines: [String] = [
                     "Extracted \(copiedURLs.count) item(s) from '\(appDisplayName)' into '\(destLabel)':",
                     "- items: \(copiedURLs.map(\.lastPathComponent).joined(separator: ", "))"
@@ -3700,31 +3782,31 @@ enum LCAgentLiveContainerTools {
                 }
                 return LCAgentToolExecutionOutcome(content: LCAgentToolRegistry.truncateOutput(lines.joined(separator: "\n")))
             } catch {
-                return errorOutcome("Failed to extract tweaks from '\(appDisplayName)': \(error.localizedDescription)")
+                return errorOutcome("Failed to extract modules from '\(appDisplayName)': \(error.localizedDescription)")
             }
 
         case "delete":
             guard confirm else {
-                return errorOutcome("Safety guard: tweak_manage(action: 'delete') permanently deletes tweaks/folders. Confirm with ask_user first and pass confirm=true.")
+                return errorOutcome("Safety guard: module_manage(action: 'delete') permanently deletes modules/folders. Confirm with ask_user first and pass confirm=true.")
             }
-            guard let target = resolveTweakTargetURL(folder: folderArg, name: nameArg) else {
-                return errorOutcome("Could not locate tweak item/folder matching folder='\(folderArg)' name='\(nameArg)'.")
+            guard let target = resolveModuleTargetURL(folder: folderArg, name: nameArg) else {
+                return errorOutcome("Could not locate module item/folder matching folder='\(folderArg)' name='\(nameArg)'.")
             }
-            if protectedTweakNames.contains(target.displayName.lowercased()) {
+            if protectedModuleNames.contains(target.displayName.lowercased()) {
                 return errorOutcome("Refusing to delete protected LiveContainer file '\(target.displayName)'.")
             }
-            let isDeletingTopFolder = isTopLevelTweakDirectory(target, fileManager: fm)
+            let isDeletingTopFolder = isTopLevelModuleDirectory(target, fileManager: fm)
 
             do {
                 try fm.removeItem(at: target.actualURL)
                 if isDeletingTopFolder {
                     let model = DataManager.shared.model
-                    for app in model.apps + model.hiddenApps where app.uiTweakFolder == target.displayName {
-                        app.uiTweakFolder = nil
+                    for app in model.apps + model.hiddenApps where app.uiModuleFolder == target.displayName {
+                        app.uiModuleFolder = nil
                         app.appInfo.save()
                     }
                 }
-                syncTweakFoldersAndNotify()
+                syncModuleFoldersAndNotify()
                 return LCAgentToolExecutionOutcome(
                     content: "Deleted '\(target.actualURL.lastPathComponent)' from '\(target.parentURL.lastPathComponent)/'."
                 )
@@ -3733,7 +3815,7 @@ enum LCAgentLiveContainerTools {
             }
 
         default:
-            return errorOutcome("Unsupported tweak action '\(action)'.")
+            return errorOutcome("Unsupported module action '\(action)'.")
         }
     }
 
@@ -4147,7 +4229,7 @@ enum LCAgentLiveContainerTools {
     private static func executeDownloadsManage(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
         let action = trimmedArg(args, "action").lowercased()
         let allowed: Set<String> = [
-            "list", "download_ipa", "download_tweak", "update_app", "update_all",
+            "list", "download_ipa", "download_module", "update_app", "update_all",
             "pause", "resume", "cancel", "retry", "clear_completed"
         ]
         guard allowed.contains(action) else {
@@ -4169,8 +4251,8 @@ enum LCAgentLiveContainerTools {
                     let verPart = ver.map { " v\($0)" } ?? ""
                     let targetPart = targetId.map { " target=\($0)" } ?? ""
                     kindLabel = "IPA\(verPart)\(targetPart)"
-                case .tweak(let destPath):
-                    kindLabel = "Tweak -> \(URL(fileURLWithPath: destPath).lastPathComponent)"
+                case .module(let destPath):
+                    kindLabel = "Module -> \(URL(fileURLWithPath: destPath).lastPathComponent)"
                 }
                 let pct = Int((min(max(item.progress, 0), 1) * 100).rounded())
                 lines.append("- id=\(item.id.uuidString) | \(item.displayName) | \(kindLabel) | \(pct)% | state=\(downloadStateName(item.state)) (\(item.statusText)) | url=\(item.url.absoluteString)")
@@ -4223,30 +4305,30 @@ enum LCAgentLiveContainerTools {
                 content: "Enqueued IPA download '\(item.displayName)' (task_id=\(item.id.uuidString), url=\(url.absoluteString))."
             )
 
-        case "download_tweak":
+        case "download_module":
             let rawURL = trimmedArg(args, "url")
             guard let url = validateHTTPURL(rawURL) else {
-                return errorOutcome("Provide a valid http:// or https:// 'url' for download_tweak.")
+                return errorOutcome("Provide a valid http:// or https:// 'url' for download_module.")
             }
             let displayName = trimmedArg(args, "display_name")
-            let tweakFolder = trimmedArg(args, "tweak_folder")
+            let moduleFolder = trimmedArg(args, "module_folder")
             let destFolder: URL
-            if tweakFolder.isEmpty {
-                destFolder = LCPath.tweakPath
+            if moduleFolder.isEmpty {
+                destFolder = LCPath.modulePath
             } else {
-                guard isSafeSingleComponent(tweakFolder) else {
-                    return errorOutcome("Invalid tweak_folder '\(tweakFolder)'.")
+                guard isSafeSingleComponent(moduleFolder) else {
+                    return errorOutcome("Invalid module_folder '\(moduleFolder)'.")
                 }
-                destFolder = LCPath.tweakPath.appendingPathComponent(tweakFolder, isDirectory: true)
+                destFolder = LCPath.modulePath.appendingPathComponent(moduleFolder, isDirectory: true)
                 try? FileManager.default.createDirectory(at: destFolder, withIntermediateDirectories: true)
             }
-            let item = dm.enqueueTweakDownload(
+            let item = dm.enqueueModuleDownload(
                 url: url,
                 displayName: displayName.isEmpty ? nil : displayName,
                 destinationFolder: destFolder
             )
             return LCAgentToolExecutionOutcome(
-                content: "Enqueued tweak download '\(item.displayName)' -> '\(destFolder.lastPathComponent)/' (task_id=\(item.id.uuidString))."
+                content: "Enqueued module download '\(item.displayName)' -> '\(destFolder.lastPathComponent)/' (task_id=\(item.id.uuidString))."
             )
 
         case "update_app":
@@ -4401,7 +4483,7 @@ enum LCAgentLiveContainerTools {
             "- signing_jitless: configured=\(jitLessConfigured), has_cert_data=\(hasCertData), has_cert_password=\(hasCertPassword), cert_last_updated=\(certLastUpdated.map { formatDate($0) } ?? "unknown"), txm_script_required=\(txmRequired)",
             multitaskLine,
             "- apps: visible=\(model.apps.count), hidden=\(model.hiddenApps.count) (unlocked=\(model.isHiddenAppUnlocked)), arm32_emulators=\(model.arm32EmuApps.count)",
-            "- tweaks: folders=\(model.tweakFolderNames.count) | active_downloads=\(activeDownloads)",
+            "- modules: folders=\(model.moduleFolderNames.count) | active_downloads=\(activeDownloads)",
             "- debug_studio: \(model.activeDebugApp.map { "\($0.displayName) (\($0.bundleIdentifier))" } ?? "closed")"
         ]
 
@@ -4495,7 +4577,7 @@ enum LCAgentLiveContainerTools {
                 lines.append("- app_bundles: \(formatBytes(breakdown.appBundleSize))")
                 lines.append("- app_containers: \(formatBytes(breakdown.containersSize))")
                 lines.append("- app_groups: \(formatBytes(breakdown.appGroupSize))")
-                lines.append("- tweaks: \(formatBytes(breakdown.tweaksSize))")
+                lines.append("- modules: \(formatBytes(breakdown.modulesSize))")
                 lines.append("- binary_dumps: \(formatBytes(breakdown.dumpsSize))")
                 lines.append("- temporary_files: \(formatBytes(breakdown.temporaryFilesSize))")
                 lines.append("- other_and_library: \(formatBytes(breakdown.otherSize))")
@@ -4652,7 +4734,7 @@ enum LCAgentLiveContainerTools {
         return nil
     }
 
-    private static func appendTweakDirectoryListing(
+    private static func appendModuleDirectoryListing(
         at baseURL: URL,
         assignedAppsByFolder: [String: [String]],
         to lines: inout [String]
@@ -4666,7 +4748,8 @@ enum LCAgentLiveContainerTools {
         var items: [String] = []
 
         for rawName in rawEntries {
-            if rawName.lowercased() == "tweakinfo.plist" || rawName == ".DS_Store" {
+            let lowerRaw = rawName.lowercased()
+            if lowerRaw == "moduleinfo.plist" || lowerRaw == "tweakinfo.plist" || rawName == ".DS_Store" {
                 continue
             }
             let itemURL = baseURL.appendingPathComponent(rawName)
@@ -4681,14 +4764,18 @@ enum LCAgentLiveContainerTools {
 
             if childIsDir.boolValue && !isFramework {
                 let subCount = ((try? fm.contentsOfDirectory(atPath: itemURL.path)) ?? [])
-                    .filter { $0.lowercased() != "tweakinfo.plist" && $0 != ".DS_Store" }.count
+                    .filter {
+                        let lower = $0.lowercased()
+                        return lower != "moduleinfo.plist" && lower != "tweakinfo.plist" && $0 != ".DS_Store"
+                    }.count
                 let assigned = assignedAppsByFolder[displayName] ?? []
                 let assignedText = assigned.isEmpty ? "none" : assigned.joined(separator: ", ")
                 folders.append("- [FOLDER] \(displayName) | enabled=\(isEnabled) | items=\(subCount) | size=\(formatBytes(size)) | assigned_apps=[\(assignedText)]")
             } else if isDylib || isFramework {
                 let kindTag = isFramework ? "FRAMEWORK" : "DYLIB"
                 let sigStatus = signatureSummary(for: itemURL, isFramework: isFramework)
-                let protectedTag = displayName.lowercased() == "tweakloader.dylib" ? " [SYSTEM_LOADER]" : ""
+                let lowerDisplay = displayName.lowercased()
+                let protectedTag = (lowerDisplay == "moduleloader.dylib" || lowerDisplay == "tweakloader.dylib") ? " [SYSTEM_LOADER]" : ""
                 items.append("- [\(kindTag)] \(displayName) | enabled=\(isEnabled) | size=\(formatBytes(size)) | signed=\(sigStatus)\(protectedTag)")
             } else {
                 items.append("- [FILE] \(displayName) | enabled=\(isEnabled) | size=\(formatBytes(size))")
@@ -4700,7 +4787,7 @@ enum LCAgentLiveContainerTools {
             lines.append(contentsOf: folders)
         }
         if !items.isEmpty {
-            lines.append("Tweaks & Files (\(items.count)):")
+            lines.append("Modules & Files (\(items.count)):")
             lines.append(contentsOf: items)
         }
         if folders.isEmpty && items.isEmpty {
@@ -4708,13 +4795,13 @@ enum LCAgentLiveContainerTools {
         }
     }
 
-    private static func isTopLevelTweakDirectory(_ target: ResolvedTweakTarget, fileManager fm: FileManager) -> Bool {
+    private static func isTopLevelModuleDirectory(_ target: ResolvedModuleTarget, fileManager fm: FileManager) -> Bool {
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: target.actualURL.path, isDirectory: &isDir), isDir.boolValue else {
             return false
         }
         return !target.displayName.lowercased().hasSuffix(".framework")
-            && target.parentURL.standardizedFileURL.path == LCPath.tweakPath.standardizedFileURL.path
+            && target.parentURL.standardizedFileURL.path == LCPath.modulePath.standardizedFileURL.path
     }
 
     private static func nextAvailableCopyURL(for proposedURL: URL, isDirectory: Bool) -> URL {
@@ -4944,25 +5031,25 @@ enum LCAgentLiveContainerTools {
         return .failure(errorOutcome("Could not find '\(rawPath)' inside Documents/, StudioProjects/, AppGroup/, or tmp/."))
     }
 
-    private struct ResolvedTweakTarget {
+    private struct ResolvedModuleTarget {
         let actualURL: URL
         let parentURL: URL
         let displayName: String
         let isEnabled: Bool
     }
 
-    private static func resolveTweakTargetURL(folder: String, name: String) -> ResolvedTweakTarget? {
+    private static func resolveModuleTargetURL(folder: String, name: String) -> ResolvedModuleTarget? {
         let fm = FileManager.default
 
         if !name.isEmpty {
             guard isSafeSingleComponent(name) else { return nil }
             let parentURL: URL
             if folder.isEmpty {
-                parentURL = LCPath.tweakPath
+                parentURL = LCPath.modulePath
             } else {
                 guard isSafeSingleComponent(folder) else { return nil }
-                let enabledDir = LCPath.tweakPath.appendingPathComponent(folder, isDirectory: true)
-                let disabledDir = LCPath.tweakPath.appendingPathComponent(folder + disabledSuffix, isDirectory: true)
+                let enabledDir = LCPath.modulePath.appendingPathComponent(folder, isDirectory: true)
+                let disabledDir = LCPath.modulePath.appendingPathComponent(folder + disabledSuffix, isDirectory: true)
                 if fm.fileExists(atPath: enabledDir.path) {
                     parentURL = enabledDir
                 } else if fm.fileExists(atPath: disabledDir.path) {
@@ -4976,52 +5063,55 @@ enum LCAgentLiveContainerTools {
             let enabledURL = parentURL.appendingPathComponent(baseName)
             let disabledURL = parentURL.appendingPathComponent(baseName + disabledSuffix)
             if fm.fileExists(atPath: enabledURL.path) {
-                return ResolvedTweakTarget(actualURL: enabledURL, parentURL: parentURL, displayName: baseName, isEnabled: true)
+                return ResolvedModuleTarget(actualURL: enabledURL, parentURL: parentURL, displayName: baseName, isEnabled: true)
             }
             if fm.fileExists(atPath: disabledURL.path) {
-                return ResolvedTweakTarget(actualURL: disabledURL, parentURL: parentURL, displayName: baseName, isEnabled: false)
+                return ResolvedModuleTarget(actualURL: disabledURL, parentURL: parentURL, displayName: baseName, isEnabled: false)
             }
             return nil
         }
 
         guard !folder.isEmpty, isSafeSingleComponent(folder) else { return nil }
         let baseName = folder.hasSuffix(disabledSuffix) ? String(folder.dropLast(disabledSuffix.count)) : folder
-        let enabledURL = LCPath.tweakPath.appendingPathComponent(baseName, isDirectory: true)
-        let disabledURL = LCPath.tweakPath.appendingPathComponent(baseName + disabledSuffix, isDirectory: true)
+        let enabledURL = LCPath.modulePath.appendingPathComponent(baseName, isDirectory: true)
+        let disabledURL = LCPath.modulePath.appendingPathComponent(baseName + disabledSuffix, isDirectory: true)
         if fm.fileExists(atPath: enabledURL.path) {
-            return ResolvedTweakTarget(actualURL: enabledURL, parentURL: LCPath.tweakPath, displayName: baseName, isEnabled: true)
+            return ResolvedModuleTarget(actualURL: enabledURL, parentURL: LCPath.modulePath, displayName: baseName, isEnabled: true)
         }
         if fm.fileExists(atPath: disabledURL.path) {
-            return ResolvedTweakTarget(actualURL: disabledURL, parentURL: LCPath.tweakPath, displayName: baseName, isEnabled: false)
+            return ResolvedModuleTarget(actualURL: disabledURL, parentURL: LCPath.modulePath, displayName: baseName, isEnabled: false)
         }
         return nil
     }
 
     @MainActor
-    private static func syncTweakFoldersAndNotify() {
+    private static func syncModuleFoldersAndNotify() {
         let fm = FileManager.default
-        let names = (try? fm.contentsOfDirectory(atPath: LCPath.tweakPath.path)) ?? []
+        let names = (try? fm.contentsOfDirectory(atPath: LCPath.modulePath.path)) ?? []
         var folders: [String] = []
         for rawName in names {
-            guard rawName.lowercased() != "tweakinfo.plist", rawName != ".DS_Store" else { continue }
-            let url = LCPath.tweakPath.appendingPathComponent(rawName)
+            let lowerRaw = rawName.lowercased()
+            guard lowerRaw != "moduleinfo.plist", lowerRaw != "tweakinfo.plist", rawName != ".DS_Store" else { continue }
+            let url = LCPath.modulePath.appendingPathComponent(rawName)
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { continue }
             let displayName = rawName.hasSuffix(disabledSuffix)
                 ? String(rawName.dropLast(disabledSuffix.count))
                 : rawName
-            guard !displayName.lowercased().hasSuffix(".framework"),
-                  displayName.lowercased() != "tweakloader.dylib" else {
+            let lowerDisplay = displayName.lowercased()
+            guard !lowerDisplay.hasSuffix(".framework"),
+                  lowerDisplay != "moduleloader.dylib",
+                  lowerDisplay != "tweakloader.dylib" else {
                 continue
             }
             folders.append(displayName)
         }
         folders.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         let model = DataManager.shared.model
-        if model.tweakFolderNames != folders {
-            model.tweakFolderNames = folders
+        if model.moduleFolderNames != folders {
+            model.moduleFolderNames = folders
         }
-        NotificationCenter.default.post(name: LCTweakInstallService.tweaksNotificationName, object: nil)
+        NotificationCenter.default.post(name: LCModuleInstallService.modulesNotificationName, object: nil)
     }
 
     private static func signatureSummary(for itemURL: URL, isFramework: Bool) -> String {

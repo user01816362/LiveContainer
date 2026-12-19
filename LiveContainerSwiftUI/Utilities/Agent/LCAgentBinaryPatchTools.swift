@@ -4,7 +4,7 @@
 //
 //  Native Mach-O 64-bit / FAT inspection, ARM64 instruction summary, atomic
 //  hex/preset binary patching with backup & re-signing, composable on-device
-//  IPA repacking/tweak-injection/signing, and PatchedIPAs management tools.
+//  IPA repacking/module-injection/signing, and PatchedIPAs management tools.
 //
 
 import CryptoKit
@@ -16,7 +16,7 @@ import ObjectiveC
 
 enum LCAgentBinaryPatchTools {
     private static let maxOutputChars = 28_000
-    private static let maxInspectBytes = 256
+    private static let maxInspectBytes = 4096
     private static let defaultInspectBytes = 64
     private static let maxPatternMatches = 25
     private static let searchChunkSize = 4 * 1024 * 1024
@@ -35,29 +35,41 @@ enum LCAgentBinaryPatchTools {
                     properties: [
                         "bundle_id": prop("string", "Bundle identifier or folder name of an installed LiveContainer app."),
                         "name": prop("string", "Display name of an installed LiveContainer app (used if bundle_id is omitted)."),
-                        "source_path": prop("string", "Allowed local path to an .app, .ipa, .tipa, .dylib, or Mach-O inside Documents/, Tweaks/, StudioProjects/, AppGroup/, or tmp/."),
+                        "source_path": prop("string", "Allowed local path to an .app, .ipa, .tipa, .dylib, or Mach-O inside Documents/, Modules/, StudioProjects/, AppGroup/, or tmp/."),
                         "binary_relative_path": prop("string", "Optional relative path inside an .app bundle (e.g. 'Frameworks/Foo.framework/Foo'); defaults to the main executable."),
                         "vmaddr": prop("string", "Optional virtual address in hex (prefer '0x' prefix, e.g. '0x1008157d4'; unprefixed strings default to hex, JSON integers are decimal) to translate to file_offset and inspect bytes. Mutually exclusive with file_offset."),
                         "file_offset": prop("string", "Optional offset inside the ARM64 slice (or file). Prefix '0x' for hex (e.g. '0x8157d4'); digit-only strings without '0x' (e.g. '8476628') are parsed as decimal. Mutually exclusive with vmaddr."),
-                        "length": prop("integer", "Number of bytes to dump in hex + ARM64 summary (default 64, max 256)."),
-                        "find_hex": prop("string", "Optional hex byte pattern (e.g. 'ff c3 00 d1' or 'c0035fd6') to search inside __TEXT (returns up to 25 matches).")
+                        "length": prop("integer", "Number of bytes to dump in hex + ARM64 summary (default 64, max 4096)."),
+                        "find_hex": prop("string", "Optional hex byte pattern with optional '??' wildcards (e.g. 'ff c3 00 d1', 'fd 7b ?? a9', or 'c0035fd6') to search inside __TEXT (returns up to 25 matches).")
                     ],
                     required: []
                 )
             ),
             LCAgentToolDefinition(
                 name: "binary_patch_macho",
-                description: "Atomically validate and apply byte/ARM64-preset patches to an unencrypted 64-bit Mach-O binary (or restore its .lc_patch_backup). Validates LC_UUID, cryptid == 0, bounds, and every expected_hex byte before writing. Creates a stock .lc_patch_backup once, writes atomically via temp copy + rename, re-verifies all patched bytes, computes before/after SHA-256, and optionally re-signs. Mutating an installed app in-place requires confirm: true unless dry_run: true.",
+                description: "Atomically validate and apply byte/ARM64-preset/ARM64-asm patches to an unencrypted 64-bit Mach-O binary, inspect versioned patch history ('list_revisions'), revert an individual revision ('revert_revision'), or restore the stock .lc_patch_backup ('revert_to_stock' / revert_backup: true). Validates LC_UUID, cryptid == 0, bounds, and every expected_hex byte before writing. Creates a stock .lc_patch_backup once, records versioned JSON history in .lc_patch_history/, writes atomically via temp copy + rename, re-verifies all patched bytes, computes before/after SHA-256, and optionally re-signs. Mutating an installed app in-place requires confirm: true unless dry_run: true.",
                 inputSchema: schema(
                     properties: [
                         "bundle_id": prop("string", "Bundle identifier or folder name of an installed LiveContainer app."),
                         "name": prop("string", "Display name of an installed LiveContainer app (used if bundle_id is omitted)."),
-                        "source_path": prop("string", "Allowed local path to a Mach-O binary or .app bundle inside Documents/, Tweaks/, StudioProjects/, AppGroup/, or tmp/."),
+                        "source_path": prop("string", "Allowed local path to a Mach-O binary or .app bundle inside Documents/, Modules/, StudioProjects/, AppGroup/, or tmp/."),
                         "binary_relative_path": prop("string", "Optional relative path inside an .app bundle (defaults to main executable)."),
+                        "action": .object([
+                            "type": .string("string"),
+                            "enum": .array([
+                                .string("patch"),
+                                .string("revert_to_stock"),
+                                .string("list_revisions"),
+                                .string("revert_revision")
+                            ]),
+                            "description": .string("Operation to perform: 'patch' (default), 'list_revisions' (read-only patch history), 'revert_revision' (revert a single revision_id cleanly), or 'revert_to_stock' (restore original .lc_patch_backup).")
+                        ]),
+                        "revision_id": prop("string", "Revision ID (or unique prefix) from list_revisions to undo when action is 'revert_revision'."),
+                        "label": prop("string", "Optional human label for this patch transaction recorded in patch history."),
                         "expected_uuid": prop("string", "Optional LC_UUID guard; aborts with zero writes if the Mach-O UUID does not match."),
                         "patches": .object([
                             "type": .string("array"),
-                            "description": .string("Ordered patch entries to apply atomically (required unless revert_backup is true)."),
+                            "description": .string("Ordered patch entries to apply atomically (required for action 'patch')."),
                             "items": .object([
                                 "type": .string("object"),
                                 "properties": .object([
@@ -65,7 +77,8 @@ enum LCAgentBinaryPatchTools {
                                     "vmaddr": prop("string", "Virtual address in hex (prefer '0x' prefix, e.g. '0x1008157d4'; unprefixed strings are hex, JSON integers are decimal); mutually exclusive with file_offset."),
                                     "file_offset": prop("string", "Offset inside the ARM64 slice: prefix '0x' for hex (e.g. '0x8157d4'); digit-only strings without '0x' are parsed as decimal; mutually exclusive with vmaddr."),
                                     "expected_hex": prop("string", "Optional original bytes in hex verified byte-for-byte before patching."),
-                                    "patch_hex": prop("string", "Replacement bytes in hex (e.g. 'c0 03 5f d6'); mutually exclusive with preset."),
+                                    "patch_hex": prop("string", "Replacement bytes in hex (e.g. 'c0 03 5f d6'); mutually exclusive with preset and asm."),
+                                    "asm": prop("string", "ARM64 assembly instructions assembled at this patch's vmaddr and round-trip verified (e.g. 'mov x0, #1; ret'); mutually exclusive with patch_hex and preset."),
                                     "preset": .object([
                                         "type": .string("string"),
                                         "enum": .array([
@@ -78,14 +91,14 @@ enum LCAgentBinaryPatchTools {
                                             .string("return_true"),
                                             .string("b_plus_4")
                                         ]),
-                                        "description": .string("ARM64 patch preset: 'ret' (c0035fd6), 'nop'/'b_plus_4' (1f2003d5), 'return_0'/'return_false'/'return_nil' (000080d2c0035fd6), 'return_1'/'return_true' (200080d2c0035fd6).")
+                                        "description": .string("ARM64 patch preset: 'ret' (c0035fd6), 'nop'/'b_plus_4' (1f2003d5), 'return_0'/'return_false'/'return_nil' (000080d2c0035fd6), 'return_1'/'return_true' (200080d2c0035fd6); mutually exclusive with patch_hex and asm.")
                                     ])
                                 ])
                             ])
                         ]),
                         "dry_run": prop("boolean", "Validate UUID, cryptid == 0, bounds, addresses, and expected_hex without modifying disk (default false)."),
                         "resign": prop("boolean", "Run LCFixMachOCodeSignatureForSigning and re-sign after patching/reverting (default true)."),
-                        "revert_backup": prop("boolean", "Restore the original binary from its .lc_patch_backup file (default false)."),
+                        "revert_backup": prop("boolean", "Legacy alias for action: 'revert_to_stock' — restore the original binary from its .lc_patch_backup file (default false)."),
                         "confirm": prop("boolean", "Required true when mutating an installed app in-place (when dry_run is false).")
                     ],
                     required: []
@@ -93,12 +106,12 @@ enum LCAgentBinaryPatchTools {
             ),
             LCAgentToolDefinition(
                 name: "ipa_repack_and_sign",
-                description: "Stage an installed LiveContainer app or local .ipa/.tipa/.app into an isolated copy (never mutating the original), compose binary patches, tweak injection (.dylib/.framework/.deb/.zip with automatic ElleKit/Substrate remapping), component removal, Mach-O load-command edits, Info.plist metadata edits, and signing ('unsigned', 'livecontainer_cert', or 'adhoc'), then save the final .ipa to Documents/PatchedIPAs/ and optionally install it into LiveContainer.",
+                description: "Stage an installed LiveContainer app or local .ipa/.tipa/.app into an isolated copy (never mutating the original), compose binary patches, module injection (.dylib/.framework/.deb/.zip with automatic ElleKit/Substrate remapping), component removal, Mach-O load-command edits, Info.plist metadata edits, and signing ('unsigned', 'livecontainer_cert', or 'adhoc'), then save the final .ipa to Documents/PatchedIPAs/ and optionally install it into LiveContainer.",
                 inputSchema: schema(
                     properties: [
                         "bundle_id": prop("string", "Bundle identifier or folder name of an installed LiveContainer app to stage."),
                         "name": prop("string", "Display name of an installed LiveContainer app (used if bundle_id is omitted)."),
-                        "source_path": prop("string", "Allowed local path to an .ipa, .tipa, or .app inside Documents/, Tweaks/, StudioProjects/, AppGroup/, or tmp/."),
+                        "source_path": prop("string", "Allowed local path to an .ipa, .tipa, or .app inside Documents/, Modules/, StudioProjects/, AppGroup/, or tmp/."),
                         "binary_patches": .object([
                             "type": .string("array"),
                             "description": .string("Optional byte/preset Mach-O patches applied to staged binaries."),
@@ -112,13 +125,14 @@ enum LCAgentBinaryPatchTools {
                                     "file_offset": prop("string", "Offset inside the ARM64 slice: prefix '0x' for hex (e.g. '0x8157d4'); digit-only strings without '0x' are parsed as decimal; mutually exclusive with vmaddr."),
                                     "expected_hex": prop("string", "Optional original hex bytes to verify before patching."),
                                     "patch_hex": prop("string", "Replacement hex bytes."),
+                                    "asm": prop("string", "ARM64 assembly instructions assembled at vmaddr (e.g. 'mov x0, #1; ret')."),
                                     "preset": prop("string", "ARM64 preset ('ret', 'nop', 'return_0', 'return_false', 'return_nil', 'return_1', 'return_true', 'b_plus_4').")
                                 ])
                             ])
                         ]),
-                        "inject_tweaks": .object([
+                        "inject_modules": .object([
                             "type": .string("array"),
-                            "description": .string("Optional list of tweaks (.dylib, .framework, .deb, or .zip in allowed directories) to inject."),
+                            "description": .string("Optional list of modules (.dylib, .framework, .deb, or .zip in allowed directories) to inject."),
                             "items": .object([
                                 "type": .string("object"),
                                 "properties": .object([
@@ -209,7 +223,7 @@ enum LCAgentBinaryPatchTools {
                     properties: [
                         "bundle_id": prop("string", "Bundle identifier or folder name of an installed LiveContainer app."),
                         "name": prop("string", "Display name of an installed LiveContainer app (used if bundle_id is omitted)."),
-                        "source_path": prop("string", "Allowed local path to an .ipa, .tipa, or .app inside Documents/, Tweaks/, StudioProjects/, AppGroup/, or tmp/.")
+                        "source_path": prop("string", "Allowed local path to an .ipa, .tipa, or .app inside Documents/, Modules/, StudioProjects/, AppGroup/, or tmp/.")
                     ],
                     required: []
                 )
@@ -273,10 +287,10 @@ enum LCAgentBinaryPatchTools {
 
             let dumpLength = min(max(1, args["length"]?.intValue ?? defaultInspectBytes), maxInspectBytes)
 
-            let patternBytes: [UInt8]?
+            let patternBytes: [UInt8?]?
             if let rawFind = args["find_hex"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                !rawFind.isEmpty {
-                patternBytes = try LCMachOBinaryEngine.parseHexBytes(rawFind)
+                patternBytes = try LCMachOBinaryEngine.parseHexPattern(rawFind)
             } else {
                 patternBytes = nil
             }
@@ -413,7 +427,7 @@ enum LCAgentBinaryPatchTools {
                     ))
                 }
 
-                // Hex pattern search inside __TEXT
+                // Hex pattern search inside __TEXT (supports optional '??' wildcards)
                 if let pattern = patternBytes {
                     let searchResult = try LCMachOBinaryEngine.searchHexPatternInText(
                         at: target.binaryURL,
@@ -423,7 +437,7 @@ enum LCAgentBinaryPatchTools {
                         chunkSize: searchChunkSize
                     )
                     lines.append("")
-                    let patHex = LCMachOBinaryEngine.formatHex(pattern)
+                    let patHex = LCMachOBinaryEngine.formatHexPattern(pattern)
                     lines.append("__TEXT Pattern Search for '\(patHex)' (\(pattern.count) byte(s)): \(searchResult.matches.count) match(es)\(searchResult.reachedCap ? " (capped at \(maxPatternMatches))" : "")")
                     if info.isEncrypted {
                         lines.append("  NOTE: Binary has cryptid != 0; matches reflect raw ciphertext bytes on disk.")
@@ -466,9 +480,30 @@ enum LCAgentBinaryPatchTools {
         let revertBackup = args["revert_backup"]?.boolValue ?? false
         let confirm = args["confirm"]?.boolValue ?? false
         let expectedUUID = args["expected_uuid"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let txLabel = args["label"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawAction = args["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let action: String
+        if !rawAction.isEmpty {
+            action = rawAction
+        } else if revertBackup {
+            action = "revert_to_stock"
+        } else {
+            action = "patch"
+        }
+
+        guard ["patch", "revert_to_stock", "list_revisions", "revert_revision"].contains(action) else {
+            return LCAgentToolExecutionOutcome(
+                content: "Invalid action '\(action)'. Allowed values: 'patch', 'revert_to_stock', 'list_revisions', 'revert_revision'.",
+                isError: true
+            )
+        }
 
         do {
             let target = try await resolvePatchableBinaryTarget(args: args)
+
+            if action == "list_revisions" {
+                return try await executeListPatchRevisions(target: target)
+            }
 
             // Guard in-place mutation of an installed LiveContainer app.
             if target.installedApp != nil && !dryRun {
@@ -483,7 +518,7 @@ enum LCAgentBinaryPatchTools {
                 }
             }
 
-            if revertBackup {
+            if action == "revert_to_stock" {
                 return try await executeRevertBackup(
                     target: target,
                     dryRun: dryRun,
@@ -492,9 +527,27 @@ enum LCAgentBinaryPatchTools {
                 )
             }
 
+            if action == "revert_revision" {
+                guard let revID = args["revision_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !revID.isEmpty else {
+                    return LCAgentToolExecutionOutcome(
+                        content: "action 'revert_revision' requires a non-empty 'revision_id'. Run with action: 'list_revisions' to view available revisions.",
+                        isError: true
+                    )
+                }
+                return try await executeRevertRevision(
+                    target: target,
+                    revisionID: revID,
+                    expectedUUID: (expectedUUID?.isEmpty == false) ? expectedUUID : nil,
+                    dryRun: dryRun,
+                    resign: resign,
+                    progressHandler: progressHandler
+                )
+            }
+
             guard let rawPatches = args["patches"]?.arrayValue, !rawPatches.isEmpty else {
                 return LCAgentToolExecutionOutcome(
-                    content: "Missing required non-empty 'patches' array (or pass revert_backup: true to restore a previous backup).",
+                    content: "Missing required non-empty 'patches' array (or pass action: 'list_revisions' / 'revert_revision' / 'revert_to_stock').",
                     isError: true
                 )
             }
@@ -507,14 +560,41 @@ enum LCAgentBinaryPatchTools {
                 detail: "\(dryRun ? "Validating" : "Applying") \(patchSpecs.count) patch(es) on \(target.binaryURL.lastPathComponent)…"
             )
 
-            let result = try await lcRunOffMain { () throws -> LCMachOBinaryEngine.PatchTransactionResult in
-                try LCMachOBinaryEngine.applyPatches(
+            let (result, recordedRevision) = try await lcRunOffMain { () throws -> (LCMachOBinaryEngine.PatchTransactionResult, LCMachOPatchRevision?) in
+                let tx = try LCMachOBinaryEngine.applyPatches(
                     at: target.binaryURL,
                     expectedUUID: (expectedUUID?.isEmpty == false) ? expectedUUID : nil,
                     specs: patchSpecs,
                     dryRun: dryRun,
                     createBackup: !dryRun
                 )
+                var revision: LCMachOPatchRevision? = nil
+                if !dryRun, let afterSHA = tx.afterSHA256 {
+                    let historyEntries = tx.entries.map { entry in
+                        LCMachOPatchHistoryEntry(
+                            label: entry.label,
+                            vmaddr: entry.vmaddr,
+                            sliceRelativeOffset: entry.sliceRelativeOffset,
+                            fileOffset: entry.absoluteFileOffset,
+                            sectionName: entry.sectionName,
+                            beforeHex: LCMachOBinaryEngine.formatHex(entry.originalBytes),
+                            afterHex: LCMachOBinaryEngine.formatHex(entry.patchedBytes),
+                            asmSource: entry.asmSource,
+                            beforeDisassembly: LCMachOBinaryEngine.summarizeARM64Bytes(entry.originalBytes, baseVMAddr: entry.vmaddr),
+                            afterDisassembly: LCMachOBinaryEngine.summarizeARM64Bytes(entry.patchedBytes, baseVMAddr: entry.vmaddr)
+                        )
+                    }
+                    revision = try? LCMachOPatchHistoryStore.recordRevision(
+                        for: target.binaryURL,
+                        uuid: tx.uuid,
+                        architectureName: tx.architectureName,
+                        beforeSHA256: tx.beforeSHA256,
+                        afterSHA256: afterSHA,
+                        label: (txLabel?.isEmpty == false) ? txLabel : nil,
+                        entries: historyEntries
+                    )
+                }
+                return (tx, revision)
             }
 
             var resignSummary = "Skipped (dry_run: true)"
@@ -541,6 +621,9 @@ enum LCAgentBinaryPatchTools {
             if let afterSHA = result.afterSHA256 {
                 lines.append("- SHA-256 After:  \(afterSHA)")
             }
+            if let rev = recordedRevision {
+                lines.append("- Patch Revision ID: \(rev.id) (saved to .lc_patch_history; revert individually with action: 'revert_revision', revision_id: '\(rev.id)')")
+            }
             if let backupURL = result.backupURL {
                 lines.append("- Stock Backup: \(backupURL.path) (\(result.createdNewBackup ? "created now" : "preserved existing stock backup"))")
             }
@@ -552,6 +635,9 @@ enum LCAgentBinaryPatchTools {
                 let vmStr = entry.vmaddr.map { " vmaddr=\(hex64($0))" } ?? ""
                 let sectStr = entry.sectionName.map { " (\($0))" } ?? ""
                 lines.append("  \(idx + 1).\(labelStr) slice_off=\(hex64(entry.sliceRelativeOffset)) file_off=\(hex64(entry.absoluteFileOffset))\(vmStr)\(sectStr)")
+                if let asm = entry.asmSource {
+                    lines.append("     ASM:    \(asm)")
+                }
                 lines.append("     Before: \(LCMachOBinaryEngine.formatHex(entry.originalBytes))  | \(LCMachOBinaryEngine.summarizeARM64Bytes(entry.originalBytes, baseVMAddr: entry.vmaddr))")
                 lines.append("     After:  \(LCMachOBinaryEngine.formatHex(entry.patchedBytes))  | \(LCMachOBinaryEngine.summarizeARM64Bytes(entry.patchedBytes, baseVMAddr: entry.vmaddr))")
             }
@@ -560,6 +646,144 @@ enum LCAgentBinaryPatchTools {
         } catch {
             return LCAgentToolExecutionOutcome(content: error.localizedDescription, isError: true)
         }
+    }
+
+    private static func executeListPatchRevisions(
+        target: ResolvedMutableTarget
+    ) async throws -> LCAgentToolExecutionOutcome {
+        let report = try await lcRunOffMain { () throws -> String in
+            let info = try? LCMachOBinaryEngine.parseMachO(at: target.binaryURL)
+            let revisions = LCMachOPatchHistoryStore.listRevisions(for: target.binaryURL, uuid: info?.uuid)
+            let hasBackup = LCMachOBinaryEngine.findExistingBackupURL(for: target.binaryURL) != nil
+            let currentSHA = try computeStreamingSHA256(of: target.binaryURL)
+
+            var lines: [String] = []
+            lines.append("Mach-O Patch History: \(target.displayLabel)")
+            lines.append("- Binary: \(target.binaryURL.path)")
+            lines.append("- LC_UUID: \(info?.uuid ?? "Unknown")")
+            lines.append("- Current SHA-256: \(currentSHA)")
+            lines.append("- Stock Backup (.lc_patch_backup): \(hasBackup ? "Present" : "None")")
+            lines.append("- Recorded Revisions: \(revisions.count)")
+            lines.append("")
+
+            if revisions.isEmpty {
+                lines.append("(no patch revisions recorded in .lc_patch_history/)")
+            } else {
+                let iso = ISO8601DateFormatter()
+                for (idx, rev) in revisions.enumerated() {
+                    let status = rev.isReverted ? "REVERTED" : "ACTIVE"
+                    let labelStr = rev.label.map { " — \($0)" } ?? ""
+                    lines.append("\(idx + 1). [\(status)] Revision \(rev.id)\(labelStr)")
+                    lines.append("   Time: \(iso.string(from: rev.timestamp)) | Arch: \(rev.architectureName) | Entries: \(rev.entries.count)")
+                    lines.append("   SHA-256: \(rev.beforeSHA256.prefix(16))… -> \(rev.afterSHA256.prefix(16))…")
+                    for (eIdx, e) in rev.entries.prefix(10).enumerated() {
+                        let eLabel = e.label.map { " [\($0)]" } ?? ""
+                        let addrStr = e.vmaddr.map { "vmaddr=\(hex64($0))" } ?? "file_off=\(hex64(e.fileOffset))"
+                        lines.append("     \(eIdx + 1).\(eLabel) \(addrStr): \(e.beforeHex) -> \(e.afterHex)")
+                    }
+                    if rev.entries.count > 10 {
+                        lines.append("     … (\(rev.entries.count - 10) more entry/entries)")
+                    }
+                }
+            }
+            return lines.joined(separator: "\n")
+        }
+        return LCAgentToolExecutionOutcome(content: truncateOutput(report))
+    }
+
+    private static func executeRevertRevision(
+        target: ResolvedMutableTarget,
+        revisionID: String,
+        expectedUUID: String?,
+        dryRun: Bool,
+        resign: Bool,
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)?
+    ) async throws -> LCAgentToolExecutionOutcome {
+        await emitProgress(
+            progressHandler,
+            stage: dryRun ? "Validating Revert" : "Reverting Revision",
+            detail: "\(dryRun ? "Validating" : "Reverting") patch revision \(revisionID) on \(target.binaryURL.lastPathComponent)…"
+        )
+
+        let (revision, tx) = try await lcRunOffMain { () throws -> (LCMachOPatchRevision, LCMachOBinaryEngine.PatchTransactionResult) in
+            let info = try LCMachOBinaryEngine.parseMachO(at: target.binaryURL)
+            guard let rev = LCMachOPatchHistoryStore.findRevision(id: revisionID, for: target.binaryURL, uuid: info.uuid) else {
+                throw LCBinaryPatchError.fileNotFound("Patch revision '\(revisionID)' not found in .lc_patch_history/.")
+            }
+            if rev.isReverted {
+                throw LCBinaryPatchError.invalidArgument("Patch revision '\(rev.id)' was already reverted.")
+            }
+            guard !rev.entries.isEmpty else {
+                throw LCBinaryPatchError.invalidArgument("Patch revision '\(rev.id)' contains no patch entries to revert.")
+            }
+
+            // Build inverse patches verifying current bytes match `afterHex` before restoring `beforeHex`.
+            let inverseSpecs: [LCMachOBinaryEngine.PatchSpec] = try rev.entries.map { entry in
+                let addr: LCMachOBinaryEngine.PatchAddress = entry.vmaddr.map { .vmaddr($0) }
+                    ?? .fileOffset(entry.sliceRelativeOffset)
+                let expectedCurrent = try LCMachOBinaryEngine.parseHexBytes(entry.afterHex)
+                let restoreBytes = try LCMachOBinaryEngine.parseHexBytes(entry.beforeHex)
+                return LCMachOBinaryEngine.PatchSpec(
+                    label: entry.label.map { "Revert: \($0)" } ?? "Revert \(rev.id)",
+                    address: addr,
+                    expectedBytes: expectedCurrent,
+                    patchBytes: restoreBytes
+                )
+            }
+
+            let effectiveUUID = expectedUUID ?? rev.binaryUUID
+            let result = try LCMachOBinaryEngine.applyPatches(
+                at: target.binaryURL,
+                expectedUUID: effectiveUUID,
+                specs: inverseSpecs,
+                dryRun: dryRun,
+                createBackup: false
+            )
+
+            if !dryRun {
+                try? LCMachOPatchHistoryStore.markRevisionReverted(
+                    rev,
+                    for: target.binaryURL,
+                    uuid: info.uuid,
+                    afterRevertSHA256: result.afterSHA256
+                )
+            }
+            return (rev, result)
+        }
+
+        var resignSummary = "Skipped (dry_run: true)"
+        if !dryRun {
+            if resign {
+                await emitProgress(progressHandler, stage: "Signing", detail: "Re-signing after reverting revision \(revision.id)…")
+                resignSummary = try await fixupAndResignPatchedTarget(target)
+            } else {
+                await lcRunOffMainNoThrow {
+                    target.binaryURL.path.withCString { LCFixMachOCodeSignatureForSigning($0) }
+                }
+                resignSummary = "Skipped (resign: false; LCFixMachOCodeSignatureForSigning applied)"
+            }
+        }
+
+        var lines: [String] = []
+        lines.append(dryRun ? "DRY RUN PASSED — Revision \(revision.id) can be reverted cleanly." : "Reverted Patch Revision \(revision.id) Cleanly.")
+        lines.append("- Target: \(target.displayLabel)")
+        lines.append("- Binary: \(target.binaryURL.path)")
+        if let lbl = revision.label {
+            lines.append("- Original Label: \(lbl)")
+        }
+        lines.append("- SHA-256 Before Revert: \(tx.beforeSHA256)")
+        if let afterSHA = tx.afterSHA256 {
+            lines.append("- SHA-256 After Revert:  \(afterSHA)")
+        }
+        lines.append("- Re-sign Status: \(resignSummary)")
+        lines.append("")
+        lines.append("Reverted Entries (\(tx.entries.count)):")
+        for (idx, entry) in tx.entries.enumerated() {
+            let vmStr = entry.vmaddr.map { " vmaddr=\(hex64($0))" } ?? ""
+            lines.append("  \(idx + 1). slice_off=\(hex64(entry.sliceRelativeOffset))\(vmStr): \(LCMachOBinaryEngine.formatHex(entry.originalBytes)) -> \(LCMachOBinaryEngine.formatHex(entry.patchedBytes))")
+        }
+
+        return LCAgentToolExecutionOutcome(content: truncateOutput(lines.joined(separator: "\n")))
     }
 
     private static func executeRevertBackup(
@@ -576,6 +800,7 @@ enum LCAgentBinaryPatchTools {
             let backupSHA = try computeStreamingSHA256(of: backupURL)
 
             if !dryRun {
+                let restoredUUID = (try? LCMachOBinaryEngine.parseMachO(at: backupURL))?.uuid
                 let fm = FileManager.default
                 let tempURL = target.binaryURL.deletingLastPathComponent()
                     .appendingPathComponent(".\(target.binaryURL.lastPathComponent).lc_restore_tmp_\(UUID().uuidString)")
@@ -592,6 +817,11 @@ enum LCAgentBinaryPatchTools {
                         throw LCBinaryPatchError.verificationFailed("Post-restore SHA-256 mismatch (\(restoredSHA) != \(backupSHA)).")
                     }
                     try? fm.removeItem(at: backupURL)
+                    LCMachOPatchHistoryStore.markAllActiveRevisionsReverted(
+                        for: target.binaryURL,
+                        uuid: restoredUUID,
+                        afterRestoreSHA256: backupSHA
+                    )
                 } catch {
                     try? fm.removeItem(at: tempURL)
                     throw error
@@ -627,7 +857,7 @@ enum LCAgentBinaryPatchTools {
 
     // MARK: - Tool 3: ipa_repack_and_sign
 
-    private struct TweakInjectionRequest: Sendable {
+    private struct ModuleInjectionRequest: Sendable {
         let url: URL
         let sourceLabel: String
         let weakLink: Bool
@@ -678,7 +908,7 @@ enum LCAgentBinaryPatchTools {
             let explicitOutputName = args["output_name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
 
             // Parse optional operation inputs before staging so invalid JSON fails fast.
-            let tweakRequests = try parseTweakInjectionRequests(args["inject_tweaks"]?.arrayValue)
+            let moduleRequests = try parseModuleInjectionRequests(args["inject_modules"]?.arrayValue)
             let removeComponentQueries = (args["remove_components"]?.arrayValue ?? [])
                 .compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
@@ -729,18 +959,18 @@ enum LCAgentBinaryPatchTools {
                 }
             }
 
-            // 5. Inspect queued tweaks via LCTweakDependencyResolver.
-            var queuedTweaks: [LCPackageQueuedTweak] = []
-            if !tweakRequests.isEmpty {
-                await emitProgress(progressHandler, stage: "Tweaks", detail: "Inspecting \(tweakRequests.count) tweak payload(s)…")
-                for req in tweakRequests {
-                    var inspected = try await LCTweakDependencyResolver.inspectTweakFile(
+            // 5. Inspect queued modules via LCModuleDependencyResolver.
+            var queuedModules: [LCPackageQueuedModule] = []
+            if !moduleRequests.isEmpty {
+                await emitProgress(progressHandler, stage: "Modules", detail: "Inspecting \(moduleRequests.count) module payload(s)…")
+                for req in moduleRequests {
+                    var inspected = try await LCModuleDependencyResolver.inspectModuleFile(
                         at: req.url,
                         sourceLabel: req.sourceLabel
                     )
                     inspected.weakLink = req.weakLink
                     inspected.injectIntoExtensions = req.injectIntoExtensions
-                    queuedTweaks.append(inspected)
+                    queuedModules.append(inspected)
                 }
             }
 
@@ -794,15 +1024,15 @@ enum LCAgentBinaryPatchTools {
                 }
             }
 
-            // 7. Apply LCPackagePatchPipeline edits (unpatch LC hooks, remove components, inject tweaks + ElleKit/Substrate remap, metadata, strip old signatures).
+            // 7. Apply LCPackagePatchPipeline edits (unpatch LC hooks, remove components, inject modules + ElleKit/Substrate remap, metadata, strip old signatures).
             let plan = LCPackageEditPlan(
                 mode: .standaloneExport,
                 metadata: metadataDraft,
                 removedComponentIDs: removedIDs,
                 allComponents: snapshot.components,
-                queuedTweaks: queuedTweaks
+                queuedModules: queuedModules
             )
-            await emitProgress(progressHandler, stage: "Pipeline", detail: "Applying package edits, tweak injection & metadata…")
+            await emitProgress(progressHandler, stage: "Pipeline", detail: "Applying package edits, module injection & metadata…")
             try await LCPackagePatchPipeline.applyEdits(plan: plan, to: session.stagedAppURL) { prog in
                 if let progressHandler {
                     let stageText = prog.stage
@@ -1017,14 +1247,14 @@ enum LCAgentBinaryPatchTools {
                     lines.append("  * \(report.relativePath)\(labelStr)\(vmStr) off=\(hex64(entry.sliceRelativeOffset)): \(LCMachOBinaryEngine.formatHex(entry.originalBytes)) -> \(LCMachOBinaryEngine.formatHex(entry.patchedBytes))")
                 }
             }
-            lines.append("- Injected Tweaks: \(queuedTweaks.count)")
-            for tweak in queuedTweaks {
+            lines.append("- Injected Modules: \(queuedModules.count)")
+            for module in queuedModules {
                 let flags = [
-                    tweak.weakLink ? "weak" : nil,
-                    tweak.injectIntoExtensions ? "extensions" : nil,
-                    tweak.needsElleKit ? "auto-ElleKit" : nil
+                    module.weakLink ? "weak" : nil,
+                    module.injectIntoExtensions ? "extensions" : nil,
+                    module.needsElleKit ? "auto-ElleKit" : nil
                 ].compactMap { $0 }.joined(separator: ", ")
-                lines.append("  * \(tweak.displayName) (\(tweak.kind.badgeText), \(tweak.payloadCount) payload(s)\(flags.isEmpty ? "" : ", \(flags)"))")
+                lines.append("  * \(module.displayName) (\(module.kind.badgeText), \(module.payloadCount) payload(s)\(flags.isEmpty ? "" : ", \(flags)"))")
             }
             if !removedLabels.isEmpty {
                 lines.append("- Removed Components (\(removedLabels.count)): \(removedLabels.joined(separator: ", "))")
@@ -1122,7 +1352,7 @@ enum LCAgentBinaryPatchTools {
         let name = args["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         if !sourcePath.isEmpty {
-            let resolvedURL = try resolveAllowedLocalPath(sourcePath, preferTweaks: false)
+            let resolvedURL = try resolveAllowedLocalPath(sourcePath, preferModules: false)
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: resolvedURL.path, isDirectory: &isDir) else {
                 throw LCBinaryPatchError.fileNotFound("Source path not found: '\(sourcePath)'.")
@@ -1277,8 +1507,8 @@ enum LCAgentBinaryPatchTools {
                     let sigText = parsed.codeSignature != nil
                         ? "present (checkCodeSignature=\(sigValid ? "valid" : "invalid/unsigned"))"
                         : "unsigned"
-                    let hasTweakLoader = parsed.dylibs.contains { $0.path.contains("TweakLoader.dylib") }
-                    let lcPatchedNote = (parsed.fileTypeName == "MH_DYLIB" || hasTweakLoader) ? " | lcPatched=true" : ""
+                    let hasModuleLoader = parsed.dylibs.contains { $0.path.contains("ModuleLoader.dylib") || $0.path.contains("TweakLoader.dylib") }
+                    let lcPatchedNote = (parsed.fileTypeName == "MH_DYLIB" || hasModuleLoader) ? " | lcPatched=true" : ""
                     lines.append("- Main Mach-O: type=\(parsed.fileTypeName) | uuid=\(parsed.uuid ?? "None") | encryption=\(encText) | signature=\(sigText)\(lcPatchedNote)")
                     if !parsed.rpaths.isEmpty {
                         lines.append("- LC_RPATH: \(parsed.rpaths.joined(separator: ", "))")
@@ -1660,10 +1890,10 @@ enum LCAgentBinaryPatchTools {
         let bundleId: String
         let bundlePath: String
         let relativeBundlePath: String?
-        let tweakFolder: String?
+        let moduleFolder: String?
     }
 
-    private struct ResolvedInspectTarget: Sendable {
+    struct ResolvedInspectTarget: Sendable {
         let displayLabel: String
         let binaryURL: URL
         let binaryRelativePath: String?
@@ -1689,7 +1919,7 @@ enum LCAgentBinaryPatchTools {
         let sourceLabel: String
     }
 
-    private static func resolveInspectableBinaryTarget(
+    static func resolveInspectableBinaryTarget(
         args: [String: LCJSONValue],
         progressHandler: (@MainActor @Sendable (String, String) -> Void)?
     ) async throws -> ResolvedInspectTarget {
@@ -1700,7 +1930,7 @@ enum LCAgentBinaryPatchTools {
         let normalizedRelPath = (relPath?.isEmpty == false) ? relPath : nil
 
         if !sourcePath.isEmpty {
-            let resolvedURL = try resolveAllowedLocalPath(sourcePath, preferTweaks: false)
+            let resolvedURL = try resolveAllowedLocalPath(sourcePath, preferModules: false)
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: resolvedURL.path, isDirectory: &isDir) else {
                 throw LCBinaryPatchError.fileNotFound("Path not found: '\(sourcePath)'.")
@@ -1770,7 +2000,7 @@ enum LCAgentBinaryPatchTools {
         let normalizedRelPath = (relPath?.isEmpty == false) ? relPath : nil
 
         if !sourcePath.isEmpty {
-            let resolvedURL = try resolveAllowedLocalPath(sourcePath, preferTweaks: false)
+            let resolvedURL = try resolveAllowedLocalPath(sourcePath, preferModules: false)
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: resolvedURL.path, isDirectory: &isDir) else {
                 throw LCBinaryPatchError.fileNotFound("Path not found: '\(sourcePath)'.")
@@ -1822,7 +2052,7 @@ enum LCAgentBinaryPatchTools {
         let name = args["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         if !sourcePath.isEmpty {
-            let resolvedURL = try resolveAllowedLocalPath(sourcePath, preferTweaks: false)
+            let resolvedURL = try resolveAllowedLocalPath(sourcePath, preferModules: false)
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: resolvedURL.path, isDirectory: &isDir) else {
                 throw LCBinaryPatchError.fileNotFound("Source path not found: '\(sourcePath)'.")
@@ -1867,7 +2097,7 @@ enum LCAgentBinaryPatchTools {
         let session = try await LCPackageStagingManager.stageInstalledApp(
             bundlePath: app.bundlePath,
             displayName: app.displayName,
-            tweakFolder: app.tweakFolder
+            moduleFolder: app.moduleFolder
         )
         return StagedRepackSource(session: session, sourceLabel: "\(app.displayName) (\(app.bundleId))")
     }
@@ -1908,7 +2138,7 @@ enum LCAgentBinaryPatchTools {
             bundleId: app.bundleIdentifier,
             bundlePath: bundlePath,
             relativeBundlePath: app.appInfo.relativeBundlePath,
-            tweakFolder: app.appInfo.tweakFolder
+            moduleFolder: app.appInfo.moduleFolder
         )
     }
 
@@ -2032,8 +2262,8 @@ enum LCAgentBinaryPatchTools {
     }
 
     /// Enforces strict canonical path containment within LiveContainer's allowed roots:
-    /// `Documents/`, `Tweaks/`, `StudioProjects/`, `AppGroup/`, and `tmp/`.
-    static func resolveAllowedLocalPath(_ rawPath: String, preferTweaks: Bool) throws -> URL {
+    /// `Documents/`, `Modules/`, `StudioProjects/`, `AppGroup/`, and `tmp/`.
+    static func resolveAllowedLocalPath(_ rawPath: String, preferModules: Bool) throws -> URL {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !trimmed.contains("\\"),
@@ -2046,10 +2276,10 @@ enum LCAgentBinaryPatchTools {
         let tempRoot = fm.temporaryDirectory
         let allowedRoots: [URL] = [
             LCPath.docPath,
-            LCPath.tweakPath,
+            LCPath.modulePath,
             LCPath.studioProjectsPath,
             LCPath.lcGroupDocPath,
-            LCPath.lcGroupTweakPath,
+            LCPath.lcGroupModulePath,
             tempRoot
         ]
         let canonicalRoots = allowedRoots.map { url -> String in
@@ -2067,7 +2297,7 @@ enum LCAgentBinaryPatchTools {
                 }
             }
             throw LCBinaryPatchError.unsafePath(
-                "Path '\(rawPath)' resolves outside allowed LiveContainer directories (Documents/, Tweaks/, StudioProjects/, AppGroup/, tmp/)."
+                "Path '\(rawPath)' resolves outside allowed LiveContainer directories (Documents/, Modules/, StudioProjects/, AppGroup/, tmp/)."
             )
         }
 
@@ -2086,7 +2316,8 @@ enum LCAgentBinaryPatchTools {
         let prefixMappings: [(prefix: String, roots: [URL])] = [
             ("Documents/", [LCPath.docPath]),
             ("PatchedIPAs/", [LCPath.docPath.appendingPathComponent(patchedIPAsFolderName, isDirectory: true)]),
-            ("Tweaks/", [LCPath.tweakPath, LCPath.lcGroupTweakPath]),
+            ("Modules/", [LCPath.modulePath, LCPath.lcGroupModulePath]),
+            ("Tweaks/", [LCPath.modulePath, LCPath.lcGroupModulePath]),
             ("StudioProjects/", [LCPath.studioProjectsPath]),
             ("AppGroup/", [LCPath.lcGroupDocPath]),
             ("tmp/", [tempRoot])
@@ -2110,9 +2341,9 @@ enum LCAgentBinaryPatchTools {
         }
 
         // Bare relative path: search allowed directories in deterministic priority order.
-        let searchOrder: [URL] = preferTweaks
-            ? [LCPath.tweakPath, LCPath.lcGroupTweakPath, LCPath.docPath, LCPath.studioProjectsPath, LCPath.lcGroupDocPath, tempRoot]
-            : [LCPath.docPath, LCPath.docPath.appendingPathComponent(patchedIPAsFolderName, isDirectory: true), LCPath.tweakPath, LCPath.lcGroupTweakPath, LCPath.studioProjectsPath, LCPath.lcGroupDocPath, tempRoot]
+        let searchOrder: [URL] = preferModules
+            ? [LCPath.modulePath, LCPath.lcGroupModulePath, LCPath.docPath, LCPath.studioProjectsPath, LCPath.lcGroupDocPath, tempRoot]
+            : [LCPath.docPath, LCPath.docPath.appendingPathComponent(patchedIPAsFolderName, isDirectory: true), LCPath.modulePath, LCPath.lcGroupModulePath, LCPath.studioProjectsPath, LCPath.lcGroupDocPath, tempRoot]
 
         for root in searchOrder {
             let candidate = root.appendingPathComponent(trimmed)
@@ -2263,7 +2494,7 @@ enum LCAgentBinaryPatchTools {
         }
     }
 
-    private static func parseFlexibleAddress(
+    static func parseFlexibleAddress(
         _ value: LCJSONValue,
         fieldName: String,
         defaultHex: Bool
@@ -2362,19 +2593,29 @@ enum LCAgentBinaryPatchTools {
 
         let rawPatchHex = obj["patch_hex"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawPreset = obj["preset"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawAsm = obj["asm"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasHex = (rawPatchHex?.isEmpty == false)
         let hasPreset = (rawPreset?.isEmpty == false)
-        guard hasHex != hasPreset else {
+        let hasAsm = (rawAsm?.isEmpty == false)
+        let specifiedCount = (hasHex ? 1 : 0) + (hasPreset ? 1 : 0) + (hasAsm ? 1 : 0)
+        guard specifiedCount == 1 else {
             throw LCBinaryPatchError.invalidArgument(
-                "Patch #\(index + 1) must specify exactly one of 'patch_hex' or 'preset'."
+                "Patch #\(index + 1) must specify exactly one of 'patch_hex', 'preset', or 'asm'."
             )
         }
 
         let patchBytes: [UInt8]
+        let asmSource: String?
         if let hexStr = rawPatchHex, !hexStr.isEmpty {
             patchBytes = try LCMachOBinaryEngine.parseHexBytes(hexStr)
+            asmSource = nil
         } else if let presetStr = rawPreset, !presetStr.isEmpty {
             patchBytes = try LCMachOBinaryEngine.resolvePresetBytes(presetStr)
+            asmSource = nil
+        } else if let asmStr = rawAsm, !asmStr.isEmpty {
+            // Assembled and round-trip verified at exact translated vmaddr inside LCMachOBinaryEngine.applyPatches.
+            patchBytes = []
+            asmSource = asmStr
         } else {
             throw LCBinaryPatchError.invalidArgument("Patch #\(index + 1) has empty patch bytes.")
         }
@@ -2383,13 +2624,14 @@ enum LCAgentBinaryPatchTools {
             label: (label?.isEmpty == false) ? label : nil,
             address: target,
             expectedBytes: expectedBytes,
-            patchBytes: patchBytes
+            patchBytes: patchBytes,
+            asmSource: asmSource
         )
     }
 
-    private static func parseTweakInjectionRequests(_ rawArray: [LCJSONValue]?) throws -> [TweakInjectionRequest] {
+    private static func parseModuleInjectionRequests(_ rawArray: [LCJSONValue]?) throws -> [ModuleInjectionRequest] {
         guard let rawArray, !rawArray.isEmpty else { return [] }
-        var requests: [TweakInjectionRequest] = []
+        var requests: [ModuleInjectionRequest] = []
         for (idx, item) in rawArray.enumerated() {
             let rawPath: String
             let weakLink: Bool
@@ -2406,15 +2648,15 @@ enum LCAgentBinaryPatchTools {
                 injectIntoExtensions = obj["inject_into_extensions"]?.boolValue ?? false
             } else {
                 throw LCBinaryPatchError.invalidArgument(
-                    "inject_tweaks[\(idx)] must be a non-empty path string or an object with 'path'."
+                    "inject_modules[\(idx)] must be a non-empty path string or an object with 'path'."
                 )
             }
 
-            let resolvedURL = try resolveAllowedLocalPath(rawPath, preferTweaks: true)
+            let resolvedURL = try resolveAllowedLocalPath(rawPath, preferModules: true)
             guard FileManager.default.fileExists(atPath: resolvedURL.path) else {
-                throw LCBinaryPatchError.fileNotFound("Tweak not found: '\(rawPath)'.")
+                throw LCBinaryPatchError.fileNotFound("Module not found: '\(rawPath)'.")
             }
-            requests.append(TweakInjectionRequest(
+            requests.append(ModuleInjectionRequest(
                 url: resolvedURL,
                 sourceLabel: rawPath,
                 weakLink: weakLink,
@@ -2943,6 +3185,21 @@ enum LCMachOBinaryEngine {
         let address: PatchAddress
         let expectedBytes: [UInt8]?
         let patchBytes: [UInt8]
+        let asmSource: String?
+
+        init(
+            label: String?,
+            address: PatchAddress,
+            expectedBytes: [UInt8]?,
+            patchBytes: [UInt8],
+            asmSource: String? = nil
+        ) {
+            self.label = label
+            self.address = address
+            self.expectedBytes = expectedBytes
+            self.patchBytes = patchBytes
+            self.asmSource = asmSource
+        }
     }
 
     struct AppliedPatchEntry: Sendable {
@@ -2953,6 +3210,7 @@ enum LCMachOBinaryEngine {
         let sectionName: String?
         let originalBytes: [UInt8]
         let patchedBytes: [UInt8]
+        let asmSource: String?
     }
 
     struct PatchTransactionResult: Sendable {
@@ -3274,6 +3532,7 @@ enum LCMachOBinaryEngine {
             let spec: PatchSpec
             let loc: TranslatedLocation
             let originalBytes: [UInt8]
+            let resolvedPatchBytes: [UInt8]
         }
 
         var validated: [ValidatedPatch] = []
@@ -3281,10 +3540,6 @@ enum LCMachOBinaryEngine {
         var ranges: [(start: UInt64, end: UInt64, idx: Int)] = []
 
         for (idx, spec) in specs.enumerated() {
-            guard !spec.patchBytes.isEmpty else {
-                throw LCBinaryPatchError.invalidArgument("Patch #\(idx + 1) has empty replacement bytes.")
-            }
-
             let loc: TranslatedLocation
             switch spec.address {
             case .vmaddr(let vm):
@@ -3293,7 +3548,20 @@ enum LCMachOBinaryEngine {
                 loc = try info.resolveInputFileOffset(off)
             }
 
-            let patchLen = UInt64(spec.patchBytes.count)
+            let resolvedBytes: [UInt8]
+            if let asm = spec.asmSource, !asm.isEmpty {
+                let startPC = loc.vmaddr ?? loc.sliceRelativeOffset
+                let assembledData = try LCARM64Assembler.assembleToBytes(asm, startAddress: startPC)
+                resolvedBytes = [UInt8](assembledData)
+            } else {
+                resolvedBytes = spec.patchBytes
+            }
+
+            guard !resolvedBytes.isEmpty else {
+                throw LCBinaryPatchError.invalidArgument("Patch #\(idx + 1) has empty replacement bytes.")
+            }
+
+            let patchLen = UInt64(resolvedBytes.count)
             let (patchEnd, ov1) = loc.absoluteFileOffset.addingReportingOverflow(patchLen)
             guard !ov1, patchEnd <= sliceEnd else {
                 throw LCBinaryPatchError.outOfBounds(
@@ -3312,7 +3580,7 @@ enum LCMachOBinaryEngine {
             ranges.append((loc.absoluteFileOffset, patchEnd, idx))
 
             // Verify expected_hex if provided (can be >= patchBytes.count, e.g. checking 8-byte prologue before patching 4 bytes).
-            let verifyLen = max(spec.patchBytes.count, spec.expectedBytes?.count ?? 0)
+            let verifyLen = max(resolvedBytes.count, spec.expectedBytes?.count ?? 0)
             let (verifyEnd, ov2) = loc.absoluteFileOffset.addingReportingOverflow(UInt64(verifyLen))
             guard !ov2, verifyEnd <= sliceEnd else {
                 throw LCBinaryPatchError.outOfBounds("Patch #\(idx + 1) expected_hex check exceeds ARM64 slice bounds.")
@@ -3332,8 +3600,13 @@ enum LCMachOBinaryEngine {
                 }
             }
 
-            let originalForPatch = Array(diskBytes.prefix(spec.patchBytes.count))
-            validated.append(ValidatedPatch(spec: spec, loc: loc, originalBytes: originalForPatch))
+            let originalForPatch = Array(diskBytes.prefix(resolvedBytes.count))
+            validated.append(ValidatedPatch(
+                spec: spec,
+                loc: loc,
+                originalBytes: originalForPatch,
+                resolvedPatchBytes: resolvedBytes
+            ))
         }
 
         let beforeSHA = try computeStreamingSHA256(reader: reader)
@@ -3346,7 +3619,8 @@ enum LCMachOBinaryEngine {
                 absoluteFileOffset: v.loc.absoluteFileOffset,
                 sectionName: v.loc.sectionName,
                 originalBytes: v.originalBytes,
-                patchedBytes: v.spec.patchBytes
+                patchedBytes: v.resolvedPatchBytes,
+                asmSource: v.spec.asmSource
             )
         }
 
@@ -3398,7 +3672,7 @@ enum LCMachOBinaryEngine {
                 defer { Darwin.close(fd) }
 
                 for item in validated {
-                    try writeAll(fd: fd, bytes: item.spec.patchBytes, offset: item.loc.absoluteFileOffset)
+                    try writeAll(fd: fd, bytes: item.resolvedPatchBytes, offset: item.loc.absoluteFileOffset)
                 }
                 if Darwin.fsync(fd) != 0 {
                     let err = errno
@@ -3411,9 +3685,9 @@ enum LCMachOBinaryEngine {
             for (idx, item) in validated.enumerated() {
                 let writtenData = try verifyReader.readData(
                     offset: item.loc.absoluteFileOffset,
-                    count: item.spec.patchBytes.count
+                    count: item.resolvedPatchBytes.count
                 )
-                if [UInt8](writtenData) != item.spec.patchBytes {
+                if [UInt8](writtenData) != item.resolvedPatchBytes {
                     throw LCBinaryPatchError.verificationFailed("Post-write byte verification failed at patch #\(idx + 1).")
                 }
             }
@@ -3476,11 +3750,31 @@ enum LCMachOBinaryEngine {
         maxMatches: Int,
         chunkSize: Int
     ) throws -> PatternSearchResult {
+        try searchHexPatternInText(
+            at: url,
+            info: info,
+            pattern: pattern.map { Optional($0) },
+            maxMatches: maxMatches,
+            chunkSize: chunkSize
+        )
+    }
+
+    static func searchHexPatternInText(
+        at url: URL,
+        info: ParsedMachO,
+        pattern: [UInt8?],
+        maxMatches: Int,
+        chunkSize: Int
+    ) throws -> PatternSearchResult {
         guard !pattern.isEmpty else {
             throw LCBinaryPatchError.invalidArgument("find_hex pattern must not be empty.")
         }
         guard pattern.count <= 256 else {
             throw LCBinaryPatchError.invalidArgument("find_hex pattern exceeds maximum length of 256 bytes.")
+        }
+        guard let anchorIndex = pattern.firstIndex(where: { $0 != nil }),
+              let anchorByte = pattern[anchorIndex] else {
+            throw LCBinaryPatchError.invalidArgument("find_hex pattern must contain at least one non-wildcard byte.")
         }
         guard let textSeg = info.segments.first(where: { $0.name == "__TEXT" }), textSeg.filesize > 0 else {
             throw LCBinaryPatchError.invalidMachO("Binary does not contain a readable __TEXT segment.")
@@ -3497,7 +3791,6 @@ enum LCMachOBinaryEngine {
         let effectiveChunk = max(chunkSize, pattern.count * 2)
         let overlap = pattern.count - 1
         let patLen = pattern.count
-        let firstByte = pattern[0]
 
         var matches: [PatternMatch] = []
         var reachedCap = false
@@ -3513,11 +3806,11 @@ enum LCMachOBinaryEngine {
                 let lastStart = bytes.count - patLen
                 var i = 0
                 while i <= lastStart {
-                    if bytes[i] == firstByte {
+                    if bytes[i + anchorIndex] == anchorByte {
                         var matched = true
-                        var j = 1
+                        var j = 0
                         while j < patLen {
-                            if bytes[i + j] != pattern[j] {
+                            if let expected = pattern[j], bytes[i + j] != expected {
                                 matched = false
                                 break
                             }
@@ -3621,6 +3914,57 @@ enum LCMachOBinaryEngine {
         return bytes
     }
 
+    static func parseHexPattern(_ raw: String) throws -> [UInt8?] {
+        // Accept formats like "fd 7b ?? a9", "fd7b??a9", "0xfd, 0x7b, ??, 0xa9", "fd_7b_??_a9".
+        let tokens = raw
+            .replacingOccurrences(of: ",", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+
+        var stream = ""
+        stream.reserveCapacity(raw.count)
+        for token in tokens {
+            if token == "?" {
+                stream.append("??")
+            } else if token.hasPrefix("0x") || token.hasPrefix("0X") {
+                stream.append(contentsOf: token.dropFirst(2))
+            } else {
+                stream.append(contentsOf: token)
+            }
+        }
+
+        guard !stream.isEmpty else {
+            throw LCBinaryPatchError.invalidArgument("Hex pattern string is empty.")
+        }
+        guard stream.count % 2 == 0 else {
+            throw LCBinaryPatchError.invalidArgument("Hex pattern '\(raw)' has an odd number of hex digits (\(stream.count)).")
+        }
+
+        var pattern: [UInt8?] = []
+        pattern.reserveCapacity(stream.count / 2)
+        let scalars = Array(stream.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            if scalars[i] == "?" && scalars[i + 1] == "?" {
+                pattern.append(nil)
+            } else if let hi = hexNibble(scalars[i]), let lo = hexNibble(scalars[i + 1]) {
+                pattern.append((hi << 4) | lo)
+            } else {
+                throw LCBinaryPatchError.invalidArgument("Invalid hex or wildcard token in '\(raw)' (use '??' for wildcard bytes).")
+            }
+            i += 2
+        }
+        return pattern
+    }
+
+    static func formatHexPattern(_ pattern: [UInt8?]) -> String {
+        pattern.map { byte in
+            byte.map { String(format: "%02x", $0) } ?? "??"
+        }.joined(separator: " ")
+    }
+
     static func formatHex(_ bytes: [UInt8]) -> String {
         bytes.map { String(format: "%02x", $0) }.joined(separator: " ")
     }
@@ -3650,206 +3994,7 @@ enum LCMachOBinaryEngine {
     }
 
     static func disassembleARM64Instruction(_ insn: UInt32, pc: UInt64) -> String {
-        // Exact common opcodes
-        switch insn {
-        case 0xD65F03C0: return "ret"
-        case 0xD65F0BFF: return "retaa"
-        case 0xD65F0FFF: return "retab"
-        case 0xD503201F: return "nop"
-        case 0xD503233F: return "paciasp"
-        case 0xD503237F: return "pacibsp"
-        case 0xD50323BF: return "autiasp"
-        case 0xD50323FF: return "autibsp"
-        case 0xD503245F: return "bti c"
-        case 0xD503249F: return "bti j"
-        case 0xD50324DF: return "bti jc"
-        default: break
-        }
-
-        // RET Xn / BR Xn / BLR Xn
-        if (insn & 0xFFFFFC1F) == 0xD65F0000 {
-            let rn = (insn >> 5) & 0x1F
-            return "ret \(regName64(rn))"
-        }
-        if (insn & 0xFFFFFC1F) == 0xD61F0000 {
-            let rn = (insn >> 5) & 0x1F
-            return "br \(regName64(rn))"
-        }
-        if (insn & 0xFFFFFC1F) == 0xD63F0000 {
-            let rn = (insn >> 5) & 0x1F
-            return "blr \(regName64(rn))"
-        }
-
-        // BRK #imm16
-        if (insn & 0xFFE0001F) == 0xD4200000 {
-            let imm16 = (insn >> 5) & 0xFFFF
-            return String(format: "brk #0x%x", imm16)
-        }
-
-        // B / BL imm26
-        let op6 = insn & 0xFC000000
-        if op6 == 0x14000000 || op6 == 0x94000000 {
-            let mnemonic = (op6 == 0x94000000) ? "bl" : "b"
-            let delta = signExtend(UInt64(insn & 0x03FFFFFF), bits: 26) << 2
-            let target = UInt64(bitPattern: Int64(bitPattern: pc) &+ delta)
-            return String(format: "%@ 0x%llx", mnemonic, target)
-        }
-
-        // B.cond imm19
-        if (insn & 0xFF000010) == 0x54000000 {
-            let conds = ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"]
-            let cond = conds[Int(insn & 0xF)]
-            let delta = signExtend(UInt64((insn >> 5) & 0x7FFFF), bits: 19) << 2
-            let target = UInt64(bitPattern: Int64(bitPattern: pc) &+ delta)
-            return String(format: "b.%@ 0x%llx", cond, target)
-        }
-
-        // CBZ / CBNZ
-        let cbOp = insn & 0x7F000000
-        if cbOp == 0x34000000 || cbOp == 0x35000000 {
-            let is64 = (insn >> 31) != 0
-            let mnemonic = (cbOp == 0x35000000) ? "cbnz" : "cbz"
-            let rt = insn & 0x1F
-            let delta = signExtend(UInt64((insn >> 5) & 0x7FFFF), bits: 19) << 2
-            let target = UInt64(bitPattern: Int64(bitPattern: pc) &+ delta)
-            let reg = is64 ? regName64(rt) : regName32(rt)
-            return String(format: "%@ %@, 0x%llx", mnemonic, reg, target)
-        }
-
-        // TBZ / TBNZ
-        if cbOp == 0x36000000 || cbOp == 0x37000000 {
-            let mnemonic = (cbOp == 0x37000000) ? "tbnz" : "tbz"
-            let rt = insn & 0x1F
-            let bit = ((insn >> 31) << 5) | ((insn >> 19) & 0x1F)
-            let delta = signExtend(UInt64((insn >> 5) & 0x3FFF), bits: 14) << 2
-            let target = UInt64(bitPattern: Int64(bitPattern: pc) &+ delta)
-            let reg = bit >= 32 ? regName64(rt) : regName32(rt)
-            return String(format: "%@ %@, #%u, 0x%llx", mnemonic, reg, bit, target)
-        }
-
-        // MOVZ / MOVN / MOVK
-        let movOp = insn & 0x7F800000
-        if movOp == 0x52800000 || movOp == 0x12800000 || movOp == 0x72800000 {
-            let is64 = (insn >> 31) != 0
-            let hw = (insn >> 21) & 0x3
-            let imm16 = (insn >> 5) & 0xFFFF
-            let rd = insn & 0x1F
-            let reg = is64 ? regName64(rd) : regName32(rd)
-            let shift = hw * 16
-            if movOp == 0x52800000 {
-                if shift == 0 {
-                    return String(format: "mov %@, #0x%x", reg, imm16)
-                }
-                return String(format: "movz %@, #0x%x, lsl #%u", reg, imm16, shift)
-            } else if movOp == 0x12800000 {
-                if shift == 0 && imm16 == 0 {
-                    return "mov \(reg), #-1"
-                }
-                return shift == 0
-                    ? String(format: "movn %@, #0x%x", reg, imm16)
-                    : String(format: "movn %@, #0x%x, lsl #%u", reg, imm16, shift)
-            } else {
-                return shift == 0
-                    ? String(format: "movk %@, #0x%x", reg, imm16)
-                    : String(format: "movk %@, #0x%x, lsl #%u", reg, imm16, shift)
-            }
-        }
-
-        // MOV register (ORR Rd, XZR, Rm)
-        if (insn & 0x7FE0FFE0) == 0x2A0003E0 {
-            let is64 = (insn >> 31) != 0
-            let rm = (insn >> 16) & 0x1F
-            let rd = insn & 0x1F
-            return "mov \(is64 ? regName64(rd) : regName32(rd)), \(is64 ? regName64(rm) : regName32(rm))"
-        }
-
-        // ADRP / ADR
-        if (insn & 0x9F000000) == 0x90000000 {
-            let rd = insn & 0x1F
-            let immlo = UInt64((insn >> 29) & 0x3)
-            let immhi = UInt64((insn >> 5) & 0x7FFFF)
-            let imm21 = (immhi << 2) | immlo
-            let delta = signExtend(imm21, bits: 21) << 12
-            let pageBase = pc & ~UInt64(0xFFF)
-            let target = UInt64(bitPattern: Int64(bitPattern: pageBase) &+ delta)
-            return String(format: "adrp %@, 0x%llx", regName64(rd), target)
-        }
-        if (insn & 0x9F000000) == 0x10000000 {
-            let rd = insn & 0x1F
-            let immlo = UInt64((insn >> 29) & 0x3)
-            let immhi = UInt64((insn >> 5) & 0x7FFFF)
-            let imm21 = (immhi << 2) | immlo
-            let delta = signExtend(imm21, bits: 21)
-            let target = UInt64(bitPattern: Int64(bitPattern: pc) &+ delta)
-            return String(format: "adr %@, 0x%llx", regName64(rd), target)
-        }
-
-        // ADD / SUB / ADDS / SUBS (immediate)
-        let addSubOp = insn & 0x7F000000
-        if addSubOp == 0x11000000 || addSubOp == 0x51000000 || addSubOp == 0x31000000 || addSubOp == 0x71000000 {
-            let is64 = (insn >> 31) != 0
-            let isSub = (insn & 0x40000000) != 0
-            let setsFlags = (insn & 0x20000000) != 0
-            let shift12 = ((insn >> 22) & 0x3) == 1
-            let rawImm = (insn >> 10) & 0xFFF
-            let imm = shift12 ? (rawImm << 12) : rawImm
-            let rn = (insn >> 5) & 0x1F
-            let rd = insn & 0x1F
-            let rnStr = is64 ? regName64OrSP(rn) : regName32OrWSP(rn)
-
-            if setsFlags && rd == 31 {
-                let mn = isSub ? "cmp" : "cmn"
-                return String(format: "%@ %@, #0x%x", mn, rnStr, imm)
-            }
-            let rdStr = is64 ? regName64OrSP(rd) : regName32OrWSP(rd)
-            let mn = isSub ? (setsFlags ? "subs" : "sub") : (setsFlags ? "adds" : "add")
-            return String(format: "%@ %@, %@, #0x%x", mn, rdStr, rnStr, imm)
-        }
-
-        // STP / LDP (64-bit: signed offset, pre-index, post-index)
-        let pairOp = insn & 0xFFC00000
-        if pairOp == 0xA9000000 || pairOp == 0xA9800000 || pairOp == 0xA8800000
-            || pairOp == 0xA9400000 || pairOp == 0xA9C00000 || pairOp == 0xA8C00000 {
-            let isLoad = (insn & 0x00400000) != 0
-            let mn = isLoad ? "ldp" : "stp"
-            let rt = insn & 0x1F
-            let rn = (insn >> 5) & 0x1F
-            let rt2 = (insn >> 10) & 0x1F
-            let imm7 = signExtend(UInt64((insn >> 15) & 0x7F), bits: 7) * 8
-            let rnStr = regName64OrSP(rn)
-            let modeBits = (insn >> 23) & 0x3
-            let immStr = formatSignedImm(imm7)
-            switch modeBits {
-            case 1: // post-index
-                return "\(mn) \(regName64(rt)), \(regName64(rt2)), [\(rnStr)], \(immStr)"
-            case 3: // pre-index
-                return "\(mn) \(regName64(rt)), \(regName64(rt2)), [\(rnStr), \(immStr)]!"
-            default: // signed offset
-                if imm7 == 0 {
-                    return "\(mn) \(regName64(rt)), \(regName64(rt2)), [\(rnStr)]"
-                }
-                return "\(mn) \(regName64(rt)), \(regName64(rt2)), [\(rnStr), \(immStr)]"
-            }
-        }
-
-        // LDR / STR (unsigned immediate, 64-bit or 32-bit)
-        let lsOp = insn & 0xBFC00000
-        if lsOp == 0xB9400000 || lsOp == 0xB9000000 {
-            let is64 = (insn >> 30) == 3
-            let isLoad = (insn & 0x00400000) != 0
-            let mn = isLoad ? "ldr" : "str"
-            let scale: UInt32 = is64 ? 8 : 4
-            let imm = ((insn >> 10) & 0xFFF) * scale
-            let rn = (insn >> 5) & 0x1F
-            let rt = insn & 0x1F
-            let rtStr = is64 ? regName64(rt) : regName32(rt)
-            let rnStr = regName64OrSP(rn)
-            return imm == 0
-                ? "\(mn) \(rtStr), [\(rnStr)]"
-                : String(format: "%@ %@, [%@, #0x%x]", mn, rtStr, rnStr, imm)
-        }
-
-        return String(format: ".long 0x%08x", insn)
+        LCARM64Disassembler.disassembleInstruction(insn, pc: pc)
     }
 
     // MARK: - Low-Level Binary & Formatting Helpers
@@ -3981,33 +4126,5 @@ enum LCMachOBinaryEngine {
         case 11: return "MH_KEXT_BUNDLE"
         default: return String(format: "filetype(%u)", filetype)
         }
-    }
-
-    private static func signExtend(_ value: UInt64, bits: Int) -> Int64 {
-        let shift = 64 - bits
-        return Int64(bitPattern: value << shift) >> shift
-    }
-
-    private static func regName64(_ r: UInt32) -> String {
-        r == 31 ? "xzr" : "x\(r)"
-    }
-
-    private static func regName64OrSP(_ r: UInt32) -> String {
-        r == 31 ? "sp" : "x\(r)"
-    }
-
-    private static func regName32(_ r: UInt32) -> String {
-        r == 31 ? "wzr" : "w\(r)"
-    }
-
-    private static func regName32OrWSP(_ r: UInt32) -> String {
-        r == 31 ? "wsp" : "w\(r)"
-    }
-
-    private static func formatSignedImm(_ value: Int64) -> String {
-        if value < 0 {
-            return String(format: "#-0x%llx", UInt64(-value))
-        }
-        return String(format: "#0x%llx", UInt64(value))
     }
 }

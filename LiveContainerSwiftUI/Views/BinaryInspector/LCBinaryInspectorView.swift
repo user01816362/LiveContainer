@@ -2,7 +2,7 @@
 //  LCBinaryInspectorView.swift
 //  LiveContainerSwiftUI
 //
-//  Top-level Liquid Glass Mach-O Binary & Tweak Inspector supporting thin and
+//  Top-level Liquid Glass Mach-O Binary & Module Inspector supporting thin and
 //  universal (fat) binaries, multi-target app bundles (main executable,
 //  frameworks, dylibs, plugins), LiveContainer Compatibility Doctor,
 //  Objective-C/Swift header dumping, structure exploration, deep dive,
@@ -16,6 +16,7 @@ import UIKit
 enum LCBinaryInspectorTab: String, CaseIterable, Identifiable, Sendable {
     case overview = "Overview"
     case headers = "Headers"
+    case functions = "Functions"
     case structure = "Structure"
     case deepDive = "Deep Dive"
 
@@ -31,9 +32,9 @@ enum LCBinaryDeepDiveSubtab: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
-/// Top-level Binary & Tweak Inspector view.
+/// Top-level Binary & Module Inspector view.
 ///
-/// Can be initialized either for a single Mach-O binary/tweak URL or for an entire
+/// Can be initialized either for a single Mach-O binary/module URL or for an entire
 /// `.app` / `.framework` bundle (enabling seamless switching between the main
 /// executable, embedded frameworks, dylibs, and app extensions).
 struct LCBinaryInspectorView: View {
@@ -49,6 +50,7 @@ struct LCBinaryInspectorView: View {
     @State private var activeTab: LCBinaryInspectorTab = .overview
     @State private var deepDiveSubtab: LCBinaryDeepDiveSubtab = .symbols
     @State private var hexJumpOffset: UInt64 = 0
+    @State private var disasmJumpAddress: UInt64?
 
     @State private var sliceContext: LCMachOParsedSliceContext?
     @State private var isLoadingOverview = true
@@ -179,7 +181,21 @@ struct LCBinaryInspectorView: View {
                             isLoading: isLoadingHeaders,
                             errorMessage: headersError,
                             onReload: { Task { await loadHeadersIfNeeded(force: true) } },
-                            onShareHeaderFile: { url in exportedShareURL = url }
+                            onShareHeaderFile: { url in exportedShareURL = url },
+                            onJumpToDisassembly: { addr in
+                                disasmJumpAddress = addr
+                                activeTab = .functions
+                            }
+                        )
+                    case .functions:
+                        LCBinaryFunctionsSection(
+                            context: context,
+                            rootURL: rootURL,
+                            needsSecurityScope: needsSecurityScope,
+                            cachedObjCDump: objcDump,
+                            cachedSymbols: symbolsResult,
+                            cachedStrings: stringsResult,
+                            jumpAddress: $disasmJumpAddress
                         )
                     case .structure:
                         LCBinaryStructureSection(
@@ -352,6 +368,7 @@ struct LCBinaryInspectorView: View {
         symbolsError = nil
         stringsResult = nil
         stringsError = nil
+        disasmJumpAddress = nil
 
         let explicitTarget = activeBinaryURL
         let sliceIdx = selectedSliceIndex

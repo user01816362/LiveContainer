@@ -164,7 +164,7 @@ private enum LCStudioProjectTemplate: String, CaseIterable, Identifiable {
     case swiftui
     case list
     case utility
-    case tweak
+    case module
 
     var id: String { rawValue }
 
@@ -173,7 +173,7 @@ private enum LCStudioProjectTemplate: String, CaseIterable, Identifiable {
         case .swiftui: return "SwiftUI App"
         case .list: return "List / Data App"
         case .utility: return "Utility App"
-        case .tweak: return "LiveContainer Tweak (.dylib)"
+        case .module: return "LiveContainer Module (.dylib)"
         }
     }
 
@@ -182,7 +182,7 @@ private enum LCStudioProjectTemplate: String, CaseIterable, Identifiable {
         case .swiftui: return "Modern SwiftUI entry point with Liquid Glass view scaffold."
         case .list: return "@Observable collection model with search, add, and swipe-to-delete."
         case .utility: return "Dashboard utility layout with interactive tools and metrics cards."
-        case .tweak: return "Dynamic library (.dylib) hook entry point configured for Tweak builds."
+        case .module: return "Dynamic library (.dylib) hook entry point configured for Module builds."
         }
     }
 
@@ -191,7 +191,7 @@ private enum LCStudioProjectTemplate: String, CaseIterable, Identifiable {
         case .swiftui: return "sparkles.rectangle.stack"
         case .list: return "list.bullet.rectangle"
         case .utility: return "gauge.with.dots.needle.67percent"
-        case .tweak: return "wrench.and.screwdriver"
+        case .module: return "wrench.and.screwdriver"
         }
     }
 }
@@ -1201,8 +1201,8 @@ private struct LCStudioIDEWorkspaceView: View {
                 try? utilitySource.write(to: url, atomically: true, encoding: .utf8)
             }
 
-        case .tweak:
-            settings.targetType = .tweakDylib
+        case .module:
+            settings.targetType = .moduleDylib
             buildManager.saveSettings(settings, for: project.id)
             for starterPath in ["Sources/App.swift", "Sources/ContentView.swift"] {
                 if let starterURL = try? LCStudioProjectStore.resolveSafePath(projectId: project.id, relativePath: starterPath),
@@ -1210,23 +1210,23 @@ private struct LCStudioIDEWorkspaceView: View {
                     try? FileManager.default.removeItem(at: starterURL)
                 }
             }
-            let tweakSource = """
+            let moduleSource = """
             //
-            //  TweakEntry.swift
-            //  \(project.name) (LiveContainer Tweak .dylib)
+            //  ModuleEntry.swift
+            //  \(project.name) (LiveContainer Module .dylib)
             //
 
             import Foundation
             import ObjectiveC.runtime
 
-            @_cdecl("LCTweakInitialize")
-            public func LCTweakInitialize() {
+            @_cdecl("LCModuleInitialize")
+            public func LCModuleInitialize() {
                 let bundleId = Bundle.main.bundleIdentifier ?? "unknown"
-                NSLog("[\\(bundleId)] \(project.name) tweak loaded via LiveContainer Studio.")
+                NSLog("[\\(bundleId)] \(project.name) module loaded via LiveContainer Studio.")
             }
             """
-            if let tweakURL = try? LCStudioProjectStore.resolveSafePath(projectId: project.id, relativePath: "Sources/TweakEntry.swift") {
-                try? tweakSource.write(to: tweakURL, atomically: true, encoding: .utf8)
+            if let moduleURL = try? LCStudioProjectStore.resolveSafePath(projectId: project.id, relativePath: "Sources/ModuleEntry.swift") {
+                try? moduleSource.write(to: moduleURL, atomically: true, encoding: .utf8)
             }
         }
     }
@@ -1298,8 +1298,8 @@ private struct LCStudioIDEWorkspaceView: View {
         if let contentView = files.first(where: { $0.hasSuffix("ContentView.swift") }) {
             return contentView
         }
-        if let tweakEntry = files.first(where: { $0.hasSuffix("TweakEntry.swift") }) {
-            return tweakEntry
+        if let moduleEntry = files.first(where: { $0.hasSuffix("ModuleEntry.swift") || $0.hasSuffix("TweakEntry.swift") }) {
+            return moduleEntry
         }
         if let firstSwift = files.first(where: { $0.hasSuffix(".swift") }) {
             return firstSwift
@@ -1332,7 +1332,7 @@ private struct LCStudioIDEToolbarBar: View {
     private var buildActionAccessibilityLabel: String {
         switch targetType {
         case .app: return "Build iOS App"
-        case .tweakDylib: return "Build and Install Tweak Dylib"
+        case .moduleDylib: return "Build and Install Module Dylib"
         case .swiftTests: return "Build Swift Tests"
         }
     }

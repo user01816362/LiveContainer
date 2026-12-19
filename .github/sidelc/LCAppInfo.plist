@@ -19,9 +19,9 @@
 	<integer>99999</integer>
 	<key>MultitaskSpecified</key>
 	<integer>1</integer>
-	<key>dontInjectTweakLoader</key>
+	<key>dontInjectModuleLoader</key>
 	<true/>
-	<key>dontLoadTweakLoader</key>
+	<key>dontLoadModuleLoader</key>
 	<true/>
 	<key>is32bit</key>
 	<false/>

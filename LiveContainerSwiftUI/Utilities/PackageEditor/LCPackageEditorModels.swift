@@ -6,7 +6,7 @@
 import Foundation
 
 /// Distinguishes between editing an IPA right before installing into LiveContainer
-/// and exporting a standalone unsigned/tweaked IPA for sideloading outside LiveContainer.
+/// and exporting a standalone unsigned/patched IPA for sideloading outside LiveContainer.
 enum LCPackageEditorMode: String, Sendable {
     case preInstall
     case standaloneExport
@@ -73,7 +73,7 @@ struct LCPackageComponentItem: Identifiable, Hashable, Sendable {
     }
 }
 
-enum LCTweakPackageKind: String, Sendable {
+enum LCModulePackageKind: String, Sendable {
     case dylib
     case framework
     case deb
@@ -84,12 +84,12 @@ enum LCTweakPackageKind: String, Sendable {
     }
 }
 
-struct LCPackageQueuedTweak: Identifiable, Hashable, Sendable {
+struct LCPackageQueuedModule: Identifiable, Hashable, Sendable {
     let id: UUID
     let sourceURL: URL
     let displayName: String
     let sourceLabel: String
-    let kind: LCTweakPackageKind
+    let kind: LCModulePackageKind
     let needsElleKit: Bool
     let hasValidArm64Slice: Bool
     let unresolvedDependencies: [String]
@@ -165,7 +165,7 @@ struct LCPackageEditPlan: Sendable {
     let metadata: LCPackageMetadataDraft
     let removedComponentIDs: Set<String>
     let allComponents: [LCPackageComponentItem]
-    let queuedTweaks: [LCPackageQueuedTweak]
+    let queuedModules: [LCPackageQueuedModule]
 }
 
 struct LCPackageProgress: Sendable {
@@ -173,7 +173,7 @@ struct LCPackageProgress: Sendable {
     let stage: String
 }
 
-struct LCLiveContainerTweakSection: Identifiable, Sendable {
+struct LCLiveContainerModuleSection: Identifiable, Sendable {
     var id: String { folderPath }
     let folderPath: String
     let title: String

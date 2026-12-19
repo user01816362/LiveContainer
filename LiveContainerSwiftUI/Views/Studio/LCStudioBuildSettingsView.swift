@@ -667,7 +667,7 @@ private struct LCStudioBuildTargetSection: View {
         } header: {
             Text("Target & Identity")
         } footer: {
-            Text("Build as an installable iOS App (.app/.ipa), a LiveContainer Tweak (.dylib), or a Swift Tests bundle.")
+            Text("Build as an installable iOS App (.app/.ipa), a LiveContainer Module (.dylib), or a Swift Tests bundle.")
         }
     }
 }

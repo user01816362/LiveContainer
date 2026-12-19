@@ -210,7 +210,7 @@ final class LCBoundedFileReader: @unchecked Sendable {
     }
 
     /// Resolves the primary Mach-O executable for a file or bundle (`.app`, `.framework`, `.appex`, `.bundle`),
-    /// including `.disabled`-suffixed tweak frameworks.
+    /// including `.disabled`-suffixed module frameworks.
     static func resolveMachOExecutableURL(for url: URL) -> URL? {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {

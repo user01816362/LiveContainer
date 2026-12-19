@@ -24,7 +24,7 @@ struct LCStorageManagementView: View {
                 } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Label("Clean Cache & Temp", systemImage: "sparkles")
+                            Label("Clean Cache & Temp", systemImage: "eraser.line.dashed")
                             Text("Safely clears non-running app caches, temp files, and snapshots.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)

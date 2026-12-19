@@ -12,9 +12,13 @@
 @property(nonatomic, null_unspecified) UIView* contentView;
 
 @property(nonatomic) BOOL isMaximized;
+@property(nonatomic) BOOL isMinimized;
 @property(nonatomic) CGFloat scaleRatio;
 - (instancetype _Null_unspecified)initWindowName:(NSString * _Null_unspecified)windowName bundleId:(NSString * _Null_unspecified)bundleId dataUUID:(NSString * _Null_unspecified)dataUUID rootVC:(UIViewController * _Null_unspecified)rootVC;
+- (instancetype _Null_unspecified)initWindowName:(NSString * _Null_unspecified)windowName bundleId:(NSString * _Null_unspecified)bundleId dataUUID:(NSString * _Null_unspecified)dataUUID debugMode:(BOOL)debugMode maximized:(BOOL)maximized rootVC:(UIViewController * _Null_unspecified)rootVC;
 - (void)minimizeWindow;
+- (void)restoreFromMinimize;
+- (void)maximizeWindow;
 - (void)minimizeWindowPiP;
 - (void)unminimizeWindowPiP;
 - (void)updateVerticalConstraints;

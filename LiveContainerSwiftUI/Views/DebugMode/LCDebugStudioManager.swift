@@ -374,9 +374,43 @@ final class LCDebugInspectorStore {
     var selectedClassDetail: LCDebugClassDetail? = nil
     var sandboxSummary: LCDebugSandboxSummary? = nil
     var fridaInfo: LCDebugFridaInfo? = nil
+    var traceEvents: [LCDebugTraceEventEntry] = []
+    var scriptEvents: [LCDebugScriptEventEntry] = []
 
     var selectedView: LCDebugSelectedView? = nil
     var inspectedViewSheetItem: LCDebugSelectedView? = nil
+
+    func appendTraceEvents(_ incoming: [LCDebugTraceEventEntry]) {
+        guard !incoming.isEmpty else { return }
+        traceEvents.append(contentsOf: incoming)
+        if traceEvents.count > 250 {
+            traceEvents.removeFirst(traceEvents.count - 250)
+        }
+    }
+
+    func replaceTraceEvents(_ list: [LCDebugTraceEventEntry]) {
+        traceEvents = list
+    }
+
+    func appendScriptEvents(_ incoming: [LCDebugScriptEventEntry]) {
+        guard !incoming.isEmpty else { return }
+        scriptEvents.append(contentsOf: incoming)
+        if scriptEvents.count > 250 {
+            scriptEvents.removeFirst(scriptEvents.count - 250)
+        }
+    }
+
+    func replaceScriptEvents(_ list: [LCDebugScriptEventEntry]) {
+        if list.count > 250 {
+            scriptEvents = Array(list.suffix(250))
+        } else {
+            scriptEvents = list
+        }
+    }
+
+    func clearScriptEvents() {
+        scriptEvents.removeAll()
+    }
 
     func replaceEvents(_ list: [LCDebugUIEventEntry]) {
         uiEvents = list
@@ -415,6 +449,284 @@ final class LCDebugInspectorStore {
     }
 }
 
+// MARK: - Runtime Inspector, Method Tracer & Memory Peek Models
+
+struct LCDebugDylibRichEntry: Identifiable, Decodable, Hashable, Equatable, Sendable {
+    var id: String { "\(index)-\(base)" }
+    let index: Int
+    let base: String
+    let slide: String?
+    let uuid: String?
+    let path: String
+    let name: String
+    let isSystem: Bool
+}
+
+struct LCDebugMethodDetail: Decodable, Hashable, Equatable, Sendable {
+    let selector: String
+    let kind: String?
+    let signature: String?
+    let typeEncoding: String?
+    let imp: String?
+    let image: String?
+    let offset: String?
+    let symbol: String?
+}
+
+struct LCDebugPropertyDetail: Decodable, Hashable, Equatable, Sendable {
+    let name: String
+    let attributes: String?
+}
+
+struct LCDebugIvarDetail: Decodable, Hashable, Equatable, Sendable {
+    let name: String
+    let typeEncoding: String?
+    let offset: Int?
+    let offsetHex: String?
+}
+
+struct LCDebugRichClassDetail: Decodable, Equatable, Sendable {
+    let className: String?
+    let superclassName: String?
+    let image: String?
+    let instanceSize: Int?
+    let protocols: [String]?
+    let methods: [String]?
+    let instanceMethods: [LCDebugMethodDetail]?
+    let classMethods: [LCDebugMethodDetail]?
+    let properties: [String]?
+    let propertyDetails: [LCDebugPropertyDetail]?
+    let ivars: [String]?
+    let ivarDetails: [LCDebugIvarDetail]?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case className = "class"
+        case superclassName = "superclass"
+        case image
+        case instanceSize
+        case protocols
+        case methods
+        case instanceMethods
+        case classMethods
+        case properties
+        case propertyDetails
+        case ivars
+        case ivarDetails
+        case error
+    }
+}
+
+struct LCDebugTraceHookInfo: Identifiable, Decodable, Hashable, Equatable, Sendable {
+    var id: String { key }
+    let key: String
+    let className: String
+    let selector: String
+    let signature: String
+    let isClassMethod: Bool
+    let typeEncoding: String
+    let hitCount: Int
+    let startedAt: Double?
+}
+
+struct LCDebugTraceEventEntry: Identifiable, Decodable, Hashable, Equatable, Sendable {
+    let id: String
+    let timestamp: Double?
+    let thread: String
+    let isMainThread: Bool
+    let signature: String
+    let className: String
+    let selector: String
+    let isClassMethod: Bool
+    let args: [String]
+    let returnValue: String
+    let durationMs: Double
+    let backtrace: [String]
+}
+
+struct LCDebugScriptEventEntry: Identifiable, Decodable, Hashable, Equatable, Sendable {
+    let id: String
+    let scriptId: String?
+    let timestamp: Double?
+    let level: String
+    let kind: String?
+    let message: String
+    let detail: String?
+    let thread: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case scriptId
+        case script_id
+        case timestamp
+        case ts
+        case level
+        case kind
+        case type
+        case message
+        case text
+        case summary
+        case detail
+        case payload
+        case thread
+    }
+
+    init(
+        id: String = UUID().uuidString,
+        scriptId: String? = nil,
+        timestamp: Double? = nil,
+        level: String = "log",
+        kind: String? = nil,
+        message: String,
+        detail: String? = nil,
+        thread: String? = nil
+    ) {
+        self.id = id
+        self.scriptId = scriptId
+        self.timestamp = timestamp
+        self.level = level
+        self.kind = kind
+        self.message = message
+        self.detail = detail
+        self.thread = thread
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedId = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        self.id = decodedId.isEmpty ? UUID().uuidString : decodedId
+        self.scriptId = (try? c.decodeIfPresent(String.self, forKey: .scriptId))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .script_id))
+        self.timestamp = (try? c.decodeIfPresent(Double.self, forKey: .timestamp))
+            ?? (try? c.decodeIfPresent(Double.self, forKey: .ts))
+        let decodedLevel = (try? c.decodeIfPresent(String.self, forKey: .level)) ?? ""
+        self.level = decodedLevel.isEmpty ? "log" : decodedLevel
+        self.kind = (try? c.decodeIfPresent(String.self, forKey: .kind))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .type))
+        let decodedMsg = (try? c.decodeIfPresent(String.self, forKey: .message))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .text))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .summary))
+            ?? ""
+        self.message = decodedMsg
+        self.detail = (try? c.decodeIfPresent(String.self, forKey: .detail))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .payload))
+        self.thread = try? c.decodeIfPresent(String.self, forKey: .thread)
+    }
+}
+
+struct LCDebugTraceSnapshot: Decodable, Equatable, Sendable {
+    let ok: Bool?
+    let activeTraces: [LCDebugTraceHookInfo]?
+    let events: [LCDebugTraceEventEntry]?
+    let error: String?
+}
+
+struct LCDebugTraceMutationResult: Decodable, Equatable, Sendable {
+    let ok: Bool
+    let trace: LCDebugTraceHookInfo?
+    let stopped: Int?
+    let activeTraces: [LCDebugTraceHookInfo]?
+    let error: String?
+}
+
+struct LCDebugMemoryPeekResult: Decodable, Equatable, Sendable {
+    let ok: Bool
+    let address: String?
+    let length: Int?
+    let bytesRead: Int?
+    let hex: String?
+    let ascii: String?
+    let hexdump: String?
+    let symbol: String?
+    let symbolAddress: String?
+    let symbolOffset: String?
+    let image: String?
+    let imageBase: String?
+    let imageOffset: String?
+    let slide: String?
+    let machError: Int?
+    let error: String?
+}
+
+struct LCDebugRuntimeKeychainItem: Decodable, Equatable, Sendable {
+    let secClass: String?
+    let account: String?
+    let service: String?
+    let accessGroup: String?
+    let accessible: String?
+    let label: String?
+    let creationDate: String?
+    let synchronizable: Bool?
+    let value: String?
+}
+
+struct LCDebugRuntimeCookie: Decodable, Equatable, Sendable {
+    let domain: String
+    let name: String
+    let path: String
+    let isSecure: Bool
+    let isHTTPOnly: Bool
+    let isSessionOnly: Bool?
+    let expiresDate: String?
+    let value: String?
+}
+
+struct LCDebugRuntimeURLCache: Decodable, Equatable, Sendable {
+    let memoryUsage: Int64
+    let memoryCapacity: Int64
+    let diskUsage: Int64
+    let diskCapacity: Int64
+}
+
+struct LCDebugRuntimePasteboard: Decodable, Equatable, Sendable {
+    let hasStrings: Bool
+    let hasURLs: Bool
+    let hasImages: Bool
+    let numberOfItems: Int
+    let changeCount: Int?
+}
+
+struct LCDebugRuntimeBundleInfo: Decodable, Equatable, Sendable {
+    let bundleIdentifier: String?
+    let bundleName: String?
+    let displayName: String?
+    let shortVersion: String?
+    let bundleVersion: String?
+    let executableName: String?
+    let minimumOSVersion: String?
+    let sdkName: String?
+    let urlSchemes: [String]?
+    let totalKeyCount: Int?
+    let keys: [String]?
+}
+
+struct LCDebugRuntimeProcessInfo: Decodable, Equatable, Sendable {
+    let processName: String?
+    let processIdentifier: Int?
+    let operatingSystemVersionString: String?
+    let thermalState: String?
+    let physicalMemory: UInt64?
+    let physicalMemoryMB: Double?
+    let processorCount: Int?
+    let activeProcessorCount: Int?
+    let lowPowerModeEnabled: Bool?
+    let systemUptime: Double?
+}
+
+struct LCDebugRuntimeDiagnostics: Decodable, Equatable, Sendable {
+    let ok: Bool?
+    let redacted: Bool?
+    let sandboxHome: String?
+    let userDefaultsCount: Int?
+    let keychainCountsByClass: [String: Int]?
+    let keychainItems: [LCDebugRuntimeKeychainItem]?
+    let cookies: [LCDebugRuntimeCookie]?
+    let urlCache: LCDebugRuntimeURLCache?
+    let pasteboard: LCDebugRuntimePasteboard?
+    let bundleInfo: LCDebugRuntimeBundleInfo?
+    let processInfo: LCDebugRuntimeProcessInfo?
+}
+
 // MARK: - Main Connection & Coordination Controller
 
 private struct LCDebugSessionFilePayload: Decodable, Sendable {
@@ -429,6 +741,8 @@ private enum LCDecodedSSEMessage: Sendable {
     case network(LCDebugNetworkEntry)
     case uiEvent(LCDebugUIEventEntry)
     case tap(LCDebugSelectedView)
+    case trace(LCDebugTraceEventEntry)
+    case script(LCDebugScriptEventEntry)
 }
 
 private struct LCDebugDriveRequestPayload: Encodable, Sendable {
@@ -552,6 +866,9 @@ final class LCDebugStudioManager {
     @ObservationIgnored private let decoder = JSONDecoder()
     @ObservationIgnored private let encoder = JSONEncoder()
 
+    private static let defaultRequestTimeout: TimeInterval = 12
+    private static let extendedRequestTimeout: TimeInterval = 35
+
     private static let strictQueryValueAllowed: CharacterSet = {
         var cs = CharacterSet.alphanumerics
         cs.insert(charactersIn: "-._~")
@@ -560,7 +877,7 @@ final class LCDebugStudioManager {
 
     init() {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForRequest = Self.extendedRequestTimeout
         config.timeoutIntervalForResource = 0
         self.session = URLSession(configuration: config)
     }
@@ -578,9 +895,17 @@ final class LCDebugStudioManager {
 
     static func clearStaleSessionMetadata(forPID pid: Int32 = 0) {
         if let shared = UserDefaults.lcShared() {
-            shared.removeObject(forKey: "LCDebugActiveSession")
-            shared.removeObject(forKey: "LCDebugPendingBundleID")
-            shared.removeObject(forKey: "LCDebugPendingRelativePath")
+            if pid <= 0 {
+                shared.removeObject(forKey: "LCDebugActiveSession")
+                shared.removeObject(forKey: "LCDebugPendingBundleID")
+                shared.removeObject(forKey: "LCDebugPendingRelativePath")
+            } else if let info = shared.dictionary(forKey: "LCDebugActiveSession"),
+                      let storedPID = (info["pid"] as? NSNumber)?.intValue,
+                      storedPID == Int(pid) {
+                shared.removeObject(forKey: "LCDebugActiveSession")
+                shared.removeObject(forKey: "LCDebugPendingBundleID")
+                shared.removeObject(forKey: "LCDebugPendingRelativePath")
+            }
         }
         if pid > 0, let fileURL = sessionFileURL(forPID: Int(pid)) {
             try? FileManager.default.removeItem(at: fileURL)
@@ -984,6 +1309,13 @@ final class LCDebugStudioManager {
             return (try? decoder.decode(LCDebugUIEventEntry.self, from: data)).map(LCDecodedSSEMessage.uiEvent)
         case "tap":
             return (try? decoder.decode(LCDebugSelectedView.self, from: data)).map(LCDecodedSSEMessage.tap)
+        case "trace":
+            return (try? decoder.decode(LCDebugTraceEventEntry.self, from: data)).map(LCDecodedSSEMessage.trace)
+        case "script":
+            if let decoded = try? decoder.decode(LCDebugScriptEventEntry.self, from: data) {
+                return .script(decoded)
+            }
+            return .script(LCDebugScriptEventEntry(message: jsonString))
         default:
             return nil
         }
@@ -993,6 +1325,8 @@ final class LCDebugStudioManager {
         var newLogs: [LCDebugLogEntry] = []
         var newNets: [LCDebugNetworkEntry] = []
         var newEvents: [LCDebugUIEventEntry] = []
+        var newTraces: [LCDebugTraceEventEntry] = []
+        var newScriptEvents: [LCDebugScriptEventEntry] = []
 
         for msg in batch {
             switch msg {
@@ -1007,12 +1341,18 @@ final class LCDebugStudioManager {
             case .tap(let view):
                 lastStatusSelectedView = view
                 inspectorStore.selectedView = view
+            case .trace(let traceEvent):
+                newTraces.append(traceEvent)
+            case .script(let scriptEvent):
+                newScriptEvents.append(scriptEvent)
             }
         }
 
         consoleStore.appendBatch(newLogs)
         networkStore.applyUpserts(newNets)
         inspectorStore.prependEvents(newEvents)
+        inspectorStore.appendTraceEvents(newTraces)
+        inspectorStore.appendScriptEvents(newScriptEvents)
     }
 
     private func apply(status: LCDebugStatusSnapshot) {
@@ -1293,10 +1633,25 @@ final class LCDebugStudioManager {
         }
     }
 
-    func searchObjCClasses(query: String) async {
+    func fetchDylibsRich() async throws -> [LCDebugDylibRichEntry] {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let req = authorizedRequest(url: base.appendingPathComponent("api/dylibs"), method: "GET")
+        return try await sendAndDecode(request: req, as: [LCDebugDylibRichEntry].self)
+    }
+
+    func searchObjCClasses(query: String, image: String? = nil, limit: Int? = nil) async {
         guard let base = baseURL else { return }
         var comp = URLComponents(url: base.appendingPathComponent("api/classes"), resolvingAgainstBaseURL: false)
-        comp?.queryItems = [URLQueryItem(name: "q", value: query)]
+        var items: [URLQueryItem] = [URLQueryItem(name: "q", value: query)]
+        if let image, !image.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "image", value: image))
+        }
+        if let limit, limit > 0 {
+            items.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        comp?.queryItems = items
         guard let url = comp?.url else { return }
         if let matches: [String] = await fetchJSON(url: url) {
             inspectorStore.objcClasses = matches
@@ -1313,6 +1668,19 @@ final class LCDebugStudioManager {
         }
     }
 
+    func fetchObjCClassDetailRich(_ className: String) async throws -> LCDebugRichClassDetail {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        var comp = URLComponents(url: base.appendingPathComponent("api/classes"), resolvingAgainstBaseURL: false)
+        comp?.queryItems = [URLQueryItem(name: "class", value: className)]
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "GET")
+        return try await sendAndDecode(request: req, as: LCDebugRichClassDetail.self)
+    }
+
     func loadSandbox() async {
         guard let base = baseURL else { return }
         if let summary: LCDebugSandboxSummary = await fetchJSON(url: base.appendingPathComponent("api/sandbox")) {
@@ -1325,6 +1693,106 @@ final class LCDebugStudioManager {
         if let info: LCDebugFridaInfo = await fetchJSON(url: base.appendingPathComponent("api/frida")) {
             inspectorStore.fridaInfo = info
         }
+    }
+
+    // MARK: - Runtime Diagnostics, JIT-Less Method Tracer & Memory Peek API
+
+    func fetchRuntimeDiagnostics(redact: Bool = true) async throws -> LCDebugRuntimeDiagnostics {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        var comp = URLComponents(url: base.appendingPathComponent("api/runtime/diagnostics"), resolvingAgainstBaseURL: false)
+        comp?.queryItems = [URLQueryItem(name: "redact", value: redact ? "1" : "0")]
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        var req = authorizedRequest(url: url, method: "GET")
+        req.timeoutInterval = 20
+        return try await sendAndDecode(request: req, as: LCDebugRuntimeDiagnostics.self)
+    }
+
+    func startMethodTrace(className: String, selectorName: String) async throws -> LCDebugTraceMutationResult {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let payload: [String: String] = [
+            "class": className,
+            "selector": selectorName
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            throw LCDebugClientError.encodingFailed
+        }
+        var req = authorizedRequest(
+            url: base.appendingPathComponent("api/trace"),
+            method: "POST",
+            contentType: "application/json"
+        )
+        req.httpBody = bodyData
+        return try await sendAndDecodeAllowing400(request: req, as: LCDebugTraceMutationResult.self)
+    }
+
+    func stopMethodTrace(className: String? = nil, selectorName: String? = nil) async throws -> LCDebugTraceMutationResult {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        var comp = URLComponents(url: base.appendingPathComponent("api/trace"), resolvingAgainstBaseURL: false)
+        var items: [URLQueryItem] = []
+        if let className, !className.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "class", value: className))
+        }
+        if let selectorName, !selectorName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "selector", value: selectorName))
+        }
+        if !items.isEmpty {
+            comp?.queryItems = items
+        }
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "DELETE")
+        return try await sendAndDecodeAllowing400(request: req, as: LCDebugTraceMutationResult.self)
+    }
+
+    func fetchTraceSnapshot() async throws -> LCDebugTraceSnapshot {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let req = authorizedRequest(url: base.appendingPathComponent("api/trace"), method: "GET")
+        let snapshot = try await sendAndDecode(request: req, as: LCDebugTraceSnapshot.self)
+        if let events = snapshot.events {
+            inspectorStore.replaceTraceEvents(events)
+        }
+        return snapshot
+    }
+
+    func peekMemory(
+        address: String? = nil,
+        image: String? = nil,
+        unslidOffset: String? = nil,
+        length: Int = 64
+    ) async throws -> LCDebugMemoryPeekResult {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        var comp = URLComponents(url: base.appendingPathComponent("api/mempeek"), resolvingAgainstBaseURL: false)
+        var items: [URLQueryItem] = []
+        if let address, !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "addr", value: address))
+        }
+        if let image, !image.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "image", value: image))
+        }
+        if let unslidOffset, !unslidOffset.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "unslid_offset", value: unslidOffset))
+        }
+        let clampedLen = min(max(1, length), 4096)
+        items.append(URLQueryItem(name: "length", value: String(clampedLen)))
+        comp?.queryItems = items
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "GET")
+        return try await sendAndDecodeAllowing400(request: req, as: LCDebugMemoryPeekResult.self)
     }
 
     // MARK: - Agent-Ready Screenshot, UI Driver & Test Events API
@@ -1369,9 +1837,9 @@ final class LCDebugStudioManager {
         var req = authorizedRequest(
             url: base.appendingPathComponent("api/drive"),
             method: "POST",
-            contentType: "application/json"
+            contentType: "application/json",
+            timeout: Self.extendedRequestTimeout
         )
-        req.timeoutInterval = 30
         req.httpBody = bodyData
         return try await sendAndDecode(request: req, as: LCDebugDriveResult.self)
     }
@@ -1382,6 +1850,321 @@ final class LCDebugStudioManager {
         }
         let req = authorizedRequest(url: base.appendingPathComponent("api/tests"), method: "GET")
         return try await sendAndDecode(request: req, as: LCDebugTestEventsResult.self)
+    }
+
+    // MARK: - Rich FLEX Runtime Inspection, Heap, Notifications, DB/FS & JIT-Less JS Scripting API
+
+    private static func looksLikeHexOrRawAddress(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("0x") {
+            return true
+        }
+        if UInt64(trimmed) != nil {
+            return true
+        }
+        return false
+    }
+
+    func fetchRichViewHierarchy(maxDepth: Int = 16) async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let clampedDepth = min(max(1, maxDepth), 32)
+        var comp = URLComponents(url: base.appendingPathComponent("api/hierarchy"), resolvingAgainstBaseURL: false)
+        comp?.queryItems = [
+            URLQueryItem(name: "rich", value: "1"),
+            URLQueryItem(name: "maxDepth", value: String(clampedDepth))
+        ]
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "GET", timeout: 20)
+        return try await sendJSONValue(request: req)
+    }
+
+    func inspectRuntimeObject(handleOrAddr: String) async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let trimmed = handleOrAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LCDebugClientError.invalidURL
+        }
+        var comp = URLComponents(url: base.appendingPathComponent("api/object/inspect"), resolvingAgainstBaseURL: false)
+        if Self.looksLikeHexOrRawAddress(trimmed) {
+            comp?.queryItems = [URLQueryItem(name: "addr", value: trimmed)]
+        } else {
+            comp?.queryItems = [URLQueryItem(name: "handle", value: trimmed)]
+        }
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "GET", timeout: Self.defaultRequestTimeout)
+        return try await sendJSONValue(request: req)
+    }
+
+    func evaluateRuntimeKVC(handleOrAddr: String, keyPath: String) async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let trimmedTarget = handleOrAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPath = keyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty, !trimmedPath.isEmpty else {
+            throw LCDebugClientError.invalidURL
+        }
+        var comp = URLComponents(url: base.appendingPathComponent("api/object/kvc"), resolvingAgainstBaseURL: false)
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "handle", value: trimmedTarget),
+            URLQueryItem(name: "path", value: trimmedPath)
+        ]
+        if Self.looksLikeHexOrRawAddress(trimmedTarget) {
+            items.append(URLQueryItem(name: "addr", value: trimmedTarget))
+        }
+        comp?.queryItems = items
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "GET", timeout: Self.defaultRequestTimeout)
+        return try await sendJSONValue(request: req)
+    }
+
+    func chooseHeapInstances(
+        className: String,
+        includeSubclasses: Bool = true,
+        limit: Int = 50
+    ) async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let trimmedClass = className.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedClass.isEmpty else {
+            throw LCDebugClientError.invalidURL
+        }
+        let clampedLimit = min(max(1, limit), 200)
+        var comp = URLComponents(url: base.appendingPathComponent("api/heap/instances"), resolvingAgainstBaseURL: false)
+        comp?.queryItems = [
+            URLQueryItem(name: "class", value: trimmedClass),
+            URLQueryItem(name: "subclasses", value: includeSubclasses ? "1" : "0"),
+            URLQueryItem(name: "limit", value: String(clampedLimit))
+        ]
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "GET", timeout: Self.extendedRequestTimeout)
+        return try await sendJSONValue(request: req)
+    }
+
+    func fetchHeapSnapshot(appOnly: Bool = true, limit: Int = 100) async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let clampedLimit = min(max(1, limit), 500)
+        var comp = URLComponents(url: base.appendingPathComponent("api/heap/snapshot"), resolvingAgainstBaseURL: false)
+        comp?.queryItems = [
+            URLQueryItem(name: "appOnly", value: appOnly ? "1" : "0"),
+            URLQueryItem(name: "limit", value: String(clampedLimit))
+        ]
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "GET", timeout: Self.extendedRequestTimeout)
+        return try await sendJSONValue(request: req)
+    }
+
+    func findHeapReferences(handleOrAddr: String, limit: Int = 50) async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let trimmed = handleOrAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LCDebugClientError.invalidURL
+        }
+        let clampedLimit = min(max(1, limit), 200)
+        var comp = URLComponents(url: base.appendingPathComponent("api/heap/refs"), resolvingAgainstBaseURL: false)
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "handle", value: trimmed),
+            URLQueryItem(name: "limit", value: String(clampedLimit))
+        ]
+        if Self.looksLikeHexOrRawAddress(trimmed) {
+            items.append(URLQueryItem(name: "addr", value: trimmed))
+        }
+        comp?.queryItems = items
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "GET", timeout: Self.extendedRequestTimeout)
+        return try await sendJSONValue(request: req)
+    }
+
+    func fetchNotificationObservers(
+        appOnly: Bool = true,
+        leakedOnly: Bool = false,
+        limit: Int = 100
+    ) async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let clampedLimit = min(max(1, limit), 500)
+        var comp = URLComponents(url: base.appendingPathComponent("api/notifications/observers"), resolvingAgainstBaseURL: false)
+        comp?.queryItems = [
+            URLQueryItem(name: "appOnly", value: appOnly ? "1" : "0"),
+            URLQueryItem(name: "leakedOnly", value: leakedOnly ? "1" : "0"),
+            URLQueryItem(name: "limit", value: String(clampedLimit))
+        ]
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "GET", timeout: 20)
+        return try await sendJSONValue(request: req)
+    }
+
+    func listRuntimeDatabases() async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let req = authorizedRequest(
+            url: base.appendingPathComponent("api/databases"),
+            method: "GET",
+            timeout: 20
+        )
+        return try await sendJSONValue(request: req)
+    }
+
+    func queryRuntimeDatabase(path: String, sql: String, maxRows: Int = 100) async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let clampedMaxRows = min(max(1, maxRows), 500)
+        let payload: [String: Any] = [
+            "path": path,
+            "sql": sql,
+            "maxRows": clampedMaxRows
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            throw LCDebugClientError.encodingFailed
+        }
+        var req = authorizedRequest(
+            url: base.appendingPathComponent("api/databases/query"),
+            method: "POST",
+            contentType: "application/json",
+            timeout: 25
+        )
+        req.httpBody = bodyData
+        return try await sendJSONValue(request: req)
+    }
+
+    func listRuntimeSandboxFiles(relativePath: String = "") async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        var comp = URLComponents(url: base.appendingPathComponent("api/fs/list"), resolvingAgainstBaseURL: false)
+        comp?.queryItems = [URLQueryItem(name: "path", value: relativePath)]
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "GET", timeout: 15)
+        return try await sendJSONValue(request: req)
+    }
+
+    func readRuntimeSandboxFile(relativePath: String, maxBytes: Int = 32768) async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let clampedBytes = min(max(256, maxBytes), 65536)
+        var comp = URLComponents(url: base.appendingPathComponent("api/fs/read"), resolvingAgainstBaseURL: false)
+        comp?.queryItems = [
+            URLQueryItem(name: "path", value: relativePath),
+            URLQueryItem(name: "maxBytes", value: String(clampedBytes))
+        ]
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "GET", timeout: 15)
+        return try await sendJSONValue(request: req)
+    }
+
+    func evaluateDebugScript(
+        source: String,
+        persistHooks: Bool = false,
+        timeoutSeconds: Double = 5
+    ) async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let clampedTimeout = min(max(0.5, timeoutSeconds), 30.0)
+        let payload: [String: Any] = [
+            "source": source,
+            "persistHooks": persistHooks,
+            "timeoutSeconds": clampedTimeout
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            throw LCDebugClientError.encodingFailed
+        }
+        var req = authorizedRequest(
+            url: base.appendingPathComponent("api/script/eval"),
+            method: "POST",
+            contentType: "application/json",
+            timeout: max(Self.extendedRequestTimeout, clampedTimeout + 10)
+        )
+        req.httpBody = bodyData
+        return try await sendJSONValue(request: req)
+    }
+
+    func startDebugScript(source: String, timeoutSeconds: Double = 5) async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let clampedTimeout = min(max(0.5, timeoutSeconds), 30.0)
+        let payload: [String: Any] = [
+            "source": source,
+            "timeoutSeconds": clampedTimeout
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            throw LCDebugClientError.encodingFailed
+        }
+        var req = authorizedRequest(
+            url: base.appendingPathComponent("api/script/start"),
+            method: "POST",
+            contentType: "application/json",
+            timeout: max(Self.extendedRequestTimeout, clampedTimeout + 10)
+        )
+        req.httpBody = bodyData
+        return try await sendJSONValue(request: req)
+    }
+
+    func listDebugScripts() async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        let req = authorizedRequest(
+            url: base.appendingPathComponent("api/script"),
+            method: "GET",
+            timeout: Self.extendedRequestTimeout
+        )
+        return try await sendJSONValue(request: req)
+    }
+
+    func stopDebugScript(id: String? = nil, stopAll: Bool = false) async throws -> LCJSONValue {
+        guard let base = baseURL else {
+            throw LCDebugClientError.notConnected
+        }
+        var comp = URLComponents(url: base.appendingPathComponent("api/script"), resolvingAgainstBaseURL: false)
+        var items: [URLQueryItem] = []
+        if stopAll {
+            items.append(URLQueryItem(name: "all", value: "1"))
+        } else if let id, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "id", value: id.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        if !items.isEmpty {
+            comp?.queryItems = items
+        }
+        guard let url = comp?.url else {
+            throw LCDebugClientError.invalidURL
+        }
+        let req = authorizedRequest(url: url, method: "DELETE", timeout: Self.extendedRequestTimeout)
+        return try await sendJSONValue(request: req)
     }
 
     // MARK: - JIT Attachment (Child LiveProcess PID)
@@ -1576,9 +2359,15 @@ final class LCDebugStudioManager {
         }
     }
 
-    private func authorizedRequest(url: URL, method: String = "GET", contentType: String? = nil) -> URLRequest {
+    private func authorizedRequest(
+        url: URL,
+        method: String = "GET",
+        contentType: String? = nil,
+        timeout: TimeInterval = defaultRequestTimeout
+    ) -> URLRequest {
         var req = URLRequest(url: url)
         req.httpMethod = method
+        req.timeoutInterval = timeout
         let token = telemetryStore.authToken.trimmingCharacters(in: .whitespacesAndNewlines)
         if !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -1589,9 +2378,40 @@ final class LCDebugStudioManager {
         return req
     }
 
+    private func sendJSONValue(request: URLRequest) async throws -> LCJSONValue {
+        let (data, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse,
+           !(200...299).contains(http.statusCode) {
+            if (http.statusCode == 400 || http.statusCode == 404 || http.statusCode == 422 || http.statusCode == 504),
+               let decoded = try? decoder.decode(LCJSONValue.self, from: data) {
+                return decoded
+            }
+            let bodyPreview = String(decoding: data.prefix(256), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw LCDebugClientError.httpStatus(http.statusCode, bodyPreview.isEmpty ? nil : bodyPreview)
+        }
+        do {
+            return try decoder.decode(LCJSONValue.self, from: data)
+        } catch {
+            throw LCDebugClientError.decodingFailed(error.localizedDescription)
+        }
+    }
+
     private func sendAndDecode<T: Decodable>(request: URLRequest, as type: T.Type) async throws -> T {
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let bodyPreview = String(decoding: data.prefix(256), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw LCDebugClientError.httpStatus(http.statusCode, bodyPreview.isEmpty ? nil : bodyPreview)
+        }
+        do {
+            return try decoder.decode(type, from: data)
+        } catch {
+            throw LCDebugClientError.decodingFailed(error.localizedDescription)
+        }
+    }
+
+    private func sendAndDecodeAllowing400<T: Decodable>(request: URLRequest, as type: T.Type) async throws -> T {
+        let (data, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) && http.statusCode != 400 {
             let bodyPreview = String(decoding: data.prefix(256), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             throw LCDebugClientError.httpStatus(http.statusCode, bodyPreview.isEmpty ? nil : bodyPreview)
         }

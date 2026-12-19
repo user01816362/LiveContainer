@@ -99,7 +99,7 @@ To use multitasking, hold its banner and tap **"Multitask"**. You can also make 
 >2. If you want to enable JIT for multitasked apps, you’ll need a JIT enabler that supports attaching by PID. (StikDebug)
 
 ### [JIT Support](https://livecontainer.github.io/docs/guides/jit-support)
-### [Installing external tweaks](https://livecontainer.github.io/docs/guides/tweaks)
+### [Installing external modules](https://livecontainer.github.io/docs/guides/tweaks)
 ### [Multiple Containers/External Containers](https://livecontainer.github.io/docs/guides/containers-and-external-data)
 ### [Hiding Apps](https://livecontainer.github.io/docs/guides/lock-app)
 
@@ -133,12 +133,12 @@ Open Xcode, edit `DEVELOPMENT_TEAM[config=Debug]` in `xcconfigs/Global.xcconfig`
 ### SideStore
 - Supporting code for SideStore's app refreshing integration
 
-### TweakLoader
-- A simple tweak injector, which loads CydiaSubstrate and loads tweaks.
+### ModuleLoader
+- A simple module injector, which loads CydiaSubstrate and loads modules.
 - Injected to every app you install in LiveContainer.
 
 ### codesign
-- Uses Apple's Security.framework to sign apps and tweaks on-device.
+- Uses Apple's Security.framework to sign apps and modules on-device.
 
 ## How does it work?
 
@@ -147,7 +147,7 @@ Open Xcode, edit `DEVELOPMENT_TEAM[config=Debug]` in `xcconfigs/Global.xcconfig`
   + Change `vmaddr` to `0xFFFFC000` (`0x100000000 - 0x4000`)
   + Change `vmsize` to `0x4000`
 - Change `MH_EXECUTE` to `MH_DYLIB`.
-- Inject a load command to load `TweakLoader.dylib`
+- Inject a load command to load `ModuleLoader.dylib`
 
 ### Patching `@executable_path`
 - Hook `dyld4::APIs::_NSGetExecutablePath`
@@ -171,7 +171,7 @@ Open Xcode, edit `DEVELOPMENT_TEAM[config=Debug]` in `xcconfigs/Global.xcconfig`
 
 ### dlopening the executable
 - Call `dlopen` with the guest app's executable
-- TweakLoader loads all tweaks in the selected folder
+- ModuleLoader loads all modules in the selected folder
 - Find the entry point
 - Jump to the entry point
 - The guest app's entry point calls `UIApplicationMain` and start up like any other iOS apps.

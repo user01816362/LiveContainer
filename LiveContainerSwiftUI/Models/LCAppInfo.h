@@ -30,8 +30,8 @@ typedef NS_ENUM(NSInteger, MultitaskSpecified){
 @property bool isHidden;
 @property bool doSymlinkInbox;
 @property bool hideLiveContainer;
-@property bool dontLoadTweakLoader;
-@property bool dontInjectTweakLoader;
+@property bool dontLoadModuleLoader;
+@property bool dontInjectModuleLoader;
 @property LCOrientationLock orientationLock;
 @property MultitaskSpecified multitaskSpecified;
 @property bool fixFilePickerNew;
@@ -40,7 +40,7 @@ typedef NS_ENUM(NSInteger, MultitaskSpecified){
 @property bool doUseLCBundleId;
 @property (null_unspecified) NSString* selectedLanguage;
 @property (null_unspecified) NSString* dataUUID;
-@property (null_unspecified) NSString* tweakFolder;
+@property (null_unspecified) NSString* moduleFolder;
 @property (null_unspecified) NSArray<NSDictionary*>* containerInfo;
 @property bool autoSaveDisabled;
 @property bool dontSign;
@@ -52,7 +52,7 @@ typedef NS_ENUM(NSInteger, MultitaskSpecified){
 @property (nonatomic, copy, null_unspecified) NSString* installedSourceBuildVersion;
 @property (nonatomic, copy, null_unspecified) NSString* ignoredUpdateVersion;
 @property bool debugModeEnabled;
-@property bool exportTweakSymbolsGlobally;
+@property bool exportModuleSymbolsGlobally;
 @property (nullable) NSDate* lastLaunched;
 @property (nullable) NSDate* installationDate;
 @property (null_unspecified) NSString* remark;

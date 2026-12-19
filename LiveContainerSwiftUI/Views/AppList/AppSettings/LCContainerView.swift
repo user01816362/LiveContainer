@@ -19,7 +19,7 @@ protocol LCContainerViewDelegate {
     func getSettingsBundle() -> Bundle?
     func getContainerURL(container: LCContainer) -> URL
     func getBundleId() -> String
-    func isTweakLoaderInjectionDisabled() -> Bool
+    func isModuleLoaderInjectionDisabled() -> Bool
 }
 
 /// Container details, isolation controls, 2026–2027 hardware profile presets,
@@ -65,8 +65,8 @@ struct LCContainerView: View {
     @State private var successShow = false
     @State private var successInfo = ""
 
-    private var tweakLoaderDependentControlsEnabled: Bool {
-        !delegate.isTweakLoaderInjectionDisabled()
+    private var moduleLoaderDependentControlsEnabled: Bool {
+        !delegate.isModuleLoaderInjectionDisabled()
     }
 
     init(container: LCContainer, uiDefaultDataFolder: Binding<String?>, delegate: LCContainerViewDelegate) {
@@ -237,14 +237,14 @@ struct LCContainerView: View {
     private var strictModeSection: some View {
         Section {
             Toggle("Strict Test Mode", isOn: $container.strictTestMode)
-                .disabled(!tweakLoaderDependentControlsEnabled)
+                .disabled(!moduleLoaderDependentControlsEnabled)
                 .onChange(of: container.strictTestMode) { _, _ in
                     saveStrictModeSettings()
                 }
 
             if container.strictTestMode {
                 Toggle("Auto-Wipe Container on App Exit", isOn: $container.strictAutoWipeOnExit)
-                    .disabled(!tweakLoaderDependentControlsEnabled)
+                    .disabled(!moduleLoaderDependentControlsEnabled)
                     .onChange(of: container.strictAutoWipeOnExit) { _, _ in
                         saveContainer()
                     }
@@ -252,10 +252,10 @@ struct LCContainerView: View {
         } header: {
             Text("Strict Test Mode")
         } footer: {
-            if tweakLoaderDependentControlsEnabled {
+            if moduleLoaderDependentControlsEnabled {
                 Text("Aggressive isolation for app testing: forces app-group isolation, blocks device identity/profile reads, blocks common external URL/network paths, and can auto-wipe this container on exit.")
             } else {
-                Text("Strict Test Mode requires TweakLoader injection. Disable Don't Inject TweakLoader in App Settings to use this.")
+                Text("Strict Test Mode requires ModuleLoader injection. Disable Don't Inject ModuleLoader in App Settings to use this.")
             }
         }
     }
@@ -264,13 +264,13 @@ struct LCContainerView: View {
     private var spoofProfileSection: some View {
         Section {
             Toggle("Block Device Info Reads", isOn: $container.blockDeviceInfoReads)
-                .disabled(container.strictTestMode || !tweakLoaderDependentControlsEnabled)
+                .disabled(container.strictTestMode || !moduleLoaderDependentControlsEnabled)
                 .onChange(of: container.blockDeviceInfoReads) { _, _ in
                     saveContainer()
                 }
 
             Toggle("Advanced Spoof Profile", isOn: $container.spoofProfileEnabled)
-                .disabled(!tweakLoaderDependentControlsEnabled)
+                .disabled(!moduleLoaderDependentControlsEnabled)
                 .onChange(of: container.spoofProfileEnabled) { _, _ in
                     if container.spoofProfileEnabled && !hasConfiguredSpoofTemplate() {
                         applyRandomDeviceProfileValues()
@@ -281,7 +281,7 @@ struct LCContainerView: View {
             LCProfileLeakInspectorCard(
                 report: LCProfileLeakAnalyzer.analyze(
                     container: container,
-                    dontInjectTweakLoader: !tweakLoaderDependentControlsEnabled
+                    dontInjectModuleLoader: !moduleLoaderDependentControlsEnabled
                 ),
                 onAutoFix: {
                     LCProfileLeakAnalyzer.autoFixCoherence(for: container)
@@ -291,7 +291,7 @@ struct LCContainerView: View {
                     successShow = true
                 }
             )
-            .disabled(!tweakLoaderDependentControlsEnabled)
+            .disabled(!moduleLoaderDependentControlsEnabled)
 
             if container.spoofProfileEnabled {
                 spoofProfileControlsGroup
@@ -299,10 +299,10 @@ struct LCContainerView: View {
         } header: {
             Text("Spoof Profile")
         } footer: {
-            if tweakLoaderDependentControlsEnabled {
+            if moduleLoaderDependentControlsEnabled {
                 Text("Each category has an independent kill switch. Rotate Profile Every Launch generates a coherent ephemeral hardware/geo profile in memory without overwriting your template.")
             } else {
-                Text("Spoof controls require TweakLoader injection. Disable Don't Inject TweakLoader in App Settings to use this.")
+                Text("Spoof controls require ModuleLoader injection. Disable Don't Inject ModuleLoader in App Settings to use this.")
             }
         }
     }

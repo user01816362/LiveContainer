@@ -380,7 +380,7 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
                     }
                 },
                 UIAction(
-                    title: "Export Standalone / Tweaked IPA…",
+                    title: "Export Standalone / Modular IPA…",
                     image: UIImage(systemName: "wrench.and.screwdriver")
                 ) { [weak self] _ in
                     Task { [weak self] in
@@ -430,7 +430,7 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
         let clearCacheAttributes: UIMenuElement.Attributes = (model.isAppRunning || isAnyContainerRunning) ? [.disabled] : []
         sectionChildren.append(UIAction(
             title: "Clear Cache & Temp",
-            image: UIImage(systemName: "sparkles"),
+            image: UIImage(systemName: "eraser.line.dashed"),
             attributes: clearCacheAttributes
         ) { [weak self] _ in
             Task { [weak self] in

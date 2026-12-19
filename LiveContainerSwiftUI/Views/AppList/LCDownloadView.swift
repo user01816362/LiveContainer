@@ -2,7 +2,7 @@
 //  LCDownloadView.swift
 //  LiveContainerSwiftUI
 //
-//  Persistent background download queue, shared IPA/Tweak installers,
+//  Persistent background download queue, shared IPA/Module installers,
 //  and non-blocking Liquid Glass download UI.
 //
 
@@ -21,10 +21,11 @@ public enum LCDownloadKind: Codable, Hashable, Sendable {
         targetAppBundleId: String?,
         ignoreUpdateKeyAfterInstall: String? = nil
     )
-    case tweak(destinationFolderPath: String)
+    case module(destinationFolderPath: String)
 
     private enum CodingKeys: String, CodingKey {
         case ipa
+        case module
         case tweak
     }
 
@@ -36,7 +37,7 @@ public enum LCDownloadKind: Codable, Hashable, Sendable {
         case ignoreUpdateKeyAfterInstall
     }
 
-    private enum TweakCodingKeys: String, CodingKey {
+    private enum ModuleCodingKeys: String, CodingKey {
         case destinationFolderPath
     }
 
@@ -51,9 +52,14 @@ public enum LCDownloadKind: Codable, Hashable, Sendable {
                 targetAppBundleId: try nested.decodeIfPresent(String.self, forKey: .targetAppBundleId),
                 ignoreUpdateKeyAfterInstall: try nested.decodeIfPresent(String.self, forKey: .ignoreUpdateKeyAfterInstall)
             )
+        } else if container.contains(.module) {
+            let nested = try container.nestedContainer(keyedBy: ModuleCodingKeys.self, forKey: .module)
+            self = .module(
+                destinationFolderPath: try nested.decode(String.self, forKey: .destinationFolderPath)
+            )
         } else if container.contains(.tweak) {
-            let nested = try container.nestedContainer(keyedBy: TweakCodingKeys.self, forKey: .tweak)
-            self = .tweak(
+            let nested = try container.nestedContainer(keyedBy: ModuleCodingKeys.self, forKey: .tweak)
+            self = .module(
                 destinationFolderPath: try nested.decode(String.self, forKey: .destinationFolderPath)
             )
         } else {
@@ -73,8 +79,8 @@ public enum LCDownloadKind: Codable, Hashable, Sendable {
             try nested.encodeIfPresent(buildVersion, forKey: .buildVersion)
             try nested.encodeIfPresent(targetAppBundleId, forKey: .targetAppBundleId)
             try nested.encodeIfPresent(ignoreUpdateKeyAfterInstall, forKey: .ignoreUpdateKeyAfterInstall)
-        case let .tweak(destinationFolderPath):
-            var nested = container.nestedContainer(keyedBy: TweakCodingKeys.self, forKey: .tweak)
+        case let .module(destinationFolderPath):
+            var nested = container.nestedContainer(keyedBy: ModuleCodingKeys.self, forKey: .module)
             try nested.encode(destinationFolderPath, forKey: .destinationFolderPath)
         }
     }
@@ -725,7 +731,7 @@ final class LCAppInstaller {
             }
         }
 
-        // Preserve user configuration BEFORE patching/signing so dontSign, dontInjectTweakLoader, etc. are honored.
+        // Preserve user configuration BEFORE patching/signing so dontSign, dontInjectModuleLoader, etc. are honored.
         if let appToReplace {
             LCAppModel.copy(fromApp: appToReplace, toAppInfo: stagedAppInfo)
         } else {
@@ -1366,11 +1372,11 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
 
     @MainActor
     @discardableResult
-    public func enqueueTweakDownload(url: URL, displayName: String? = nil, destinationFolder: URL) -> LCDownloadTaskItem {
+    public func enqueueModuleDownload(url: URL, displayName: String? = nil, destinationFolder: URL) -> LCDownloadTaskItem {
         ensureItemsHydrated()
         requestNotificationPermissionLazilyIfNeeded()
 
-        let targetKind = LCDownloadKind.tweak(destinationFolderPath: destinationFolder.path)
+        let targetKind = LCDownloadKind.module(destinationFolderPath: destinationFolder.path)
         if let existing = items.first(where: { $0.url == url && $0.kind == targetKind && $0.state.isActive }) {
             isPillDismissed = false
             return existing
@@ -1380,7 +1386,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
             url: url,
             displayName: (displayName?.isEmpty == false ? displayName! : url.lastPathComponent),
             iconURL: nil,
-            kind: .tweak(destinationFolderPath: destinationFolder.path),
+            kind: .module(destinationFolderPath: destinationFolder.path),
             state: .downloading,
             progress: 0,
             receivedBytes: 0,
@@ -1980,7 +1986,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
             return
         }
 
-        let resolvedName = LCTweakFormatDetector.resolveDownloadedFileName(
+        let resolvedName = LCModuleFormatDetector.resolveDownloadedFileName(
             response: downloadTask.response,
             originalRequest: downloadTask.originalRequest,
             localFileURL: savedURL
@@ -2189,9 +2195,9 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                         message: warning
                     )
                 }
-            case let .tweak(destinationFolderPath):
-                updateInstallProgress(itemId: item.id, fraction: 0.1, phase: "Unpacking tweak…")
-                let result = try await LCTweakInstallService.installDownloadedTweak(
+            case let .module(destinationFolderPath):
+                updateInstallProgress(itemId: item.id, fraction: 0.1, phase: "Unpacking module…")
+                let result = try await LCModuleInstallService.installDownloadedModule(
                     at: localFileURL,
                     resolvedFileName: suggestedFileName,
                     destinationFolder: URL(fileURLWithPath: destinationFolderPath, isDirectory: true),
@@ -2210,7 +2216,7 @@ public final class LCDownloadManager: NSObject, ObservableObject, URLSessionDown
                     persistQueue()
                     postBackgroundNotificationIfNeeded(
                         title: "Installed \(items[liveIdx].displayName)",
-                        body: "Finished installing tweak.",
+                        body: "Finished installing module.",
                         itemId: item.id
                     )
                 }
@@ -2493,7 +2499,7 @@ public struct LCDownloadQueueSheet: View {
                     ContentUnavailableView(
                         "No Downloads",
                         systemImage: "arrow.down.circle",
-                        description: Text("App and tweak downloads run in the background while you continue browsing.")
+                        description: Text("App and module downloads run in the background while you continue browsing.")
                     )
                 } else {
                     ForEach(downloadManager.items) { item in

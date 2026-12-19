@@ -287,6 +287,13 @@ struct LCDumpHeaderListItem: Identifiable, Codable, Sendable, Equatable {
     let relativePath: String
 }
 
+struct LCDumpClassMethodDiff: Identifiable, Codable, Sendable, Equatable {
+    var id: String { className }
+    let className: String
+    let addedMethods: [String]
+    let removedMethods: [String]
+}
+
 struct LCDumpDiffSummary: Identifiable, Codable, Sendable, Equatable {
     var id: String { "\(oldDumpId)__vs__\(newDumpId)" }
     let oldDumpId: String
@@ -301,6 +308,91 @@ struct LCDumpDiffSummary: Identifiable, Codable, Sendable, Equatable {
     let addedDylibs: [String]
     let removedDylibs: [String]
     let markdownReport: String
+    let modifiedObjCClasses: [LCDumpClassMethodDiff]?
+    let addedSymbols: [String]?
+    let removedSymbols: [String]?
+    let addedStrings: [String]?
+    let removedStrings: [String]?
+    let infoPlistChanges: [String]?
+    let segmentSizeDeltas: [String]?
+
+    init(
+        oldDumpId: String,
+        newDumpId: String,
+        createdAt: Date,
+        addedObjCClasses: [String],
+        removedObjCClasses: [String],
+        addedSwiftTypes: [String],
+        removedSwiftTypes: [String],
+        addedEntitlements: [String],
+        removedEntitlements: [String],
+        addedDylibs: [String],
+        removedDylibs: [String],
+        markdownReport: String,
+        modifiedObjCClasses: [LCDumpClassMethodDiff]? = nil,
+        addedSymbols: [String]? = nil,
+        removedSymbols: [String]? = nil,
+        addedStrings: [String]? = nil,
+        removedStrings: [String]? = nil,
+        infoPlistChanges: [String]? = nil,
+        segmentSizeDeltas: [String]? = nil
+    ) {
+        self.oldDumpId = oldDumpId
+        self.newDumpId = newDumpId
+        self.createdAt = createdAt
+        self.addedObjCClasses = addedObjCClasses
+        self.removedObjCClasses = removedObjCClasses
+        self.addedSwiftTypes = addedSwiftTypes
+        self.removedSwiftTypes = removedSwiftTypes
+        self.addedEntitlements = addedEntitlements
+        self.removedEntitlements = removedEntitlements
+        self.addedDylibs = addedDylibs
+        self.removedDylibs = removedDylibs
+        self.markdownReport = markdownReport
+        self.modifiedObjCClasses = modifiedObjCClasses
+        self.addedSymbols = addedSymbols
+        self.removedSymbols = removedSymbols
+        self.addedStrings = addedStrings
+        self.removedStrings = removedStrings
+        self.infoPlistChanges = infoPlistChanges
+        self.segmentSizeDeltas = segmentSizeDeltas
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case oldDumpId, newDumpId, createdAt
+        case addedObjCClasses, removedObjCClasses
+        case addedSwiftTypes, removedSwiftTypes
+        case addedEntitlements, removedEntitlements
+        case addedDylibs, removedDylibs
+        case markdownReport
+        case modifiedObjCClasses
+        case addedSymbols, removedSymbols
+        case addedStrings, removedStrings
+        case infoPlistChanges, segmentSizeDeltas
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.oldDumpId = try container.decode(String.self, forKey: .oldDumpId)
+        self.newDumpId = try container.decode(String.self, forKey: .newDumpId)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.addedObjCClasses = try container.decode([String].self, forKey: .addedObjCClasses)
+        self.removedObjCClasses = try container.decode([String].self, forKey: .removedObjCClasses)
+        self.addedSwiftTypes = try container.decode([String].self, forKey: .addedSwiftTypes)
+        self.removedSwiftTypes = try container.decode([String].self, forKey: .removedSwiftTypes)
+        self.addedEntitlements = try container.decode([String].self, forKey: .addedEntitlements)
+        self.removedEntitlements = try container.decode([String].self, forKey: .removedEntitlements)
+        self.addedDylibs = try container.decode([String].self, forKey: .addedDylibs)
+        self.removedDylibs = try container.decode([String].self, forKey: .removedDylibs)
+        self.markdownReport = try container.decode(String.self, forKey: .markdownReport)
+        self.modifiedObjCClasses = try container.decodeIfPresent([LCDumpClassMethodDiff].self, forKey: .modifiedObjCClasses)
+        self.addedSymbols = try container.decodeIfPresent([String].self, forKey: .addedSymbols)
+        self.removedSymbols = try container.decodeIfPresent([String].self, forKey: .removedSymbols)
+        self.addedStrings = try container.decodeIfPresent([String].self, forKey: .addedStrings)
+        self.removedStrings = try container.decodeIfPresent([String].self, forKey: .removedStrings)
+        self.infoPlistChanges = try container.decodeIfPresent([String].self, forKey: .infoPlistChanges)
+        self.segmentSizeDeltas = try container.decodeIfPresent([String].self, forKey: .segmentSizeDeltas)
+    }
 }
 
 // MARK: - Internal On-Disk Artifact Schemas
@@ -402,7 +494,7 @@ struct LCDumpStoredHeader: Codable, Sendable {
     let usesARC: Bool
     let hasStackCanary: Bool
     let isRestricted: Bool
-    let hasDisabledTweakLoaderMarker: Bool
+    let hasDisabledModuleLoaderMarker: Bool
 }
 
 struct LCDumpStoredSection: Codable, Sendable {

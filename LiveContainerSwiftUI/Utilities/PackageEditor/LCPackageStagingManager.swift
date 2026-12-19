@@ -15,7 +15,7 @@ final class LCPackageStagingSession: Identifiable, @unchecked Sendable {
     let stagingRootURL: URL
     let stagedAppURL: URL
     let importedDataURL: URL?
-    let appTweakFolder: String?
+    let appModuleFolder: String?
 
     private let lock = OSAllocatedUnfairLock(initialState: CleanupState())
 
@@ -31,13 +31,13 @@ final class LCPackageStagingSession: Identifiable, @unchecked Sendable {
         stagedAppURL: URL,
         importedDataURL: URL? = nil,
         sourceIPAURLToDelete: URL? = nil,
-        appTweakFolder: String? = nil
+        appModuleFolder: String? = nil
     ) {
         self.mode = mode
         self.stagingRootURL = stagingRootURL
         self.stagedAppURL = stagedAppURL
         self.importedDataURL = importedDataURL
-        self.appTweakFolder = appTweakFolder
+        self.appModuleFolder = appModuleFolder
         self.lock.withLock { state in
             state.sourceIPAURLToDelete = sourceIPAURLToDelete
         }
@@ -115,11 +115,11 @@ enum LCPackageStagingManager {
     }
 
     /// Copies an installed LiveContainer `.app` into an isolated temporary session directory
-    /// and unpatches LiveContainer's `TweakLoader` / `MH_DYLIB` modifications on the copy.
+    /// and unpatches LiveContainer's `ModuleLoader` / `MH_DYLIB` modifications on the copy.
     static func stageInstalledApp(
         bundlePath: String,
         displayName: String?,
-        tweakFolder: String?
+        moduleFolder: String?
     ) async throws -> LCPackageStagingSession {
         try await lcRunOffMain {
             let fm = FileManager.default
@@ -140,7 +140,7 @@ enum LCPackageStagingManager {
                     mode: .standaloneExport,
                     stagingRootURL: sessionDir,
                     stagedAppURL: stagedAppURL,
-                    appTweakFolder: tweakFolder
+                    appModuleFolder: moduleFolder
                 )
             } catch {
                 unregisterActiveSession(sessionDir.lastPathComponent)
@@ -320,7 +320,7 @@ enum LCPackageStagingManager {
                     hiddenSystemDylibCount += 1
                     continue
                 }
-                if dep.path.contains("TweakLoader.dylib") {
+                if dep.path.contains("ModuleLoader.dylib") || dep.path.contains("TweakLoader.dylib") {
                     continue
                 }
                 let display = (dep.path as NSString).lastPathComponent
@@ -449,10 +449,11 @@ enum LCPackageStagingManager {
             results.append(EmbeddedEntry(url: url, relativePath: relPath, isFramework: isFramework, execURL: execURL))
         }
 
-        // Scan top-level `.app/*.dylib` and common binary folders (`Frameworks`, `Dylibs`, `Tweaks`, `Libraries`), plus nested frameworks and `PlugIns/*.appex/Frameworks`.
+        // Scan top-level `.app/*.dylib` and common binary folders (`Frameworks`, `Dylibs`, `Modules`, `Tweaks`, `Libraries`), plus nested frameworks and `PlugIns/*.appex/Frameworks`.
         var scanQueue: [URL] = [
             appURL.appendingPathComponent("Frameworks", isDirectory: true),
             appURL.appendingPathComponent("Dylibs", isDirectory: true),
+            appURL.appendingPathComponent("Modules", isDirectory: true),
             appURL.appendingPathComponent("Tweaks", isDirectory: true),
             appURL.appendingPathComponent("Libraries", isDirectory: true)
         ]

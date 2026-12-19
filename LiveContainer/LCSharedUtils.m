@@ -905,7 +905,7 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
 
 static NSString *sLCCachedHomePath = nil;
 static NSString *sLCCachedLpHomePath = nil;
-static NSString *sLCCachedGlobalTweaksFolderPath = nil;
+static NSString *sLCCachedGlobalModulesFolderPath = nil;
 
 + (void)cacheProcessEnvironmentPaths {
     @synchronized (self) {
@@ -917,9 +917,12 @@ static NSString *sLCCachedGlobalTweaksFolderPath = nil;
         if (lpHome && lpHome[0] != '\0') {
             sLCCachedLpHomePath = [NSString stringWithUTF8String:lpHome];
         }
-        const char *tweaksFolder = getenv("LC_GLOBAL_TWEAKS_FOLDER");
-        if (tweaksFolder && tweaksFolder[0] != '\0') {
-            sLCCachedGlobalTweaksFolderPath = [NSString stringWithUTF8String:tweaksFolder];
+        const char *modulesFolder = getenv("LC_GLOBAL_MODULES_FOLDER");
+        if (!modulesFolder || modulesFolder[0] == '\0') {
+            modulesFolder = getenv("LC_GLOBAL_TWEAKS_FOLDER");
+        }
+        if (modulesFolder && modulesFolder[0] != '\0') {
+            sLCCachedGlobalModulesFolderPath = [NSString stringWithUTF8String:modulesFolder];
         }
     }
 }
@@ -944,13 +947,16 @@ static NSString *sLCCachedGlobalTweaksFolderPath = nil;
     }
 }
 
-+ (NSString *)cachedGlobalTweaksFolderPath {
-    const char *env = getenv("LC_GLOBAL_TWEAKS_FOLDER");
++ (NSString *)cachedGlobalModulesFolderPath {
+    const char *env = getenv("LC_GLOBAL_MODULES_FOLDER");
+    if (!env || env[0] == '\0') {
+        env = getenv("LC_GLOBAL_TWEAKS_FOLDER");
+    }
     if (env && env[0] != '\0') {
         return [NSString stringWithUTF8String:env];
     }
     @synchronized (self) {
-        return sLCCachedGlobalTweaksFolderPath;
+        return sLCCachedGlobalModulesFolderPath;
     }
 }
 

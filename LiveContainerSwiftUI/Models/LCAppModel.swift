@@ -51,9 +51,9 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
     @Published var uiSelectedContainer : LCContainer?
     @Published var uiIs32bit : Bool
     @Published var uiIs32bitEmulator : Bool
-    @Published var uiTweakFolder : String? {
+    @Published var uiModuleFolder : String? {
         didSet {
-            appInfo.tweakFolder = uiTweakFolder
+            appInfo.moduleFolder = uiModuleFolder
         }
     }
     @Published var uiDoSymlinkInbox : Bool {
@@ -87,15 +87,15 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
             appInfo.hideLiveContainer = uiHideLiveContainer
         }
     }
-    @Published var uiTweakLoaderInjectFailed : Bool
-    @Published var uiDontInjectTweakLoader : Bool {
+    @Published var uiModuleLoaderInjectFailed : Bool
+    @Published var uiDontInjectModuleLoader : Bool {
         didSet {
-            appInfo.dontInjectTweakLoader = uiDontInjectTweakLoader
+            appInfo.dontInjectModuleLoader = uiDontInjectModuleLoader
         }
     }
-    @Published var uiDontLoadTweakLoader : Bool {
+    @Published var uiDontLoadModuleLoader : Bool {
         didSet {
-            appInfo.dontLoadTweakLoader = uiDontLoadTweakLoader
+            appInfo.dontLoadModuleLoader = uiDontLoadModuleLoader
         }
     }
     @Published var uiOrientationLock : LCOrientationLock {
@@ -151,9 +151,9 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         }
     }
 
-    @Published var uiExportTweakSymbolsGlobally: Bool {
+    @Published var uiExportModuleSymbolsGlobally: Bool {
         didSet {
-            appInfo.exportTweakSymbolsGlobally = uiExportTweakSymbolsGlobally
+            appInfo.exportModuleSymbolsGlobally = uiExportModuleSymbolsGlobally
         }
     }
 
@@ -209,7 +209,7 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         self.uiSelectedLanguage = appInfo.selectedLanguage ?? ""
         self.uiDefaultDataFolder = appInfo.dataUUID
         self.uiContainers = appInfo.containers
-        self.uiTweakFolder = appInfo.tweakFolder
+        self.uiModuleFolder = appInfo.moduleFolder
         self.uiDoSymlinkInbox = appInfo.doSymlinkInbox
         self.uiOrientationLock = appInfo.orientationLock
         self.uiIsMultitaskModeSpecificed = appInfo.multitaskSpecified
@@ -218,9 +218,11 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         self.uiFixLocalNotification = appInfo.fixLocalNotification
         self.uiFixBackgroundTaskIdentifiers = appInfo.fixBackgroundTaskIdentifiers
         self.uiHideLiveContainer = appInfo.hideLiveContainer
-        self.uiDontInjectTweakLoader = appInfo.dontInjectTweakLoader
-        self.uiTweakLoaderInjectFailed = appInfo.info()["LCTweakLoaderCantInject"] as? Bool ?? false
-        self.uiDontLoadTweakLoader = appInfo.dontLoadTweakLoader
+        self.uiDontInjectModuleLoader = appInfo.dontInjectModuleLoader
+        self.uiModuleLoaderInjectFailed = (appInfo.info()["LCModuleLoaderCantInject"] as? Bool)
+            ?? (appInfo.info()["LCTweakLoaderCantInject"] as? Bool)
+            ?? false
+        self.uiDontLoadModuleLoader = appInfo.dontLoadModuleLoader
         self.uiDontSign = appInfo.dontSign
         self.jitLaunchScriptJs = appInfo.jitLaunchScriptJs
         self.uiSelected32BitEmulator = appInfo.selected32BitEmulator ?? ""
@@ -228,7 +230,7 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         self.uiRemark = appInfo.remark ?? ""
         self.uiAutoCleanCacheOnLaunch = appInfo.autoCleanCacheOnLaunch
         self.uiDebugModeEnabled = appInfo.debugModeEnabled
-        self.uiExportTweakSymbolsGlobally = appInfo.exportTweakSymbolsGlobally
+        self.uiExportModuleSymbolsGlobally = appInfo.exportModuleSymbolsGlobally
         self.uiIs32bit = appInfo.is32bit
         self.uiIs32bitEmulator = appInfo.is32bitEmulator
         for container in uiContainers {
@@ -576,25 +578,25 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
             throw signError.loc
         }
 
-        // sign its tweak
-        guard let tweakFolder = appInfo.tweakFolder else {
+        // sign its modules
+        guard let moduleFolder = appInfo.moduleFolder else {
             return
         }
 
-        let tweakFolderUrl : URL
+        let moduleFolderUrl : URL
         if(appInfo.isShared) {
-            tweakFolderUrl = LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder)
+            moduleFolderUrl = LCPath.lcGroupModulePath.appendingPathComponent(moduleFolder)
         } else {
-            tweakFolderUrl = LCPath.tweakPath.appendingPathComponent(tweakFolder)
+            moduleFolderUrl = LCPath.modulePath.appendingPathComponent(moduleFolder)
         }
-        try await LCUtils.signTweaks(tweakFolderUrl: tweakFolderUrl, force: force) { [weak self] _ in
+        try await LCUtils.signModules(moduleFolderUrl: moduleFolderUrl, force: force) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.isSigningInProgress = true
             }
         }
 
-        // sign global tweak
-        try await LCUtils.signTweaks(tweakFolderUrl: LCPath.tweakPath, force: force) { [weak self] _ in
+        // sign global modules
+        try await LCUtils.signModules(moduleFolderUrl: LCPath.modulePath, force: force) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.isSigningInProgress = true
             }
@@ -683,7 +685,7 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         toAppInfo.isShared = fromApp.appInfo.isShared
         
         toAppInfo.containerInfo = fromApp.appInfo.containerInfo
-        toAppInfo.tweakFolder = fromApp.appInfo.tweakFolder
+        toAppInfo.moduleFolder = fromApp.appInfo.moduleFolder
         toAppInfo.dataUUID = fromApp.appInfo.dataUUID
         
         toAppInfo.spoofSDKVersion = fromApp.appInfo.spoofSDKVersion
@@ -692,9 +694,9 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         toAppInfo.selectedLanguage = fromApp.appInfo.selectedLanguage
 
         toAppInfo.orientationLock = fromApp.appInfo.orientationLock
-        toAppInfo.dontInjectTweakLoader = fromApp.appInfo.dontInjectTweakLoader
+        toAppInfo.dontInjectModuleLoader = fromApp.appInfo.dontInjectModuleLoader
         toAppInfo.hideLiveContainer = fromApp.appInfo.hideLiveContainer
-        toAppInfo.dontLoadTweakLoader = fromApp.appInfo.dontLoadTweakLoader
+        toAppInfo.dontLoadModuleLoader = fromApp.appInfo.dontLoadModuleLoader
         toAppInfo.dontSign = fromApp.appInfo.dontSign
         toAppInfo.doUseLCBundleId = fromApp.appInfo.doUseLCBundleId
         toAppInfo.fixFilePickerNew = fromApp.appInfo.fixFilePickerNew
@@ -713,7 +715,7 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         toAppInfo.lastAutoCleanDate = fromApp.appInfo.lastAutoCleanDate
         toAppInfo.autoCleanTotalBytesSaved = fromApp.appInfo.autoCleanTotalBytesSaved
         toAppInfo.debugModeEnabled = fromApp.appInfo.debugModeEnabled
-        toAppInfo.exportTweakSymbolsGlobally = fromApp.appInfo.exportTweakSymbolsGlobally
+        toAppInfo.exportModuleSymbolsGlobally = fromApp.appInfo.exportModuleSymbolsGlobally
         toAppInfo.sourceURL = fromApp.appInfo.sourceURL
         toAppInfo.ignoredUpdateVersion = fromApp.appInfo.ignoredUpdateVersion
         

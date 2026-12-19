@@ -40,33 +40,44 @@ private struct LCAgentImageBlockItem: Identifiable {
     let caption: String?
 }
 
+// MARK: - Presentation Mode
+
+enum LCAgentChatPresentationMode: Sendable {
+    case fullSheet
+    case floatingOverlay
+}
+
 // MARK: - Main Chat View
 
 struct LCAgentChatView: View {
     var onOpenFileInIDE: ((String) -> Void)? = nil
     var onOpenDump: ((String) -> Void)? = nil
+    var presentationMode: LCAgentChatPresentationMode = .fullSheet
 
     init(
         onOpenFileInIDE: ((String) -> Void)? = nil,
-        onOpenDump: ((String) -> Void)? = nil
+        onOpenDump: ((String) -> Void)? = nil,
+        presentationMode: LCAgentChatPresentationMode = .fullSheet
     ) {
         self.onOpenFileInIDE = onOpenFileInIDE
         self.onOpenDump = onOpenDump
+        self.presentationMode = presentationMode
     }
 
     init(_ onOpenFileInIDE: @escaping (String) -> Void) {
         self.onOpenFileInIDE = onOpenFileInIDE
         self.onOpenDump = nil
+        self.presentationMode = .fullSheet
     }
 
     @EnvironmentObject private var sharedModel: SharedModel
     private let manager = LCAgentSessionManager.shared
     private let dumpStore = LCDumpStore.shared
+    private let voiceController = LCAgentVoiceInputController.shared
 
     private static let maxImageAttachments = 6
 
     @State private var composerText = ""
-    @State private var voiceController = LCAgentVoiceInputController()
     @State private var voiceBaseDraft = ""
     @State private var attachments: [LCAgentComposerAttachment] = []
     @State private var imageAttachments: [LCAgentImageAttachment] = []
@@ -144,18 +155,20 @@ struct LCAgentChatView: View {
                 manager.dismissLastError()
             }
         ) {
-            LCAgentChatHeaderBar(
-                sessionTitle: sessionTitle,
-                activeProjectName: activeProject?.name,
-                reviewFindingsCount: manager.reviewFindings.count,
-                onOpenSessions: { showSessionsSheet = true },
-                onOpenCheckpoints: { showCheckpointsSheet = true },
-                onOpenReview: { showReviewSheet = true },
-                onOpenSettings: { showSettingsSheet = true },
-                onNewSession: {
-                    manager.createNewSession(projectId: manager.activeProjectId)
-                }
-            )
+            if presentationMode == .fullSheet {
+                LCAgentChatHeaderBar(
+                    sessionTitle: sessionTitle,
+                    activeProjectName: activeProject?.name,
+                    reviewFindingsCount: manager.reviewFindings.count,
+                    onOpenSessions: { showSessionsSheet = true },
+                    onOpenCheckpoints: { showCheckpointsSheet = true },
+                    onOpenReview: { showReviewSheet = true },
+                    onOpenSettings: { showSettingsSheet = true },
+                    onNewSession: {
+                        manager.createNewSession(projectId: manager.activeProjectId)
+                    }
+                )
+            }
         } composerContent: {
             LCAgentComposerBar(
                 text: $composerText,
@@ -179,7 +192,8 @@ struct LCAgentChatView: View {
                 queuedSteers: manager.queuedSteers,
                 isRunning: manager.isRunning,
                 isCapturingScreenshot: isCapturingScreenshot,
-                isRecordingVoice: voiceController.isRecording,
+                isRecordingVoice: voiceController.isActive,
+                isStartingVoice: voiceController.isStarting,
                 supportsVision: supportsVision,
                 composerNotice: voiceController.errorMessage ?? composerNotice,
                 hasActiveDebugApp: (DataManager.shared.model.activeDebugManager ?? sharedModel.activeDebugManager) != nil,
@@ -241,6 +255,12 @@ struct LCAgentChatView: View {
             try? await Task.sleep(for: .seconds(3.5))
             composerNotice = nil
         }
+        .task(id: voiceController.errorMessage) {
+            guard voiceController.errorMessage != nil else { return }
+            try? await Task.sleep(for: .seconds(4.0))
+            guard !Task.isCancelled else { return }
+            voiceController.clearError()
+        }
         .sheet(isPresented: $showModelSwitcherSheet) {
             LCAgentQuickModelSwitcherSheet(
                 onOpenFullSettings: {
@@ -290,7 +310,7 @@ struct LCAgentChatView: View {
             consumeInitialPromptIfNeeded()
         }
         .onDisappear {
-            voiceController.stop()
+            voiceController.cancel()
         }
         .onChange(of: sharedModel.studioInitialPrompt) { _, _ in
             consumeInitialPromptIfNeeded()
@@ -300,7 +320,7 @@ struct LCAgentChatView: View {
     // MARK: - Composer & Multimodal Actions
 
     private func toggleVoiceInput() {
-        if !voiceController.isRecording {
+        if !voiceController.isActive {
             voiceBaseDraft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         voiceController.clearError()
@@ -312,7 +332,7 @@ struct LCAgentChatView: View {
     }
 
     private func sendOrSteerPrompt() {
-        voiceController.stop()
+        voiceController.cancel()
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !imageAttachments.isEmpty else { return }
 
@@ -2451,6 +2471,7 @@ private struct LCAgentComposerBar: View {
     let isRunning: Bool
     let isCapturingScreenshot: Bool
     let isRecordingVoice: Bool
+    let isStartingVoice: Bool
     let supportsVision: Bool
     let composerNotice: String?
     let hasActiveDebugApp: Bool
@@ -2890,9 +2911,11 @@ private struct LCAgentComposerBar: View {
                     .accessibilityLabel("Attach image or workspace context")
 
                     TextField(
-                        isRecordingVoice
-                            ? "Listening…"
-                            : (isRunning ? "Queue steering note for active run…" : "Ask Studio Agent…"),
+                        isStartingVoice
+                            ? "Starting voice input…"
+                            : (isRecordingVoice
+                                ? "Listening…"
+                                : (isRunning ? "Queue steering note for active run…" : "Ask Studio Agent…")),
                         text: $text,
                         axis: .vertical
                     )

@@ -12,25 +12,25 @@ extension LCUtils {
         UserDefaults(suiteName: LCSharedUtils.appGroupID()) ?? UserDefaults.standard
     }
     
-    public static func signTweaks(tweakFolderUrl: URL, force: Bool = false, progressHandler: (@Sendable (Progress) -> Void)? = nil) async throws {
+    public static func signModules(moduleFolderUrl: URL, force: Bool = false, progressHandler: (@Sendable (Progress) -> Void)? = nil) async throws {
         guard LCSharedUtils.certificatePassword() != nil else {
             return
         }
         let fm = FileManager.default
         // a disabled folder is renamed to .disabled; skip it, it gets signed again once re-enabled
-        if !fm.fileExists(atPath: tweakFolderUrl.path) {
-            let disabledUrl = tweakFolderUrl.deletingLastPathComponent().appendingPathComponent(tweakFolderUrl.lastPathComponent + ".disabled")
+        if !fm.fileExists(atPath: moduleFolderUrl.path) {
+            let disabledUrl = moduleFolderUrl.deletingLastPathComponent().appendingPathComponent(moduleFolderUrl.lastPathComponent + ".disabled")
             if fm.fileExists(atPath: disabledUrl.path) {
                 return
             }
         }
         var isFolder: ObjCBool = false
-        guard fm.fileExists(atPath: tweakFolderUrl.path, isDirectory: &isFolder), isFolder.boolValue else {
+        guard fm.fileExists(atPath: moduleFolderUrl.path, isDirectory: &isFolder), isFolder.boolValue else {
             return
         }
 
         guard let enumerator = fm.enumerator(
-            at: tweakFolderUrl,
+            at: moduleFolderUrl,
             includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
             options: [.skipsHiddenFiles]
         ) else {

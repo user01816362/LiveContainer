@@ -31,7 +31,7 @@
 + (void)cacheProcessEnvironmentPaths;
 + (NSString *)cachedLcHomePath;
 + (NSString *)cachedLpHomePath;
-+ (NSString *)cachedGlobalTweaksFolderPath;
++ (NSString *)cachedGlobalModulesFolderPath;
 + (void)ensureContainerDirectoriesAtPath:(NSString *)containerPath;
 + (void)wipeStrictContainerIfNeededAtPath:(NSString *)containerPath force:(BOOL)force;
 + (void)wipeStrictContainerForDataUUIDIfNeeded:(NSString *)dataUUID;

@@ -4,7 +4,7 @@
 typedef void (^ _Null_unspecified LCParseMachOCallback)(const char * _Null_unspecified path, struct mach_header_64 * _Null_unspecified header, int fd, void * _Null_unspecified filePtr);
 typedef void (^ _Null_unspecified LCParseMachOSliceCallback)(const char * _Null_unspecified path, struct mach_header_64 * _Null_unspecified header, int fd, void * _Null_unspecified filePtr, uint64_t sliceSize);
 
-#define PATCH_EXEC_RESULT_NO_SPACE_FOR_TWEAKLOADER 1
+#define PATCH_EXEC_RESULT_NO_SPACE_FOR_MODULELOADER 1
 #define PATCH_EXEC_RESULT_SEG_COUNT_MISMATCH 2
 #define PATCH_EXEC_RESULT_MISALIGNED_LINKEDIT_STRING_POOL 4
 

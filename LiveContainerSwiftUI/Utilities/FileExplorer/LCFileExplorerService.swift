@@ -202,6 +202,8 @@ enum LCFileExplorerService {
         return (working as NSString).pathExtension.lowercased()
     }
 
+    private static let inspectableResourceExtensions: Set<String> = ["car", "nib", "hbc", "jsbundle", "zst"]
+
     private static func classifyRegularFile(url: URL, ext: String, size: Int64) -> (LCFileKind, URL?) {
         if ext == "dylib" || ext == "so" || ext == "o" {
             let isMachO = size >= 4 && LCBoundedFileReader.isMachOFile(at: url)
@@ -212,7 +214,10 @@ enum LCFileExplorerService {
         if sqliteExtensions.contains(ext) { return (.sqlite, nil) }
         if imageExtensions.contains(ext) { return (.image, nil) }
         if archiveExtensions.contains(ext) { return (.archive, nil) }
-        if textExtensions.contains(ext) { return (.text, nil) }
+        if textExtensions.contains(ext) || inspectableResourceExtensions.contains(ext)
+            || url.lastPathComponent == "global-metadata.dat" {
+            return (.text, nil)
+        }
 
         // Probe Mach-O magic for extensionless or uncommon-extension executables (e.g. `MyApp.prod`)
         if size >= 4, LCBoundedFileReader.isMachOFile(at: url) {
@@ -264,9 +269,12 @@ enum LCFileExplorerService {
                 throw LCFileExplorerError.invalidPlist(error.localizedDescription)
             }
 
+            let isKeyedArchive = LCKeyedArchiverDecoder.isKeyedArchive(plistObj)
             let formatLabel: String
             if url.pathExtension.lowercased() == "mobileprovision" {
                 formatLabel = "Provisioning Profile"
+            } else if isKeyedArchive {
+                formatLabel = (format == .binary) ? "NSKeyedArchiver (Binary)" : "NSKeyedArchiver (XML)"
             } else {
                 switch format {
                 case .binary: formatLabel = "Binary Plist"
@@ -276,7 +284,8 @@ enum LCFileExplorerService {
                 }
             }
 
-            let nodes = buildPlistNodes(from: plistObj, pathPrefix: "root", depth: 0)
+            let displayObj = isKeyedArchive ? LCKeyedArchiverDecoder.unwrap(plistObj) : plistObj
+            let nodes = buildPlistNodes(from: displayObj, pathPrefix: "root", depth: 0)
             let rawText: String
             if let xmlData = try? PropertyListSerialization.data(fromPropertyList: plistObj, format: .xml, options: 0),
                let xmlString = String(data: xmlData, encoding: .utf8) {
@@ -385,6 +394,22 @@ enum LCFileExplorerService {
         return LCPlistNode(id: path, key: key, typeLabel: "Value", valueSummary: String(describing: value), children: nil)
     }
 
+    // MARK: - Compiled Resource & Cross-Platform Inspection
+
+    static func inspectResourceFile(
+        at url: URL,
+        rootURL: URL,
+        needsSecurityScope: Bool,
+        maxItems: Int = 200
+    ) throws -> LCResourceInspectionReport? {
+        try withSecurityScope(rootURL: rootURL, needsSecurityScope: needsSecurityScope) {
+            if let compiled = LCCompiledResourceDecoders.inspectCompiledResource(at: url, maxItems: maxItems) {
+                return compiled
+            }
+            return LCCrossPlatformInspectors.inspectFile(at: url)
+        }
+    }
+
     // MARK: - Text / JSON Preview
 
     static func loadTextPreview(
@@ -395,6 +420,18 @@ enum LCFileExplorerService {
     ) throws -> LCFileTextPreview {
         try withSecurityScope(rootURL: rootURL, needsSecurityScope: needsSecurityScope) {
             let reader = try LCBoundedFileReader(url: url)
+            if !attemptPrettyJSON,
+               let report = LCCompiledResourceDecoders.inspectCompiledResource(at: url)
+                ?? LCCrossPlatformInspectors.inspectFile(at: url) {
+                let text = report.formattedReportText
+                return LCFileTextPreview(
+                    text: text,
+                    totalBytes: reader.fileSize,
+                    displayedBytes: min(text.utf8.count, Int(min(reader.fileSize, UInt64(Int.max)))),
+                    isTruncated: false,
+                    isPrettyJSON: false
+                )
+            }
             let data = try reader.readUpTo(offset: 0, maxCount: maxTextPreviewBytes)
             let isTruncated = UInt64(data.count) < reader.fileSize
 
@@ -662,8 +699,14 @@ enum LCFileExplorerService {
                         let text = readSQLiteTextColumn(stmt: stmt, index: cIdx)
                         row.append(text.count > 512 ? String(text.prefix(512)) + "…" : text)
                     case SQLITE_BLOB:
-                        let byteCount = sqlite3_column_bytes(stmt, cIdx)
-                        row.append("<BLOB \(byteCount) B>")
+                        let byteCount = Int(sqlite3_column_bytes(stmt, cIdx))
+                        if byteCount > 0, let ptr = sqlite3_column_blob(stmt, cIdx) {
+                            let clamped = min(byteCount, 512 * 1024)
+                            let blobData = Data(bytes: ptr, count: clamped)
+                            row.append(LCSQLiteBlobDecoder.formatBlobPreview(blobData, totalByteCount: byteCount))
+                        } else {
+                            row.append("<BLOB 0 B>")
+                        }
                     default:
                         row.append("")
                     }

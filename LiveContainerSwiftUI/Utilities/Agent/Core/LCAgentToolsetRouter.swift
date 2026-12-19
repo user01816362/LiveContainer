@@ -1,0 +1,224 @@
+//
+//  LCAgentToolsetRouter.swift
+//  LiveContainerSwiftUI
+//
+//  Tiered tool loading router supporting:
+//  - Native Anthropic BM25 tool search (`defer_loading: true` + `tool_search_tool_bm25_20251119`)
+//  - Universal sticky `load_toolset` meta-tool for OpenAI, Gemini, Bedrock, Custom/Local
+//  - Automatic zero-turn pre-activation of `.binaryRE` (attached dump) and `.debugRuntime` (Debug Studio active)
+//
+
+import Foundation
+
+enum LCAgentToolsetRouter {
+    static let anthropicToolSearchBetaHeader = "advanced-tool-use-2025-11-20"
+    static let anthropicToolSearchType = "tool_search_tool_bm25_20251119"
+    static let anthropicToolSearchName = "tool_search_tool_bm25"
+
+    static let domainGroups: [LCAgentToolGroup] = [
+        .binaryRE,
+        .debugRuntime,
+        .appOpsContainers,
+        .studioIDE
+    ]
+
+    // MARK: - `load_toolset` Tool Definition
+
+    static let toolDefinition = LCAgentToolDefinition(
+        name: "load_toolset",
+        description: "Unlock one or more specialized domain tool groups for this session so their tools become available on the next turn. Groups stay loaded once unlocked.",
+        inputSchema: [
+            "type": .string("object"),
+            "properties": .object([
+                "groups": .object([
+                    "type": .string("array"),
+                    "description": .string("Domain tool groups to unlock: 'binary_re', 'debug_runtime', 'app_ops_containers', 'studio_ide'."),
+                    "items": .object([
+                        "type": .string("string"),
+                        "enum": .array([
+                            .string(LCAgentToolGroup.binaryRE.rawValue),
+                            .string(LCAgentToolGroup.debugRuntime.rawValue),
+                            .string(LCAgentToolGroup.appOpsContainers.rawValue),
+                            .string(LCAgentToolGroup.studioIDE.rawValue)
+                        ])
+                    ])
+                ])
+            ]),
+            "required": .array([.string("groups")])
+        ],
+        executionMode: .serialMutating,
+        group: .core,
+        deferLoading: false
+    )
+
+    // MARK: - Provider Capability & Selection
+
+    static func supportsAnthropicToolSearch(config: LCAgentProviderConfig) -> Bool {
+        guard config.activeWireFormat == .claudeMessages else { return false }
+        if config.activeProvider == .anthropic {
+            return true
+        }
+        if config.activeProvider == .custom,
+           let host = URL(string: config.resolvedBaseURL)?.host?.lowercased() {
+            return host == "api.anthropic.com" || host.hasSuffix(".anthropic.com")
+        }
+        return false
+    }
+
+    static func autoPreActivatedGroups(
+        hasActiveDump: Bool,
+        isDebugStudioActive: Bool
+    ) -> Set<LCAgentToolGroup> {
+        var groups: Set<LCAgentToolGroup> = []
+        if hasActiveDump {
+            groups.insert(.binaryRE)
+        }
+        if isDebugStudioActive {
+            groups.insert(.debugRuntime)
+        }
+        return groups
+    }
+
+    /// Selects the exact ordered list of tools to transmit for the current LLM turn.
+    static func selectToolsForTurn(
+        allTools: [LCAgentToolDefinition],
+        config: LCAgentProviderConfig,
+        loadedGroups: Set<LCAgentToolGroup>,
+        isAppleOnDevice: Bool
+    ) -> [LCAgentToolDefinition] {
+        guard !isAppleOnDevice else { return [] }
+
+        if supportsAnthropicToolSearch(config: config) {
+            // Anthropic native BM25 tool search: send core tools + pre-activated groups eagerly,
+            // and all remaining domain tools with `deferLoading = true` (omitting `load_toolset`).
+            let filtered = allTools.filter { $0.name != toolDefinition.name }
+            return filtered.map { tool in
+                let shouldDefer = tool.deferLoading && !loadedGroups.contains(tool.group)
+                guard shouldDefer != tool.deferLoading else { return tool }
+                return LCAgentToolDefinition(
+                    name: tool.name,
+                    description: tool.description,
+                    inputSchema: tool.inputSchema,
+                    executionMode: tool.executionMode,
+                    group: tool.group,
+                    deferLoading: shouldDefer
+                )
+            }
+        }
+
+        // OpenAI / Gemini / Bedrock / Custom / Local:
+        // Send core tools (including `load_toolset`) + sticky loaded domain groups in deterministic sorted order.
+        let orderedGroups: [LCAgentToolGroup] = [.core] + domainGroups.filter { loadedGroups.contains($0) }
+        var selected: [LCAgentToolDefinition] = []
+        selected.reserveCapacity(allTools.count)
+
+        for group in orderedGroups {
+            let groupTools = allTools
+                .filter { $0.group == group }
+                .sorted { $0.name < $1.name }
+            for tool in groupTools {
+                if tool.deferLoading {
+                    selected.append(
+                        LCAgentToolDefinition(
+                            name: tool.name,
+                            description: tool.description,
+                            inputSchema: tool.inputSchema,
+                            executionMode: tool.executionMode,
+                            group: tool.group,
+                            deferLoading: false
+                        )
+                    )
+                } else {
+                    selected.append(tool)
+                }
+            }
+        }
+
+        return selected
+    }
+
+    /// Concise 4-line static catalog appended to the system prompt on non-Anthropic providers
+    /// so the model knows when to call `load_toolset`.
+    static let nonAnthropicCatalogPrompt: String = """
+    Deferred domain toolsets (call `load_toolset(groups: [...])` once to unlock for this session):
+    - `binary_re`: ARM64 disassembly/xrefs/assembler, Mach-O inspect & patch, security triage, crash analysis, bundle resources, IPA repack/sign, dump diff/notes/manage.
+    - `debug_runtime`: Debug Studio open, live telemetry/status, console logs, network capture, screenshots, automated UI driving, view hierarchy, runtime inspection.
+    - `app_ops_containers`: App settings/lifecycle/launch/multitask/install/uninstall/resign, data containers & privacy profiles, SQLite queries, modules, AltStore sources, downloads, diagnostics.
+    - `studio_ide`: Studio project create/write/edit/delete, project notes, Swift build/export, Studio settings/SDK management, Apple docs lookup.
+    """
+
+    // MARK: - Execution (`load_toolset`)
+
+    static func executeLoadToolset(
+        call: LCAgentToolCall,
+        allTools: [LCAgentToolDefinition],
+        loadedGroups: inout Set<LCAgentToolGroup>
+    ) -> LCAgentToolExecutionOutcome {
+        let args = call.decodedArguments() ?? [:]
+        var rawNames: [String] = []
+
+        if let arr = args["groups"]?.arrayValue {
+            for item in arr {
+                if let str = item.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty {
+                    rawNames.append(str)
+                }
+            }
+        } else if let single = args["group"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !single.isEmpty {
+            rawNames.append(single)
+        }
+
+        guard !rawNames.isEmpty else {
+            let validList = domainGroups.map(\.rawValue).joined(separator: ", ")
+            return LCAgentToolExecutionOutcome(
+                content: "Missing required parameter 'groups'. Pass one or more of: \(validList).",
+                isError: true
+            )
+        }
+
+        var newlyUnlocked: [LCAgentToolGroup] = []
+        var alreadyLoaded: [LCAgentToolGroup] = []
+        var invalidNames: [String] = []
+
+        for raw in rawNames {
+            let normalized = raw.lowercased()
+            if normalized == LCAgentToolGroup.core.rawValue {
+                alreadyLoaded.append(.core)
+                continue
+            }
+            guard let group = LCAgentToolGroup(rawValue: normalized) else {
+                invalidNames.append(raw)
+                continue
+            }
+            if loadedGroups.insert(group).inserted {
+                newlyUnlocked.append(group)
+            } else if !alreadyLoaded.contains(group) {
+                alreadyLoaded.append(group)
+            }
+        }
+
+        if newlyUnlocked.isEmpty && alreadyLoaded.isEmpty {
+            let validList = domainGroups.map(\.rawValue).joined(separator: ", ")
+            return LCAgentToolExecutionOutcome(
+                content: "Unknown toolset group(s): \(invalidNames.joined(separator: ", ")). Valid groups: \(validList).",
+                isError: true
+            )
+        }
+
+        var lines: [String] = []
+        if !newlyUnlocked.isEmpty {
+            lines.append("Unlocked toolset group(s): \(newlyUnlocked.map(\.rawValue).joined(separator: ", ")).")
+            for group in newlyUnlocked {
+                let names = allTools.filter { $0.group == group }.map(\.name).sorted()
+                lines.append("- \(group.rawValue) (\(names.count) tools): \(names.joined(separator: ", "))")
+            }
+        }
+        if !alreadyLoaded.isEmpty {
+            lines.append("Already active: \(alreadyLoaded.map(\.rawValue).joined(separator: ", ")).")
+        }
+        if !invalidNames.isEmpty {
+            lines.append("Ignored unknown group(s): \(invalidNames.joined(separator: ", ")).")
+        }
+        lines.append("These tools are now available starting on the next turn.")
+        return LCAgentToolExecutionOutcome(content: lines.joined(separator: "\n"))
+    }
+}

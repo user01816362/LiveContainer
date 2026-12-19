@@ -62,22 +62,87 @@
     return nil;
 }
 
+static BOOL LCIsAgentOverlayWindow(UIWindow * _Nullable window) {
+    if (!window) {
+        return NO;
+    }
+    Class overlayClass = NSClassFromString(@"LCAgentOverlayWindow");
+    return overlayClass != Nil && [window isKindOfClass:overlayClass];
+}
+
+static UIWindow * _Nullable LCPrimaryHostWindowInScene(UIWindowScene * _Nullable windowScene) {
+    if (!windowScene) {
+        return nil;
+    }
+    if (windowScene.keyWindow && !LCIsAgentOverlayWindow(windowScene.keyWindow) && windowScene.keyWindow.rootViewController) {
+        return windowScene.keyWindow;
+    }
+    for (UIWindow *window in windowScene.windows) {
+        if (LCIsAgentOverlayWindow(window)) {
+            continue;
+        }
+        if (window.isKeyWindow && window.rootViewController) {
+            return window;
+        }
+    }
+    for (UIWindow *window in windowScene.windows) {
+        if (LCIsAgentOverlayWindow(window)) {
+            continue;
+        }
+        if (!window.isHidden && window.windowLevel == UIWindowLevelNormal && window.rootViewController) {
+            return window;
+        }
+    }
+    for (UIWindow *window in windowScene.windows) {
+        if (LCIsAgentOverlayWindow(window)) {
+            continue;
+        }
+        if (window.rootViewController) {
+            return window;
+        }
+    }
+    return nil;
+}
+
 + (void)launchMultitaskGuestApp:(nonnull NSString *)displayName completionHandler:(void (^ _Nullable)(NSNumber * _Nullable pid, NSError * _Nullable error))completionHandler {
+    NSUserDefaults *lcUserDefaults = NSUserDefaults.standardUserDefaults;
+    NSString *bundleId = [lcUserDefaults stringForKey:@"selected"];
+    NSString *dataUUID = [lcUserDefaults stringForKey:@"selectedContainer"];
+    
+    [lcUserDefaults removeObjectForKey:@"selected"];
+    [lcUserDefaults removeObjectForKey:@"selectedContainer"];
+    
+    BOOL defaultMaximized = [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
+    [self launchMultitaskGuestApp:(bundleId ?: @"")
+                      displayName:displayName
+                         dataUUID:(dataUUID ?: @"")
+                        debugMode:NO
+                   startMaximized:defaultMaximized
+                     collapseDock:NO
+                completionHandler:completionHandler];
+}
+
++ (void)launchMultitaskGuestApp:(nonnull NSString *)bundleId
+                    displayName:(nonnull NSString *)displayName
+                       dataUUID:(nonnull NSString *)dataUUID
+                      debugMode:(BOOL)debugMode
+                 startMaximized:(BOOL)startMaximized
+                   collapseDock:(BOOL)collapseDock
+              completionHandler:(void (^ _Nullable)(NSNumber * _Nullable pid, NSError * _Nullable error))completionHandler {
     if(!self.liveProcessBundleIdentifier) {
         NSError *error = [NSError errorWithDomain:displayName code:2 userInfo:@{NSLocalizedDescriptionKey: @"LiveProcess extension not found. Please reinstall LiveContainer and select Keep Extensions"}];
         if (completionHandler) completionHandler(nil, error);
         return;
     }
-    
-    NSUserDefaults *lcUserDefaults = NSUserDefaults.standardUserDefaults;
-    NSString* bundleId = [lcUserDefaults stringForKey:@"selected"];
-    NSString* dataUUID = [lcUserDefaults stringForKey:@"selectedContainer"];
-    
-    [lcUserDefaults removeObjectForKey:@"selected"];
-    [lcUserDefaults removeObjectForKey:@"selectedContainer"];
+
+    if (bundleId.length == 0 || dataUUID.length == 0) {
+        NSError *error = [NSError errorWithDomain:@"LiveProcess" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Missing bundle identifier or container identifier."}];
+        if (completionHandler) completionHandler(nil, error);
+        return;
+    }
     
     dispatch_async(dispatch_get_main_queue(), ^{
-        if(UIApplication.sharedApplication.supportsMultipleScenes && [NSUserDefaults.lcSharedDefaults integerForKey:@"LCMultitaskMode"] == 1) {
+        if(!debugMode && !collapseDock && UIApplication.sharedApplication.supportsMultipleScenes && [NSUserDefaults.lcSharedDefaults integerForKey:@"LCMultitaskMode"] == 1) {
             [MultitaskWindowManager openAppWindowWithDisplayName:displayName dataUUID:dataUUID bundleId:bundleId pidCallback:completionHandler];
             MultitaskDockManager *dock = [MultitaskDockManager shared];
             [dock addRunningApp:displayName appUUID:dataUUID view:nil];
@@ -96,12 +161,32 @@
                 windowScene = candidate;
             }
         }
-        UIViewController *rootVC = windowScene.keyWindow.rootViewController ?: windowScene.windows.firstObject.rootViewController;
-        DecoratedAppSceneViewController *launcherView = [[DecoratedAppSceneViewController alloc] initWindowName:displayName bundleId:bundleId dataUUID:dataUUID rootVC:rootVC];
+        UIWindow *primaryHostWindow = LCPrimaryHostWindowInScene(windowScene);
+        UIViewController *rootVC = primaryHostWindow.rootViewController;
+        DecoratedAppSceneViewController *launcherView = [[DecoratedAppSceneViewController alloc] initWindowName:displayName
+                                                                                                       bundleId:bundleId
+                                                                                                       dataUUID:dataUUID
+                                                                                                      debugMode:debugMode
+                                                                                                      maximized:startMaximized
+                                                                                                         rootVC:rootVC];
         // Wire PID callback
         launcherView.pidAvailableHandler = completionHandler;
-        launcherView.view.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin;
-        launcherView.view.center = rootVC.view.center;
+        if (startMaximized && rootVC.view) {
+            launcherView.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            launcherView.view.frame = rootVC.view.bounds;
+        } else {
+            launcherView.view.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin;
+            launcherView.view.center = rootVC.view.center;
+        }
+
+        if (collapseDock) {
+            MultitaskDockManager *dock = [MultitaskDockManager shared];
+            if (!dock.isCollapsed) {
+                [dock toggleDockCollapse];
+            } else {
+                [dock notifyDockCollapseChanged];
+            }
+        }
     });
 }
 

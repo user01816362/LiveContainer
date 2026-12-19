@@ -123,7 +123,7 @@ static UIScreen *LCFallbackActiveScreen(void) {
         // when mutlitask with private app, we can restrict its sandbox to only its own container
         if (!isSharedApp) {
             NSURL *dataURL = [docURL URLByAppendingPathComponent:[NSString stringWithFormat:@"Data/Application/%@", dataUUID]];
-            NSURL *tweaksURL = [docURL URLByAppendingPathComponent:@"Tweaks"];
+            NSURL *modulesURL = [docURL URLByAppendingPathComponent:@"Modules"];
             NSData* bundleBookmark = [bundle.bundleURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
             if(bundleBookmark) {
                 [bookmarks addObject:bundleBookmark];
@@ -132,9 +132,9 @@ static UIScreen *LCFallbackActiveScreen(void) {
             if(containerBookmark) {
                 [bookmarks addObject:containerBookmark];
             }
-            NSData* tweaksBookmark = [tweaksURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
-            if(tweaksBookmark) {
-                [bookmarks addObject:tweaksBookmark];
+            NSData* modulesBookmark = [modulesURL bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
+            if(modulesBookmark) {
+                [bookmarks addObject:modulesBookmark];
             }
         }
     }

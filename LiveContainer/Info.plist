@@ -186,7 +186,7 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>The guest app is requesting for this permission.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>The guest app is requesting for this permission.</string>
+	<string>LiveContainer uses the microphone for Studio voice input and guest apps.</string>
 	<key>NSMotionUsageDescription</key>
 	<string>The guest app is requesting for this permission.</string>
 	<key>NSNearbyInteractionAllowOnceUsageDescription</key>
@@ -204,7 +204,7 @@
 	<key>NSSiriUsageDescription</key>
 	<string>The guest app is requesting for this permission.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>The guest app is requesting for this permission.</string>
+	<string>LiveContainer uses speech recognition for Studio voice-to-text input and guest apps.</string>
 	<key>NSUserTrackingUsageDescription</key>
 	<string>The guest app is requesting for this permission.</string>
 	<key>SBAppUsesLocalNotifications</key>

@@ -29,6 +29,13 @@ uint32_t dyld_get_sdk_version(const struct mach_header * _Null_unspecified mh);
 + (nullable NSURL *)archiveIPAWithBundleName:(nonnull NSString*)newBundleName includingExtraInfoDict:(nullable NSDictionary *)extraInfoDict error:(NSError * _Nullable * _Nullable)error;
 + (nullable NSData *)certificateData;
 + (void)launchMultitaskGuestApp:(nonnull NSString *)displayName completionHandler:(void (^ NS_SWIFT_SENDABLE _Nullable)(NSNumber * _Nullable pid, NSError * _Nullable error))completionHandler;
++ (void)launchMultitaskGuestApp:(nonnull NSString *)bundleId
+                    displayName:(nonnull NSString *)displayName
+                       dataUUID:(nonnull NSString *)dataUUID
+                      debugMode:(BOOL)debugMode
+                 startMaximized:(BOOL)startMaximized
+                   collapseDock:(BOOL)collapseDock
+              completionHandler:(void (^ NS_SWIFT_SENDABLE _Nullable)(NSNumber * _Nullable pid, NSError * _Nullable error))completionHandler;
 
 
 + (nullable NSProgress *)signAppBundleWithURL:(nonnull NSURL *)path completionHandler:(void (^ NS_SWIFT_SENDABLE _Nonnull)(BOOL success, NSError * _Nullable error))completionHandler;

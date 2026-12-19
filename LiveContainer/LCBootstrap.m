@@ -15,7 +15,7 @@
 #include <sys/mman.h>
 #include <stdlib.h>
 #include "../litehook/src/litehook.h"
-#import "Tweaks/Tweaks.h"
+#import "Hooks/Hooks.h"
 #include <mach-o/ldsyms.h>
 #if __has_include(<ptrauth.h>)
 #include <ptrauth.h>
@@ -408,6 +408,62 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
     return nil;
 }
 
+static BOOL LCBoolForKeyWithFallback(NSDictionary *dict, NSString *primaryKey, NSString *fallbackKey) {
+    if (![dict isKindOfClass:NSDictionary.class]) {
+        return NO;
+    }
+    id value = dict[primaryKey];
+    if (value != nil) {
+        return [value boolValue];
+    }
+    return [dict[fallbackKey] boolValue];
+}
+
+static void LCMigrateLegacyTweaksFolderAtBasePath(NSString *basePath) {
+    if (basePath.length == 0) {
+        return;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *legacyTweaksPath = [basePath stringByAppendingPathComponent:@"Tweaks"];
+    NSString *modulesPath = [basePath stringByAppendingPathComponent:@"Modules"];
+    BOOL legacyIsDir = NO;
+    if ([fm fileExistsAtPath:legacyTweaksPath isDirectory:&legacyIsDir] && legacyIsDir) {
+        NSString *legacyLoaderPath = [legacyTweaksPath stringByAppendingPathComponent:@"TweakLoader.dylib"];
+        if ([fm attributesOfItemAtPath:legacyLoaderPath error:nil] != nil) {
+            [fm removeItemAtPath:legacyLoaderPath error:nil];
+        }
+        BOOL modulesIsDir = NO;
+        BOOL modulesExists = [fm fileExistsAtPath:modulesPath isDirectory:&modulesIsDir];
+        if (!modulesExists) {
+            NSError *moveError = nil;
+            if (![fm moveItemAtPath:legacyTweaksPath toPath:modulesPath error:&moveError] && moveError) {
+                NSLog(@"[LCBootstrap] Failed to migrate Tweaks -> Modules at %@: %@", basePath, moveError);
+            }
+        } else if (modulesIsDir) {
+            NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:legacyTweaksPath error:nil];
+            for (NSString *item in items) {
+                NSString *src = [legacyTweaksPath stringByAppendingPathComponent:item];
+                if ([item isEqualToString:@"TweakLoader.dylib"]) {
+                    [fm removeItemAtPath:src error:nil];
+                    continue;
+                }
+                NSString *dst = [modulesPath stringByAppendingPathComponent:item];
+                if (![fm fileExistsAtPath:dst] && [fm attributesOfItemAtPath:dst error:nil] == nil) {
+                    [fm moveItemAtPath:src toPath:dst error:nil];
+                }
+            }
+            NSArray<NSString *> *remaining = [fm contentsOfDirectoryAtPath:legacyTweaksPath error:nil];
+            if (remaining.count == 0) {
+                [fm removeItemAtPath:legacyTweaksPath error:nil];
+            }
+        }
+    }
+    NSString *staleLoaderInModules = [modulesPath stringByAppendingPathComponent:@"TweakLoader.dylib"];
+    if ([fm attributesOfItemAtPath:staleLoaderInModules error:nil] != nil) {
+        [fm removeItemAtPath:staleLoaderInModules error:nil];
+    }
+}
+
 static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContainer, int argc, char *argv[]) {
     NSString *appError = nil;
     if([[lcUserDefaults objectForKey:@"LCWaitForDebugger"] boolValue]) {
@@ -501,27 +557,35 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     
     NSError *error;
 
-    // Setup tweak loader
-    NSString *tweakFolder = nil;
-    if (isSharedBundle) {
-        tweakFolder = [appGroupFolder.path  stringByAppendingPathComponent:@"Tweaks"];
-    } else {
-        tweakFolder = [docPath stringByAppendingPathComponent:@"Tweaks"];
+    // Migrate legacy Tweaks folders to Modules (idempotent) before setting up ModuleLoader
+    NSURL *migrationAppGroupBase = appGroupFolder ?: [[LCSharedUtils appGroupPath] URLByAppendingPathComponent:@"LiveContainer"];
+    if (migrationAppGroupBase.path.length > 0) {
+        LCMigrateLegacyTweaksFolderAtBasePath(migrationAppGroupBase.path);
     }
-    setenv("LC_GLOBAL_TWEAKS_FOLDER", tweakFolder.UTF8String, 1);
+    LCMigrateLegacyTweaksFolderAtBasePath(docPath);
+
+    // Setup module loader
+    NSString *moduleFolder = nil;
+    if (isSharedBundle) {
+        moduleFolder = [appGroupFolder.path stringByAppendingPathComponent:@"Modules"];
+    } else {
+        moduleFolder = [docPath stringByAppendingPathComponent:@"Modules"];
+    }
+    [fm createDirectoryAtPath:moduleFolder withIntermediateDirectories:YES attributes:nil error:nil];
+    setenv("LC_GLOBAL_MODULES_FOLDER", moduleFolder.UTF8String, 1);
     [LCSharedUtils cacheProcessEnvironmentPaths];
 
-    // Update TweakLoader symlink
-    NSString *tweakLoaderPath = [tweakFolder stringByAppendingPathComponent:@"TweakLoader.dylib"];
-    if (![fm fileExistsAtPath:tweakLoaderPath]) {
-        remove(tweakLoaderPath.UTF8String);
-        NSString *bundlePath = NSBundle.mainBundle.bundlePath;
-        if([bundlePath hasSuffix:@"PlugIns/LiveProcess.appex"]) {
+    // Update ModuleLoader symlink
+    NSString *moduleLoaderPath = [moduleFolder stringByAppendingPathComponent:@"ModuleLoader.dylib"];
+    if (![fm fileExistsAtPath:moduleLoaderPath]) {
+        remove(moduleLoaderPath.UTF8String);
+        NSString *lcBundlePath = NSBundle.mainBundle.bundlePath;
+        if([lcBundlePath hasSuffix:@"PlugIns/LiveProcess.appex"]) {
             // traverse back to LiveContainer.app
-            bundlePath = bundlePath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+            lcBundlePath = lcBundlePath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
         }
-        NSString *target = [bundlePath stringByAppendingPathComponent:@"Frameworks/TweakLoader.dylib"];
-        symlink(target.UTF8String, tweakLoaderPath.UTF8String);
+        NSString *target = [lcBundlePath stringByAppendingPathComponent:@"Frameworks/ModuleLoader.dylib"];
+        symlink(target.UTF8String, moduleLoaderPath.UTF8String);
     }
 
     // If JIT is enabled, bypass library validation so we can load arbitrary binaries
@@ -748,11 +812,17 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     BOOL hasPendingDebugKeys = ([lcSharedDefaults objectForKey:@"LCDebugPendingBundleID"] != nil ||
                                 [lcSharedDefaults objectForKey:@"LCDebugPendingRelativePath"] != nil);
     BOOL pendingMatched = NO;
-    if (isLiveProcess && pendingDebugBundleId.length > 0 && pendingDebugRelPath.length > 0) {
-        BOOL bundleIdMatches = [pendingDebugBundleId isEqualToString:appBundle.bundleIdentifier] ||
-            (lcGuestAppId.length > 0 && [pendingDebugBundleId isEqualToString:lcGuestAppId]);
-        BOOL relPathMatches = [pendingDebugRelPath isEqualToString:selectedApp];
-        pendingMatched = bundleIdMatches && relPathMatches;
+    if (pendingDebugBundleId.length > 0 || pendingDebugRelPath.length > 0) {
+        BOOL bundleIdMatches = (pendingDebugBundleId.length > 0) &&
+            ([pendingDebugBundleId isEqualToString:appBundle.bundleIdentifier] ||
+             (lcGuestAppId.length > 0 && [pendingDebugBundleId isEqualToString:lcGuestAppId]));
+        BOOL relPathMatches = (pendingDebugRelPath.length > 0) &&
+            [pendingDebugRelPath isEqualToString:selectedApp];
+        if (pendingDebugBundleId.length > 0 && pendingDebugRelPath.length > 0) {
+            pendingMatched = bundleIdMatches && relPathMatches;
+        } else {
+            pendingMatched = bundleIdMatches || relPathMatches;
+        }
     }
     if (hasPendingDebugKeys) {
         // Always consume/clear pending keys so stale or mismatched entries from an older/aborted
@@ -767,8 +837,10 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         setenv("LC_DEBUG_MODE", "1", 1);
     }
 
-    if(![guestAppInfo[@"dontInjectTweakLoader"] boolValue]) {
-        tweakLoaderLoaded = true;
+    BOOL dontInjectModuleLoader = LCBoolForKeyWithFallback(guestAppInfo, @"dontInjectModuleLoader", @"dontInjectTweakLoader");
+    BOOL dontLoadModuleLoader = LCBoolForKeyWithFallback(guestAppInfo, @"dontLoadModuleLoader", @"dontLoadTweakLoader");
+    if(!dontInjectModuleLoader) {
+        moduleLoaderLoaded = true;
     }
     
     // Preload executable to bypass RT_NOLOAD
@@ -798,20 +870,20 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         return appError;
     }
     
-    // Verify whether TweakLoader actually loaded via guest Mach-O LC_LOAD_DYLIB;
-    // unpatched binaries or dontInjectTweakLoader need explicit dlopen when debugging.
-    BOOL tweakLoaderSymbolPresent = (dlsym(RTLD_DEFAULT, "LCDebugAgentInitIfNeeded") != NULL);
-    if(([guestAppInfo[@"dontInjectTweakLoader"] boolValue] && ![guestAppInfo[@"dontLoadTweakLoader"] boolValue]) ||
-       (debugModeActive && !tweakLoaderSymbolPresent)) {
-        tweakLoaderLoaded = true;
-        NSString *tweakLoaderRelative = isLiveProcess ? @"../../Frameworks/TweakLoader.dylib" : @"Frameworks/TweakLoader.dylib";
-        NSString *tweakLoaderFullPath = [[lcMainBundle.bundlePath stringByAppendingPathComponent:tweakLoaderRelative] stringByStandardizingPath];
-        void *tlHandle = NULL;
+    // Verify whether ModuleLoader actually loaded via guest Mach-O LC_LOAD_DYLIB;
+    // unpatched binaries or dontInjectModuleLoader need explicit dlopen when debugging.
+    BOOL moduleLoaderSymbolPresent = (dlsym(RTLD_DEFAULT, "LCDebugAgentInitIfNeeded") != NULL);
+    if((dontInjectModuleLoader && !dontLoadModuleLoader) ||
+       (debugModeActive && !moduleLoaderSymbolPresent)) {
+        moduleLoaderLoaded = true;
+        NSString *moduleLoaderRelative = isLiveProcess ? @"../../Frameworks/ModuleLoader.dylib" : @"Frameworks/ModuleLoader.dylib";
+        NSString *moduleLoaderFullPath = [[lcMainBundle.bundlePath stringByAppendingPathComponent:moduleLoaderRelative] stringByStandardizingPath];
+        void *mlHandle = NULL;
         if([guestAppInfo[@"hideLiveContainer"] boolValue] || debugModeActive) {
-            tlHandle = dlopen(tweakLoaderFullPath.UTF8String, RTLD_LAZY|RTLD_GLOBAL);
+            mlHandle = dlopen(moduleLoaderFullPath.UTF8String, RTLD_LAZY|RTLD_GLOBAL);
         }
-        if (!tlHandle) {
-            tlHandle = dlopen("@loader_path/../TweakLoader.dylib", RTLD_LAZY|RTLD_GLOBAL);
+        if (!mlHandle) {
+            mlHandle = dlopen("@loader_path/../ModuleLoader.dylib", RTLD_LAZY|RTLD_GLOBAL);
         }
         if (debugModeActive) {
             void (*initDebugAgent)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "LCDebugAgentInitIfNeeded");
@@ -822,12 +894,12 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     }
     
     if(isSideStore) {
-        tweakLoaderLoaded = true;
-        dlopen([lcMainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/TweakLoader.dylib"].UTF8String, RTLD_LAZY|RTLD_GLOBAL);
+        moduleLoaderLoaded = true;
+        dlopen([lcMainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/ModuleLoader.dylib"].UTF8String, RTLD_LAZY|RTLD_GLOBAL);
     }
     
     if(sideStoreExist) {
-        if (!isLiveProcess && (isSideStore || ![guestAppInfo[@"dontInjectTweakLoader"] boolValue])) {
+        if (!isLiveProcess && (isSideStore || !dontInjectModuleLoader)) {
             dlopen([lcMainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/SideStoreSupport.framework/SideStoreSupport"].UTF8String, RTLD_LAZY);
         } else if (isLiveProcess && isSideStore) {
             dlopen([lcMainBundle.bundlePath stringByAppendingPathComponent:@"../../Frameworks/SideStoreSupport.framework/SideStoreSupport"].UTF8String, RTLD_LAZY);
@@ -859,6 +931,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         [LCSharedUtils cacheProcessEnvironmentPaths];
         unsetenv("LC_HOME_PATH");
         unsetenv("LP_HOME_PATH");
+        unsetenv("LC_GLOBAL_MODULES_FOLDER");
         unsetenv("LC_GLOBAL_TWEAKS_FOLDER");
         unsetenv("DYLD_INSERT_LIBRARIES");
     }
@@ -1099,22 +1172,28 @@ int LiveContainerMain(int argc, char *argv[]) {
         (void)dlopen("@executable_path/Frameworks/SideStoreSupport.framework/SideStoreSupport", RTLD_LAZY);
     }
 
-    if ([lcUserDefaults boolForKey:@"LCLoadTweaksToSelf"]) {
-        NSString *tweakFolder = nil;
+    BOOL loadModulesToSelf = ([lcUserDefaults objectForKey:@"LCLoadModulesToSelf"] != nil)
+        ? [lcUserDefaults boolForKey:@"LCLoadModulesToSelf"]
+        : [lcUserDefaults boolForKey:@"LCLoadTweaksToSelf"];
+    if (loadModulesToSelf) {
+        NSString *moduleFolder = nil;
         if (isSharedBundle) {
             NSURL *appGroupPath = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:[LCSharedUtils appGroupID]];
-            tweakFolder = [appGroupPath.path stringByAppendingPathComponent:@"LiveContainer/Tweaks"];
+            NSString *basePath = [appGroupPath.path stringByAppendingPathComponent:@"LiveContainer"];
+            LCMigrateLegacyTweaksFolderAtBasePath(basePath);
+            moduleFolder = [basePath stringByAppendingPathComponent:@"Modules"];
         } else {
             NSString *docPath = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject.path;
-            tweakFolder = [docPath stringByAppendingPathComponent:@"Tweaks"];
+            LCMigrateLegacyTweaksFolderAtBasePath(docPath);
+            moduleFolder = [docPath stringByAppendingPathComponent:@"Modules"];
         }
-        setenv("LC_GLOBAL_TWEAKS_FOLDER", tweakFolder.UTF8String, 1);
-    [LCSharedUtils cacheProcessEnvironmentPaths];
+        setenv("LC_GLOBAL_MODULES_FOLDER", moduleFolder.UTF8String, 1);
+        [LCSharedUtils cacheProcessEnvironmentPaths];
 #if TARGET_OS_MACCATALYST || TARGET_OS_SIMULATOR
         extern void DyldHookLoadableIntoProcess(void);
         DyldHookLoadableIntoProcess();
 #endif
-        dlopen("@executable_path/Frameworks/TweakLoader.dylib", RTLD_LAZY);
+        dlopen("@executable_path/Frameworks/ModuleLoader.dylib", RTLD_LAZY);
     }
 
     int (*LiveContainerSwiftUIMain)(void) = dlsym(LiveContainerSwiftUIHandle, "main");

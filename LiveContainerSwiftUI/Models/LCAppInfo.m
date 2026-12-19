@@ -39,6 +39,7 @@
                 @"LCPatchRevision",
                 @"LCOrignalBundleIdentifier",
                 @"LCDataUUID",
+                @"LCModuleFolder",
                 @"LCTweakFolder",
                 @"LCJITLessSignID",
                 @"LCSelectedLanguage",
@@ -161,7 +162,11 @@
     return _info[@"LCDataUUID"];
 }
 
-- (NSString*)tweakFolder {
+- (NSString*)moduleFolder {
+    NSString *folder = _info[@"LCModuleFolder"];
+    if (folder != nil) {
+        return folder;
+    }
     return _info[@"LCTweakFolder"];
 }
 
@@ -170,8 +175,13 @@
     [self save];
 }
 
-- (void)setTweakFolder:(NSString *)tweakFolder {
-    _info[@"LCTweakFolder"] = tweakFolder;
+- (void)setModuleFolder:(NSString *)moduleFolder {
+    if (moduleFolder != nil) {
+        _info[@"LCModuleFolder"] = moduleFolder;
+    } else {
+        [_info removeObjectForKey:@"LCModuleFolder"];
+    }
+    [_info removeObjectForKey:@"LCTweakFolder"];
     [self save];
 }
 
@@ -337,7 +347,7 @@
     NSString *execPath = [NSString stringWithFormat:@"%@/%@", appPath, _infoPlist[@"CFBundleExecutable"]];
     
     // Update patch
-    int currentPatchRev = 7;
+    int currentPatchRev = 8;
     bool needPatch = [info[@"LCPatchRevision"] intValue] < currentPatchRev;
     if (needPatch || forceSign) {
         // copy-delete-move to avoid EXC_BAD_ACCESS (SIGKILL - CODESIGNING)
@@ -372,10 +382,12 @@
         NSString *error = LCParseMachO(execPath.UTF8String, false, ^(const char *path, struct mach_header_64 *header, int fd, void* filePtr) {
             if(header->cputype == CPU_TYPE_ARM64) {
                 has64bitSlice |= YES;
-                int patchResult = LCPatchExecSlice(path, header, ![self dontInjectTweakLoader]);
-                if(patchResult & PATCH_EXEC_RESULT_NO_SPACE_FOR_TWEAKLOADER) {
-                    info[@"LCTweakLoaderCantInject"] = @YES;
-                    info[@"dontInjectTweakLoader"] = @YES;
+                int patchResult = LCPatchExecSlice(path, header, ![self dontInjectModuleLoader]);
+                if(patchResult & PATCH_EXEC_RESULT_NO_SPACE_FOR_MODULELOADER) {
+                    info[@"LCModuleLoaderCantInject"] = @YES;
+                    [info removeObjectForKey:@"LCTweakLoaderCantInject"];
+                    info[@"dontInjectModuleLoader"] = @YES;
+                    [info removeObjectForKey:@"dontInjectTweakLoader"];
                 }
                 if(patchResult & (PATCH_EXEC_RESULT_SEG_COUNT_MISMATCH | PATCH_EXEC_RESULT_MISALIGNED_LINKEDIT_STRING_POOL)) {
                     info[@"segCountMismatch"] = @YES;
@@ -628,33 +640,42 @@
     [self save];
 }
 
-- (bool)dontInjectTweakLoader {
-    if(_info[@"dontInjectTweakLoader"] != nil) {
+- (bool)dontInjectModuleLoader {
+    if(_info[@"dontInjectModuleLoader"] != nil) {
+        return [_info[@"dontInjectModuleLoader"] boolValue];
+    } else if(_info[@"dontInjectTweakLoader"] != nil) {
         return [_info[@"dontInjectTweakLoader"] boolValue];
     } else {
         return NO;
     }
 }
-- (void)setDontInjectTweakLoader:(bool)dontInjectTweakLoader {
-    if([_info[@"dontInjectTweakLoader"] boolValue] == dontInjectTweakLoader) {
+- (void)setDontInjectModuleLoader:(bool)dontInjectModuleLoader {
+    bool currentVal = [self dontInjectModuleLoader];
+    if(currentVal == dontInjectModuleLoader && _info[@"dontInjectModuleLoader"] != nil && _info[@"dontInjectTweakLoader"] == nil) {
         return;
     }
-    
-    _info[@"dontInjectTweakLoader"] = [NSNumber numberWithBool:dontInjectTweakLoader];
-    // we have to update patch to achieve this
-    _info[@"LCPatchRevision"] = @(-1);
+
+    _info[@"dontInjectModuleLoader"] = [NSNumber numberWithBool:dontInjectModuleLoader];
+    [_info removeObjectForKey:@"dontInjectTweakLoader"];
+    if(currentVal != dontInjectModuleLoader) {
+        // we have to update patch to achieve this
+        _info[@"LCPatchRevision"] = @(-1);
+    }
     [self save];
 }
 
-- (bool)dontLoadTweakLoader {
-    if(_info[@"dontLoadTweakLoader"] != nil) {
+- (bool)dontLoadModuleLoader {
+    if(_info[@"dontLoadModuleLoader"] != nil) {
+        return [_info[@"dontLoadModuleLoader"] boolValue];
+    } else if(_info[@"dontLoadTweakLoader"] != nil) {
         return [_info[@"dontLoadTweakLoader"] boolValue];
     } else {
         return NO;
     }
 }
-- (void)setDontLoadTweakLoader:(bool)dontLoadTweakLoader {
-    _info[@"dontLoadTweakLoader"] = [NSNumber numberWithBool:dontLoadTweakLoader];
+- (void)setDontLoadModuleLoader:(bool)dontLoadModuleLoader {
+    _info[@"dontLoadModuleLoader"] = [NSNumber numberWithBool:dontLoadModuleLoader];
+    [_info removeObjectForKey:@"dontLoadTweakLoader"];
     [self save];
 }
 
@@ -1112,12 +1133,16 @@
     [self save];
 }
 
-- (bool)exportTweakSymbolsGlobally {
+- (bool)exportModuleSymbolsGlobally {
+    if (_info[@"exportModuleSymbolsGlobally"] != nil) {
+        return [_info[@"exportModuleSymbolsGlobally"] boolValue];
+    }
     return [_info[@"exportTweakSymbolsGlobally"] boolValue];
 }
 
-- (void)setExportTweakSymbolsGlobally:(bool)exportTweakSymbolsGlobally {
-    _info[@"exportTweakSymbolsGlobally"] = @(exportTweakSymbolsGlobally);
+- (void)setExportModuleSymbolsGlobally:(bool)exportModuleSymbolsGlobally {
+    _info[@"exportModuleSymbolsGlobally"] = @(exportModuleSymbolsGlobally);
+    [_info removeObjectForKey:@"exportTweakSymbolsGlobally"];
     [self save];
 }
 

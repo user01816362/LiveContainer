@@ -77,7 +77,7 @@ struct LCProfileAuditReport: Sendable {
         var title: String {
             switch self {
             case .disabled: return "Spoof Inactive — Host Exposed"
-            case .bypassExposed: return "TweakLoader Disabled — All Hooks Bypassed"
+            case .bypassExposed: return "ModuleLoader Disabled — All Hooks Bypassed"
             case .leaksDetected: return "Real Device Data Leaks Detected"
             case .risksPresent: return "Consistency Risks Found"
             case .protectedAndCoherent: return "Protected & Coherent"
@@ -142,7 +142,7 @@ enum LCProfileLeakAnalyzer {
     }
 
     /// Evaluates a container configuration and returns a full three-vector audit report.
-    static func analyze(container: LCContainer, dontInjectTweakLoader: Bool) -> LCProfileAuditReport {
+    static func analyze(container: LCContainer, dontInjectModuleLoader: Bool) -> LCProfileAuditReport {
         var findings: [LCProfileLeakFinding] = []
         let telemetry = container.loadTelemetrySnapshot()
         let hostMachine = (telemetry?.realHostMachine.isEmpty == false ? telemetry?.realHostMachine : nil) ?? currentHostMachine()
@@ -157,8 +157,8 @@ enum LCProfileLeakAnalyzer {
             hwMachine: container.spoofHardwareModel
         )
 
-        if dontInjectTweakLoader {
-            let detail = "Don't Inject TweakLoader is enabled in App Settings, so runtime network, WebKit, and kernel hooks never load."
+        if dontInjectModuleLoader {
+            let detail = "Don't Inject ModuleLoader is enabled in App Settings, so runtime network, WebKit, and kernel hooks never load."
             findings.append(LCProfileLeakFinding(vector: .network, severity: .critical, title: "Network Hooks Bypassed", detail: detail, isAutoFixable: false))
             findings.append(LCProfileLeakFinding(vector: .webkit, severity: .critical, title: "WebKit Hooks Bypassed", detail: detail, isAutoFixable: false))
             findings.append(LCProfileLeakFinding(vector: .hardware, severity: .critical, title: "Hardware & OS Hooks Bypassed", detail: detail, isAutoFixable: false))

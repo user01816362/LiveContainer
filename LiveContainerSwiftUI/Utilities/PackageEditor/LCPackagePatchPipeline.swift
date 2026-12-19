@@ -9,7 +9,8 @@ import Foundation
 /// `.deb`/`.dylib`/`.framework` injection with Substrate/ElleKit/sibling remapping,
 /// metadata/plist updates, LiveContainer unpatching, code-signature stripping, and IPA zipping.
 enum LCPackagePatchPipeline {
-    private nonisolated static let liveContainerTweaksRPath = "@executable_path/../../Tweaks"
+    private nonisolated static let liveContainerModulesRPath = "@executable_path/../../Modules"
+    private nonisolated static let legacyLiveContainerTweaksRPath = "@executable_path/../../Tweaks"
 
     static func applyEdits(
         plan: LCPackageEditPlan,
@@ -39,10 +40,10 @@ enum LCPackagePatchPipeline {
                 fileManager: fm
             )
 
-            // Step 2: Unpack, embed, remap, and inject queued tweaks
-            if !plan.queuedTweaks.isEmpty {
-                progress?(LCPackageProgress(fraction: 0.48, stage: "Injecting tweaks & dependencies…"))
-                try injectQueuedTweaks(
+            // Step 2: Unpack, embed, remap, and inject queued modules
+            if !plan.queuedModules.isEmpty {
+                progress?(LCPackageProgress(fraction: 0.48, stage: "Injecting modules & dependencies…"))
+                try injectQueuedModules(
                     plan: plan,
                     stagedAppURL: stagedAppURL,
                     mainExecURL: mainExecURL,
@@ -133,9 +134,9 @@ enum LCPackagePatchPipeline {
         }
     }
 
-    // MARK: - Tweak Unpack, Remap & Injection
+    // MARK: - Module Unpack, Remap & Injection
 
-    private nonisolated static func injectQueuedTweaks(
+    private nonisolated static func injectQueuedModules(
         plan: LCPackageEditPlan,
         stagedAppURL: URL,
         mainExecURL: URL,
@@ -144,7 +145,7 @@ enum LCPackagePatchPipeline {
         let frameworksDir = stagedAppURL.appendingPathComponent("Frameworks", isDirectory: true)
         try fm.createDirectory(at: frameworksDir, withIntermediateDirectories: true)
 
-        let unpackWorkRoot = fm.temporaryDirectory.appendingPathComponent("LCTweakWork-\(UUID().uuidString)", isDirectory: true)
+        let unpackWorkRoot = fm.temporaryDirectory.appendingPathComponent("LCModuleWork-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: unpackWorkRoot, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: unpackWorkRoot) }
 
@@ -161,24 +162,24 @@ enum LCPackagePatchPipeline {
         var embeddedFrameworkMap: [String: String] = [:] // "Foo.framework" -> "@rpath/Foo.framework/Foo"
         var needsSubstrateFramework = false
 
-        for (index, tweak) in plan.queuedTweaks.enumerated() {
-            let needsScope = tweak.sourceURL.startAccessingSecurityScopedResource()
+        for (index, module) in plan.queuedModules.enumerated() {
+            let needsScope = module.sourceURL.startAccessingSecurityScopedResource()
             defer {
                 if needsScope {
-                    tweak.sourceURL.stopAccessingSecurityScopedResource()
+                    module.sourceURL.stopAccessingSecurityScopedResource()
                 }
             }
 
-            let perTweakDir = unpackWorkRoot.appendingPathComponent("tweak_\(index)", isDirectory: true)
-            try fm.createDirectory(at: perTweakDir, withIntermediateDirectories: true)
-            let payloads = try LCTweakDependencyResolver.unpackTweakSynchronously(
-                from: tweak.sourceURL,
-                kind: tweak.kind,
-                into: perTweakDir,
+            let perModuleDir = unpackWorkRoot.appendingPathComponent("module_\(index)", isDirectory: true)
+            try fm.createDirectory(at: perModuleDir, withIntermediateDirectories: true)
+            let payloads = try LCModuleDependencyResolver.unpackModuleSynchronously(
+                from: module.sourceURL,
+                kind: module.kind,
+                into: perModuleDir,
                 fileManager: fm
             )
 
-            if tweak.needsElleKit {
+            if module.needsElleKit {
                 needsSubstrateFramework = true
             }
 
@@ -191,7 +192,7 @@ enum LCPackagePatchPipeline {
             }
 
             for dylibURL in payloads.dylibs {
-                let fileName = LCTweakFormatDetector.strippedDisabledSuffix(dylibURL.lastPathComponent)
+                let fileName = LCModuleFormatDetector.strippedDisabledSuffix(dylibURL.lastPathComponent)
                 let destURL = frameworksDir.appendingPathComponent(fileName)
                 if fm.fileExists(atPath: destURL.path) {
                     try fm.removeItem(at: destURL)
@@ -203,13 +204,13 @@ enum LCPackagePatchPipeline {
                     binaryURL: destURL,
                     injectLoadPath: rpathRef,
                     installNameID: rpathRef,
-                    weakLink: tweak.weakLink,
-                    injectIntoExtensions: tweak.injectIntoExtensions
+                    weakLink: module.weakLink,
+                    injectIntoExtensions: module.injectIntoExtensions
                 ))
             }
 
             for fwURL in payloads.frameworks {
-                let fwName = LCTweakFormatDetector.strippedDisabledSuffix(fwURL.lastPathComponent)
+                let fwName = LCModuleFormatDetector.strippedDisabledSuffix(fwURL.lastPathComponent)
                 let destFWURL = frameworksDir.appendingPathComponent(fwName, isDirectory: true)
                 if fm.fileExists(atPath: destFWURL.path) {
                     try fm.removeItem(at: destFWURL)
@@ -222,8 +223,8 @@ enum LCPackagePatchPipeline {
                         binaryURL: fwExecURL,
                         injectLoadPath: rpathRef,
                         installNameID: rpathRef,
-                        weakLink: tweak.weakLink,
-                        injectIntoExtensions: tweak.injectIntoExtensions
+                        weakLink: module.weakLink,
+                        injectIntoExtensions: module.injectIntoExtensions
                     ))
                 }
             }
@@ -241,7 +242,7 @@ enum LCPackagePatchPipeline {
             }
         }
 
-        // Auto-embed bundled ElleKit (`CydiaSubstrate.framework`) whenever any injected tweak links Substrate/ElleKit.
+        // Auto-embed bundled ElleKit (`CydiaSubstrate.framework`) whenever any injected module links Substrate/ElleKit.
         let destSubstrateURL = frameworksDir.appendingPathComponent("CydiaSubstrate.framework", isDirectory: true)
         if needsSubstrateFramework && !fm.fileExists(atPath: destSubstrateURL.path) {
             let hostSubstrateURL = Bundle.main.bundleURL
@@ -252,7 +253,10 @@ enum LCPackagePatchPipeline {
             }
             try fm.copyItem(at: hostSubstrateURL, to: destSubstrateURL)
             if let substrateExec = LCBoundedFileReader.resolveMachOExecutableURL(for: destSubstrateURL) {
-                if let err = LCMachORemoveRPathAtPath(substrateExec.path, liveContainerTweaksRPath) {
+                if let err = LCMachORemoveRPathAtPath(substrateExec.path, liveContainerModulesRPath) {
+                    throw err
+                }
+                if let err = LCMachORemoveRPathAtPath(substrateExec.path, legacyLiveContainerTweaksRPath) {
                     throw err
                 }
                 if let err = LCMachOStripCodeSignatureAtPath(substrateExec.path) {
@@ -264,9 +268,12 @@ enum LCPackagePatchPipeline {
             }
         }
 
-        // Clean & remap every embedded tweak dylib/framework binary.
+        // Clean & remap every embedded module dylib/framework binary.
         for item in embeddedBinaries {
-            if let err = LCMachORemoveRPathAtPath(item.binaryURL.path, liveContainerTweaksRPath) {
+            if let err = LCMachORemoveRPathAtPath(item.binaryURL.path, liveContainerModulesRPath) {
+                throw err
+            }
+            if let err = LCMachORemoveRPathAtPath(item.binaryURL.path, legacyLiveContainerTweaksRPath) {
                 throw err
             }
             if let err = LCMachOSetDylibIDAtPath(item.binaryURL.path, item.installNameID) {
@@ -278,8 +285,8 @@ enum LCPackagePatchPipeline {
                     let oldPath = dep.path
                     var replacementPath: String? = nil
 
-                    if LCTweakDependencyResolver.isSubstrateAlias(oldPath) {
-                        replacementPath = LCTweakDependencyResolver.canonicalSubstrateLoadPath
+                    if LCModuleDependencyResolver.isSubstrateAlias(oldPath) {
+                        replacementPath = LCModuleDependencyResolver.canonicalSubstrateLoadPath
                     } else if let fwFolder = oldPath.split(separator: "/").first(where: { $0.hasSuffix(".framework") }),
                               let mappedFW = embeddedFrameworkMap[String(fwFolder)] {
                         replacementPath = mappedFW
@@ -316,9 +323,7 @@ enum LCPackagePatchPipeline {
             throw err
         }
 
-        // Only inject top-level libraries? Wait: inject all dylibs/frameworks requested by the queued tweak
-        // (skipping helper frameworks if another binary in the same tweak links them is ideal, or inject safely;
-        // deduplication makes repeated injects safe, and we avoid double-injecting sibling support frameworks that are already linked by the tweak itself).
+        // Deduplication makes repeated injects safe, and we avoid double-injecting sibling support frameworks that are already linked by the module itself.
         var siblingLinkedSet = Set<String>()
         for item in embeddedBinaries {
             if let ctx = try? LCMachOParser.parseSliceContext(at: item.binaryURL) {
@@ -340,7 +345,7 @@ enum LCPackagePatchPipeline {
 
         for item in embeddedBinaries {
             // Skip directly injecting a supporting framework (like Orion.framework) into the main executable if
-            // another injected tweak already links it cleanly via `@rpath/...`.
+            // another injected module already links it cleanly via `@rpath/...`.
             let isSupportingFramework = item.binaryURL.deletingLastPathComponent().pathExtension.lowercased() == "framework"
                 && siblingLinkedSet.contains(item.injectLoadPath)
             if isSupportingFramework {

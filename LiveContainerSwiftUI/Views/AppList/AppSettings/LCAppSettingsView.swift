@@ -126,18 +126,18 @@ struct LCAppSettingsView: View {
                 }
                 if !model.uiIsShared {
                     Menu {
-                        Picker(selection: $model.uiTweakFolder , label: Text("")) {
+                        Picker(selection: $model.uiModuleFolder , label: Text("")) {
                             Label("lc.common.none".loc, systemImage: "nosign").tag(Optional<String>(nil))
-                            ForEach(sharedModel.tweakFolderNames, id:\.self) { folderName in
+                            ForEach(sharedModel.moduleFolderNames, id:\.self) { folderName in
                                 Text(folderName).tag(Optional(folderName))
                             }
                         }
                     } label: {
                         HStack {
-                            Text("lc.appSettings.tweakFolder".loc)
+                            Text("lc.appSettings.moduleFolder".loc)
                                 .foregroundColor(.primary)
                             Spacer()
-                            Text(model.uiTweakFolder == nil ? "None" : model.uiTweakFolder!)
+                            Text(model.uiModuleFolder == nil ? "None" : model.uiModuleFolder!)
                                 .multilineTextAlignment(.trailing)
                         }
                     }
@@ -145,10 +145,10 @@ struct LCAppSettingsView: View {
                     
                 } else {
                     HStack {
-                        Text("lc.appSettings.tweakFolder".loc)
+                        Text("lc.appSettings.moduleFolder".loc)
                             .foregroundColor(.primary)
                         Spacer()
-                        Text(model.uiTweakFolder == nil ? "lc.common.none".loc : model.uiTweakFolder!)
+                        Text(model.uiModuleFolder == nil ? "lc.common.none".loc : model.uiModuleFolder!)
                             .foregroundColor(.gray)
                             .multilineTextAlignment(.trailing)
                     }
@@ -415,16 +415,16 @@ struct LCAppSettingsView: View {
                     Text("lc.appSettings.hideLiveContainer".loc)
                 }
 
-                Toggle(isOn: $model.uiDontInjectTweakLoader) {
-                    Text("lc.appSettings.dontInjectTweakLoader".loc)
-                }.disabled(model.uiTweakLoaderInjectFailed)
+                Toggle(isOn: $model.uiDontInjectModuleLoader) {
+                    Text("lc.appSettings.dontInjectModuleLoader".loc)
+                }.disabled(model.uiModuleLoaderInjectFailed)
                 
-                if model.uiDontInjectTweakLoader {
-                    Toggle(isOn: $model.uiDontLoadTweakLoader) {
-                        Text("lc.appSettings.dontLoadTweakLoader".loc)
+                if model.uiDontInjectModuleLoader {
+                    Toggle(isOn: $model.uiDontLoadModuleLoader) {
+                        Text("lc.appSettings.dontLoadModuleLoader".loc)
                     }
                 } else {
-                    Toggle("Export Tweak Symbols Globally (RTLD_GLOBAL)", isOn: $model.uiExportTweakSymbolsGlobally)
+                    Toggle("Export Module Symbols Globally (RTLD_GLOBAL)", isOn: $model.uiExportModuleSymbolsGlobally)
                 }
                 
             } footer: {
@@ -914,11 +914,11 @@ struct LCAppSettingsView: View {
                 LCPath.lcGroupDataPath.appendingPathComponent(container.folderName)
             ))
         }
-        let tweakFolder = appInfo.tweakFolder
-        if let tweakFolder, !tweakFolder.isEmpty {
+        let moduleFolder = appInfo.moduleFolder
+        if let moduleFolder, !moduleFolder.isEmpty {
             moves.append((
-                LCPath.tweakPath.appendingPathComponent(tweakFolder),
-                LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder)
+                LCPath.modulePath.appendingPathComponent(moduleFolder),
+                LCPath.lcGroupModulePath.appendingPathComponent(moduleFolder)
             ))
         }
 
@@ -931,8 +931,8 @@ struct LCAppSettingsView: View {
             sharedModel.appDataFolderNames.removeAll(where: { $0 == container.folderName })
             container.isShared = true
         }
-        if let tweakFolder, !tweakFolder.isEmpty {
-            sharedModel.tweakFolderNames.removeAll(where: { $0 == tweakFolder })
+        if let moduleFolder, !moduleFolder.isEmpty {
+            sharedModel.moduleFolderNames.removeAll(where: { $0 == moduleFolder })
         }
 
         appInfo.setBundlePath(destinationBundleURL.path)
@@ -989,11 +989,11 @@ struct LCAppSettingsView: View {
                 LCPath.dataPath.appendingPathComponent(container.folderName)
             ))
         }
-        let tweakFolder = appInfo.tweakFolder
-        if let tweakFolder, !tweakFolder.isEmpty {
+        let moduleFolder = appInfo.moduleFolder
+        if let moduleFolder, !moduleFolder.isEmpty {
             moves.append((
-                LCPath.lcGroupTweakPath.appendingPathComponent(tweakFolder),
-                LCPath.tweakPath.appendingPathComponent(tweakFolder)
+                LCPath.lcGroupModulePath.appendingPathComponent(moduleFolder),
+                LCPath.modulePath.appendingPathComponent(moduleFolder)
             ))
         }
 
@@ -1005,9 +1005,9 @@ struct LCAppSettingsView: View {
         for container in model.uiContainers where container.storageBookMark == nil {
             sharedModel.appDataFolderNames.append(container.folderName)
         }
-        if let tweakFolder, !tweakFolder.isEmpty {
-            sharedModel.tweakFolderNames.append(tweakFolder)
-            model.uiTweakFolder = tweakFolder
+        if let moduleFolder, !moduleFolder.isEmpty {
+            sharedModel.moduleFolderNames.append(moduleFolder)
+            model.uiModuleFolder = moduleFolder
         }
 
         appInfo.setBundlePath(destinationBundleURL.path)
@@ -1308,8 +1308,8 @@ private func lcIsNoSuchFileError(_ error: Error) -> Bool {
 
 
 extension LCAppSettingsView : LCContainerViewDelegate {
-    func isTweakLoaderInjectionDisabled() -> Bool {
-        model.uiDontInjectTweakLoader
+    func isModuleLoaderInjectionDisabled() -> Bool {
+        model.uiDontInjectModuleLoader
     }
 
     func getBundleId() -> String {

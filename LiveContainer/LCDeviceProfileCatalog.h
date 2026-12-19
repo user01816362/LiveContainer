@@ -3,7 +3,7 @@
 //  LiveContainer
 //
 //  Canonical hardware specification catalog and shared feature-default policy
-//  used across LiveContainer UI (Swift) and TweakLoader runtime hooks (ObjC).
+//  used across LiveContainer UI (Swift) and ModuleLoader runtime hooks (ObjC).
 //
 
 #ifndef LC_DEVICE_PROFILE_CATALOG_H

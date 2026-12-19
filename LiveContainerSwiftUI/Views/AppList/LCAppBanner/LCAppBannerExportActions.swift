@@ -171,13 +171,13 @@ extension LCAppBannerViewController {
             return
         }
         let displayName = appInfo.displayName()
-        let tweakFolder = appInfo.tweakFolder
+        let moduleFolder = appInfo.moduleFolder
 
         do {
             let session = try await LCPackageStagingManager.stageInstalledApp(
                 bundlePath: bundlePath,
                 displayName: displayName,
-                tweakFolder: tweakFolder
+                moduleFolder: moduleFolder
             )
             await MainActor.run {
                 guard presentedViewController == nil else {
@@ -264,9 +264,9 @@ extension LCAppBannerViewController {
                         }
                     }
                 },
-                onCopyToTweaks: { [weak self] selectedItems in
+                onCopyToModules: { [weak self] selectedItems in
                     self?.dismiss(animated: true) {
-                        self?.presentCopyToTweaksDestination(selectedItems: selectedItems)
+                        self?.presentCopyToModulesDestination(selectedItems: selectedItems)
                     }
                 }
             )
@@ -292,20 +292,20 @@ extension LCAppBannerViewController {
     }
 
     @MainActor
-    private func presentCopyToTweaksDestination(selectedItems: [AppBinaryExportItem]) {
+    private func presentCopyToModulesDestination(selectedItems: [AppBinaryExportItem]) {
         guard !selectedItems.isEmpty else {
             showError("Select at least one item first.")
             return
         }
 
         let controller = UIHostingController(
-            rootView: LCTweaksCopyDestinationView(
+            rootView: LCModulesCopyDestinationView(
                 onClose: { [weak self] in
                     self?.dismiss(animated: true)
                 },
                 onCopyHere: { [weak self] destinationURL in
                     Task { [weak self] in
-                        await self?.copySelectedToTweaks(selectedItems: selectedItems, destinationFolderURL: destinationURL)
+                        await self?.copySelectedToModules(selectedItems: selectedItems, destinationFolderURL: destinationURL)
                     }
                 }
             )
@@ -315,12 +315,12 @@ extension LCAppBannerViewController {
         present(controller, animated: true)
     }
 
-    private func copySelectedToTweaks(selectedItems: [AppBinaryExportItem], destinationFolderURL: URL) async {
+    private func copySelectedToModules(selectedItems: [AppBinaryExportItem], destinationFolderURL: URL) async {
         do {
             let copiedURLs = try await Task.detached(priority: .userInitiated) {
                 try Self.copySelectedBinaryItems(selectedItems: selectedItems, to: destinationFolderURL)
             }.value
-            let patchWarnings = try await LCTweakInstallService.patchAndSignCopiedTweaks(at: copiedURLs, in: destinationFolderURL)
+            let patchWarnings = try await LCModuleInstallService.patchAndSignCopiedModules(at: copiedURLs, in: destinationFolderURL)
             await MainActor.run {
                 dismiss(animated: true) {
                     if let firstWarning = patchWarnings.first {
