@@ -170,9 +170,9 @@ enum LCDumpDeepDiffEngine {
         if let headerURL, let data = readSmallData(at: headerURL, maxBytes: maxHeaderBytes),
            let text = String(data: data, encoding: .utf8) {
             var methods = Set<String>()
-            text.enumerateLines { line, _ in
-                let t = line.trimmingCharacters(in: .whitespaces)
-                guard t.hasPrefix("- (") || t.hasPrefix("+ (") || t.hasPrefix("-(") || t.hasPrefix("+(") else { return }
+            for rawLine in text.split(whereSeparator: \.isNewline) {
+                let t = rawLine.trimmingCharacters(in: .whitespaces)
+                guard t.hasPrefix("- (") || t.hasPrefix("+ (") || t.hasPrefix("-(") || t.hasPrefix("+(") else { continue }
                 let clean = t.range(of: "//").map { t[..<$0.lowerBound].trimmingCharacters(in: .whitespaces) } ?? t
                 if !clean.isEmpty { methods.insert(clean) }
             }
@@ -230,9 +230,9 @@ enum LCDumpDeepDiffEngine {
         for name in ["urls.txt", "schemes.txt", "paths.txt", "identifiers.txt"] {
             guard let data = readSmallData(at: dir.appendingPathComponent(name), maxBytes: 4 * 1024 * 1024),
                   let text = String(data: data, encoding: .utf8) else { continue }
-            text.enumerateLines { line, stop in
-                if results.count >= maxScannedStrings { stop = true; return }
-                let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            for rawLine in text.split(whereSeparator: \.isNewline) {
+                if results.count >= maxScannedStrings { break }
+                let t = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !t.isEmpty && t.count <= 240 { results.insert(t) }
             }
         }
