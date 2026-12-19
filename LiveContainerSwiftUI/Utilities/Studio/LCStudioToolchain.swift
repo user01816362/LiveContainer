@@ -42,7 +42,7 @@ enum LCStudioBuildError: LocalizedError, Sendable {
         case .patchedDylibExecutableRejected:
             return "Refused to export standalone IPA: main executable is MH_DYLIB (LiveContainer-patched) instead of pristine MH_EXECUTE. Rebuild the project cleanly before exporting."
         case .remoteBuilderNotConfigured:
-            return "Remote Mac Xcode Builder URL is not configured. Open Build Settings to set a LAN/HTTPS builder URL."
+            return "Remote Mac Xcode Builder URL is not configured. Open Builder → Settings → Toolchain to set a LAN/HTTPS builder URL."
         case .remoteBuilderFailed(let detail):
             return "Remote builder failed: \(detail)"
         case .packagingFailed(let detail):
@@ -83,13 +83,19 @@ struct LCStudioToolchainAvailability: Equatable, Sendable {
             candidateURLs.append(toolchainDir.appendingPathComponent("libToolchainKit.dylib"))
         }
 
+        if let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let docsToolchainDir = documents.appendingPathComponent("StudioToolchain", isDirectory: true)
+            candidateURLs.append(docsToolchainDir.appendingPathComponent("LCToolchain.framework/LCToolchain"))
+            candidateURLs.append(docsToolchainDir.appendingPathComponent("libToolchainKit.dylib"))
+        }
+
         for candidate in candidateURLs {
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue {
                 return LCStudioToolchainAvailability(
                     onDeviceFrameworkPresent: true,
                     onDevicePath: candidate.path,
-                    description: "On-device Swift + ld64.lld toolchain available (\(candidate.lastPathComponent))."
+                    description: "On-Device Toolchain (LCToolchain) available (\(candidate.lastPathComponent))."
                 )
             }
         }
@@ -97,7 +103,7 @@ struct LCStudioToolchainAvailability: Equatable, Sendable {
         return LCStudioToolchainAvailability(
             onDeviceFrameworkPresent: false,
             onDevicePath: nil,
-            description: "Lean IPA build (no embedded LCToolchain.framework). Use a Remote Mac Xcode Builder over LAN or build the Studio IPA flavor via build-toolchain.yml."
+            description: "On-Device Toolchain (LCToolchain) is not installed. Download or import it in Builder → Settings → Toolchain, install LiveContainer+Studio.ipa, or configure Remote Mac Builder."
         )
     }
 }
@@ -146,6 +152,30 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
     let name = "On-Device Toolchain"
 
     private typealias OTCToolEntry = @convention(c) (Int32, UnsafePointer<UnsafePointer<CChar>?>?) -> Int32
+    private typealias OTCToolEntryV3 = @convention(c) (Int32, UnsafePointer<UnsafePointer<CChar>?>?, UnsafePointer<CChar>?) -> Int32
+    private typealias OTCLinkCanRunAgainFn = @convention(c) () -> Int32
+    private typealias OTCABIVersionFn = @convention(c) () -> Int32
+
+    private enum OTCToolInvoker {
+        case v2(OTCToolEntry)
+        case v3(OTCToolEntryV3, stripLeadingToolName: Bool)
+    }
+
+    private struct MacroPluginConfig: Sendable {
+        let inProcessServerPath: String?
+        let pluginsDirectoryPath: String?
+        let standalonePluginPaths: [String]
+        let macroOSCompatPath: String?
+
+        var cacheKeyTokens: [String] {
+            var tokens: [String] = []
+            if let inProcessServerPath { tokens.append("srv:\(inProcessServerPath)") }
+            if let pluginsDirectoryPath { tokens.append("dir:\(pluginsDirectoryPath)") }
+            tokens.append(contentsOf: standalonePluginPaths)
+            if let macroOSCompatPath { tokens.append("compat:\(macroOSCompatPath)") }
+            return tokens
+        }
+    }
 
     private static let executionQueue = DispatchQueue(
         label: "com.livecontainer.studio.ondevice-toolchain",
@@ -176,17 +206,19 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
 
         guard let dylibPath = resolvedDylibPath else {
             let guidance = """
-            On-device Swift compiler (`LCToolchain.framework` / `libToolchainKit.dylib`) is not bundled in this lean LiveContainer IPA.
+            On-Device Toolchain (LCToolchain) is not installed.
 
-            Choose either option to build Studio projects:
-            1. Remote Mac Xcode Builder (recommended for lean IPAs):
-               Open Build Settings, copy the Mac Companion Server Python script, run it on any Mac with Xcode 27 on your LAN, and enter its `http://<mac-ip>:8787` URL.
-            2. Studio IPA with Embedded On-Device Toolchain:
-               Trigger the manual `build-toolchain.yml` GitHub Actions workflow (`workflow_dispatch`) to compile `LCToolchain.xcframework` and package `LiveContainer+Toolchain.ipa`.
+            Choose an option to build projects:
+            1. Download On-Device Toolchain (LCToolchain):
+               Open Builder → Settings → Toolchain to check GitHub Releases or import LCToolchain.framework.zip, then sign it with your P12 certificate.
+            2. Install LiveContainer+Studio.ipa:
+               Use the LiveContainer+Studio.ipa build that embeds LCToolchain.framework directly.
+            3. Remote Mac Xcode Builder:
+               Open Builder → Settings → Toolchain, copy the Mac Companion Server Python script, run it on any Mac with Xcode on your LAN, and enter its `http://<mac-ip>:8787` URL.
             """
             let diag = LCStudioDiagnostic(
                 severity: .error,
-                message: "On-device toolchain not bundled in this lean IPA. Configure Remote Mac Xcode Builder in Build Settings or install the Studio IPA flavor from build-toolchain.yml."
+                message: "On-Device Toolchain (LCToolchain) is not installed. Download it in Builder → Settings → Toolchain, install LiveContainer+Studio.ipa, or configure Remote Mac Builder."
             )
             return LCStudioBuildResult(
                 projectId: project.id,
@@ -203,7 +235,7 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
         }
 
         guard let sdk else {
-            let msg = "No iOS SDK installed or resolved for SDK \(settings.sdkVersion). Open SDK Manager to import an iPhoneOS .sdk.zip archive."
+            let msg = "No iOS SDK installed or resolved for SDK \(settings.sdkVersion). Open Builder → SDKs to download or import an iPhoneOS .sdk.zip archive."
             return LCStudioBuildResult(
                 projectId: project.id,
                 succeeded: false,
@@ -313,6 +345,21 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
             return fail("No .swift, .c, .m, .mm, or .cpp source files found in project '\(project.name)'.")
         }
 
+        // AMFI safety check: never dlopen() an unsigned external binary or plugin dylib
+        let signatureGuard = LCToolchainManager.verifyExternalToolchainReadyForDlopen(binaryPath: dylibPath)
+        guard signatureGuard.ok else {
+            return fail(signatureGuard.reason ?? "On-Device Toolchain (LCToolchain) is unsigned or has an invalid code signature. Open Builder → Settings → Toolchain and tap Re-Sign with P12.")
+        }
+
+        let toolchainDir = URL(fileURLWithPath: dylibPath).deletingLastPathComponent()
+        let resourceDirPath = LCToolchainManager.resolveResourceDirPath(toolchainDir: toolchainDir)
+        let compilerRTPath = LCToolchainManager.resolveUnpackedCompilerRTPath(toolchainDir: toolchainDir)
+        let pluginConfig = discoverMacroPluginConfig(toolchainDir: toolchainDir, fileManager: fm)
+
+        if let macroCompatPath = pluginConfig.macroOSCompatPath {
+            _ = dlopen(macroCompatPath, RTLD_NOW | RTLD_GLOBAL | RTLD_NODELETE)
+        }
+
         guard let handle = dlopen(dylibPath, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE) else {
             let dlErr = dlerror().map { String(cString: $0) } ?? "Unknown dlopen failure"
             return fail("Failed to load on-device toolchain at '\(dylibPath)': \(dlErr)")
@@ -324,9 +371,33 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
             return fail("On-device toolchain binary is missing required C symbols (otc_frontend / otc_link): \(dlErr)")
         }
 
-        let otcFrontend = unsafeBitCast(frontendSym, to: OTCToolEntry.self)
-        let otcLink = unsafeBitCast(linkSym, to: OTCToolEntry.self)
-        let otcClang: OTCToolEntry? = dlsym(handle, "otc_clang").map { unsafeBitCast($0, to: OTCToolEntry.self) }
+        let otcLinkCanRunAgain: OTCLinkCanRunAgainFn? = dlsym(handle, "otc_link_can_run_again").map {
+            unsafeBitCast($0, to: OTCLinkCanRunAgainFn.self)
+        }
+        let abiVersion: Int32 = {
+            if let abiSym = dlsym(handle, "otc_abi_version") {
+                return unsafeBitCast(abiSym, to: OTCABIVersionFn.self)()
+            }
+            // Appwright's prebuilt `libToolchainKit.a` / `ruri1208/appwright` dylib exports
+            // 3-arg `(argc, argv, logPath)` `otc_frontend`/`otc_link` + `otc_link_can_run_again`
+            // (without `otc_clang` or `otc_abi_version`).
+            if otcLinkCanRunAgain != nil && dlsym(handle, "otc_clang") == nil {
+                return 3
+            }
+            return 2
+        }()
+
+        let otcFrontend: OTCToolInvoker = abiVersion >= 3
+            ? .v3(unsafeBitCast(frontendSym, to: OTCToolEntryV3.self), stripLeadingToolName: true)
+            : .v2(unsafeBitCast(frontendSym, to: OTCToolEntry.self))
+        let otcLink: OTCToolInvoker = abiVersion >= 3
+            ? .v3(unsafeBitCast(linkSym, to: OTCToolEntryV3.self), stripLeadingToolName: true)
+            : .v2(unsafeBitCast(linkSym, to: OTCToolEntry.self))
+        let otcClang: OTCToolInvoker? = dlsym(handle, "otc_clang").map { sym in
+            abiVersion >= 3
+                ? .v3(unsafeBitCast(sym, to: OTCToolEntryV3.self), stripLeadingToolName: false)
+                : .v2(unsafeBitCast(sym, to: OTCToolEntry.self))
+        }
 
         if options.clean {
             LCStudioIncrementalCache.clearCache(in: projectDir, fileManager: fm)
@@ -368,6 +439,7 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
                 minOS,
                 sdk.version,
                 settings.targetType.rawValue,
+                resourceDirPath ?? "",
             ] + settings.customCompilationConditions + settings.cFlags)
 
             let cPlan = LCStudioIncrementalCache.planPerFileCompilation(
@@ -398,6 +470,7 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
                     objectFileURL: objURL,
                     projectDir: projectDir,
                     extraHeaderDirs: extraHeaderDirs,
+                    resourceDirPath: resourceDirPath,
                     settings: settings,
                     optLevel: optLevel,
                     lowMemoryMode: lowMem,
@@ -424,7 +497,6 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
         // 2. Compile Swift sources via `otc_frontend`
         if !sources.swiftFiles.isEmpty {
             let swiftStart = Date()
-            let pluginPaths = discoverMacroPluginPaths(toolchainBinaryPath: dylibPath, fileManager: fm)
             let useWMO = !lowMem && sources.swiftFiles.count > 1
 
             let swiftFlagsKey = LCStudioIncrementalCache.hashFlags([
@@ -437,7 +509,8 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
                 sdk.version,
                 settings.targetType.rawValue,
                 bridgingHeaderURL?.path ?? "",
-            ] + settings.customCompilationConditions + settings.swiftFlags + pluginPaths)
+                resourceDirPath ?? "",
+            ] + settings.customCompilationConditions + settings.swiftFlags + pluginConfig.cacheKeyTokens)
 
             if useWMO {
                 let objectFileURL = objDir.appendingPathComponent("\(moduleName).o")
@@ -476,7 +549,8 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
                         moduleCacheURL: moduleCacheURL,
                         extraHeaderDirs: extraHeaderDirs,
                         bridgingHeaderURL: bridgingHeaderURL,
-                        macroPluginPaths: pluginPaths
+                        resourceDirPath: resourceDirPath,
+                        pluginConfig: pluginConfig
                     )
                     combinedLog += "=== swift-frontend (\(sdk.displayName), arm64-apple-ios\(minOS), jobs=\(effectiveJobs)) ===\n"
                     let (compileExit, compileOutput) = invokeCapturingStdIO(entry: otcFrontend, arguments: frontendArgs)
@@ -531,7 +605,8 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
                         moduleCacheURL: moduleCacheURL,
                         extraHeaderDirs: extraHeaderDirs,
                         bridgingHeaderURL: bridgingHeaderURL,
-                        macroPluginPaths: pluginPaths
+                        resourceDirPath: resourceDirPath,
+                        pluginConfig: pluginConfig
                     )
                     let (compileExit, compileOutput) = invokeCapturingStdIO(entry: otcFrontend, arguments: frontendArgs)
                     if !compileOutput.isEmpty {
@@ -561,6 +636,13 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
         }
 
         // 3. Link via `otc_link` (`ld64.lld`)
+        if let canRunAgain = otcLinkCanRunAgain, canRunAgain() == 0 {
+            return fail(
+                "On-device linker (ld64.lld) cannot run again in this process session. Relaunch LiveContainer to reset linker state, or switch to Remote Mac Builder in Builder → Settings → Toolchain.",
+                rawLog: combinedLog
+            )
+        }
+
         let linkStart = Date()
         options.onProgress?(0.75, "Linking \(moduleName)…")
         let linkedOutputURL: URL
@@ -581,6 +663,7 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
             settings: settings,
             linkJobs: effectiveJobs,
             needsCppRuntime: sources.hasCppSources,
+            compilerRTPath: compilerRTPath,
             minOS: minOS,
             sdk: sdk
         )
@@ -711,6 +794,7 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
         objectFileURL: URL,
         projectDir: URL,
         extraHeaderDirs: [URL],
+        resourceDirPath: String?,
         settings: LCStudioBuildSettings,
         optLevel: LCStudioOptimizationLevel,
         lowMemoryMode: Bool,
@@ -743,6 +827,11 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
             "-I", projectDir.appendingPathComponent("Sources", isDirectory: true).path,
             "-I", projectDir.appendingPathComponent("Headers", isDirectory: true).path,
         ]
+        if let resourceDirPath {
+            let clangResourceDir = URL(fileURLWithPath: resourceDirPath)
+                .appendingPathComponent("clang", isDirectory: true).path
+            args.append(contentsOf: ["-resource-dir", clangResourceDir])
+        }
         for headerDir in extraHeaderDirs {
             args.append(contentsOf: ["-I", headerDir.path])
         }
@@ -785,7 +874,8 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
         moduleCacheURL: URL,
         extraHeaderDirs: [URL],
         bridgingHeaderURL: URL?,
-        macroPluginPaths: [String]
+        resourceDirPath: String?,
+        pluginConfig: MacroPluginConfig
     ) -> [String] {
         var args: [String] = [
             "swift-frontend",
@@ -798,6 +888,10 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
             "-parse-as-library",
             "-enable-cross-import-overlays",
         ]
+
+        if let resourceDirPath {
+            args.append(contentsOf: ["-resource-dir", resourceDirPath])
+        }
 
         let swiftVer = settings.swiftLanguageVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         if !swiftVer.isEmpty {
@@ -839,8 +933,14 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
             args.append("-enable-testing")
         }
 
-        for pluginPath in macroPluginPaths {
-            args.append(contentsOf: ["-load-plugin-library", pluginPath])
+        if let serverPath = pluginConfig.inProcessServerPath,
+           let pluginsDirPath = pluginConfig.pluginsDirectoryPath {
+            args.append(contentsOf: ["-in-process-plugin-server-path", serverPath])
+            args.append(contentsOf: ["-plugin-path", pluginsDirPath])
+        } else {
+            for pluginPath in pluginConfig.standalonePluginPaths {
+                args.append(contentsOf: ["-load-plugin-library", pluginPath])
+            }
         }
 
         for rawFlag in settings.swiftFlags {
@@ -866,6 +966,7 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
         settings: LCStudioBuildSettings,
         linkJobs: Int,
         needsCppRuntime: Bool,
+        compilerRTPath: String?,
         minOS: String,
         sdk: LCInstalledSDK
     ) -> [String] {
@@ -878,6 +979,7 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
             "-L", "\(sdk.rootPath)/usr/lib",
             "-L", "\(sdk.rootPath)/usr/lib/swift",
             "-F", "\(sdk.rootPath)/System/Library/Frameworks",
+            "-headerpad_max_install_names",
             "-fixup_chains",
             "-adhoc_codesign",
             "-ObjC",
@@ -909,6 +1011,9 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
         ])
         if needsCppRuntime {
             args.append("-lc++")
+        }
+        if let compilerRTPath, !compilerRTPath.isEmpty {
+            args.append(compilerRTPath)
         }
 
         var linked = Set<String>(["Foundation", "UIKit", "SwiftUI"])
@@ -995,23 +1100,43 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
         return candidate
     }
 
-    private static func discoverMacroPluginPaths(toolchainBinaryPath: String, fileManager fm: FileManager) -> [String] {
-        let toolchainDir = URL(fileURLWithPath: toolchainBinaryPath).deletingLastPathComponent()
+    private static func discoverMacroPluginConfig(toolchainDir: URL, fileManager fm: FileManager) -> MacroPluginConfig {
         let pluginsDir = toolchainDir.appendingPathComponent("Plugins", isDirectory: true)
         guard let entries = try? fm.contentsOfDirectory(
             at: pluginsDir,
             includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return []
+            return MacroPluginConfig(
+                inProcessServerPath: nil,
+                pluginsDirectoryPath: nil,
+                standalonePluginPaths: [],
+                macroOSCompatPath: nil
+            )
         }
-        return entries
+
+        let dylibs = entries
             .filter { url in
                 let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 return vals?.isRegularFile == true && vals?.isSymbolicLink != true && url.pathExtension.lowercased() == "dylib"
             }
+            .sorted { $0.path < $1.path }
+
+        let serverURL = dylibs.first { $0.lastPathComponent == "libSwiftInProcPluginServer.dylib" }
+        let compatURL = dylibs.first { $0.lastPathComponent == "libMacroOSCompat.dylib" }
+        let standalone = dylibs
+            .filter {
+                let name = $0.lastPathComponent
+                return name != "libSwiftInProcPluginServer.dylib" && name != "libMacroOSCompat.dylib"
+            }
             .map(\.path)
-            .sorted()
+
+        return MacroPluginConfig(
+            inProcessServerPath: serverURL?.path,
+            pluginsDirectoryPath: dylibs.isEmpty ? nil : pluginsDir.path,
+            standalonePluginPaths: standalone,
+            macroOSCompatPath: compatURL?.path
+        )
     }
 
     private static func collectProjectSources(
@@ -1063,12 +1188,35 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
     }
 
     private static func invokeCapturingStdIO(
+        entry: OTCToolInvoker,
+        arguments: [String]
+    ) -> (exitCode: Int32, output: String) {
+        switch entry {
+        case .v3(let fn3, let stripLeadingToolName):
+            var effectiveArgs = arguments
+            if stripLeadingToolName, let first = effectiveArgs.first,
+               first == "swift-frontend" || first == "ld64.lld" {
+                effectiveArgs.removeFirst()
+            }
+            let logURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("lc-otc-\(UUID().uuidString).log")
+            defer { try? FileManager.default.removeItem(at: logURL) }
+            let code = runOnLargeStack { callCEntryV3(fn3, arguments: effectiveArgs, logPath: logURL.path) }
+            let output = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+            return (code, output)
+
+        case .v2(let fn2):
+            return invokeV2CapturingStdIO(entry: fn2, arguments: arguments)
+        }
+    }
+
+    private static func invokeV2CapturingStdIO(
         entry: OTCToolEntry,
         arguments: [String]
     ) -> (exitCode: Int32, output: String) {
         var pipeFDs: [Int32] = [0, 0]
         guard pipe(&pipeFDs) == 0 else {
-            let code = callCEntry(entry, arguments: arguments)
+            let code = runOnLargeStack { callCEntry(entry, arguments: arguments) }
             return (code, "")
         }
 
@@ -1082,7 +1230,7 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
             if savedErr >= 0 { close(savedErr) }
             close(readFD)
             close(writeFD)
-            let code = callCEntry(entry, arguments: arguments)
+            let code = runOnLargeStack { callCEntry(entry, arguments: arguments) }
             return (code, "")
         }
 
@@ -1118,7 +1266,7 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
         dup2(writeFD, STDERR_FILENO)
         close(writeFD)
 
-        let exitCode = callCEntry(entry, arguments: arguments)
+        let exitCode = runOnLargeStack { callCEntry(entry, arguments: arguments) }
 
         fflush(stdout)
         fflush(stderr)
@@ -1131,6 +1279,50 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
         let capturedData = outputBuffer.withLock { $0 }
         let text = String(decoding: capturedData, as: UTF8.self)
         return (exitCode, text)
+    }
+
+    private final class LargeStackInt32Box: @unchecked Sendable {
+        let work: () -> Int32
+        var result: Int32 = -1
+
+        init(_ work: @escaping () -> Int32) {
+            self.work = work
+        }
+    }
+
+    /// Runs LLVM/Swift/LLD entry points on a dedicated POSIX thread with a 32 MiB
+    /// stack so deep recursive AST/SIL/CodeGen passes never overflow GCD's 512 KiB stack.
+    private static func runOnLargeStack(
+        bytes: Int = 32 * 1024 * 1024,
+        _ work: @escaping () -> Int32
+    ) -> Int32 {
+        let box = LargeStackInt32Box(work)
+        var attr = pthread_attr_t()
+        guard pthread_attr_init(&attr) == 0 else {
+            return work()
+        }
+        defer { pthread_attr_destroy(&attr) }
+
+        let alignedSize = max(bytes, Int(PTHREAD_STACK_MIN))
+        guard pthread_attr_setstacksize(&attr, alignedSize) == 0 else {
+            return work()
+        }
+
+        let rawContext = Unmanaged.passRetained(box).toOpaque()
+        var threadID: pthread_t?
+        let createResult = pthread_create(&threadID, &attr, { ptr in
+            let workBox = Unmanaged<LargeStackInt32Box>.fromOpaque(ptr).takeRetainedValue()
+            workBox.result = workBox.work()
+            return nil
+        }, rawContext)
+
+        guard createResult == 0, let tid = threadID else {
+            Unmanaged<LargeStackInt32Box>.fromOpaque(rawContext).release()
+            return work()
+        }
+
+        pthread_join(tid, nil)
+        return box.result
     }
 
     private static func callCEntry(_ entry: OTCToolEntry, arguments: [String]) -> Int32 {
@@ -1147,6 +1339,25 @@ struct LCOnDeviceToolchainAdapter: LCStudioCompilerAdapter {
 
         return constPointers.withUnsafeBufferPointer { buffer in
             entry(Int32(arguments.count), buffer.baseAddress)
+        }
+    }
+
+    private static func callCEntryV3(_ entry: OTCToolEntryV3, arguments: [String], logPath: String) -> Int32 {
+        let dupStrings: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) }
+        defer {
+            for ptr in dupStrings {
+                if let ptr { free(ptr) }
+            }
+        }
+        var constPointers: [UnsafePointer<CChar>?] = dupStrings.map { ptr in
+            ptr.map { UnsafePointer($0) }
+        }
+        constPointers.append(nil)
+
+        return logPath.withCString { cLogPath in
+            constPointers.withUnsafeBufferPointer { buffer in
+                entry(Int32(arguments.count), buffer.baseAddress, cLogPath)
+            }
         }
     }
 }
@@ -2070,7 +2281,7 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         """LiveContainer Studio — Mac Companion LAN Xcode Builder
         Run on any Mac with Xcode 27 installed:
             python3 lc_studio_builder.py --port 8787 --token my-secret
-        Then enter http://<your-mac-lan-ip>:8787 in LiveContainer Studio Build Settings.
+        Then enter http://<your-mac-lan-ip>:8787 in Builder → Settings → Toolchain.
         """
         import argparse
         import base64
@@ -2624,7 +2835,7 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
             args = parser.parse_args()
             lan_ip = detect_lan_ip()
             print(f"LiveContainer Studio Mac Companion Builder listening on http://{lan_ip}:{args.port}")
-            print("Enter that URL in LiveContainer Studio -> Build Settings -> Remote Mac Xcode Builder.")
+            print("Enter that URL in Builder → Settings → Toolchain → Remote Mac Xcode Builder.")
             ThreadingHTTPServer((args.host, args.port), make_handler(args.token, args.auth_header)).serve_forever()
         """#
     }
@@ -3188,7 +3399,7 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
         let settings = loadSettings(for: projectId)
         guard settings.targetType == .app else {
             throw LCStudioBuildError.packagingFailed(
-                "Standalone IPA export is only available for iOS App targets (current target: \(settings.targetType.displayName)). Switch Target Type to iOS App in Build Settings."
+                "Standalone IPA export is only available for iOS App targets (current target: \(settings.targetType.displayName)). Switch Target Type to iOS App in Builder → Settings."
             )
         }
 

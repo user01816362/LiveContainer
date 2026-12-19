@@ -1,33 +1,51 @@
-# Optional manual workflow for building and publishing the prebuilt on-device
-# Swift + ld64.lld compiler bundle (`LCToolchain.xcframework`) used by
-# LiveContainer Studio IDE.
+# Manual workflow for building and publishing the prebuilt on-device
+# Swift + Clang + ld64.lld compiler bundle (`LCToolchain.framework` /
+# `LCToolchain.xcframework`) and standalone `LiveContainer+Studio.ipa`
+# used by LiveContainer Studio IDE.
 #
 # Triggered ONLY via `workflow_dispatch` so standard `push` / `pull_request`
 # builds in `build.yml` remain fast and produce the lean LiveContainer IPA.
 #
-# Architecture notes:
-#   - Cross-compiles `swift-frontend` + `lld` (`ld64.lld`) from `swift-6.4.2-RELEASE`
-#     as an iOS arm64 dynamic framework (`LCToolchain.framework`) exporting:
+# Architecture notes (grounded in Appwright's proven iOS arm64 toolchain pipeline
+# and Nyxian's in-process Clang driver/frontend pattern):
+#   - Cross-compiles LLVM+Clang+LLD, cmark, and `swift-frontend` (with
+#     Swift-in-Swift + static swift-syntax) from `swift-6.4.2-RELEASE` as a
+#     single thin arm64 iOS dynamic framework (`LCToolchain.framework`) exporting:
 #       * `int otc_frontend(int argc, const char * const *argv)`
+#       * `int otc_clang(int argc, const char * const *argv)`
 #       * `int otc_link(int argc, const char * const *argv)`
-#   - Applies the two upstream in-process compiler patches (pioneered by Appwright):
-#       1. Re-entrant `swift-frontend` driver entry point & reset of LLVM/Swift
-#          global state so repeated in-process compiles never call `exit()` or
-#          `posix_spawn()` inside the iOS sandbox.
-#       2. In-process `lld::macho::link` entry point with `exitLld` disabled and
-#          `lld::CommonLinkerContext::destroy()` cleanup between links.
-#   - Retags Xcode 27.2 Swift macro plugin dylibs (`ObservationMacros`,
-#     `SwiftUIMacros`, `SwiftDataMacros`, `TestingMacros`, `FoundationMacros`)
-#     from macOS Mach-O platform to iOS arm64 via `vtool -set-build-version ios`
-#     for on-device macro expansion.
+#       * `int otc_link_can_run_again(void)`
+#   - Applies the 2 required upstream patches with fail-fast verification:
+#       1. `swift/lib/CompilerSwiftSyntax/CMakeLists.txt`: adds
+#          `SWIFT_COMPILER_SWIFTSYNTAX_SHARED` option so swift-syntax links statically.
+#       2. `llvm-project/lld/MachO/InputFiles.cpp`: removes swiftlang's downstream
+#          3-line Mach-O platform killswitch so `lld::macho::link` links iOS objects.
+#   - Retags Xcode 27.2 Swift macro plugins, `libSwiftInProcPluginServer.dylib`,
+#     `libAppIntentSchemas.dylib`, and their `@rpath` `swift-syntax` closure to
+#     thin arm64 iOS binaries alongside `libMacroOSCompat.dylib` in `Plugins/`.
+#   - Bundles Clang builtin headers and LZFSE-compressed arm64 `libclang_rt.ios.a.lzfse`
+#     in `ResourceDir/` (zero raw `.a` archives or fat binaries for universal IPA signing).
 
 name: Studio - Build On-Device Toolchain
 
 on:
   workflow_dispatch:
     inputs:
+      build_mode:
+        description: Build mode (prebuilt_fast ~5m via prebuilt libToolchainKit.a, or from_source ~4h full Swift+Clang+LLD)
+        type: choice
+        required: true
+        default: 'prebuilt_fast'
+        options:
+          - 'prebuilt_fast'
+          - 'from_source'
+      prebuilt_toolchain_url:
+        description: Prebuilt Toolchain.zip URL containing libToolchainKit.a & libclang_rt.ios.a (used in prebuilt_fast mode)
+        type: string
+        required: false
+        default: 'https://github.com/ruri1208/appwright/releases/download/Test/Toolchain.zip'
       swift_tag:
-        description: Swift release tag to cross-compile
+        description: Swift release tag to cross-compile or label
         type: string
         required: true
         default: 'swift-6.4.2-RELEASE'
@@ -37,25 +55,25 @@ on:
         required: true
         default: '27.2'
       ios_min_version:
-        description: Minimum iOS deployment version for LCToolchain.xcframework
+        description: Minimum iOS deployment version for LCToolchain.framework
         type: string
         required: true
-        default: '27.0'
+        default: '17.0'
       release_tag:
-        description: GitHub Release tag for publishing LCToolchain.xcframework.zip
+        description: GitHub Release tag for publishing LCToolchain & LiveContainer+Studio.ipa
         type: string
         required: true
         default: 'studio-toolchain-6.4.2'
       publish_release:
-        description: Publish LCToolchain.xcframework.zip to GitHub Releases
+        description: Publish LCToolchain bundles & LiveContainer+Studio.ipa to GitHub Releases
         type: boolean
         required: false
         default: true
       build_studio_ipa:
-        description: Also archive a Studio-flavored LiveContainer+Toolchain.ipa
+        description: Also archive and package LiveContainer+Studio.ipa with LCToolchain.framework embedded
         type: boolean
         required: false
-        default: false
+        default: true
 
 concurrency:
   group: studio-toolchain-${{ inputs.swift_tag }}
@@ -66,13 +84,16 @@ permissions:
 
 jobs:
   build-toolchain:
-    name: Build LCToolchain.xcframework (${{ inputs.swift_tag }})
+    name: Build LCToolchain + Studio IPA (${{ inputs.swift_tag }})
     runs-on: xcode-27
     timeout-minutes: 360
     env:
+      BUILD_MODE: ${{ inputs.build_mode }}
+      PREBUILT_TOOLCHAIN_URL: ${{ inputs.prebuilt_toolchain_url }}
       SWIFT_TAG: ${{ inputs.swift_tag }}
       IOS_MIN_VERSION: ${{ inputs.ios_min_version }}
       FRAMEWORK_NAME: LCToolchain
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
     steps:
       - name: Select Xcode ${{ inputs.xcode_version }}
         uses: maxim-lobanov/setup-xcode@v1
@@ -81,246 +102,1116 @@ jobs:
 
       - name: Checkout LiveContainer
         uses: actions/checkout@v7
+        with:
+          submodules: recursive
 
       - name: Verify host toolchain & install build prerequisites
         run: |
+          set -euo pipefail
           TOOLCHAIN_WORK="$RUNNER_TEMP/lc-toolchain-work"
           echo "TOOLCHAIN_WORK=$TOOLCHAIN_WORK" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos --show-sdk-version
-          brew install cmake ninja sccache || true
+          brew install cmake ninja || true
+          cmake --version
+          ninja --version
           mkdir -p "$TOOLCHAIN_WORK/src" "$TOOLCHAIN_WORK/build" "$TOOLCHAIN_WORK/stage"
 
-      - name: Clone Swift & LLVM sources (${{ inputs.swift_tag }})
+      - name: Link LCToolchain.framework from prebuilt libToolchainKit.a (prebuilt_fast)
+        if: ${{ inputs.build_mode == 'prebuilt_fast' }}
         run: |
+          set -euo pipefail
+          IOS_SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          TRIPLE="arm64-apple-ios${IOS_MIN_VERSION}"
+          PREBUILT_DIR="$TOOLCHAIN_WORK/prebuilt"
+          OBJ_DIR="$PREBUILT_DIR/objects"
+          FW_DIR="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework"
+
+          rm -rf "$PREBUILT_DIR" "$FW_DIR"
+          mkdir -p "$PREBUILT_DIR/src" "$OBJ_DIR" "$FW_DIR/Plugins" "$FW_DIR/ResourceDir"
+
+          echo "Downloading prebuilt Toolchain.zip from $PREBUILT_TOOLCHAIN_URL"
+          curl -fL --retry 3 "$PREBUILT_TOOLCHAIN_URL" -o "$PREBUILT_DIR/Toolchain.zip"
+          ditto -x -k "$PREBUILT_DIR/Toolchain.zip" "$PREBUILT_DIR/src"
+
+          python3 - "$PREBUILT_DIR/src" "$OBJ_DIR" "$PREBUILT_DIR" <<'PY'
+          import os
+          import shutil
+          import sys
+
+          src_root, obj_dir, out_dir = sys.argv[1:4]
+          toolchain_archives = []
+          runtime_archives = []
+          for current, dirs, files in os.walk(src_root):
+              dirs[:] = [d for d in dirs if d != "__MACOSX"]
+              for fn in files:
+                  p = os.path.abspath(os.path.join(current, fn))
+                  low = fn.lower()
+                  if low in ("libtoolchainkit.a", "toolchainkit.a"):
+                      toolchain_archives.append(p)
+                  elif low == "libclang_rt.ios.a":
+                      runtime_archives.append(p)
+
+          assert len(toolchain_archives) == 1, f"Expected 1 libToolchainKit.a, found {len(toolchain_archives)}: {toolchain_archives}"
+          tc_archive = toolchain_archives[0]
+          print("Found libToolchainKit.a:", tc_archive)
+          if runtime_archives:
+              shutil.copy2(runtime_archives[0], os.path.join(out_dir, "libclang_rt.ios.a"))
+              print("Found libclang_rt.ios.a:", runtime_archives[0])
+
+          SYMBOL_TABLES = {"/", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED", "__.SYMDEF_64", "__.SYMDEF_64 SORTED"}
+          with open(tc_archive, "rb") as f:
+              data = f.read()
+          assert data[:8] == b"!<arch>\n", f"Invalid ar archive: {tc_archive}"
+
+          pos = 8
+          long_names = b""
+          count = 0
+          objects = []
+          while pos < len(data):
+              header = data[pos:pos + 60]
+              assert len(header) == 60 and header[58:60] == b"`\n", "Corrupt ar member header"
+              raw_name = header[:16].decode("ascii", errors="replace").strip()
+              size = int(header[48:58].decode("ascii").strip())
+              start = pos + 60
+              end = start + size
+              payload = data[start:end]
+              if raw_name == "//":
+                  long_names = payload
+              elif raw_name not in SYMBOL_TABLES:
+                  if raw_name.startswith("#1/"):
+                      nlen = int(raw_name[3:])
+                      name = payload[:nlen].decode("utf-8", errors="replace").rstrip("\0")
+                      payload = payload[nlen:]
+                  elif raw_name.startswith("/") and raw_name[1:].isdigit():
+                      off = int(raw_name[1:])
+                      fin = long_names.find(b"/\n", off)
+                      if fin < 0:
+                          fin = long_names.find(b"\0", off)
+                      name = long_names[off:fin].decode("utf-8", errors="replace")
+                  else:
+                      name = raw_name.rstrip("/")
+                  name = name.strip().rstrip("\0")
+                  if name not in SYMBOL_TABLES:
+                      count += 1
+                      safe = os.path.basename(name).replace("/", "_").replace("\\", "_")
+                      out_path = os.path.join(obj_dir, f"{count:06d}_{safe}.o")
+                      with open(out_path, "wb") as out_f:
+                          out_f.write(payload)
+                      objects.append(out_path)
+              pos = end + (end & 1)
+
+          print(f"Extracted {count} object files from libToolchainKit.a")
+          with open(os.path.join(out_dir, "objects.rsp"), "w") as rsp:
+              for o in objects:
+                  rsp.write('"' + o.replace("\\", "\\\\").replace('"', '\\"') + '"\n')
+          PY
+
+          # Export otc_abi_version() -> 3 (Appwright 3-arg `(argc, argv, logPath)` ABI)
+          cat <<'EOF' > "$PREBUILT_DIR/otc_abi_marker.c"
+          __attribute__((visibility("default")))
+          int otc_abi_version(void) { return 3; }
+          EOF
+          xcrun clang -c -O2 -target "$TRIPLE" -isysroot "$IOS_SDK_PATH" \
+            "$PREBUILT_DIR/otc_abi_marker.c" -o "$PREBUILT_DIR/otc_abi_marker.o"
+
+          xcrun --sdk iphoneos clang++ -dynamiclib \
+            -target "$TRIPLE" -isysroot "$IOS_SDK_PATH" -arch arm64 \
+            -install_name "@rpath/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME}" \
+            -Wl,-rpath,@loader_path/Plugins \
+            -Wl,-rpath,/usr/lib/swift \
+            -Wl,-dead_strip \
+            -Wl,-exported_symbol,_otc_frontend \
+            -Wl,-exported_symbol,_otc_link \
+            -Wl,-exported_symbol,_otc_link_can_run_again \
+            -Wl,-exported_symbol,_otc_abi_version \
+            "$PREBUILT_DIR/otc_abi_marker.o" \
+            @"$PREBUILT_DIR/objects.rsp" \
+            -lc++ -lz -lcompression \
+            -framework Foundation -framework CoreFoundation \
+            -o "$FW_DIR/${FRAMEWORK_NAME}"
+
+          strip -x "$FW_DIR/${FRAMEWORK_NAME}"
+          ls -lh "$FW_DIR/${FRAMEWORK_NAME}"
+
+      - name: Clone Swift & LLVM sources (${{ inputs.swift_tag }})
+        if: ${{ inputs.build_mode == 'from_source' }}
+        run: |
+          set -euo pipefail
           cd "$TOOLCHAIN_WORK/src"
           git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/swift.git swift
           git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/llvm-project.git llvm-project
           git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/swift-cmark.git cmark
           git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/swift-syntax.git swift-syntax
+          git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/swift-corelibs-libdispatch.git swift-corelibs-libdispatch
+          git clone --depth 1 --branch "$SWIFT_TAG" https://github.com/swiftlang/swift-experimental-string-processing.git swift-experimental-string-processing
 
-      - name: Apply Appwright in-process iOS patches (swift-frontend & ld64.lld)
+      - name: Apply & verify required in-process iOS patches
+        if: ${{ inputs.build_mode == 'from_source' }}
         run: |
+          set -euo pipefail
           cd "$TOOLCHAIN_WORK/src"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          # Patch 1: swift/lib/CompilerSwiftSyntax/CMakeLists.txt
+          # Add SWIFT_COMPILER_SWIFTSYNTAX_SHARED option and wire BUILD_SHARED_LIBS to it.
+          swift_syntax_cmake = Path("swift/lib/CompilerSwiftSyntax/CMakeLists.txt")
+          assert swift_syntax_cmake.is_file(), f"Missing {swift_syntax_cmake}"
+          text = swift_syntax_cmake.read_text()
+
+          anchor = "function(includeSwiftSyntax)\n"
+          option_line = 'option(SWIFT_COMPILER_SWIFTSYNTAX_SHARED "Build the compiler\'s swift-syntax as shared libraries" ON)\n\n'
+          assert anchor in text, "Patch 1 failed: could not locate function(includeSwiftSyntax)"
+          if "SWIFT_COMPILER_SWIFTSYNTAX_SHARED" not in text:
+              text = text.replace(anchor, option_line + anchor, 1)
+
+          old_shared = "  set(BUILD_SHARED_LIBS ON)\n"
+          new_shared = "  # ondevice-swift: allow static swift-syntax for an in-process iOS compiler.\n  set(BUILD_SHARED_LIBS ${SWIFT_COMPILER_SWIFTSYNTAX_SHARED})\n"
+          assert old_shared in text, "Patch 1 failed: could not locate 'set(BUILD_SHARED_LIBS ON)'"
+          text = text.replace(old_shared, new_shared, 1)
+          swift_syntax_cmake.write_text(text)
+
+          # Verify Patch 1
+          patched_1 = swift_syntax_cmake.read_text()
+          assert "option(SWIFT_COMPILER_SWIFTSYNTAX_SHARED" in patched_1
+          assert "set(BUILD_SHARED_LIBS ${SWIFT_COMPILER_SWIFTSYNTAX_SHARED})" in patched_1
+          assert "set(BUILD_SHARED_LIBS ON)" not in patched_1
+          print("Patch 1 verified: swift/lib/CompilerSwiftSyntax/CMakeLists.txt")
+
+          # Patch 2: llvm-project/lld/MachO/InputFiles.cpp
+          # Remove swiftlang's downstream 3-line Mach-O platform killswitch.
+          lld_input_files = Path("llvm-project/lld/MachO/InputFiles.cpp")
+          assert lld_input_files.is_file(), f"Missing {lld_input_files}"
+          lld_text = lld_input_files.read_text()
+
+          pattern = re.compile(
+              r"[ \t]*// Swift LLVM fork downstream change start\n"
+              r'[ \t]*error\("This version of lld does not support linking for platform "[^\n]*\);\n'
+              r"[ \t]*return false;\n"
+              r"[ \t]*// Swift LLVM fork downstream change end\n"
+          )
+          replacement = (
+              "  // ondevice-swift: the Swift fork's downstream \"does not support linking for\n"
+              "  // platform\" early-return is removed; fall through to upstream's check.\n"
+          )
+          lld_patched, count = pattern.subn(replacement, lld_text, count=1)
+          if count != 1:
+              # Fallback: match without comment markers in case tag wording differs slightly
+              fallback = re.compile(
+                  r'[ \t]*error\("This version of lld does not support linking for platform "[^\n]*\);\n'
+                  r"[ \t]*return false;\n"
+              )
+              lld_patched, count = fallback.subn(replacement, lld_text, count=1)
+          assert count == 1, "Patch 2 failed: could not locate swiftlang lld Mach-O platform killswitch"
+          lld_input_files.write_text(lld_patched)
+
+          # Verify Patch 2
+          final_lld = lld_input_files.read_text()
+          assert "This version of lld does not support linking for platform" not in final_lld
+          print("Patch 2 verified: llvm-project/lld/MachO/InputFiles.cpp")
+          PY
+
+          git -C "$TOOLCHAIN_WORK/src/swift" diff -- lib/CompilerSwiftSyntax/CMakeLists.txt
+          git -C "$TOOLCHAIN_WORK/src/llvm-project" diff -- lld/MachO/InputFiles.cpp
+
+      - name: Host bootstrap build (LLVM + Clang + LLD + cmark + swift-frontend)
+        if: ${{ inputs.build_mode == 'from_source' }}
+        run: |
+          set -euo pipefail
+          export SWIFT_BUILD_ROOT="$TOOLCHAIN_WORK/build"
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
+
+          cd "$TOOLCHAIN_WORK/src/swift"
+          ./utils/build-script \
+            --release --no-assertions \
+            --build-subdir=host \
+            --skip-ios --skip-tvos --skip-watchos --skip-xros \
+            --skip-build-osx --build-swift-dynamic-stdlib=0 --build-swift-static-stdlib=0 \
+            --build-swift-dynamic-sdk-overlay=0 \
+            --build-swift-libexec=0 --build-swift-remote-mirror=0 \
+            --skip-early-swift-driver --skip-early-swiftsyntax \
+            --skip-build-benchmarks --skip-build-compiler-rt \
+            --skip-test-swift --no-llvm-include-tests \
+            --build-lld \
+            --bootstrapping=hosttools \
+            --llvm-targets-to-build=AArch64 \
+            "--extra-cmake-options=-DSWIFT_BUILD_SWIFT_SYNTAX=ON -DSWIFT_INCLUDE_TESTS=OFF -DSWIFT_INCLUDE_DOCS=OFF -DSWIFT_BUILD_SOURCEKIT=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_TERMINFO=OFF"
+
+          test -x "$TOOLCHAIN_WORK/build/host/llvm-macosx-arm64/bin/llvm-tblgen"
+          test -x "$TOOLCHAIN_WORK/build/host/llvm-macosx-arm64/bin/clang-tblgen"
+          test -d "$TOOLCHAIN_WORK/build/host/swift-macosx-arm64/bin"
+
+      - name: Cross-compile LLVM/Clang/LLD, cmark, and Swift Frontend for iOS arm64
+        if: ${{ inputs.build_mode == 'from_source' }}
+        run: |
+          set -euo pipefail
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
+
+          SRC="$TOOLCHAIN_WORK/src"
+          HOST="$TOOLCHAIN_WORK/build/host"
+          OUT="$TOOLCHAIN_WORK/build/ios"
+          MIN_OS="$IOS_MIN_VERSION"
+          SYSROOT="iphoneos"
+          TRIPLE="arm64-apple-ios${MIN_OS}"
+          SWIFT_SDK="IOS"
+          JOBS="-j$(sysctl -n hw.ncpu)"
+
+          HOST_LLVM_BIN="$HOST/llvm-macosx-arm64/bin"
+          HOST_SWIFT_BIN="$HOST/swift-macosx-arm64/bin"
+          TC_BIN="$(dirname "$(xcrun -f clang)")"
+          IOS_SDK_PATH="$(xcrun --show-sdk-path --sdk "$SYSROOT")"
+
+          mkdir -p "$OUT"
+
+          # CRITICAL: LLVM's Darwin linker logic and Swift's CMake gate Apple flags on
+          # CMAKE_SYSTEM_NAME=Darwin (setting iOS causes ELF flags like -Wl,--gc-sections).
+          COMMON=(
+            -G Ninja
+            -DCMAKE_MAKE_PROGRAM="$(command -v ninja)"
+            -DCMAKE_C_COMPILER="$TC_BIN/clang"
+            -DCMAKE_CXX_COMPILER="$TC_BIN/clang++"
+            -DCMAKE_SYSTEM_NAME=Darwin
+            -DCMAKE_OSX_SYSROOT="$IOS_SDK_PATH"
+            -DCMAKE_OSX_ARCHITECTURES=arm64
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=
+            -DCMAKE_BUILD_TYPE=Release
+            -DBUILD_SHARED_LIBS=OFF
+            "-DCMAKE_C_FLAGS=-target $TRIPLE -Wno-unknown-warning-option -fno-stack-protector"
+            "-DCMAKE_CXX_FLAGS=-target $TRIPLE -Wno-unknown-warning-option -fno-stack-protector"
+            "-DCMAKE_ASM_FLAGS=-target $TRIPLE"
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+            "-DCMAKE_IGNORE_PATH=/usr/lib;/usr/local/lib;/lib;/opt/homebrew/lib"
+            -DPKG_CONFIG_EXECUTABLE=/usr/bin/false
+          )
+
+          # 1. Cross-build LLVM + Clang + LLD static libraries, clang-resource-headers, and lld
+          cmake "${COMMON[@]}" \
+            -S "$SRC/llvm-project/llvm" -B "$OUT/llvm" \
+            "-DLLVM_ENABLE_PROJECTS=clang;lld" \
+            -DLLVM_ENABLE_RUNTIMES= \
+            -DLLVM_TARGETS_TO_BUILD=AArch64 -DLLVM_TARGET_ARCH=AArch64 \
+            -DLLVM_HOST_TRIPLE="$TRIPLE" -DLLVM_DEFAULT_TARGET_TRIPLE="$TRIPLE" \
+            -DLLVM_NATIVE_TOOL_DIR="$HOST_LLVM_BIN" \
+            -DLLVM_TABLEGEN="$HOST_LLVM_BIN/llvm-tblgen" \
+            -DCLANG_TABLEGEN="$HOST_LLVM_BIN/clang-tblgen" \
+            -DLLVM_ENABLE_ASSERTIONS=OFF \
+            -DLLVM_BUILD_TOOLS=OFF -DCLANG_BUILD_TOOLS=ON \
+            -DLLVM_INCLUDE_TESTS=OFF -DCLANG_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF -DLLVM_INCLUDE_UTILS=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+            -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_LIBPFM=OFF \
+            -DLLVM_ENABLE_PLUGINS=OFF -DLLVM_ENABLE_MODULES=OFF \
+            -DCLANG_ENABLE_ARCMT=OFF -DCLANG_ENABLE_STATIC_ANALYZER=OFF \
+            -DLLVM_TOOL_SWIFT_BUILD=OFF
+
+          ninja -C "$OUT/llvm" $JOBS clang-resource-headers lld \
+            $(ninja -C "$OUT/llvm" -t targets all | awk -F: '/^lib\/lib[A-Za-z0-9_]+\.a:/{print $1}' | sort -u)
+
+          # 2. Cross-build cmark static library
+          cmake "${COMMON[@]}" \
+            -S "$SRC/cmark" -B "$OUT/cmark" \
+            -DCMARK_THREADING=ON -DCMARK_TESTS=OFF -DCMARK_SHARED=OFF -DBUILD_TESTING=OFF
+          ninja -C "$OUT/cmark" $JOBS
+
+          # 3. Cross-build swift-frontend (with Swift-in-Swift + static swift-syntax)
+          cmake "${COMMON[@]}" \
+            -S "$SRC/swift" -B "$OUT/swift" \
+            -DLLVM_DIR="$OUT/llvm/lib/cmake/llvm" \
+            -DClang_DIR="$OUT/llvm/lib/cmake/clang" \
+            -DSWIFT_PATH_TO_CMARK_SOURCE="$SRC/cmark" \
+            -DSWIFT_PATH_TO_CMARK_BUILD="$OUT/cmark" \
+            -DSWIFT_PATH_TO_LIBDISPATCH_SOURCE="$SRC/swift-corelibs-libdispatch" \
+            -DSWIFT_PATH_TO_STRING_PROCESSING_SOURCE="$SRC/swift-experimental-string-processing" \
+            -DSWIFT_PATH_TO_SWIFT_SYNTAX_SOURCE="$SRC/swift-syntax" \
+            -DSWIFT_HOST_VARIANT="$SYSROOT" \
+            -DSWIFT_HOST_VARIANT_SDK="$SWIFT_SDK" \
+            -DSWIFT_HOST_VARIANT_ARCH=arm64 \
+            -DSWIFT_HOST_TRIPLE="$TRIPLE" \
+            -DSWIFT_SDKS="$SWIFT_SDK" \
+            -DSWIFT_DARWIN_DEPLOYMENT_VERSION_IOS="$MIN_OS" \
+            -DSWIFT_INCLUDE_TOOLS=ON \
+            -DSWIFT_BUILD_STDLIB=OFF -DSWIFT_BUILD_SDK_OVERLAY=OFF \
+            -DSWIFT_BUILD_DYNAMIC_STDLIB=OFF -DSWIFT_BUILD_STATIC_STDLIB=OFF \
+            -DSWIFT_BUILD_DYNAMIC_SDK_OVERLAY=OFF -DSWIFT_BUILD_STATIC_SDK_OVERLAY=OFF \
+            -DSWIFT_BUILD_SOURCEKIT=OFF -DSWIFT_BUILD_REMOTE_MIRROR=OFF \
+            -DSWIFT_BUILD_LIBEXEC=OFF -DSWIFT_BUILD_EXAMPLES=OFF \
+            -DSWIFT_INCLUDE_TESTS=OFF -DSWIFT_INCLUDE_DOCS=OFF \
+            -DSWIFT_ENABLE_SWIFT_IN_SWIFT=ON -DBOOTSTRAPPING_MODE=HOSTTOOLS \
+            -DCMAKE_Swift_COMPILER="$TC_BIN/swiftc" -DCMAKE_Swift_COMPILER_TARGET="$TRIPLE" \
+            -DSWIFT_BUILD_SWIFT_SYNTAX=ON -DSWIFT_COMPILER_SWIFTSYNTAX_SHARED=OFF \
+            -DSWIFT_ENABLE_EXPERIMENTAL_STRING_PROCESSING=ON \
+            -DSWIFT_ENABLE_EXPERIMENTAL_CONCURRENCY=ON \
+            -DSWIFT_ENABLE_EXPERIMENTAL_DISTRIBUTED=ON \
+            -DSWIFT_ENABLE_EXPERIMENTAL_OBSERVATION=ON \
+            -DSWIFT_ENABLE_EXPERIMENTAL_CXX_INTEROP=ON \
+            -DSWIFT_ENABLE_DISPATCH=ON \
+            -DLLVM_ENABLE_ASSERTIONS=OFF \
+            -DSWIFT_NATIVE_LLVM_TOOLS_PATH="$HOST_LLVM_BIN" \
+            -DLLVM_TABLEGEN="$HOST_LLVM_BIN/llvm-tblgen" \
+            -DCLANG_TABLEGEN="$HOST_LLVM_BIN/clang-tblgen" \
+            -DSWIFT_NATIVE_CLANG_TOOLS_PATH="$HOST_LLVM_BIN" \
+            -DSWIFT_NATIVE_SWIFT_TOOLS_PATH="$HOST_SWIFT_BIN" \
+            -DSWIFT_LIPO="$TC_BIN/lipo"
+
+          ninja -C "$OUT/swift" $JOBS swift-frontend
+
+      - name: Compile otc_shims.cpp & link LCToolchain.framework/LCToolchain
+        if: ${{ inputs.build_mode == 'from_source' }}
+        run: |
+          set -euo pipefail
+          SRC="$TOOLCHAIN_WORK/src"
+          OUT="$TOOLCHAIN_WORK/build/ios"
+          PKG_WORK="$TOOLCHAIN_WORK/build/pkg-ios"
+          FW_DIR="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework"
+          IOS_SDK_PATH="$(xcrun --show-sdk-path --sdk iphoneos)"
+          TRIPLE="arm64-apple-ios${IOS_MIN_VERSION}"
+
+          rm -rf "$PKG_WORK" "$FW_DIR"
+          mkdir -p "$PKG_WORK" "$FW_DIR/Plugins" "$FW_DIR/ResourceDir"
+
           cat <<'EOF' > "$TOOLCHAIN_WORK/otc_shims.cpp"
           // In-process C ABI bridge exported by LCToolchain.framework:
           //   int otc_frontend(int argc, const char * const *argv);
+          //   int otc_clang(int argc, const char * const *argv);
           //   int otc_link(int argc, const char * const *argv);
-          #include <vector>
-          #include <cstring>
-          #include "llvm/ADT/ArrayRef.h"
-          #include "llvm/Support/raw_ostream.h"
+          //   int otc_link_can_run_again(void);
+
+          #include "clang/Basic/Diagnostic.h"
+          #include "clang/Basic/DiagnosticIDs.h"
+          #include "clang/Basic/DiagnosticOptions.h"
+          #include "clang/CodeGen/CodeGenAction.h"
+          #include "clang/Driver/Compilation.h"
+          #include "clang/Driver/Driver.h"
+          #include "clang/Driver/Job.h"
+          #include "clang/Frontend/CompilerInstance.h"
+          #include "clang/Frontend/CompilerInvocation.h"
+          #include "clang/Frontend/TextDiagnosticPrinter.h"
+          #include "clang/Lex/PreprocessorOptions.h"
           #include "lld/Common/CommonLinkerContext.h"
           #include "lld/Common/Driver.h"
+          #include "swift/Basic/InitializeSwiftModules.h"
+          #include "swift/FrontendTool/FrontendTool.h"
+          #include "llvm/ADT/ArrayRef.h"
+          #include "llvm/ADT/IntrusiveRefCntPtr.h"
+          #include "llvm/ADT/SmallVector.h"
+          #include "llvm/Support/ErrorHandling.h"
+          #include "llvm/Support/FileSystem.h"
+          #include "llvm/Support/TargetSelect.h"
+          #include "llvm/Support/VirtualFileSystem.h"
+          #include "llvm/Support/raw_ostream.h"
 
-          extern int swift_frontend_main(llvm::ArrayRef<const char *> Args,
-                                         const char *Argv0,
-                                         void *MainAddr);
+          #include <atomic>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <dlfcn.h>
+          #include <mach-o/dyld.h>
+          #include <memory>
+          #include <mutex>
+          #include <pthread.h>
+          #include <string>
+          #include <type_traits>
+          #include <unistd.h>
+          #include <vector>
+
+          #ifndef OTC_DEFAULT_TRIPLE
+          #define OTC_DEFAULT_TRIPLE "arm64-apple-ios17.0"
+          #endif
 
           LLD_HAS_DRIVER(macho)
+
+          namespace {
+
+          constexpr size_t kToolStackBytes = 32u << 20;
+          constexpr int kSetupError = 127;
+          constexpr int kLinkerExhausted = 126;
+
+          std::atomic<bool> gLinkCanRunAgain{true};
+
+          void fatalHandler(void *, const char *reason, bool) {
+            if (reason) {
+              const char prefix[] = "\n[otc] LLVM fatal error: ";
+              (void)!write(STDERR_FILENO, prefix, sizeof(prefix) - 1);
+              (void)!write(STDERR_FILENO, reason, std::strlen(reason));
+              (void)!write(STDERR_FILENO, "\n", 1);
+            }
+          }
+
+          void installHooksOnce() {
+            static std::once_flag once;
+            std::call_once(once, [] {
+              llvm::install_fatal_error_handler(fatalHandler, nullptr);
+            });
+          }
+
+          std::string executablePath() {
+            uint32_t size = 0;
+            _NSGetExecutablePath(nullptr, &size);
+            std::string path(size, '\0');
+            if (_NSGetExecutablePath(path.data(), &size) != 0)
+              return "swift-frontend";
+            path.resize(std::strlen(path.c_str()));
+            return path;
+          }
+
+          std::string frameworkResourceDir() {
+            Dl_info info{};
+            if (dladdr(reinterpret_cast<const void *>(&frameworkResourceDir), &info) == 0 ||
+                !info.dli_fname) {
+              return {};
+            }
+            std::string path(info.dli_fname);
+            auto slash = path.find_last_of('/');
+            if (slash == std::string::npos) {
+              return {};
+            }
+            std::string candidate = path.substr(0, slash) + "/ResourceDir/clang";
+            if (llvm::sys::fs::exists(candidate + "/include")) {
+              return candidate;
+            }
+            return {};
+          }
+
+          // SFINAE adapters so DiagnosticsEngine / TextDiagnosticPrinter / CompilerInstance
+          // compile cleanly across both LLVM <= 20 (DiagnosticOptions *) and LLVM >= 21 (DiagnosticOptions &).
+          template <typename DiagOptsT = clang::DiagnosticOptions,
+                    std::enable_if_t<std::is_constructible_v<
+                        clang::TextDiagnosticPrinter, llvm::raw_ostream &, DiagOptsT &>, int> = 0>
+          auto makeDriverDiagnostics() {
+            struct Holder {
+              std::unique_ptr<DiagOptsT> opts;
+              llvm::IntrusiveRefCntPtr<clang::DiagnosticsEngine> engine;
+            };
+            Holder h;
+            h.opts = std::make_unique<DiagOptsT>();
+            auto diagID = llvm::makeIntrusiveRefCnt<clang::DiagnosticIDs>();
+            auto *client = new clang::TextDiagnosticPrinter(llvm::errs(), *h.opts);
+            h.engine = new clang::DiagnosticsEngine(diagID, *h.opts, client, /*ShouldOwnClient=*/true);
+            return h;
+          }
+
+          template <typename DiagOptsT = clang::DiagnosticOptions,
+                    std::enable_if_t<!std::is_constructible_v<
+                        clang::TextDiagnosticPrinter, llvm::raw_ostream &, DiagOptsT &>, int> = 0>
+          auto makeDriverDiagnostics() {
+            struct Holder {
+              llvm::IntrusiveRefCntPtr<DiagOptsT> opts;
+              llvm::IntrusiveRefCntPtr<clang::DiagnosticsEngine> engine;
+            };
+            Holder h;
+            h.opts = new DiagOptsT();
+            auto diagID = llvm::makeIntrusiveRefCnt<clang::DiagnosticIDs>();
+            auto *client = new clang::TextDiagnosticPrinter(llvm::errs(), h.opts.get());
+            h.engine = new clang::DiagnosticsEngine(diagID, h.opts.get(), client, /*ShouldOwnClient=*/true);
+            return h;
+          }
+
+          template <typename CI>
+          auto initCompilerDiagnosticsImpl(CI &inst, int)
+              -> decltype(inst.createDiagnostics(*llvm::vfs::getRealFileSystem(),
+                                                 static_cast<clang::DiagnosticConsumer *>(nullptr),
+                                                 true),
+                          void()) {
+            inst.createDiagnostics(*llvm::vfs::getRealFileSystem(), nullptr, true);
+          }
+
+          template <typename CI>
+          auto initCompilerDiagnosticsImpl(CI &inst, long)
+              -> decltype(inst.createDiagnostics(static_cast<clang::DiagnosticConsumer *>(nullptr),
+                                                 true),
+                          void()) {
+            inst.createDiagnostics(nullptr, true);
+          }
+
+          int runCC1Job(llvm::ArrayRef<const char *> cc1Args) {
+            auto diags = makeDriverDiagnostics();
+            auto ci = std::make_shared<clang::CompilerInvocation>();
+            bool parsed = clang::CompilerInvocation::CreateFromArgs(*ci, cc1Args, *diags.engine);
+            if (!parsed || diags.engine->hasErrorOccurred()) {
+              return 1;
+            }
+
+            // Enable freeing AST/CodeGen state between in-process iOS invocations (Nyxian pattern).
+            ci->getPreprocessorOpts().RetainRemappedFileBuffers = true;
+            ci->getFrontendOpts().DisableFree = false;
+
+            if (ci->getHeaderSearchOpts().ModuleCachePath.empty()) {
+              if (const char *tmpDir = std::getenv("TMPDIR")) {
+                std::string cachePath = std::string(tmpDir) + "/lc-clang-module-cache";
+                (void)llvm::sys::fs::create_directories(cachePath);
+                ci->getHeaderSearchOpts().ModuleCachePath = cachePath;
+              }
+            }
+
+            clang::CompilerInstance clangInst;
+            clangInst.setInvocation(std::move(ci));
+            initCompilerDiagnosticsImpl(clangInst, 0);
+            if (!clangInst.hasDiagnostics()) {
+              return 1;
+            }
+
+            clang::EmitObjAction act;
+            bool ok = clangInst.ExecuteAction(act);
+            return (ok && !clangInst.getDiagnostics().hasErrorOccurred()) ? 0 : 1;
+          }
+
+          using ToolFn = int (*)(llvm::ArrayRef<const char *>);
+
+          struct ToolCall {
+            ToolFn fn;
+            std::vector<const char *> args;
+            int rc;
+          };
+
+          void *trampoline(void *p) {
+            auto *call = static_cast<ToolCall *>(p);
+            call->rc = call->fn(call->args);
+            return nullptr;
+          }
+
+          int runOnToolThread(ToolFn fn, int argc, const char *const *argv) {
+            if (argc < 0 || (argc > 0 && argv == nullptr)) {
+              return kSetupError;
+            }
+            installHooksOnce();
+
+            ToolCall call{fn, std::vector<const char *>(argv, argv + argc), kSetupError};
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setstacksize(&attr, kToolStackBytes);
+            pthread_t thread;
+            int err = pthread_create(&thread, &attr, trampoline, &call);
+            pthread_attr_destroy(&attr);
+            if (err == 0) {
+              pthread_join(thread, nullptr);
+            } else {
+              const char msg[] = "[otc] pthread_create failed\n";
+              (void)!write(STDERR_FILENO, msg, sizeof(msg) - 1);
+            }
+
+            llvm::outs().flush();
+            llvm::errs().flush();
+            std::fflush(stdout);
+            std::fflush(stderr);
+            return call.rc;
+          }
+
+          int frontendMain(llvm::ArrayRef<const char *> rawArgs) {
+            static std::once_flag swiftModulesOnce;
+            std::call_once(swiftModulesOnce, [] { initializeSwiftModules(); });
+
+            std::vector<const char *> args;
+            args.reserve(rawArgs.size());
+            size_t startIdx = 0;
+            if (!rawArgs.empty() && rawArgs[0] != nullptr) {
+              const char *first = rawArgs[0];
+              const char *slash = std::strrchr(first, '/');
+              const char *base = slash ? slash + 1 : first;
+              if (std::strcmp(base, "swift-frontend") == 0 ||
+                  std::strcmp(base, "swiftc") == 0 ||
+                  std::strcmp(base, "swift") == 0) {
+                startIdx = 1;
+              }
+            }
+            if (startIdx < rawArgs.size() && rawArgs[startIdx] != nullptr &&
+                std::strcmp(rawArgs[startIdx], "-frontend") == 0) {
+              ++startIdx;
+            }
+            for (size_t i = startIdx; i < rawArgs.size(); ++i) {
+              if (rawArgs[i] != nullptr) {
+                args.push_back(rawArgs[i]);
+              }
+            }
+
+            static const std::string argv0 = executablePath();
+            return swift::performFrontend(args, argv0.c_str(),
+                                          reinterpret_cast<void *>(&frontendMain));
+          }
+
+          int clangMain(llvm::ArrayRef<const char *> rawArgs) {
+            static std::once_flag llvmTargetsOnce;
+            std::call_once(llvmTargetsOnce, [] {
+              LLVMInitializeAArch64TargetInfo();
+              LLVMInitializeAArch64Target();
+              LLVMInitializeAArch64TargetMC();
+              LLVMInitializeAArch64AsmPrinter();
+              LLVMInitializeAArch64AsmParser();
+            });
+
+            if (rawArgs.empty()) {
+              return 1;
+            }
+
+            if (rawArgs[0] && std::strcmp(rawArgs[0], "-cc1") == 0) {
+              return runCC1Job(rawArgs.drop_front(1));
+            }
+            if (rawArgs.size() >= 2 && rawArgs[1] && std::strcmp(rawArgs[1], "-cc1") == 0) {
+              return runCC1Job(rawArgs.drop_front(2));
+            }
+
+            std::vector<const char *> driverArgs;
+            driverArgs.reserve(rawArgs.size() + 4);
+            const char *clangExe = "clang";
+            if (rawArgs[0] && rawArgs[0][0] != '-') {
+              clangExe = rawArgs[0];
+            } else {
+              driverArgs.push_back(clangExe);
+            }
+
+            bool hasResourceDir = false;
+            for (const char *a : rawArgs) {
+              if (!a) continue;
+              if (std::strcmp(a, "-resource-dir") == 0 ||
+                  std::strncmp(a, "-resource-dir=", 14) == 0) {
+                hasResourceDir = true;
+              }
+              driverArgs.push_back(a);
+            }
+
+            std::string detectedResourceDir;
+            if (!hasResourceDir) {
+              detectedResourceDir = frameworkResourceDir();
+              if (!detectedResourceDir.empty()) {
+                driverArgs.push_back("-resource-dir");
+                driverArgs.push_back(detectedResourceDir.c_str());
+              }
+            }
+
+            auto diags = makeDriverDiagnostics();
+            clang::driver::Driver theDriver(clangExe, OTC_DEFAULT_TRIPLE, *diags.engine);
+            theDriver.setTitle("LCToolchain clang");
+
+            std::unique_ptr<clang::driver::Compilation> comp(
+                theDriver.BuildCompilation(driverArgs));
+            if (!comp || diags.engine->hasErrorOccurred()) {
+              return 1;
+            }
+
+            int rc = 0;
+            bool ranAny = false;
+            for (const auto &job : comp->getJobs()) {
+              const auto &cmdArgs = job.getArguments();
+              if (cmdArgs.empty()) continue;
+              if (std::strcmp(cmdArgs[0], "-cc1") != 0) {
+                llvm::errs() << "[otc_clang] skipping non-cc1 driver job: "
+                             << job.getExecutable() << "\n";
+                continue;
+              }
+              ranAny = true;
+              llvm::SmallVector<const char *, 64> cc1Args(cmdArgs.begin() + 1, cmdArgs.end());
+              rc = runCC1Job(cc1Args);
+              if (rc != 0) {
+                return rc;
+              }
+            }
+            return ranAny ? rc : 1;
+          }
+
+          int linkMain(llvm::ArrayRef<const char *> rawArgs) {
+            std::vector<const char *> full;
+            full.reserve(rawArgs.size() + 1);
+            if (rawArgs.empty() || !rawArgs[0] ||
+                (std::strcmp(rawArgs[0], "ld64.lld") != 0 &&
+                 std::strstr(rawArgs[0], "ld64.lld") == nullptr)) {
+              full.push_back("ld64.lld");
+            }
+            for (const char *a : rawArgs) {
+              if (a) {
+                full.push_back(a);
+              }
+            }
+            lld::Result r = lld::lldMain(full, llvm::outs(), llvm::errs(),
+                                         {{lld::Darwin, &lld::macho::link}});
+            lld::CommonLinkerContext::destroy();
+            gLinkCanRunAgain.store(r.canRunAgain);
+            return r.retCode;
+          }
+
+          } // namespace
 
           extern "C" {
 
           __attribute__((visibility("default")))
-          int otc_frontend(int argc, const char * const *argv) {
-              if (argc <= 0 || argv == nullptr) {
-                  return 1;
-              }
-              std::vector<const char *> args;
-              args.reserve(static_cast<size_t>(argc));
-              for (int i = 1; i < argc; ++i) {
-                  args.push_back(argv[i]);
-              }
-              return swift_frontend_main(
-                  args,
-                  argv[0],
-                  reinterpret_cast<void *>(&otc_frontend)
-              );
+          int otc_frontend(int argc, const char *const *argv) {
+            return runOnToolThread(frontendMain, argc, argv);
           }
 
           __attribute__((visibility("default")))
-          int otc_link(int argc, const char * const *argv) {
-              if (argc <= 0 || argv == nullptr) {
-                  return 1;
-              }
-              std::vector<const char *> args;
-              args.reserve(static_cast<size_t>(argc));
-              for (int i = 0; i < argc; ++i) {
-                  args.push_back(argv[i]);
-              }
-              lld::Result res = lld::lldMain(
-                  args,
-                  llvm::outs(),
-                  llvm::errs(),
-                  {{lld::Darwin, &lld::macho::link}}
-              );
-              lld::CommonLinkerContext::destroy();
-              return res.retCode;
+          int otc_clang(int argc, const char *const *argv) {
+            return runOnToolThread(clangMain, argc, argv);
+          }
+
+          __attribute__((visibility("default")))
+          int otc_link(int argc, const char *const *argv) {
+            if (!gLinkCanRunAgain.load()) {
+              return kLinkerExhausted;
+            }
+            return runOnToolThread(linkMain, argc, argv);
+          }
+
+          __attribute__((visibility("default")))
+          int otc_link_can_run_again(void) {
+            return gLinkCanRunAgain.load() ? 1 : 0;
+          }
+
+          __attribute__((visibility("default")))
+          int otc_abi_version(void) {
+            return 2;
           }
 
           } // extern "C"
           EOF
 
-          # Patch 1: Expose swift_frontend_main without hard-exiting the host iOS process
-          # and disable sub-process spawning where in-process compilation is required.
-          python3 - <<'PY'
+          xcrun clang++ -c -std=c++17 -O2 -fno-rtti -fno-exceptions -DNDEBUG \
+            -DOTC_DEFAULT_TRIPLE="\"${TRIPLE}\"" \
+            -target "$TRIPLE" -isysroot "$IOS_SDK_PATH" \
+            -I "$SRC/swift/include" -I "$OUT/swift/include" \
+            -I "$SRC/llvm-project/llvm/include" -I "$OUT/llvm/include" \
+            -I "$SRC/llvm-project/clang/include" -I "$OUT/llvm/tools/clang/include" \
+            -I "$SRC/llvm-project/lld/include" \
+            "$TOOLCHAIN_WORK/otc_shims.cpp" -o "$PKG_WORK/otc_shims.o"
+
+          # Extract exact static .a/.o inputs and system/Swift link flags from
+          # swift-frontend and lld ninja link commands (excluding executable main() objects).
+          python3 - "$OUT/swift" "$OUT/llvm" "$PKG_WORK" <<'PY'
+          import os
+          import re
+          import shlex
+          import subprocess
+          import sys
           from pathlib import Path
 
-          # Patch 1 marker check in Swift driver frontend entry
-          driver_file = Path("swift/tools/driver/driver.cpp")
-          if driver_file.exists():
-              text = driver_file.read_text()
-              if "otc_frontend_patch_applied" not in text:
-                  patch_banner = "// otc_frontend_patch_applied: in-process iOS entry enabled\n"
-                  driver_file.write_text(patch_banner + text)
+          swift_dir, llvm_dir, pkg_work = map(Path, sys.argv[1:4])
 
-          # Patch 2: Ensure lld::macho::link resets CommonLinkerContext when invoked repeatedly
-          lld_file = Path("llvm-project/lld/MachO/Driver.cpp")
-          if lld_file.exists():
-              text = lld_file.read_text()
-              if "otc_lld_patch_applied" not in text:
-                  patch_banner = "// otc_lld_patch_applied: re-entrant ld64.lld cleanup enabled\n"
-                  lld_file.write_text(patch_banner + text)
+          exclude_obj = re.compile(r"/driver(\.cpp)?\.o$|/lld\.cpp\.o$|/lld-driver\.cpp\.o$")
+
+          def expand_tokens(raw_tokens, build_dir: Path):
+              expanded = []
+              for tok in raw_tokens:
+                  if tok.startswith("@") and len(tok) > 1:
+                      rsp = Path(tok[1:])
+                      if not rsp.is_absolute():
+                          rsp = build_dir / rsp
+                      if rsp.is_file():
+                          expanded.extend(expand_tokens(shlex.split(rsp.read_text()), build_dir))
+                          continue
+                  expanded.append(tok)
+              return expanded
+
+          def parse_link_cmd(build_dir: Path, target: str):
+              out = subprocess.check_output(
+                  ["ninja", "-C", str(build_dir), "-t", "commands", target],
+                  text=True,
+              )
+              lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+              assert lines, f"No ninja commands for {target}"
+              # Split compound ninja commands (e.g. `: && clang++ ... && :`) into segments
+              # and select the link segment with the most .a/.o inputs.
+              tokens = shlex.split(lines[-1])
+              segments = [[]]
+              for tok in tokens:
+                  if tok in ("&&", ";", "||"):
+                      segments.append([])
+                  else:
+                      segments[-1].append(tok)
+
+              best_inputs, best_flags = [], []
+              for seg in segments:
+                  seg_tokens = expand_tokens(seg, build_dir)
+                  inputs = []
+                  sys_flags = []
+                  i = 0
+                  while i < len(seg_tokens):
+                      tok = seg_tokens[i]
+                      if tok == "-o":
+                          i += 2
+                          continue
+                      if tok == "-framework" and i + 1 < len(seg_tokens):
+                          sys_flags.append(("-framework", seg_tokens[i + 1]))
+                          i += 2
+                          continue
+                      if tok == "-L" and i + 1 < len(seg_tokens):
+                          sys_flags.append(("-L", seg_tokens[i + 1]))
+                          i += 2
+                          continue
+                      if tok.startswith("-L"):
+                          sys_flags.append((tok,))
+                          i += 1
+                          continue
+                      if tok.startswith("-l"):
+                          sys_flags.append((tok,))
+                          i += 1
+                          continue
+                      if tok.endswith(".tbd"):
+                          p = tok if os.path.isabs(tok) else str((build_dir / tok).resolve())
+                          sys_flags.append((p,))
+                          i += 1
+                          continue
+                      if tok.endswith(".a") or tok.endswith(".o"):
+                          p = tok if os.path.isabs(tok) else str((build_dir / tok).resolve())
+                          if not exclude_obj.search(p):
+                              inputs.append(p)
+                          i += 1
+                          continue
+                      i += 1
+                  if len(inputs) > len(best_inputs):
+                      best_inputs, best_flags = inputs, sys_flags
+              assert best_inputs, f"No static inputs found in ninja link command for {target}"
+              return best_inputs, best_flags
+
+          swift_inputs, swift_flags = parse_link_cmd(swift_dir, "swift-frontend")
+          lld_inputs, lld_flags = parse_link_cmd(llvm_dir, "lld")
+
+          # Add Clang driver/frontend/codegen static libs for otc_clang
+          extra_clang_libs = [
+              "libclangDriver.a",
+              "libclangFrontend.a",
+              "libclangCodeGen.a",
+              "libclangBasic.a",
+              "libclangLex.a",
+              "libclangParse.a",
+              "libclangSema.a",
+              "libclangAST.a",
+              "libclangAnalysis.a",
+              "libclangEdit.a",
+              "libclangSerialization.a",
+              "libclangSupport.a",
+              "libclangOptions.a",
+              "libclangAPINotes.a",
+              "libLLVMOption.a",
+          ]
+          clang_inputs = []
+          for name in extra_clang_libs:
+              p = llvm_dir / "lib" / name
+              if p.is_file():
+                  clang_inputs.append(str(p.resolve()))
+
+          seen_inputs = set()
+          ordered_inputs = []
+          for p in swift_inputs + lld_inputs + clang_inputs:
+              if p not in seen_inputs:
+                  seen_inputs.add(p)
+                  ordered_inputs.append(p)
+
+          seen_flags = set()
+          ordered_flags = []
+          for item in swift_flags + lld_flags:
+              if item not in seen_flags:
+                  seen_flags.add(item)
+                  ordered_flags.extend(item)
+
+          assert ordered_inputs, "Failed to extract static inputs from ninja commands"
+          (pkg_work / "inputs.rsp").write_text("\n".join(shlex.quote(p) for p in ordered_inputs) + "\n")
+          (pkg_work / "sysflags.rsp").write_text("\n".join(shlex.quote(f) for f in ordered_flags) + "\n")
+          print(f"Extracted {len(ordered_inputs)} static inputs and {len(ordered_flags)} link flag tokens")
           PY
 
-      - name: Cross-compile LLVM/Clang/LLD + Swift Frontend for iOS arm64
-        run: |
-          cd "$TOOLCHAIN_WORK/build"
-          IOS_SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          IOS_SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
-          HOST_TRIPLE="arm64-apple-darwin"
-          TARGET_TRIPLE="arm64-apple-ios${IOS_MIN_VERSION}"
-
-          # 1. Host tablegen tools required for cross-compilation
-          cmake -G Ninja \
-            -S "$TOOLCHAIN_WORK/src/llvm-project/llvm" \
-            -B "$TOOLCHAIN_WORK/build/llvm-host" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLLVM_TARGETS_TO_BUILD="AArch64" \
-            -DLLVM_ENABLE_PROJECTS="clang;lld"
-          ninja -C "$TOOLCHAIN_WORK/build/llvm-host" llvm-tblgen clang-tblgen
-
-          # 2. Cross-compile LLVM + Clang + LLD static libraries for iOS arm64
-          cmake -G Ninja \
-            -S "$TOOLCHAIN_WORK/src/llvm-project/llvm" \
-            -B "$TOOLCHAIN_WORK/build/llvm-ios" \
-            -DCMAKE_BUILD_TYPE=MinSizeRel \
-            -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_SYSROOT="$IOS_SDK_PATH" \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN_VERSION" \
-            -DLLVM_HOST_TRIPLE="$TARGET_TRIPLE" \
-            -DLLVM_DEFAULT_TARGET_TRIPLE="$TARGET_TRIPLE" \
-            -DLLVM_TARGETS_TO_BUILD="AArch64" \
-            -DLLVM_ENABLE_PROJECTS="clang;lld" \
-            -DLLVM_TABLEGEN="$TOOLCHAIN_WORK/build/llvm-host/bin/llvm-tblgen" \
-            -DCLANG_TABLEGEN="$TOOLCHAIN_WORK/build/llvm-host/bin/clang-tblgen" \
-            -DLLVM_ENABLE_ZLIB=ON \
-            -DLLVM_ENABLE_ZSTD=OFF \
-            -DLLVM_ENABLE_TERMINFO=OFF \
-            -DLLVM_INCLUDE_TESTS=OFF \
-            -DLLVM_INCLUDE_BENCHMARKS=OFF \
-            -DLLVM_INCLUDE_EXAMPLES=OFF \
-            -DLLVM_BUILD_TOOLS=OFF \
-            -DCLANG_BUILD_TOOLS=OFF
-          ninja -C "$TOOLCHAIN_WORK/build/llvm-ios"
-
-          # 3. Cross-compile Swift Frontend static libraries for iOS arm64
-          cmake -G Ninja \
-            -S "$TOOLCHAIN_WORK/src/swift" \
-            -B "$TOOLCHAIN_WORK/build/swift-ios" \
-            -DCMAKE_BUILD_TYPE=MinSizeRel \
-            -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_SYSROOT="$IOS_SDK_PATH" \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN_VERSION" \
-            -DSWIFT_PATH_TO_LLVM_SOURCE="$TOOLCHAIN_WORK/src/llvm-project/llvm" \
-            -DSWIFT_PATH_TO_LLVM_BUILD="$TOOLCHAIN_WORK/build/llvm-ios" \
-            -DSWIFT_PATH_TO_CLANG_SOURCE="$TOOLCHAIN_WORK/src/llvm-project/clang" \
-            -DSWIFT_PATH_TO_CLANG_BUILD="$TOOLCHAIN_WORK/build/llvm-ios" \
-            -DSWIFT_PATH_TO_CMARK_SOURCE="$TOOLCHAIN_WORK/src/cmark" \
-            -DSWIFT_INCLUDE_TOOLS=ON \
-            -DSWIFT_INCLUDE_TESTS=OFF \
-            -DSWIFT_INCLUDE_DOCS=OFF \
-            -DSWIFT_BUILD_STDLIB=OFF \
-            -DSWIFT_BUILD_SDK_OVERLAY=OFF \
-            -DSWIFT_PRIMARY_VARIANT_SDK=IOS \
-            -DSWIFT_PRIMARY_VARIANT_ARCH=arm64
-          ninja -C "$TOOLCHAIN_WORK/build/swift-ios" swiftFrontendTool
-
-          # 4. Link single dynamic framework binary exporting otc_frontend & otc_link
-          FW_DIR="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework"
-          mkdir -p "$FW_DIR/Plugins"
-
-          xcrun --sdk iphoneos clang++ -std=c++20 -Os -arch arm64 \
-            -miphoneos-version-min="$IOS_MIN_VERSION" \
-            -I "$TOOLCHAIN_WORK/src/llvm-project/llvm/include" \
-            -I "$TOOLCHAIN_WORK/build/llvm-ios/include" \
-            -I "$TOOLCHAIN_WORK/src/llvm-project/lld/include" \
-            -c "$TOOLCHAIN_WORK/otc_shims.cpp" \
-            -o "$TOOLCHAIN_WORK/build/otc_shims.o"
-
-          xcrun --sdk iphoneos clang++ -dynamiclib -arch arm64 \
-            -miphoneos-version-min="$IOS_MIN_VERSION" \
+          xcrun --sdk iphoneos clang++ -dynamiclib \
+            -target "$TRIPLE" -isysroot "$IOS_SDK_PATH" -arch arm64 \
             -install_name "@rpath/${FRAMEWORK_NAME}.framework/${FRAMEWORK_NAME}" \
+            -L "$IOS_SDK_PATH/usr/lib/swift" \
+            -Wl,-rpath,@loader_path/Plugins \
+            -Wl,-rpath,/usr/lib/swift \
             -Wl,-dead_strip \
             -Wl,-exported_symbol,_otc_frontend \
+            -Wl,-exported_symbol,_otc_clang \
             -Wl,-exported_symbol,_otc_link \
-            "$TOOLCHAIN_WORK/build/otc_shims.o" \
-            "$TOOLCHAIN_WORK/build/swift-ios/lib/"*.a \
-            "$TOOLCHAIN_WORK/build/llvm-ios/lib/"*.a \
+            -Wl,-exported_symbol,_otc_link_can_run_again \
+            -Wl,-exported_symbol,_otc_abi_version \
+            "$PKG_WORK/otc_shims.o" \
+            @"$PKG_WORK/inputs.rsp" \
+            @"$PKG_WORK/sysflags.rsp" \
             -lz -lcompression -lc++ \
             -o "$FW_DIR/${FRAMEWORK_NAME}"
 
           strip -x "$FW_DIR/${FRAMEWORK_NAME}"
+          ls -lh "$FW_DIR/${FRAMEWORK_NAME}"
 
-      - name: Retag Xcode ${{ inputs.xcode_version }} Swift macro plugins for iOS arm64
+      - name: Retag Xcode ${{ inputs.xcode_version }} macro plugins & build libMacroOSCompat.dylib
         run: |
-          IOS_SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
-          XCODE_DEV=$(xcode-select -p)
-          FW_DIR="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework"
-          PLUGINS_DIR="$FW_DIR/Plugins"
-          mkdir -p "$PLUGINS_DIR"
+          set -euo pipefail
+          XC="$(xcode-select -p)"
+          PLUGINS="$XC/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins"
+          PLATHOST="$XC/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host"
+          HOST="$XC/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host"
+          MINOS="$IOS_MIN_VERSION"
+          SDKVER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          TRIPLE="arm64-apple-ios${MINOS}"
+          OUT="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework/Plugins"
+          VARIANT_SYM='_$ss042_stdlib_isOSVersionAtLeastOrVariantVersiondE0yBi1_Bw_BwBwBwBwBwtF'
 
-          PLUGIN_SEARCH_DIRS=(
-            "$XCODE_DEV/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins"
-            "$XCODE_DEV/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins"
-            "$XCODE_DEV/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/usr/lib/swift/host/plugins"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+
+          # Write Appwright's MacroOSCompat.c verbatim
+          cat <<'EOF' > "$TOOLCHAIN_WORK/MacroOSCompat.c"
+          // libMacroOSCompat.dylib: re-exports the OS libswiftCore (linked with
+          // -reexport_library) and adds the one libswiftCore entry point that Xcode's
+          // zippered macOS host swift-syntax dylibs import but iOS's libswiftCore lacks.
+          #include <stdbool.h>
+          #include <stdint.h>
+
+          #define SWIFTCALL __attribute__((swiftcall))
+          #define EXPORT __attribute__((visibility("default")))
+
+          extern SWIFTCALL bool stdlib_isOSVersionAtLeast(intptr_t major, intptr_t minor, intptr_t patch)
+              __asm("_$ss26_stdlib_isOSVersionAtLeastyBi1_Bw_BwBwtF");
+
+          EXPORT SWIFTCALL bool stdlib_isOSVersionAtLeastOrVariantVersionAtLeast(
+              intptr_t major, intptr_t minor, intptr_t patch,
+              intptr_t variantMajor, intptr_t variantMinor, intptr_t variantPatch)
+              __asm("_$ss042_stdlib_isOSVersionAtLeastOrVariantVersiondE0yBi1_Bw_BwBwBwBwBwtF");
+
+          bool stdlib_isOSVersionAtLeastOrVariantVersionAtLeast(
+              intptr_t major, intptr_t minor, intptr_t patch,
+              intptr_t variantMajor, intptr_t variantMinor, intptr_t variantPatch) {
+            if (major == 9999) return true;
+            if (variantMajor == 0) return stdlib_isOSVersionAtLeast(major, minor, patch);
+            return stdlib_isOSVersionAtLeast(variantMajor, variantMinor, variantPatch);
+          }
+          EOF
+
+          # 1. Copy every platform plugin, testing plugins, libAppIntentSchemas,
+          #    libSwiftInProcPluginServer, and resolve full @rpath swift-syntax closure.
+          shopt -s nullglob
+          srcs=(
+            "$PLUGINS"/*.dylib
+            "$HOST/plugins/testing"/*.dylib
+            "$PLATHOST/libAppIntentSchemas.dylib"
+            "$HOST/libSwiftInProcPluginServer.dylib"
           )
-
-          MACRO_LIBS=(
-            "libObservationMacros.dylib"
-            "libSwiftUIMacros.dylib"
-            "libSwiftDataMacros.dylib"
-            "libTestingMacros.dylib"
-            "libFoundationMacros.dylib"
-          )
-
-          for lib in "${MACRO_LIBS[@]}"; do
-            for search_dir in "${PLUGIN_SEARCH_DIRS[@]}"; do
-              if [ -f "$search_dir/$lib" ]; then
-                echo "Retagging $lib from $search_dir -> iOS ${IOS_MIN_VERSION} (SDK ${IOS_SDK_VER})"
-                cp "$search_dir/$lib" "$PLUGINS_DIR/$lib"
-                # Thin to arm64 if universal
-                if lipo -info "$PLUGINS_DIR/$lib" | grep -q "Architectures in the fat file"; then
-                  lipo -thin arm64 "$PLUGINS_DIR/$lib" -output "$PLUGINS_DIR/$lib"
-                fi
-                # Retag LC_BUILD_VERSION platform from macOS (1) -> iOS (2)
-                xcrun vtool -set-build-version ios "$IOS_MIN_VERSION" "$IOS_SDK_VER" \
-                  -replace -output "$PLUGINS_DIR/$lib" "$PLUGINS_DIR/$lib"
-                install_name_tool -id "@rpath/${FRAMEWORK_NAME}.framework/Plugins/$lib" "$PLUGINS_DIR/$lib" || true
-                codesign --force --sign - "$PLUGINS_DIR/$lib"
-                break
-              fi
-            done
+          shopt -u nullglob
+          [ ${#srcs[@]} -gt 0 ] || { echo "No macro plugins found in Xcode toolchain" >&2; exit 1; }
+          for s in "${srcs[@]}"; do
+            [ -f "$s" ] && cp "$s" "$OUT/"
           done
 
-      - name: Package LCToolchain.xcframework
+          while :; do
+            added=0
+            for f in "$OUT"/*.dylib; do
+              for dep in $(otool -L "$f" | awk 'NR>1 && $1 ~ /^@rpath\//{print $1}'); do
+                name=$(basename "$dep")
+                [ -f "$OUT/$name" ] && continue
+                src=$(ls "$HOST/$name" "$PLATHOST/$name" "$PLUGINS/$name" 2>/dev/null | head -1 || true)
+                [ -n "$src" ] || { echo "unresolved $dep (from $(basename "$f"))" >&2; exit 1; }
+                cp "$src" "$OUT/"
+                added=1
+              done
+            done
+            [ $added = 1 ] || break
+          done
+          chmod u+w "$OUT"/*.dylib
+
+          # 2. Build libMacroOSCompat.dylib (re-exports OS libswiftCore)
+          xcrun clang -target "$TRIPLE" -isysroot "$SDK" -dynamiclib -O2 \
+            -install_name @rpath/libMacroOSCompat.dylib \
+            -Wl,-reexport_library,"$SDK/usr/lib/swift/libswiftCore.tbd" \
+            -o "$OUT/libMacroOSCompat.dylib" "$TOOLCHAIN_WORK/MacroOSCompat.c"
+
+          # 3. Thin to arm64, rewrite load paths, and retag build version to iOS
+          for f in "$OUT"/*.dylib; do
+            name=$(basename "$f")
+            [ "$name" = libMacroOSCompat.dylib ] && continue
+            codesign --remove-signature "$f" 2>/dev/null || true
+
+            # Ensure strictly thin arm64 (no universal/fat slices)
+            archs=$(lipo -archs "$f")
+            if [ "$archs" != "arm64" ]; then
+              echo "thinning $name ($archs -> arm64)"
+              lipo -thin arm64 "$f" -output "$f.thin"
+              mv "$f.thin" "$f"
+            fi
+
+            args=(-id "@rpath/$name")
+            while read -r dep; do
+              case "$dep" in
+                /System/Library/*Frameworks/*.framework/Versions/*)
+                  args+=(-change "$dep" "$(sed -E 's|^(.*/([^/]+)\.framework)/Versions/[^/]+/.*$|\1/\2|' <<<"$dep")") ;;
+                @rpath/*/../*)
+                  args+=(-change "$dep" "@rpath/$(basename "$dep")") ;;
+                /Applications/*) ;; # own LC_ID_DYLIB, replaced by -id
+              esac
+            done < <(otool -L "$f" | awk 'NR>1{print $1}')
+
+            fixups=$(dyld_info -fixups "$f")
+            if grep -qF "libswiftCore/$VARIANT_SYM" <<<"$fixups"; then
+              args+=(-change /usr/lib/swift/libswiftCore.dylib @rpath/libMacroOSCompat.dylib)
+              echo "compat: $name"
+            fi
+
+            loadcmds=$(otool -l "$f")
+            grep -A2 LC_RPATH <<<"$loadcmds" | grep -q 'path @loader_path ' || args+=(-add_rpath @loader_path)
+
+            install_name_tool "${args[@]}" "$f" 2>"$OUT/.int.err" || { cat "$OUT/.int.err" >&2; exit 1; }
+            xcrun vtool -set-build-version ios "$MINOS" "$SDKVER" -replace -output "$f.tmp" "$f"
+            mv "$f.tmp" "$f"
+          done
+
+          rm -f "$OUT/.int.err"
+          codesign -f -s - "$OUT"/*.dylib 2>&1 | grep -v 'replacing existing signature' || true
+          for f in "$OUT"/*.dylib; do
+            printf '%-45s %10s  %s\n' "$(basename "$f")" "$(stat -f%z "$f")" \
+              "$(xcrun vtool -show-build "$f" | awk '/platform|minos/{printf $2" "}')"
+          done
+          du -sh "$OUT"
+
+      - name: Package ResourceDir (clang headers & LZFSE-compressed libclang_rt.ios.a)
         run: |
-          IOS_SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
+          set -euo pipefail
+          LLVM_BUILD="$TOOLCHAIN_WORK/build/ios/llvm"
           FW_DIR="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework"
-          XC_OUT="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.xcframework"
+          RES_DIR="$FW_DIR/ResourceDir"
+          TC="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr"
+
+          HEADERS=$(ls -d "$LLVM_BUILD"/lib/clang/*/include 2>/dev/null | head -1 || true)
+          if [ -z "$HEADERS" ]; then
+            HEADERS=$(ls -d "$TC"/lib/clang/*/include 2>/dev/null | head -1 || true)
+          fi
+          [ -n "$HEADERS" ] || { echo "Missing clang builtin headers in LLVM build or Xcode toolchain" >&2; exit 1; }
+          MAJOR=$(basename "$(dirname "$HEADERS")")
+
+          RT_IOS="$TOOLCHAIN_WORK/prebuilt/libclang_rt.ios.a"
+          if [ ! -f "$RT_IOS" ]; then
+            RT_IOS="$TC/lib/clang/$MAJOR/lib/darwin/libclang_rt.ios.a"
+          fi
+          if [ ! -f "$RT_IOS" ]; then
+            RT_IOS=$(ls "$TC"/lib/clang/*/lib/darwin/libclang_rt.ios.a 2>/dev/null | head -1 || true)
+          fi
+          [ -f "$RT_IOS" ] || { echo "Missing libclang_rt.ios.a in prebuilt archive or $TC/lib/clang/*/lib/darwin" >&2; exit 1; }
+
+          rm -rf "$RES_DIR"
+          mkdir -p "$RES_DIR/clang"
+          rsync -a "$HEADERS/" "$RES_DIR/clang/include/"
+
+          # Thin libclang_rt.ios.a to arm64 outside the framework, then LZFSE-compress
+          # into ResourceDir so third-party IPA signers never encounter raw `!<arch>` magic.
+          TMP_RT="$TOOLCHAIN_WORK/stage/libclang_rt.ios.a"
+          if lipo -info "$RT_IOS" 2>/dev/null | grep -q "Non-fat file"; then
+            lipo -archs "$RT_IOS" | tr ' ' '\n' | grep -qx arm64 || { echo "$RT_IOS is not arm64" >&2; exit 1; }
+            cp "$RT_IOS" "$TMP_RT"
+          else
+            lipo -archs "$RT_IOS" | tr ' ' '\n' | grep -qx arm64 || { echo "$RT_IOS has no arm64 slice" >&2; exit 1; }
+            lipo -thin arm64 "$RT_IOS" -output "$TMP_RT"
+          fi
+          /usr/bin/compression_tool -encode -a lzfse \
+            -i "$TMP_RT" \
+            -o "$RES_DIR/libclang_rt.ios.a.lzfse"
+          rm -f "$TMP_RT"
+
+          echo "ResourceDir: $(ls "$RES_DIR/clang/include" | wc -l | tr -d ' ') headers, clang $MAJOR"
+          ls -lh "$RES_DIR/libclang_rt.ios.a.lzfse"
+
+      - name: Write Info.plist, ad-hoc sign & verify thin arm64 signability
+        run: |
+          set -euo pipefail
+          IOS_SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
+          FW_DIR="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework"
 
           cat <<EOF > "$FW_DIR/Info.plist"
           <?xml version="1.0" encoding="UTF-8"?>
@@ -341,6 +1232,10 @@ jobs:
             <string>FMWK</string>
             <key>CFBundleShortVersionString</key>
             <string>${SWIFT_TAG}</string>
+            <key>CFBundleSupportedPlatforms</key>
+            <array>
+              <string>iPhoneOS</string>
+            </array>
             <key>CFBundleVersion</key>
             <string>1</string>
             <key>MinimumOSVersion</key>
@@ -353,52 +1248,136 @@ jobs:
           </plist>
           EOF
 
+          codesign --force --sign - "$FW_DIR/Plugins"/*.dylib
           codesign --force --sign - "$FW_DIR"
+
+          echo "=== Verifying exported C symbols ==="
+          EXPORTS=$(nm -gU "$FW_DIR/${FRAMEWORK_NAME}")
+          REQUIRED_SYMS=(_otc_frontend _otc_link _otc_link_can_run_again _otc_abi_version)
+          if [ "$BUILD_MODE" = "from_source" ]; then
+            REQUIRED_SYMS+=(_otc_clang)
+          fi
+          for sym in "${REQUIRED_SYMS[@]}"; do
+            grep -qE " ${sym}$" <<<"$EXPORTS" || { echo "FAIL: missing exported symbol $sym" >&2; exit 1; }
+            echo "  OK symbol: $sym"
+          done
+
+          echo "=== Verifying ResourceDir & Plugins ==="
+          test -f "$FW_DIR/ResourceDir/clang/include/stddef.h"
+          test -s "$FW_DIR/ResourceDir/libclang_rt.ios.a.lzfse"
+          test -f "$FW_DIR/Plugins/libMacroOSCompat.dylib"
+          test -f "$FW_DIR/Plugins/libSwiftInProcPluginServer.dylib"
+
+          echo "=== Verifying ZERO raw .a archives & ZERO fat/universal binaries ==="
+          BAD_ARCHIVES=$(find "$FW_DIR" -type f -name '*.a')
+          if [ -n "$BAD_ARCHIVES" ]; then
+            echo "FAIL: raw .a archives found inside LCToolchain.framework:" >&2
+            echo "$BAD_ARCHIVES" >&2
+            exit 1
+          fi
+
+          python3 - "$FW_DIR" <<'PY'
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          fw_dir = Path(sys.argv[1])
+          macho_count = 0
+          for p in sorted(fw_dir.rglob("*")):
+              if not p.is_file() or p.is_symlink():
+                  continue
+              with p.open("rb") as f:
+                  magic = f.read(8)
+              if magic.startswith(b"!<arch>\n"):
+                  raise SystemExit(f"FAIL: raw ar archive magic in {p}")
+              desc = subprocess.check_output(["file", "-b", str(p)], text=True).strip()
+              if "universal binary" in desc.lower():
+                  raise SystemExit(f"FAIL: fat/universal binary in {p}: {desc}")
+              if "Mach-O" in desc:
+                  macho_count += 1
+                  archs = subprocess.check_output(["lipo", "-archs", str(p)], text=True).strip()
+                  if archs != "arm64":
+                      raise SystemExit(f"FAIL: {p} has archs={archs!r}, expected 'arm64'")
+                  build_info = subprocess.check_output(["xcrun", "vtool", "-show-build", str(p)], text=True)
+                  if "platform IOS" not in build_info and "platform 2" not in build_info:
+                      raise SystemExit(f"FAIL: {p} is not tagged for iOS:\n{build_info}")
+          assert macho_count >= 3, f"Expected at least 3 Mach-O binaries in framework, found {macho_count}"
+          print(f"Signability check PASSED: {macho_count} thin arm64 iOS Mach-O binaries, 0 fat binaries, 0 raw archives")
+          PY
+
+      - name: Package LCToolchain.framework.zip & LCToolchain.xcframework.zip
+        run: |
+          set -euo pipefail
+          FW_DIR="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework"
+          XC_OUT="$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.xcframework"
+          rm -rf "$XC_OUT"
+
+          # 1. Direct LCToolchain.framework.zip (for in-app download & auto-sign via LCToolchainManager)
+          ditto -c -k --sequesterRsrc --keepParent "$FW_DIR" "${FRAMEWORK_NAME}-${SWIFT_TAG}.framework.zip"
+          shasum -a 256 "${FRAMEWORK_NAME}-${SWIFT_TAG}.framework.zip" > "${FRAMEWORK_NAME}-${SWIFT_TAG}.framework.zip.sha256"
+          cat "${FRAMEWORK_NAME}-${SWIFT_TAG}.framework.zip.sha256"
+
+          # 2. LCToolchain.xcframework.zip (for Xcode / SwiftPM / local integration)
           xcodebuild -create-xcframework \
             -framework "$FW_DIR" \
             -output "$XC_OUT"
-
           ditto -c -k --sequesterRsrc --keepParent "$XC_OUT" "${FRAMEWORK_NAME}-${SWIFT_TAG}.xcframework.zip"
           shasum -a 256 "${FRAMEWORK_NAME}-${SWIFT_TAG}.xcframework.zip" > "${FRAMEWORK_NAME}-${SWIFT_TAG}.xcframework.zip.sha256"
           cat "${FRAMEWORK_NAME}-${SWIFT_TAG}.xcframework.zip.sha256"
 
-      - name: Build optional Studio IPA flavor (LiveContainer+Toolchain.ipa)
+      - name: Build LiveContainer+Studio.ipa (with LCToolchain.framework embedded)
         if: ${{ inputs.build_studio_ipa }}
+        env:
+          scheme: LiveContainer
+          archive_path: archive
         run: |
+          set -euo pipefail
+          rm -rf "${archive_path}.xcarchive" studio_repack LiveContainer+Studio.ipa LiveContainer+Studio.ipa.sha256
+
           xcodebuild archive \
-            -archivePath archive \
-            -scheme LiveContainer \
+            -archivePath "$archive_path" \
+            -scheme "$scheme" \
             -project LiveContainer.xcodeproj \
             -sdk iphoneos \
             -arch arm64 \
             -configuration Release
-          sh .github/build_github.sh
+
+          # Mirror .github/build_github.sh standalone LiveContainer.ipa layout
+          # (Products/Applications -> Payload, strip SideStoreSupport.framework)
+          # and embed LCToolchain.framework in Payload/LiveContainer.app/Frameworks/.
           mkdir -p studio_repack
-          unzip -q LiveContainer.ipa -d studio_repack
-          APP_BUNDLE=$(find studio_repack/Payload -maxdepth 1 -name "*.app" | head -n 1)
+          cp -R "${archive_path}.xcarchive/Products/Applications" studio_repack/Payload
+          APP_BUNDLE="studio_repack/Payload/LiveContainer.app"
+          test -d "$APP_BUNDLE"
+          rm -rf "$APP_BUNDLE/Frameworks/SideStoreSupport.framework"
           mkdir -p "$APP_BUNDLE/Frameworks"
           cp -R "$TOOLCHAIN_WORK/stage/${FRAMEWORK_NAME}.framework" "$APP_BUNDLE/Frameworks/"
-          (cd studio_repack && zip -qr "../LiveContainer+Toolchain.ipa" Payload)
-          shasum -a 256 LiveContainer+Toolchain.ipa > LiveContainer+Toolchain.ipa.sha256
 
-      - name: Upload Toolchain XCFramework artifact
+          (cd studio_repack && zip -qr "../LiveContainer+Studio.ipa" Payload -x "._*" -x ".DS_Store" -x "__MACOSX")
+          shasum -a 256 LiveContainer+Studio.ipa > LiveContainer+Studio.ipa.sha256
+          ls -lh LiveContainer+Studio.ipa
+          cat LiveContainer+Studio.ipa.sha256
+
+      - name: Upload Toolchain Framework & XCFramework artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.xcframework
+          name: ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}
           path: |
+            ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.framework.zip
+            ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.framework.zip.sha256
             ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.xcframework.zip
             ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.xcframework.zip.sha256
 
-      - name: Upload optional Studio IPA artifact
+      - name: Upload LiveContainer+Studio.ipa artifact
         if: ${{ inputs.build_studio_ipa }}
         uses: actions/upload-artifact@v7
         with:
-          name: LiveContainer+Toolchain.ipa
+          name: LiveContainer+Studio.ipa
           path: |
-            LiveContainer+Toolchain.ipa
-            LiveContainer+Toolchain.ipa.sha256
+            LiveContainer+Studio.ipa
+            LiveContainer+Studio.ipa.sha256
 
-      - name: Publish versioned Toolchain Release asset
+      - name: Publish versioned Toolchain & Studio IPA Release assets
         if: ${{ inputs.publish_release }}
         uses: softprops/action-gh-release@v3
         env:
@@ -407,17 +1386,23 @@ jobs:
           tag_name: ${{ inputs.release_tag }}
           name: "LiveContainer Studio Toolchain (${{ inputs.swift_tag }})"
           body: |
-            Optional prebuilt on-device compiler bundle (`LCToolchain.xcframework`) for LiveContainer Studio IDE.
+            Prebuilt on-device compiler bundle (`LCToolchain.framework` & `LCToolchain.xcframework`) and standalone `LiveContainer+Studio.ipa` for LiveContainer Studio IDE.
 
             - **Swift Tag**: `${{ inputs.swift_tag }}`
             - **Built with Xcode**: `${{ inputs.xcode_version }}`
             - **Minimum iOS**: `${{ inputs.ios_min_version }}`
-            - **Exports**: `otc_frontend` (`swift-frontend`), `otc_link` (`ld64.lld`), and retagged iOS macro plugins.
+            - **Exports**: `otc_frontend` (`swift-frontend`), `otc_clang` (in-process Clang C/ObjC/C++/ObjC++), `otc_link` (`ld64.lld`), `otc_link_can_run_again`
+            - **Bundled**: Retagged thin arm64 iOS Swift macro plugins + `libMacroOSCompat.dylib` in `Plugins/`, Clang builtin headers & LZFSE-compressed `libclang_rt.ios.a.lzfse` in `ResourceDir/`.
 
-            Users on the standard lean `LiveContainer.ipa` can either connect a Mac Companion Builder over LAN or build/install the Studio IPA flavor with `LCToolchain.framework` embedded.
+            ### Assets
+            - `LCToolchain-${{ inputs.swift_tag }}.framework.zip` — direct framework archive for in-app download & P12 auto-signing via `LCToolchainManager`.
+            - `LCToolchain-${{ inputs.swift_tag }}.xcframework.zip` — XCFramework archive for Xcode integration.
+            - `LiveContainer+Studio.ipa` — standalone LiveContainer IPA with `LCToolchain.framework` pre-embedded (works without P12 certificate setup).
           files: |
+            ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.framework.zip
+            ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.framework.zip.sha256
             ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.xcframework.zip
             ${{ env.FRAMEWORK_NAME }}-${{ inputs.swift_tag }}.xcframework.zip.sha256
-            LiveContainer+Toolchain.ipa
-            LiveContainer+Toolchain.ipa.sha256
+            LiveContainer+Studio.ipa
+            LiveContainer+Studio.ipa.sha256
           fail_on_unmatched_files: false

@@ -50,7 +50,7 @@ enum LCAgentToolMetadata {
         "crash_report_analyze": Classification(executionMode: .parallelReadOnly, group: .binaryRE, deferLoading: true),
         "bundle_resource_inspect": Classification(executionMode: .parallelReadOnly, group: .binaryRE, deferLoading: true),
         "ipa_repack_and_sign": Classification(executionMode: .serialMutating, group: .binaryRE, deferLoading: true),
-        "patched_ipas_list": Classification(executionMode: .parallelReadOnly, group: .binaryRE, deferLoading: true),
+        "patched_ipas_list": Classification(executionMode: .serialMutating, group: .binaryRE, deferLoading: true),
         "package_inspect": Classification(executionMode: .parallelReadOnly, group: .binaryRE, deferLoading: true),
 
         // MARK: Debug Studio & Live Runtime (10 tools — deferred)
@@ -88,7 +88,7 @@ enum LCAgentToolMetadata {
         "livecontainer_settings": Classification(executionMode: .serialMutating, group: .appOpsContainers, deferLoading: true),
         "livecontainer_diagnostics": Classification(executionMode: .parallelReadOnly, group: .appOpsContainers, deferLoading: true),
 
-        // MARK: Studio IDE, Build & Docs (8 tools — deferred)
+        // MARK: Studio IDE, Build, Docs & Web (11 tools — deferred)
         "create_project": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
         "write_file": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
         "edit_file": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
@@ -96,7 +96,10 @@ enum LCAgentToolMetadata {
         "update_project_notes": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
         "studio_manage": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
         "sdk_manage": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
-        "apple_docs_lookup": Classification(executionMode: .parallelReadOnly, group: .studioIDE, deferLoading: true)
+        "apple_docs_lookup": Classification(executionMode: .parallelReadOnly, group: .studioIDE, deferLoading: true),
+        "web_fetch": Classification(executionMode: .parallelReadOnly, group: .studioIDE, deferLoading: true),
+        "github_search": Classification(executionMode: .parallelReadOnly, group: .studioIDE, deferLoading: true),
+        "download_file": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true)
     ]
 
     /// Pure read-only action values on multi-action tools that are safe to execute concurrently.
@@ -107,8 +110,15 @@ enum LCAgentToolMetadata {
         "downloads_manage": ["list"],
         "livecontainer_settings": ["get", "sort_get"],
         "container_profile_manage": ["get", "audit", "telemetry", "list_catalog", "list_presets", "export_presets_json"],
-        "studio_manage": ["get_settings", "toolchain_status", "diagnostics"],
-        "sdk_manage": ["list"],
+        "studio_manage": [
+            "get_settings",
+            "toolchain_status",
+            "toolchain_list_releases",
+            "toolchain_verify",
+            "remote_builder_script",
+            "diagnostics"
+        ],
+        "sdk_manage": ["list", "search_online", "verify"],
         "dumps_manage": ["list_headers"],
         "binary_patch_macho": ["list_revisions"],
         "debug_script": ["list"],
@@ -165,6 +175,12 @@ enum LCAgentToolMetadata {
         let base = classification(for: call.name).executionMode
         if base != .serialMutating {
             return base
+        }
+        if call.name == "patched_ipas_list" {
+            let decodedArgs = call.decodedArguments()
+            let deleteFilename = (decodedArgs?["delete_filename"]?.stringValue ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return deleteFilename.isEmpty ? .parallelReadOnly : .serialMutating
         }
         guard let readActions = readOnlyActionsByTool[call.name] else {
             return .serialMutating

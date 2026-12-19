@@ -453,6 +453,59 @@ struct LCInstalledSDK: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+// MARK: - Online SDK Discovery & Verification Models
+
+struct LCSDKRemoteCandidate: Identifiable, Codable, Hashable, Sendable {
+    let id: String
+    let version: String
+    let filename: String
+    let downloadURL: String
+    let sourceRepo: String
+    let releaseTag: String
+    let sizeBytes: Int64?
+    let archiveFormat: String
+    let notes: String
+
+    init(
+        id: String? = nil,
+        version: String,
+        filename: String,
+        downloadURL: String,
+        sourceRepo: String,
+        releaseTag: String,
+        sizeBytes: Int64? = nil,
+        archiveFormat: String,
+        notes: String = ""
+    ) {
+        self.id = id ?? downloadURL
+        self.version = version
+        self.filename = filename
+        self.downloadURL = downloadURL
+        self.sourceRepo = sourceRepo
+        self.releaseTag = releaseTag
+        self.sizeBytes = sizeBytes
+        self.archiveFormat = archiveFormat
+        self.notes = notes
+    }
+}
+
+struct LCSDKVerificationReport: Codable, Equatable, Sendable {
+    let version: String
+    let rootPath: String
+    let isValid: Bool
+    let hasSDKSettings: Bool
+    let hasLibSystemTBD: Bool
+    let hasSwiftStdlib: Bool
+    let hasUIKitFramework: Bool
+    let hasSwiftUIFramework: Bool
+    let tbdNormalizedForArm64: Bool
+    let tbdFilesChecked: Int
+    let tbdFilesNeedingArm64: Int
+    let diskBytes: Int64
+    let issues: [String]
+    let summary: String
+}
+
 // MARK: - Zero-Apple-Bytes SDK Range Index Manifest
 
 /// Zero-Apple-bytes JSON range index schema matching Appwright's `sdk-index`

@@ -20,6 +20,7 @@ struct LCBuilderSDKsTab: View {
     @State private var expectedSHA256Text = ""
     @State private var showArchiveImporter = false
     @State private var showFolderImporter = false
+    @State private var showOnlineSDKSheet = false
     @State private var showAppleDownloadsSafari = false
     @State private var copiedSliceScript = false
     @State private var statusToast: String?
@@ -27,11 +28,9 @@ struct LCBuilderSDKsTab: View {
 
     private static let appleDownloadsURL = URL(string: "https://developer.apple.com/download/all/")!
 
-    private static let archiveTypes: [UTType] = {
-        var types: [UTType] = [.zip, .archive, .xzArchive, .tarArchiveCompat, .gzArchive, .tgzArchive]
-        if let xip = UTType(filenameExtension: "xip") { types.append(xip) }
-        return types
-    }()
+    private static let archiveTypes: [UTType] = [
+        .zip, .archive, .xzArchive, .tarArchiveCompat, .gzArchive, .tgzArchive
+    ]
 
     private var installedVersions: Set<String> { Set(sdkManager.installedSDKs.map(\.version)) }
     private var isTransferActive: Bool { sdkManager.isImporting || sdkManager.isDownloadPaused || sdkManager.activeDownloadURL != nil }
@@ -63,6 +62,16 @@ struct LCBuilderSDKsTab: View {
             }
             .fileImporter(isPresented: $showFolderImporter, allowedContentTypes: [.folder], allowsMultipleSelection: false) {
                 handleImport($0, isFolder: true)
+            }
+            .sheet(isPresented: $showOnlineSDKSheet) {
+                LCBuilderOnlineSDKBrowserSheet(
+                    installedVersions: installedVersions,
+                    isTransferActive: isTransferActive,
+                    onDownload: { candidate in
+                        showOnlineSDKSheet = false
+                        startOnlineCandidateDownload(candidate)
+                    }
+                )
             }
             .sheet(isPresented: $showAppleDownloadsSafari) {
                 SafariView(url: .constant(Self.appleDownloadsURL)).ignoresSafeArea()
@@ -116,8 +125,30 @@ struct LCBuilderSDKsTab: View {
 
     private var downloadAndImportSection: some View {
         Section {
+            Button { showOnlineSDKSheet = true } label: {
+                HStack(spacing: 10) {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Browse Online SDKs")
+                                .font(.subheadline.weight(.semibold))
+                            Text(LCSDKManager.defaultOnlineSDKRepos.joined(separator: " · "))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "globe")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .disabled(isTransferActive)
+
             VStack(alignment: .leading, spacing: 8) {
-                TextField("https://…/iPhoneOS27.2.sdk.zip or index.json", text: $downloadURLText)
+                TextField("https://… or http://mac.local:8000/iPhoneOS27.2.sdk.zip", text: $downloadURLText)
                     .font(.caption.monospaced())
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
@@ -256,6 +287,25 @@ struct LCBuilderSDKsTab: View {
         }
     }
 
+    private func startOnlineCandidateDownload(_ candidate: LCSDKRemoteCandidate) {
+        downloadURLText = candidate.downloadURL
+        expectedSHA256Text = ""
+        guard let url = URL(string: candidate.downloadURL) else {
+            alertMessage = "Invalid online SDK download URL."
+            return
+        }
+        Task {
+            do {
+                let installed = try await sdkManager.downloadSDK(from: url, expectedSHA256: nil, progressHandler: nil)
+                statusToast = "Installed \(installed.displayName)"
+            } catch is CancellationError {
+                statusToast = "SDK download cancelled"
+            } catch {
+                alertMessage = error.localizedDescription
+            }
+        }
+    }
+
     private func handleImport(_ result: Result<[URL], Error>, isFolder: Bool) {
         switch result {
         case .success(let urls):
@@ -272,6 +322,220 @@ struct LCBuilderSDKsTab: View {
             }
         case .failure(let error):
             alertMessage = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Online SDK Browser Sheet
+
+private struct LCBuilderOnlineSDKBrowserSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let installedVersions: Set<String>
+    let isTransferActive: Bool
+    let onDownload: (LCSDKRemoteCandidate) -> Void
+
+    private let sdkManager = LCSDKManager.shared
+
+    @State private var selectedRepo: String = "all"
+    @State private var searchText = ""
+    @State private var candidates: [LCSDKRemoteCandidate] = []
+    @State private var filteredCandidates: [LCSDKRemoteCandidate] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var reloadToken = UUID()
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Picker("Repository", selection: $selectedRepo) {
+                        Text("All Repositories").tag("all")
+                        ForEach(LCSDKManager.defaultOnlineSDKRepos, id: \.self) { repo in
+                            Text(repo).tag(repo)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
+
+                if isLoading && candidates.isEmpty {
+                    Section {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            Text("Searching GitHub SDK repositories…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 20)
+                    }
+                    .listRowBackground(Color.clear)
+                } else if let errorMessage, candidates.isEmpty {
+                    Section {
+                        ContentUnavailableView {
+                            Label("Could Not Load Online SDKs", systemImage: "wifi.exclamationmark")
+                        } description: {
+                            Text(errorMessage)
+                        } actions: {
+                            Button("Try Again") {
+                                reloadToken = UUID()
+                            }
+                            .buttonStyle(.glassProminent)
+                        }
+                    }
+                    .listRowBackground(Color.clear)
+                } else if filteredCandidates.isEmpty {
+                    Section {
+                        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            ContentUnavailableView.search(text: searchText)
+                        } else {
+                            ContentUnavailableView(
+                                "No Online SDKs Found",
+                                systemImage: "shippingbox",
+                                description: Text("Try switching repositories or downloading a custom URL.")
+                            )
+                        }
+                    }
+                    .listRowBackground(Color.clear)
+                } else {
+                    Section("Available Archives (\(filteredCandidates.count))") {
+                        ForEach(filteredCandidates) { candidate in
+                            LCBuilderOnlineSDKCandidateRow(
+                                candidate: candidate,
+                                isInstalled: installedVersions.contains(candidate.version),
+                                isTransferActive: isTransferActive,
+                                onDownload: { onDownload(candidate) }
+                            )
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Browse Online SDKs")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(
+                text: $searchText,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: "Filter by version (e.g. 18.5, 16.5)"
+            )
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { dismiss() } label: { Image(systemName: "xmark") }
+                        .accessibilityLabel("Close")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { reloadToken = UUID() } label: { Image(systemName: "arrow.clockwise") }
+                        .disabled(isLoading)
+                        .accessibilityLabel("Refresh Online SDKs")
+                }
+            }
+            .refreshable {
+                await loadOnlineSDKs()
+            }
+            .task(id: "\(selectedRepo)|\(reloadToken.uuidString)") {
+                await loadOnlineSDKs()
+            }
+            .onChange(of: searchText) { _, _ in
+                recomputeFilteredCandidates()
+            }
+            .onChange(of: candidates) { _, _ in
+                recomputeFilteredCandidates()
+            }
+        }
+    }
+
+    private func loadOnlineSDKs() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+
+        do {
+            let repoArg: String? = selectedRepo == "all" ? nil : selectedRepo
+            let results = try await sdkManager.searchOnlineSDKs(query: nil, repo: repoArg)
+            candidates = results
+            recomputeFilteredCandidates()
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func recomputeFilteredCandidates() {
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else {
+            filteredCandidates = candidates
+            return
+        }
+        let stripped = trimmed.hasPrefix("ios ")
+            ? String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            : trimmed
+        filteredCandidates = candidates.filter { item in
+            item.version.lowercased().contains(trimmed)
+                || (!stripped.isEmpty && item.version.lowercased().contains(stripped))
+                || item.filename.lowercased().contains(trimmed)
+                || item.sourceRepo.lowercased().contains(trimmed)
+                || item.releaseTag.lowercased().contains(trimmed)
+        }
+    }
+}
+
+private struct LCBuilderOnlineSDKCandidateRow: View {
+    let candidate: LCSDKRemoteCandidate
+    let isInstalled: Bool
+    let isTransferActive: Bool
+    let onDownload: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("iOS \(candidate.version) SDK")
+                            .font(.subheadline.weight(.semibold))
+                        if let sizeBytes = candidate.sizeBytes, sizeBytes > 0 {
+                            Text(sizeBytes.formatted(.byteCount(style: .file)))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(candidate.filename)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                downloadButton
+            }
+
+            HStack(spacing: 6) {
+                LCAgentBadgePill(candidate.archiveFormat, systemImage: "doc.zipper", tint: .blue)
+                LCAgentBadgePill(candidate.sourceRepo, systemImage: "tray.full", tint: .secondary)
+                if isInstalled {
+                    LCAgentBadgePill("Installed", systemImage: "checkmark.circle.fill", tint: .green)
+                }
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    @ViewBuilder
+    private var downloadButton: some View {
+        if isInstalled {
+            Button("Reinstall", action: onDownload)
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.glass)
+                .controlSize(.small)
+                .disabled(isTransferActive)
+        } else {
+            Button(action: onDownload) {
+                Label("Download", systemImage: "arrow.down.circle.fill")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.glassProminent)
+            .controlSize(.small)
+            .disabled(isTransferActive)
         }
     }
 }

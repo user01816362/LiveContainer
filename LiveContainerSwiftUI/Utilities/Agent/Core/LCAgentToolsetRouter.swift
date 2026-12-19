@@ -5,7 +5,8 @@
 //  Tiered tool loading router supporting:
 //  - Native Anthropic BM25 tool search (`defer_loading: true` + `tool_search_tool_bm25_20251119`)
 //  - Universal sticky `load_toolset` meta-tool for OpenAI, Gemini, Bedrock, Custom/Local
-//  - Automatic zero-turn pre-activation of `.binaryRE` (attached dump) and `.debugRuntime` (Debug Studio active)
+//  - Automatic zero-turn pre-activation of `.binaryRE` (attached dump),
+//    `.debugRuntime` (Debug Studio active), and `.studioIDE` (active project or Builder)
 //
 
 import Foundation
@@ -65,7 +66,8 @@ enum LCAgentToolsetRouter {
 
     static func autoPreActivatedGroups(
         hasActiveDump: Bool,
-        isDebugStudioActive: Bool
+        isDebugStudioActive: Bool,
+        hasActiveProjectOrBuilder: Bool = false
     ) -> Set<LCAgentToolGroup> {
         var groups: Set<LCAgentToolGroup> = []
         if hasActiveDump {
@@ -73,6 +75,9 @@ enum LCAgentToolsetRouter {
         }
         if isDebugStudioActive {
             groups.insert(.debugRuntime)
+        }
+        if hasActiveProjectOrBuilder {
+            groups.insert(.studioIDE)
         }
         return groups
     }
@@ -142,7 +147,7 @@ enum LCAgentToolsetRouter {
     - `binary_re`: ARM64 disassembly/xrefs/assembler, Mach-O inspect & patch, security triage, crash analysis, bundle resources, IPA repack/sign, dump diff/notes/manage.
     - `debug_runtime`: Debug Studio open, live telemetry/status, console logs, network capture, screenshots, automated UI driving, view hierarchy, runtime inspection.
     - `app_ops_containers`: App settings/lifecycle/launch/multitask/install/uninstall/resign, data containers & privacy profiles, SQLite queries, modules, AltStore sources, downloads, diagnostics.
-    - `studio_ide`: Studio project create/write/edit/delete, project notes, Swift build/export, Studio settings/SDK management, Apple docs lookup.
+    - `studio_ide`: Builder projects (create/write/edit/delete/notes), Swift/ObjC/C build & export, on-device toolchain management, online iOS SDK search/download/verify, Apple docs lookup, and `web_fetch` / `github_search` / `download_file`.
     """
 
     // MARK: - Execution (`load_toolset`)

@@ -1634,12 +1634,13 @@ enum LCAgentToolRegistry {
         ),
         LCAgentToolDefinition(
             name: "dump_delete",
-            description: "Delete a saved binary dump from LiveContainer's Binary Inspector Dump Manager.",
+            description: "Permanently delete a saved binary dump from LiveContainer's Binary Inspector Dump Manager. Destructive action — requires confirm=true.",
             inputSchema: schema(
                 properties: [
-                    "dump_id": prop("string", "Dump identifier to delete (from dumps_list or dump_create_from_app).")
+                    "dump_id": prop("string", "Dump identifier to delete (from dumps_list or dump_create_from_app)."),
+                    "confirm": prop("boolean", "Must be true to permanently delete the binary dump.")
                 ],
-                required: ["dump_id"]
+                required: ["dump_id", "confirm"]
             )
         ),
 
@@ -1704,6 +1705,7 @@ enum LCAgentToolRegistry {
       + LCAgentExtendedDevTools.toolDefinitions
       + LCAgentARM64RETools.toolDefinitions
       + LCAgentForensicsTools.toolDefinitions
+      + LCAgentWebTools.toolDefinitions
     ).map(LCAgentToolMetadata.classify(tool:))
 
     // MARK: - Execution Dispatcher
@@ -1786,17 +1788,21 @@ enum LCAgentToolRegistry {
             return executeUpdateProjectNotes(args: args, activeProjectId: activeProjectId)
         case "ask_user":
             return executeAskUser(args: args)
-        case "build_project":
-            return await executeBuildProject(
-                args: args,
-                activeProjectId: activeProjectId,
-                buildBridge: buildBridge,
-                progressHandler: progressHandler
-            )
         case "sdk_manage":
             return await LCAgentSDKTools.execute(
                 args: args,
                 progressHandler: progressHandler
+            )
+        case "web_fetch", "github_search", "download_file":
+            if let webOutcome = await LCAgentWebTools.execute(
+                toolCall: call,
+                progressHandler: progressHandler
+            ) {
+                return webOutcome
+            }
+            return LCAgentToolExecutionOutcome(
+                content: "Unknown web tool '\(call.name)'.",
+                isError: true
             )
 
         // Core Engine Meta-Tools & File Manager
@@ -4194,6 +4200,12 @@ enum LCAgentToolRegistry {
 
     @MainActor
     private static func executeDumpDelete(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        guard args["confirm"]?.boolValue == true else {
+            return LCAgentToolExecutionOutcome(
+                content: "Deleting a binary dump is destructive and requires explicit confirm=true.",
+                isError: true
+            )
+        }
         guard let dumpId = args["dump_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
               !dumpId.isEmpty else {
             return LCAgentToolExecutionOutcome(content: "Missing required parameter 'dump_id'.", isError: true)
@@ -4595,63 +4607,6 @@ enum LCAgentToolRegistry {
             isError: false,
             pendingQuestions: parsed
         )
-    }
-
-    private static func executeBuildProject(
-        args: [String: LCJSONValue],
-        activeProjectId: String?,
-        buildBridge: (any LCAgentBuildBridge)?,
-        progressHandler: (@MainActor @Sendable (String, String) -> Void)? = nil
-    ) async -> LCAgentToolExecutionOutcome {
-        let projectId: String
-        switch resolveProjectId(args: args, activeProjectId: activeProjectId) {
-        case .resolved(let id): projectId = id
-        case .failure(let err): return err
-        }
-
-        let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
-        guard FileManager.default.fileExists(atPath: projectDir.path) else {
-            return LCAgentToolExecutionOutcome(
-                content: "Studio project '\(projectId)' does not exist.",
-                isError: true
-            )
-        }
-
-        let configuration = (args["configuration"]?.stringValue ?? "debug").trimmingCharacters(in: .whitespacesAndNewlines)
-        let action = (args["action"]?.stringValue ?? "build").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-
-        let bridge: any LCAgentBuildBridge
-        if let buildBridge {
-            bridge = buildBridge
-        } else {
-            bridge = await MainActor.run { LCStudioBuildManager.shared }
-        }
-
-        let configLabel = configuration.isEmpty ? "debug" : configuration
-        await MainActor.run {
-            progressHandler?(
-                action == "export_ipa" ? "Exporting IPA…" : "Building project…",
-                "\(projectId) (\(configLabel))"
-            )
-        }
-
-        do {
-            let output: String
-            if action == "export_ipa" {
-                output = try await bridge.exportIPA(projectId: projectId)
-            } else {
-                output = try await bridge.buildProject(
-                    projectId: projectId,
-                    configuration: configLabel
-                )
-            }
-            return LCAgentToolExecutionOutcome(content: truncateOutput(output))
-        } catch {
-            return LCAgentToolExecutionOutcome(
-                content: "Build failed for project '\(projectId)': \(error.localizedDescription)",
-                isError: true
-            )
-        }
     }
 
     // MARK: - Apple DocC Formatting Helpers
