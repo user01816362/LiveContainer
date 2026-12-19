@@ -7,6 +7,7 @@
 //
 
 import AVFoundation
+import CoreMedia
 import Foundation
 import Observation
 import Speech
@@ -14,8 +15,44 @@ import Speech
 import UIKit
 #endif
 
-private struct UncheckedSpeechRequest: @unchecked Sendable {
-    let request: SFSpeechAudioBufferRecognitionRequest
+private struct UncheckedCaptureSession: @unchecked Sendable {
+    let session: AVCaptureSession
+}
+
+private final class LCAgentAudioCaptureDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let request: SFSpeechAudioBufferRecognitionRequest
+    private let onAudioMetrics: @Sendable (Float, [Float], Int) -> Void
+    private let lock = NSLock()
+    private var lastEmitTime: CFAbsoluteTime = 0
+
+    init(
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onAudioMetrics: @escaping @Sendable (Float, [Float], Int) -> Void
+    ) {
+        self.request = request
+        self.onAudioMetrics = onAudioMetrics
+        super.init()
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        request.appendAudioSampleBuffer(sampleBuffer)
+
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        let shouldEmit = (now - lastEmitTime) >= (1.0 / 30.0)
+        if shouldEmit {
+            lastEmitTime = now
+        }
+        lock.unlock()
+        guard shouldEmit else { return }
+
+        let metrics = LCAgentVoiceInputController.computeVoiceSpectrum(from: sampleBuffer)
+        onAudioMetrics(metrics.rmsLevel, metrics.bands, metrics.dominantHz)
+    }
 }
 
 private struct RecognitionEventError: Sendable {
@@ -47,13 +84,17 @@ final class LCAgentVoiceInputController {
         isStarting || isRecording || isFinishing
     }
 
-    @ObservationIgnored private var audioEngine: AVAudioEngine?
+    @ObservationIgnored private var captureSession: AVCaptureSession?
+    @ObservationIgnored private var captureDelegate: LCAgentAudioCaptureDelegate?
+    @ObservationIgnored private let captureQueue = DispatchQueue(
+        label: "com.livecontainer.agent.voice.capture",
+        qos: .userInitiated
+    )
     @ObservationIgnored private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     @ObservationIgnored private var recognitionTask: SFSpeechRecognitionTask?
     @ObservationIgnored private var onTranscript: ((String) -> Void)?
     @ObservationIgnored private var onComplete: ((String) -> Void)?
     @ObservationIgnored private var latestTranscript = ""
-    @ObservationIgnored private var hasInstalledTap = false
     @ObservationIgnored private var didActivateAudioSession = false
     @ObservationIgnored private var startTask: Task<Void, Never>?
     @ObservationIgnored private var finishTask: Task<Void, Never>?
@@ -280,18 +321,64 @@ final class LCAgentVoiceInputController {
             installAudioSessionObservers(for: audioSession)
             #endif
 
-            let engine = AVAudioEngine()
-            let inputNode = engine.inputNode
-            inputNode.removeTap(onBus: 0)
-
-            let hwFormat = inputNode.outputFormat(forBus: 0)
-            guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
+            guard let micDevice = AVCaptureDevice.default(for: .audio) else {
                 cancelAll()
-                errorMessage = "Microphone input format is unavailable."
+                errorMessage = "Microphone input is unavailable."
                 return
             }
 
-            audioEngine = engine
+            let micInput = try AVCaptureDeviceInput(device: micDevice)
+            let session = AVCaptureSession()
+            session.beginConfiguration()
+            #if os(iOS)
+            session.automaticallyConfiguresApplicationAudioSession = false
+            #endif
+            guard session.canAddInput(micInput) else {
+                session.commitConfiguration()
+                cancelAll()
+                errorMessage = "Could not attach microphone input."
+                return
+            }
+            session.addInput(micInput)
+
+            let audioOutput = AVCaptureAudioDataOutput()
+            guard session.canAddOutput(audioOutput) else {
+                session.commitConfiguration()
+                cancelAll()
+                errorMessage = "Could not configure audio capture output."
+                return
+            }
+            session.addOutput(audioOutput)
+
+            let delegate = LCAgentAudioCaptureDelegate(request: request) { [weak self] level, bands, peakHz in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionID == currentSessionID, self.isRecording else { return }
+                    // Smooth attack/release envelope for natural 30Hz real-time visualization.
+                    let smoothLevel = level > self.audioLevel
+                        ? self.audioLevel * 0.35 + level * 0.65
+                        : self.audioLevel * 0.65 + level * 0.35
+                    self.audioLevel = smoothLevel
+                    if self.frequencyBands.count == bands.count {
+                        var nextBands = self.frequencyBands
+                        for idx in 0..<bands.count {
+                            let target = bands[idx]
+                            let current = nextBands[idx]
+                            nextBands[idx] = target > current
+                                ? current * 0.30 + target * 0.70
+                                : current * 0.62 + target * 0.38
+                        }
+                        self.frequencyBands = nextBands
+                    } else {
+                        self.frequencyBands = bands
+                    }
+                    self.dominantFrequencyHz = smoothLevel > 0.06 ? peakHz : 0
+                }
+            }
+            audioOutput.setSampleBufferDelegate(delegate, queue: captureQueue)
+            session.commitConfiguration()
+
+            captureSession = session
+            captureDelegate = delegate
             recognitionRequest = request
             activeOwnerID = ownerID
             self.onTranscript = onTranscript
@@ -318,34 +405,22 @@ final class LCAgentVoiceInputController {
                 }
             }
 
-            Self.installTap(on: inputNode, request: request) { [weak self] level, bands, peakHz in
-                Task { @MainActor [weak self] in
-                    guard let self, self.sessionID == currentSessionID, self.isRecording else { return }
-                    // Smooth attack/release envelope for natural 30Hz real-time visualization.
-                    let smoothLevel = level > self.audioLevel
-                        ? self.audioLevel * 0.35 + level * 0.65
-                        : self.audioLevel * 0.65 + level * 0.35
-                    self.audioLevel = smoothLevel
-                    if self.frequencyBands.count == bands.count {
-                        var nextBands = self.frequencyBands
-                        for idx in 0..<bands.count {
-                            let target = bands[idx]
-                            let current = nextBands[idx]
-                            nextBands[idx] = target > current
-                                ? current * 0.30 + target * 0.70
-                                : current * 0.62 + target * 0.38
-                        }
-                        self.frequencyBands = nextBands
-                    } else {
-                        self.frequencyBands = bands
-                    }
-                    self.dominantFrequencyHz = smoothLevel > 0.06 ? peakHz : 0
+            let sessionBox = UncheckedCaptureSession(session: session)
+            let queue = captureQueue
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                queue.async {
+                    sessionBox.session.startRunning()
+                    continuation.resume()
                 }
             }
-            hasInstalledTap = true
-
-            engine.prepare()
-            try engine.start()
+            guard !Task.isCancelled, sessionID == currentSessionID else {
+                queue.async {
+                    if sessionBox.session.isRunning {
+                        sessionBox.session.stopRunning()
+                    }
+                }
+                return
+            }
 
             isRecording = true
             isStarting = false
@@ -412,17 +487,22 @@ final class LCAgentVoiceInputController {
     }
 
     private func tearDownAudioEngine() {
-        if let engine = audioEngine {
-            if hasInstalledTap {
-                engine.inputNode.removeTap(onBus: 0)
-                hasInstalledTap = false
+        let session = captureSession
+        captureSession = nil
+        captureDelegate = nil
+        if let session {
+            let sessionBox = UncheckedCaptureSession(session: session)
+            let queue = captureQueue
+            queue.async {
+                for output in sessionBox.session.outputs {
+                    if let audioOutput = output as? AVCaptureAudioDataOutput {
+                        audioOutput.setSampleBufferDelegate(nil, queue: nil)
+                    }
+                }
+                if sessionBox.session.isRunning {
+                    sessionBox.session.stopRunning()
+                }
             }
-            if engine.isRunning {
-                engine.stop()
-            }
-            audioEngine = nil
-        } else {
-            hasInstalledTap = false
         }
     }
 
@@ -443,18 +523,13 @@ final class LCAgentVoiceInputController {
         removeAudioSessionObservers()
 
         interruptionObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification,
+            forName: AVAudioSession.didBecomeInactiveNotification,
             object: audioSession,
             queue: nil
-        ) { [weak self] notification in
-            let typeValue = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
-                ?? (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
+        ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isActive else { return }
-                // AVAudioSessionInterruptionTypeBegan == 1 (avoids deprecated InterruptionType enum on iOS 27).
-                if typeValue == 1 {
-                    self.stop()
-                }
+                self.stop()
             }
         }
 
@@ -599,74 +674,104 @@ final class LCAgentVoiceInputController {
         }
     }
 
-    private final class VoiceMeterThrottle: @unchecked Sendable {
-        private let lock = NSLock()
-        private var lastEmitTime: CFAbsoluteTime = 0
-
-        func shouldEmit(minInterval: CFAbsoluteTime = 1.0 / 30.0) -> Bool {
-            let now = CFAbsoluteTimeGetCurrent()
-            lock.lock()
-            defer { lock.unlock() }
-            if now - lastEmitTime >= minInterval {
-                lastEmitTime = now
-                return true
-            }
-            return false
-        }
-    }
-
     nonisolated private static let voiceBandFrequenciesHz: [Double] = [
         140, 280, 500, 900, 1600, 2800, 4800
     ]
 
-    nonisolated private static func installTap(
-        on node: AVAudioInputNode,
-        request: SFSpeechAudioBufferRecognitionRequest,
-        onAudioMetrics: @escaping @Sendable (Float, [Float], Int) -> Void
-    ) {
-        node.removeTap(onBus: 0)
-        let requestBox = UncheckedSpeechRequest(request: request)
-        let throttle = VoiceMeterThrottle()
-        node.installTap(onBus: 0, bufferSize: 1024, format: nil) { @Sendable buffer, _ in
-            requestBox.request.append(buffer)
-            guard throttle.shouldEmit() else { return }
-            let metrics = Self.computeVoiceSpectrum(from: buffer)
-            onAudioMetrics(metrics.rmsLevel, metrics.bands, metrics.dominantHz)
+    nonisolated static func computeVoiceSpectrum(
+        from sampleBuffer: CMSampleBuffer
+    ) -> (rmsLevel: Float, bands: [Float], dominantHz: Int) {
+        let zeroBands = Array(repeating: Float(0), count: voiceBandFrequenciesHz.count)
+        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
+            return (0, zeroBands, 0)
         }
+
+        let asbd = asbdPtr.pointee
+        let sampleRate = asbd.mSampleRate
+        guard sampleRate > 1_000, sampleRate.isFinite, asbd.mFormatID == kAudioFormatLinearPCM else {
+            return (0, zeroBands, 0)
+        }
+
+        var blockBuffer: CMBlockBuffer?
+        var audioBufferList = AudioBufferList()
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: &audioBufferList,
+            bufferListSize: MemoryLayout<AudioBufferList>.size,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr,
+              audioBufferList.mNumberBuffers > 0,
+              let rawData = audioBufferList.mBuffers.mData,
+              audioBufferList.mBuffers.mDataByteSize > 0 else {
+            return (0, zeroBands, 0)
+        }
+
+        let byteCount = Int(audioBufferList.mBuffers.mDataByteSize)
+        let channels = max(1, Int(asbd.mChannelsPerFrame))
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let channelStride = isNonInterleaved ? 1 : channels
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let bitsPerChannel = Int(asbd.mBitsPerChannel)
+
+        var monoSamples: [Double] = []
+        if isFloat && bitsPerChannel == 32 {
+            let totalFloats = byteCount / MemoryLayout<Float>.size
+            let frameCount = totalFloats / channelStride
+            guard frameCount > 8 else { return (0, zeroBands, 0) }
+            let strideStep = max(1, frameCount / 256)
+            monoSamples.reserveCapacity((frameCount / strideStep) + 1)
+            let ptr = rawData.assumingMemoryBound(to: Float.self)
+            var frame = 0
+            while frame < frameCount {
+                let v = Double(ptr[frame * channelStride])
+                monoSamples.append(v.isFinite ? v : 0)
+                frame += strideStep
+            }
+            return evaluateGoertzelSpectrum(
+                samples: monoSamples,
+                effectiveRate: sampleRate / Double(strideStep)
+            )
+        } else if !isFloat && bitsPerChannel == 16 {
+            let totalInt16 = byteCount / MemoryLayout<Int16>.size
+            let frameCount = totalInt16 / channelStride
+            guard frameCount > 8 else { return (0, zeroBands, 0) }
+            let strideStep = max(1, frameCount / 256)
+            monoSamples.reserveCapacity((frameCount / strideStep) + 1)
+            let ptr = rawData.assumingMemoryBound(to: Int16.self)
+            let invScale = 1.0 / 32768.0
+            var frame = 0
+            while frame < frameCount {
+                monoSamples.append(Double(ptr[frame * channelStride]) * invScale)
+                frame += strideStep
+            }
+            return evaluateGoertzelSpectrum(
+                samples: monoSamples,
+                effectiveRate: sampleRate / Double(strideStep)
+            )
+        }
+
+        return (0, zeroBands, 0)
     }
 
-    nonisolated private static func computeVoiceSpectrum(
-        from buffer: AVAudioPCMBuffer
+    nonisolated private static func evaluateGoertzelSpectrum(
+        samples: [Double],
+        effectiveRate: Double
     ) -> (rmsLevel: Float, bands: [Float], dominantHz: Int) {
-        let frameCount = Int(buffer.frameLength)
-        guard frameCount > 0, let channelData = buffer.floatChannelData else {
-            return (0, Array(repeating: 0, count: voiceBandFrequenciesHz.count), 0)
+        let zeroBands = Array(repeating: Float(0), count: voiceBandFrequenciesHz.count)
+        let sampleCount = samples.count
+        guard sampleCount > 8, effectiveRate > 1_000, effectiveRate.isFinite else {
+            return (0, zeroBands, 0)
         }
 
-        let samples = channelData[0]
-        let sampleRate = buffer.format.sampleRate
-        guard sampleRate > 1_000, sampleRate.isFinite else {
-            return (0, Array(repeating: 0, count: voiceBandFrequenciesHz.count), 0)
-        }
-
-        // Subsample up to 256 samples for ultra-low CPU Goertzel DFT across 7 voice bands.
-        let strideStep = max(1, frameCount / 256)
-        let effectiveRate = sampleRate / Double(strideStep)
         var sumSquares: Double = 0
-        var sampleCount = 0
-
-        var idx = 0
-        while idx < frameCount {
-            let v = Double(samples[idx])
-            if v.isFinite {
-                sumSquares += v * v
-                sampleCount += 1
-            }
-            idx += strideStep
-        }
-
-        guard sampleCount > 8 else {
-            return (0, Array(repeating: 0, count: voiceBandFrequenciesHz.count), 0)
+        for v in samples {
+            sumSquares += v * v
         }
 
         let rms = sqrt(sumSquares / Double(sampleCount))
@@ -674,7 +779,7 @@ final class LCAgentVoiceInputController {
         // Map -54 dB .. -8 dB -> 0.0 .. 1.0
         let normalizedRMS = Float(max(0.0, min(1.0, (rmsDB + 54.0) / 46.0)))
 
-        var bands = Array(repeating: Float(0), count: voiceBandFrequenciesHz.count)
+        var bands = zeroBands
         var maxMag: Double = 0
         var peakHz = 0
         let invN = 1.0 / Double(sampleCount)
@@ -690,23 +795,17 @@ final class LCAgentVoiceInputController {
             var s1: Double = 0
             var s2: Double = 0
 
-            var i = 0
-            var n = 0
-            while i < frameCount {
-                // Lightweight Hann window to suppress spectral leakage
+            for n in 0..<sampleCount {
                 let window = 0.5 * (1.0 - cos(2.0 * Double.pi * Double(n) * invN))
-                let x = Double(samples[i]) * window
-                s0 = (x.isFinite ? x : 0) + coeff * s1 - s2
+                let x = samples[n] * window
+                s0 = x + coeff * s1 - s2
                 s2 = s1
                 s1 = s0
-                i += strideStep
-                n += 1
             }
 
             let power = max(0, s1 * s1 + s2 * s2 - coeff * s1 * s2)
             let magnitude = sqrt(power) * invN * 2.0
             let bandDB = 20.0 * log10(max(magnitude, 1e-6))
-            // Slightly boost upper vocal formants so all 7 bands animate vividly during speech.
             let tiltBoost = Double(bandIdx) * 1.4
             let normalizedBand = Float(max(0.0, min(1.0, (bandDB + 58.0 + tiltBoost) / 46.0)))
             bands[bandIdx] = normalizedBand
