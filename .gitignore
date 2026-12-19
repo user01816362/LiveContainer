@@ -8,5 +8,5 @@ xcuserdata
 apps_nightly.json
 
 # Local SDKs and docs
-sdks/
+/sdks/
 doc/

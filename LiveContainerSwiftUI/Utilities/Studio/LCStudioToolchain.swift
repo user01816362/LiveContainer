@@ -3692,8 +3692,11 @@ final class LCStudioBuildManager: LCAgentBuildBridge {
             throw LCStudioBuildError.projectNotFound(projectId)
         }
         let projectDir = LCStudioProjectStore.projectDirectory(id: projectId)
-        var scrubbedSettings = loadSettings(for: projectId)
-        scrubbedSettings.remoteBuilderToken = ""
+        let scrubbedSettings: LCStudioBuildSettings = {
+            var copy = loadSettings(for: projectId)
+            copy.remoteBuilderToken = ""
+            return copy
+        }()
 
         return try await lcRunOffMain {
             let fm = FileManager.default
