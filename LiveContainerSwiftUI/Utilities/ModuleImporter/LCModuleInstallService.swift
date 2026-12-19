@@ -14,6 +14,7 @@ enum LCModuleInstallService {
     nonisolated static let modulesNotificationName = Notification.Name("LC.ModuleManagementDidChange")
     private nonisolated static let globalModulesRPath = "@executable_path/../../Modules"
     private nonisolated static let loaderRPath = "@loader_path"
+    private nonisolated static let parentLoaderRPath = "@loader_path/.."
 
     /// Runs off-main inspection and staging of selected files/archives into a managed session.
     static func inspectSources(
@@ -279,8 +280,8 @@ enum LCModuleInstallService {
         var warnings: [String] = []
 
         // Build lookup table for sibling dylibs/frameworks installed alongside each other.
-        var siblingRemapsByComponent: [String: String] = [:]
-        var targetEntries: [(bundleOrFileURL: URL, execURL: URL, installID: String)] = []
+        var siblingRelativePathsByComponent: [String: String] = [:]
+        var targetEntries: [(bundleOrFileURL: URL, execURL: URL, installID: String, isFramework: Bool)] = []
 
         for url in installedURLs {
             try Task.checkCancellation()
@@ -290,15 +291,15 @@ enum LCModuleInstallService {
                     warnings.append("Framework '\(url.lastPathComponent)' has no readable executable.")
                     continue
                 }
-                let loaderTarget = "@loader_path/\(url.lastPathComponent)/\(execURL.lastPathComponent)"
-                siblingRemapsByComponent[url.lastPathComponent] = loaderTarget
-                let id = "@rpath/\(url.lastPathComponent)/\(execURL.lastPathComponent)"
-                targetEntries.append((url, execURL, id))
+                let relativeTarget = "\(url.lastPathComponent)/\(execURL.lastPathComponent)"
+                siblingRelativePathsByComponent[url.lastPathComponent] = relativeTarget
+                let id = "@rpath/\(relativeTarget)"
+                targetEntries.append((url, execURL, id, true))
             } else if ext == "dylib" {
                 let fileName = url.lastPathComponent
-                siblingRemapsByComponent[fileName] = "@loader_path/\(fileName)"
+                siblingRelativePathsByComponent[fileName] = fileName
                 let id = "@rpath/\(fileName)"
-                targetEntries.append((url, url, id))
+                targetEntries.append((url, url, id, false))
             }
         }
 
@@ -315,6 +316,11 @@ enum LCModuleInstallService {
             if let err = LCMachOEnsureRPathAtPath(path, loaderRPath) {
                 warnings.append("@loader_path warning on \(entry.execURL.lastPathComponent): \(err)")
             }
+            if entry.isFramework, let err = LCMachOEnsureRPathAtPath(path, parentLoaderRPath) {
+                warnings.append("@loader_path/.. warning on \(entry.execURL.lastPathComponent): \(err)")
+            }
+
+            let siblingPrefix = entry.isFramework ? "\(parentLoaderRPath)/" : "\(loaderRPath)/"
 
             if let ctx = try? LCMachOParser.parseSliceContext(at: entry.execURL) {
                 for dep in ctx.overview.dylibs {
@@ -333,9 +339,11 @@ enum LCModuleInstallService {
                         continue
                     }
 
-                    if let siblingNewPath = matchedSiblingTarget(depPath: dep.path, table: siblingRemapsByComponent),
-                       siblingNewPath != dep.path {
-                        _ = LCMachOChangeDylibPathAtPath(path, dep.path, siblingNewPath)
+                    if let relativeTarget = matchedSiblingTarget(depPath: dep.path, table: siblingRelativePathsByComponent) {
+                        let siblingNewPath = "\(siblingPrefix)\(relativeTarget)"
+                        if siblingNewPath != dep.path {
+                            _ = LCMachOChangeDylibPathAtPath(path, dep.path, siblingNewPath)
+                        }
                     }
                 }
             }

@@ -20,6 +20,11 @@ protocol LCContainerViewDelegate {
     func getContainerURL(container: LCContainer) -> URL
     func getBundleId() -> String
     func isModuleLoaderInjectionDisabled() -> Bool
+    func isModuleLoaderLoadDisabled() -> Bool
+}
+
+extension LCContainerViewDelegate {
+    func isModuleLoaderLoadDisabled() -> Bool { false }
 }
 
 /// Container details, isolation controls, 2026–2027 hardware profile presets,
@@ -65,8 +70,15 @@ struct LCContainerView: View {
     @State private var successShow = false
     @State private var successInfo = ""
 
+    private var moduleLoaderRuntimeMode: LCModuleLoaderRuntimeMode {
+        LCModuleLoaderRuntimeMode(
+            dontInjectModuleLoader: delegate.isModuleLoaderInjectionDisabled(),
+            dontLoadModuleLoader: delegate.isModuleLoaderLoadDisabled()
+        )
+    }
+
     private var moduleLoaderDependentControlsEnabled: Bool {
-        !delegate.isModuleLoaderInjectionDisabled()
+        moduleLoaderRuntimeMode != .disabled
     }
 
     init(container: LCContainer, uiDefaultDataFolder: Binding<String?>, delegate: LCContainerViewDelegate) {
@@ -100,6 +112,9 @@ struct LCContainerView: View {
     var body: some View {
         Form {
             if !(container.storageBookMark != nil && container.resolvedContainerURL == nil) {
+                if moduleLoaderRuntimeMode == .lateLoaded {
+                    moduleLoaderLateLoadedBannerSection
+                }
                 containerMetadataSection
                 strictModeSection
                 spoofProfileSection
@@ -174,6 +189,23 @@ struct LCContainerView: View {
     // MARK: - Top-Level Sections
 
     @ViewBuilder
+    private var moduleLoaderLateLoadedBannerSection: some View {
+        Section {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.subheadline)
+                    .padding(.top, 1)
+                Text("Late-loaded mode: hooks run before main(), after early static initializers.")
+                    .font(.footnote)
+                    .foregroundStyle(.primary)
+            }
+            .padding(.vertical, 2)
+            .listRowBackground(Color.orange.opacity(0.12))
+        }
+    }
+
+    @ViewBuilder
     private var containerMetadataSection: some View {
         Section {
             HStack {
@@ -201,10 +233,15 @@ struct LCContainerView: View {
             }
 
             Toggle("Isolate WebView Data", isOn: $container.isolateWebViewData)
-                .disabled(container.strictTestMode)
+                .disabled(container.strictTestMode || !moduleLoaderDependentControlsEnabled)
                 .onChange(of: container.isolateWebViewData) { _, _ in
                     saveContainer()
                 }
+            if !moduleLoaderDependentControlsEnabled {
+                Text("Isolate WebView Data requires ModuleLoader. Disable Don't Load ModuleLoader in App Settings to use this.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             if let settingsBundle {
                 NavigationLink {
@@ -255,7 +292,7 @@ struct LCContainerView: View {
             if moduleLoaderDependentControlsEnabled {
                 Text("Aggressive isolation for app testing: forces app-group isolation, blocks device identity/profile reads, blocks common external URL/network paths, and can auto-wipe this container on exit.")
             } else {
-                Text("Strict Test Mode requires ModuleLoader injection. Disable Don't Inject ModuleLoader in App Settings to use this.")
+                Text("Strict Test Mode requires ModuleLoader. Disable Don't Load ModuleLoader in App Settings to use this.")
             }
         }
     }
@@ -281,7 +318,8 @@ struct LCContainerView: View {
             LCProfileLeakInspectorCard(
                 report: LCProfileLeakAnalyzer.analyze(
                     container: container,
-                    dontInjectModuleLoader: !moduleLoaderDependentControlsEnabled
+                    dontInjectModuleLoader: delegate.isModuleLoaderInjectionDisabled(),
+                    dontLoadModuleLoader: delegate.isModuleLoaderLoadDisabled()
                 ),
                 onAutoFix: {
                     LCProfileLeakAnalyzer.autoFixCoherence(for: container)
@@ -302,7 +340,7 @@ struct LCContainerView: View {
             if moduleLoaderDependentControlsEnabled {
                 Text("Each category has an independent kill switch. Rotate Profile Every Launch generates a coherent ephemeral hardware/geo profile in memory without overwriting your template.")
             } else {
-                Text("Spoof controls require ModuleLoader injection. Disable Don't Inject ModuleLoader in App Settings to use this.")
+                Text("Spoof controls require ModuleLoader. Disable Don't Load ModuleLoader in App Settings to use this.")
             }
         }
     }
@@ -386,7 +424,7 @@ struct LCContainerView: View {
             LCContainerAppPrivacySection(container: container, onSave: { saveSpoofProfile() })
             LCContainerSensorsSection(container: container, onSave: { saveSpoofProfile() })
         }
-        .disabled(container.blockDeviceInfoReads)
+        .disabled(container.blockDeviceInfoReads || !moduleLoaderDependentControlsEnabled)
     }
 
     // MARK: - Container Management & Unavailable Bookmark Sections

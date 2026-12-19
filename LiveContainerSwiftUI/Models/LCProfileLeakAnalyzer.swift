@@ -11,6 +11,26 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// Runtime loading mode of ModuleLoader for a guest app.
+enum LCModuleLoaderRuntimeMode: String, Sendable {
+    /// ModuleLoader is injected via Mach-O load command; hooks run early before guest static initializers.
+    case injected
+    /// ModuleLoader is not injected, but still loads before `main()`, after guest static initializers and `+load`.
+    case lateLoaded
+    /// ModuleLoader is neither injected nor loaded (unless Developer Live Debugging is active).
+    case disabled
+
+    init(dontInjectModuleLoader: Bool, dontLoadModuleLoader: Bool) {
+        if !dontInjectModuleLoader {
+            self = .injected
+        } else if !dontLoadModuleLoader {
+            self = .lateLoaded
+        } else {
+            self = .disabled
+        }
+    }
+}
+
 /// Surface vector through which real host identity or device contradictions can leak.
 enum LCLeakVector: String, CaseIterable, Identifiable, Sendable {
     case network = "Network & HTTP"
@@ -72,6 +92,7 @@ struct LCProfileAuditReport: Sendable {
         case bypassExposed
         case leaksDetected
         case risksPresent
+        case partialIsolation
         case protectedAndCoherent
 
         var title: String {
@@ -80,6 +101,7 @@ struct LCProfileAuditReport: Sendable {
             case .bypassExposed: return "ModuleLoader Disabled — All Hooks Bypassed"
             case .leaksDetected: return "Real Device Data Leaks Detected"
             case .risksPresent: return "Consistency Risks Found"
+            case .partialIsolation: return "Partial Isolation — No Spoof Profile"
             case .protectedAndCoherent: return "Protected & Coherent"
             }
         }
@@ -88,6 +110,7 @@ struct LCProfileAuditReport: Sendable {
             switch self {
             case .disabled, .bypassExposed, .leaksDetected: return .red
             case .risksPresent: return .orange
+            case .partialIsolation: return .blue
             case .protectedAndCoherent: return .green
             }
         }
@@ -96,7 +119,7 @@ struct LCProfileAuditReport: Sendable {
             switch self {
             case .disabled, .bypassExposed, .leaksDetected:
                 return "exclamationmark.shield.fill"
-            case .risksPresent:
+            case .risksPresent, .partialIsolation:
                 return "shield.lefthalf.filled"
             case .protectedAndCoherent:
                 return "checkmark.shield.fill"
@@ -109,6 +132,7 @@ struct LCProfileAuditReport: Sendable {
     let telemetry: LCProfileRuntimeTelemetry?
     let matchedSpec: LCDeviceModelSpec?
     let realHostMachine: String
+    let loaderMode: LCModuleLoaderRuntimeMode
 
     func findings(for vector: LCLeakVector) -> [LCProfileLeakFinding] {
         findings.filter { $0.vector == vector }.sorted { $0.severity > $1.severity }
@@ -142,7 +166,11 @@ enum LCProfileLeakAnalyzer {
     }
 
     /// Evaluates a container configuration and returns a full three-vector audit report.
-    static func analyze(container: LCContainer, dontInjectModuleLoader: Bool) -> LCProfileAuditReport {
+    static func analyze(
+        container: LCContainer,
+        dontInjectModuleLoader: Bool,
+        dontLoadModuleLoader: Bool = false
+    ) -> LCProfileAuditReport {
         var findings: [LCProfileLeakFinding] = []
         let telemetry = container.loadTelemetrySnapshot()
         let hostMachine = (telemetry?.realHostMachine.isEmpty == false ? telemetry?.realHostMachine : nil) ?? currentHostMachine()
@@ -156,13 +184,34 @@ enum LCProfileLeakAnalyzer {
             variantId: container.spoofDeviceVariantId,
             hwMachine: container.spoofHardwareModel
         )
+        let loaderMode = LCModuleLoaderRuntimeMode(
+            dontInjectModuleLoader: dontInjectModuleLoader,
+            dontLoadModuleLoader: dontLoadModuleLoader
+        )
 
-        if dontInjectModuleLoader {
-            let detail = "Don't Inject ModuleLoader is enabled in App Settings, so runtime network, WebKit, and kernel hooks never load."
+        if loaderMode == .disabled {
+            let detail = "Both Don't Inject ModuleLoader and Don't Load ModuleLoader are enabled in App Settings, so runtime network, WebKit, and kernel hooks do not load (unless Live Debugging is active)."
             findings.append(LCProfileLeakFinding(vector: .network, severity: .critical, title: "Network Hooks Bypassed", detail: detail, isAutoFixable: false))
             findings.append(LCProfileLeakFinding(vector: .webkit, severity: .critical, title: "WebKit Hooks Bypassed", detail: detail, isAutoFixable: false))
             findings.append(LCProfileLeakFinding(vector: .hardware, severity: .critical, title: "Hardware & OS Hooks Bypassed", detail: detail, isAutoFixable: false))
-            return LCProfileAuditReport(status: .bypassExposed, findings: findings, telemetry: telemetry, matchedSpec: matchedSpec, realHostMachine: hostMachine)
+            return LCProfileAuditReport(
+                status: .bypassExposed,
+                findings: findings,
+                telemetry: telemetry,
+                matchedSpec: matchedSpec,
+                realHostMachine: hostMachine,
+                loaderMode: loaderMode
+            )
+        }
+
+        if loaderMode == .lateLoaded {
+            findings.append(LCProfileLeakFinding(
+                vector: .hardware,
+                severity: .warning,
+                title: "ModuleLoader Late-Loaded (After Static Initializers)",
+                detail: "Don't Inject ModuleLoader is enabled without Don't Load ModuleLoader. Runtime hooks still load before main(), after guest static initializers and +load methods, so very early reads may observe host values.",
+                isAutoFixable: false
+            ))
         }
 
         if !container.spoofProfileEnabled && !container.blockDeviceInfoReads && !container.strictTestMode {
@@ -173,10 +222,26 @@ enum LCProfileLeakAnalyzer {
                 detail: "Apps read real host machine (\(hostMachine)), iOS \(hostOSVersion), IDFV, Metal GPU, and locale/time zone directly.",
                 isAutoFixable: false
             ))
-            return LCProfileAuditReport(status: .disabled, findings: findings, telemetry: telemetry, matchedSpec: matchedSpec, realHostMachine: hostMachine)
+            return LCProfileAuditReport(
+                status: .disabled,
+                findings: findings,
+                telemetry: telemetry,
+                matchedSpec: matchedSpec,
+                realHostMachine: hostMachine,
+                loaderMode: loaderMode
+            )
         }
 
         if container.spoofProfileEnabled {
+            if container.strictTestMode || container.blockDeviceInfoReads {
+                findings.append(LCProfileLeakFinding(
+                    vector: .hardware,
+                    severity: .info,
+                    title: "Device Info Blocking Overrides Spoof Fields",
+                    detail: "While Block Device Info Reads or Strict Test Mode is enabled, runtime hooks return neutral blocking stubs instead of your custom spoof profile values.",
+                    isAutoFixable: false
+                ))
+            }
             analyzeNetworkVector(
                 container: container,
                 hostName: hostName,
@@ -197,6 +262,11 @@ enum LCProfileLeakAnalyzer {
                 hostTimeZone: hostTimeZone,
                 findings: &findings
             )
+        } else {
+            analyzePartialIsolation(
+                container: container,
+                findings: &findings
+            )
         }
 
         let hasCritical = findings.contains { $0.severity == .critical }
@@ -206,6 +276,8 @@ enum LCProfileLeakAnalyzer {
             status = .leaksDetected
         } else if hasWarning {
             status = .risksPresent
+        } else if !container.spoofProfileEnabled {
+            status = .partialIsolation
         } else {
             status = .protectedAndCoherent
         }
@@ -214,8 +286,90 @@ enum LCProfileLeakAnalyzer {
             findings: findings,
             telemetry: telemetry,
             matchedSpec: matchedSpec,
-            realHostMachine: hostMachine
+            realHostMachine: hostMachine,
+            loaderMode: loaderMode
         )
+    }
+
+    private static func analyzePartialIsolation(
+        container: LCContainer,
+        findings: inout [LCProfileLeakFinding]
+    ) {
+        if container.strictTestMode {
+            findings.append(LCProfileLeakFinding(
+                vector: .hardware,
+                severity: .info,
+                title: "Partial Isolation Active (Strict Test Mode, No Spoof Profile)",
+                detail: "Strict Test Mode forces neutral device-info stubs, App Group and WebView isolation, and external URL/network restrictions without a tailored spoof profile.",
+                isAutoFixable: false
+            ))
+            findings.append(LCProfileLeakFinding(
+                vector: .network,
+                severity: .info,
+                title: "Generic Network Stubs & Path Blocking",
+                detail: "Strict Test Mode applies generic User-Agent/Accept-Language stubs and blocks NWPathMonitor and external URL paths rather than emulating a coherent device profile.",
+                isAutoFixable: false
+            ))
+            findings.append(LCProfileLeakFinding(
+                vector: .webkit,
+                severity: .info,
+                title: "WebView Storage Isolated (Neutral Stubs)",
+                detail: "WebKit storage is isolated per container and browser APIs receive generic placeholder values without a custom spoof profile.",
+                isAutoFixable: false
+            ))
+            if !container.strictAutoWipeOnExit {
+                findings.append(LCProfileLeakFinding(
+                    vector: .hardware,
+                    severity: .info,
+                    title: "Container Data Persists on Exit",
+                    detail: "Strict Test Mode is enabled without Auto-Wipe Container on App Exit; container files and Keychain state persist between launches.",
+                    isAutoFixable: false
+                ))
+            }
+            return
+        }
+
+        // blockDeviceInfoReads is active without strictTestMode or spoofProfileEnabled
+        findings.append(LCProfileLeakFinding(
+            vector: .hardware,
+            severity: .info,
+            title: "Partial Isolation Active (No Spoof Profile)",
+            detail: "Block Device Info Reads returns generic placeholder values for hardware/OS APIs without a coherent custom spoof profile.",
+            isAutoFixable: false
+        ))
+        findings.append(LCProfileLeakFinding(
+            vector: .network,
+            severity: .warning,
+            title: "NWPathMonitor Blocked & Generic Network Stubs",
+            detail: "Block Device Info Reads suppresses NWPathMonitor/service discovery (which can break reachability checks) and uses generic HTTP headers instead of a coherent device profile.",
+            isAutoFixable: false
+        ))
+        if container.isolateWebViewData {
+            findings.append(LCProfileLeakFinding(
+                vector: .webkit,
+                severity: .info,
+                title: "WebView Storage Isolated (Neutral Stubs)",
+                detail: "WKWebView storage is isolated, while JS probes receive generic placeholder values rather than a custom spoof profile.",
+                isAutoFixable: false
+            ))
+        } else {
+            findings.append(LCProfileLeakFinding(
+                vector: .webkit,
+                severity: .warning,
+                title: "WebView Data Not Isolated",
+                detail: "Isolate WebView Data is OFF while Block Device Info Reads is active; WKWebView cookies and storage can persist across sessions or correlate with other containers.",
+                isAutoFixable: false
+            ))
+        }
+        if !container.isolateAppGroup {
+            findings.append(LCProfileLeakFinding(
+                vector: .hardware,
+                severity: .warning,
+                title: "App Group Storage Not Isolated",
+                detail: "Shared App Group containers remain accessible unless Isolate App Group or Strict Test Mode is enabled.",
+                isAutoFixable: false
+            ))
+        }
     }
 
     private static func analyzeNetworkVector(

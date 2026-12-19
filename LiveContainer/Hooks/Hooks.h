@@ -28,6 +28,10 @@ void LCStealthRegisterInternalRanges(void);
 void LCStealthHideInit(void);
 bool LCStealthIsHiddenPath(const char *path);
 bool LCStealthIsInternalAddress(const void *addr);
+BOOL LCStealthIsHiddenAddress(const void *addr);
+void LCSetAppMainImageIndex(uint32_t index);
+uint32_t LCGetAppMainImageIndex(void);
+void LCRegisterGlobalRebind(void *replacee, void *replacement);
 
 @interface NSBundle(LiveContainer)
 - (instancetype)initWithPathForMainBundle:(NSString *)path;

@@ -153,6 +153,7 @@ void NSFMGuestHooksInit(void) {
                 : [NSClassFromString(@"LCSharedUtils") cachedLcHomePath];
             const char *homeEnv = getenv("HOME");
             if (lcHomePath.length == 0 || !homeEnv) {
+                if (error) *error = nil;
                 return YES;
             }
             NSString *libraryPath = [lcHomePath stringByAppendingPathComponent:@"Library"];
@@ -169,6 +170,7 @@ void NSFMGuestHooksInit(void) {
             }
             remove(cookiesPath.UTF8String);
             symlink(appCookiesPath.UTF8String, cookiesPath.UTF8String);
+            if (error) *error = nil;
             return YES;
         }
     }

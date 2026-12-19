@@ -578,27 +578,24 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
             throw signError.loc
         }
 
-        // sign its modules
-        guard let moduleFolder = appInfo.moduleFolder else {
+        // Sign global and per-app modules whenever ModuleLoader injection is enabled
+        guard !appInfo.dontInjectModuleLoader else {
             return
         }
 
-        let moduleFolderUrl : URL
-        if(appInfo.isShared) {
-            moduleFolderUrl = LCPath.lcGroupModulePath.appendingPathComponent(moduleFolder)
-        } else {
-            moduleFolderUrl = LCPath.modulePath.appendingPathComponent(moduleFolder)
-        }
-        try await LCUtils.signModules(moduleFolderUrl: moduleFolderUrl, force: force) { [weak self] _ in
+        let activeGlobalModulePath = appInfo.isShared ? LCPath.lcGroupModulePath : LCPath.modulePath
+        try await LCUtils.signModules(moduleFolderUrl: activeGlobalModulePath, force: force) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.isSigningInProgress = true
             }
         }
 
-        // sign global modules
-        try await LCUtils.signModules(moduleFolderUrl: LCPath.modulePath, force: force) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.isSigningInProgress = true
+        if let moduleFolder = appInfo.moduleFolder, !moduleFolder.isEmpty {
+            let moduleFolderUrl = activeGlobalModulePath.appendingPathComponent(moduleFolder)
+            try await LCUtils.signModules(moduleFolderUrl: moduleFolderUrl, force: force) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.isSigningInProgress = true
+                }
             }
         }
     }

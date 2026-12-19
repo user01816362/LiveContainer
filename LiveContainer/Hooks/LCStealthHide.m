@@ -15,6 +15,8 @@
 #include <mach-o/loader.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -32,6 +34,9 @@ extern int (*orig_dladdr)(const void *addr, Dl_info *info);
 #ifndef PROC_PIDREGIONPATHINFO
 #define PROC_PIDREGIONPATHINFO 8
 #endif
+#ifndef PROC_PIDPATHINFO
+#define PROC_PIDPATHINFO 11
+#endif
 #ifndef PROC_PIDREGIONPATHINFO2
 #define PROC_PIDREGIONPATHINFO2 21
 #endif
@@ -40,18 +45,56 @@ extern int (*orig_dladdr)(const void *addr, Dl_info *info);
 #endif
 
 typedef struct {
+    uint32_t pri_protection;
+    uint32_t pri_max_protection;
+    uint32_t pri_inheritance;
+    uint32_t pri_flags;
+    uint64_t pri_offset;
+    uint32_t pri_behavior;
+    uint32_t pri_user_wired_count;
+    uint32_t pri_user_tag;
+    uint32_t pri_pages_resident;
+    uint32_t pri_pages_shared_now_private;
+    uint32_t pri_pages_swapped_out;
+    uint32_t pri_pages_dirtied;
+    uint32_t pri_ref_count;
+    uint32_t pri_shadow_depth;
+    uint32_t pri_share_mode;
+    uint32_t pri_private_pages_resident;
+    uint32_t pri_shared_pages_resident;
+    uint32_t pri_obj_id;
+    uint32_t pri_depth;
+    uint64_t pri_address;
+    uint64_t pri_size;
+} lc_proc_regioninfo;
+
+_Static_assert(sizeof(lc_proc_regioninfo) == 96, "lc_proc_regioninfo ABI mismatch");
+
+typedef struct {
+    lc_proc_regioninfo prp_prinfo;
+    struct vnode_info_path prp_vip;
+} lc_proc_regionwithpathinfo;
+
+#define LC_STEALTH_MAX_HOST_INFRA_RANGES 256
+#define LC_STEALTH_MAX_HIDDEN_RANGES 512
+
+typedef struct {
     uintptr_t start;
     uintptr_t end;
 } LCStealthAddrRange;
 
-static os_unfair_lock sRangeLock = OS_UNFAIR_LOCK_INIT;
-static LCStealthAddrRange *sHiddenRanges = NULL;
-static size_t sHiddenRangeCount = 0;
-static size_t sHiddenRangeCapacity = 0;
+static os_unfair_lock sRangeWriteLock = OS_UNFAIR_LOCK_INIT;
+static LCStealthAddrRange sHostInfraRanges[LC_STEALTH_MAX_HOST_INFRA_RANGES];
+static _Atomic size_t sHostInfraCount = 0;
+static LCStealthAddrRange sHiddenRanges[LC_STEALTH_MAX_HIDDEN_RANGES];
+static _Atomic size_t sHiddenCount = 0;
 
 static char sLcMainBundlePath[PATH_MAX] = {0};
+static char sHostExecutablePath[PATH_MAX] = {0};
 static char sGlobalModulesPath[PATH_MAX] = {0};
+static char sGlobalTweaksPath[PATH_MAX] = {0};
 static char sGuestAppBundlePath[PATH_MAX] = {0};
+static char sGuestParentFrameworksPath[PATH_MAX] = {0};
 
 static const char * _Nonnull * (*orig_objc_copyImageNames)(unsigned int *outCount) = objc_copyImageNames;
 static const char * (*orig_class_getImageName)(Class cls) = class_getImageName;
@@ -59,6 +102,7 @@ static const char * _Nonnull * (*orig_objc_copyClassNamesForImage)(const char *i
 static int (*orig_proc_regionfilename)(int pid, uint64_t address, void *buffer, uint32_t buffersize) = proc_regionfilename;
 static int (*orig_proc_pidinfo)(int pid, int flavor, uint64_t arg, void *buffer, int buffersize) = proc_pidinfo;
 static int (*orig_proc_pidpath)(int pid, void *buffer, uint32_t buffersize) = proc_pidpath;
+static int (*orig_proc_name)(int pid, void *buffer, uint32_t buffersize) = proc_name;
 
 static const char *lcStripPrivatePrefix(const char *path) {
     if (!path) return "";
@@ -77,12 +121,68 @@ static bool lcHasNormalizedPrefix(const char *path, const char *prefix) {
     return p[qLen] == '\0' || p[qLen] == '/';
 }
 
+static bool lcPathEqualsNormalized(const char *a, const char *b) {
+    if (!a || !b || a[0] == '\0' || b[0] == '\0') return false;
+    return strcmp(lcStripPrivatePrefix(a), lcStripPrivatePrefix(b)) == 0;
+}
+
+static bool lcPathEndsWithComponent(const char *path, const char *component) {
+    if (!path || !component) return false;
+    size_t pathLen = strlen(path);
+    size_t compLen = strlen(component);
+    if (pathLen < compLen) return false;
+    const char *tail = path + (pathLen - compLen);
+    if (strcmp(tail, component) != 0) return false;
+    return pathLen == compLen || *(tail - 1) == '/';
+}
+
+static bool lcPathEndsWith(const char *path, const char *suffix) {
+    if (!path || !suffix) return false;
+    size_t pathLen = strlen(path);
+    size_t sufLen = strlen(suffix);
+    if (pathLen < sufLen) return false;
+    return strcmp(path + (pathLen - sufLen), suffix) == 0;
+}
+
 static void lcCapturePathCString(NSString *nsPath, char *dst, size_t dstSize) {
     if (nsPath.length == 0 || !dst || dstSize == 0) return;
     const char *rep = nsPath.fileSystemRepresentation;
     if (rep && rep[0] != '\0') {
         strlcpy(dst, rep, dstSize);
     }
+}
+
+static bool lcIsHostInfraPath(const char *path) {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+
+    // Never treat the guest app binary/frameworks as host infra, except an explicit ModuleLoader/TweakLoader symlink.
+    if (sGuestAppBundlePath[0] != '\0' && lcHasNormalizedPrefix(path, sGuestAppBundlePath)) {
+        return lcPathEndsWithComponent(path, "ModuleLoader.dylib") ||
+               lcPathEndsWithComponent(path, "TweakLoader.dylib");
+    }
+    if (sGuestParentFrameworksPath[0] != '\0' && lcHasNormalizedPrefix(path, sGuestParentFrameworksPath)) {
+        return lcPathEndsWithComponent(path, "ModuleLoader.dylib") ||
+               lcPathEndsWithComponent(path, "TweakLoader.dylib");
+    }
+
+    if (sHostExecutablePath[0] != '\0' && lcPathEqualsNormalized(path, sHostExecutablePath)) {
+        return true;
+    }
+
+    if (lcPathEndsWith(path, "/LiveContainer.app/LiveContainer") ||
+        lcPathEndsWith(path, "/LiveProcess.appex/LiveProcess") ||
+        strstr(path, "/LiveContainerShared.framework/") != NULL ||
+        lcPathEndsWithComponent(path, "LiveContainerShared") ||
+        strstr(path, "/SideStoreSupport.framework/") != NULL ||
+        lcPathEndsWithComponent(path, "SideStoreSupport") ||
+        lcPathEndsWithComponent(path, "ModuleLoader.dylib") ||
+        lcPathEndsWithComponent(path, "TweakLoader.dylib")) {
+        return true;
+    }
+
+    return false;
 }
 
 bool LCStealthIsHiddenPath(const char *path) {
@@ -94,11 +194,18 @@ bool LCStealthIsHiddenPath(const char *path) {
     if (sGuestAppBundlePath[0] != '\0' && lcHasNormalizedPrefix(path, sGuestAppBundlePath)) {
         return strstr(path, "/ModuleLoader.dylib") != NULL || strstr(path, "/TweakLoader.dylib") != NULL;
     }
+    // When running a guest app extension (.appex inside PlugIns/), allow frameworks from the parent .app/Frameworks/.
+    if (sGuestParentFrameworksPath[0] != '\0' && lcHasNormalizedPrefix(path, sGuestParentFrameworksPath)) {
+        return strstr(path, "/ModuleLoader.dylib") != NULL || strstr(path, "/TweakLoader.dylib") != NULL;
+    }
 
     if (sLcMainBundlePath[0] != '\0' && lcHasNormalizedPrefix(path, sLcMainBundlePath)) {
         return true;
     }
     if (sGlobalModulesPath[0] != '\0' && lcHasNormalizedPrefix(path, sGlobalModulesPath)) {
+        return true;
+    }
+    if (sGlobalTweaksPath[0] != '\0' && lcHasNormalizedPrefix(path, sGlobalTweaksPath)) {
         return true;
     }
 
@@ -109,8 +216,8 @@ bool LCStealthIsHiddenPath(const char *path) {
         "/SideStoreSupport.framework",
         "/ModuleLoader.dylib",
         "/TweakLoader.dylib",
-        "/Modules/",
-        "/Tweaks/",
+        "/LiveContainer/Modules/",
+        "/LiveContainer/Tweaks/",
         "/procursus/",
         "/CydiaSubstrate",
         "CydiaSubstrate.framework",
@@ -127,31 +234,31 @@ bool LCStealthIsHiddenPath(const char *path) {
     return false;
 }
 
-static void lcAppendHiddenRangeLocked(uintptr_t start, uintptr_t end) {
+static void lcAppendRangeLocked(LCStealthAddrRange *ranges, _Atomic size_t *countAtomic, size_t maxCount, uintptr_t start, uintptr_t end) {
+    start &= 0x0000FFFFFFFFFFFFULL;
+    end &= 0x0000FFFFFFFFFFFFULL;
     if (end <= start) return;
-    for (size_t i = 0; i < sHiddenRangeCount; ++i) {
-        if (sHiddenRanges[i].start == start && sHiddenRanges[i].end == end) {
+    size_t count = atomic_load_explicit(countAtomic, memory_order_relaxed);
+    for (size_t i = 0; i < count; ++i) {
+        if (ranges[i].start == start && ranges[i].end == end) {
             return;
         }
     }
-    if (sHiddenRangeCount >= sHiddenRangeCapacity) {
-        size_t newCap = sHiddenRangeCapacity == 0 ? 32 : sHiddenRangeCapacity * 2;
-        LCStealthAddrRange *grown = (LCStealthAddrRange *)realloc(sHiddenRanges, newCap * sizeof(LCStealthAddrRange));
-        if (!grown) return;
-        sHiddenRanges = grown;
-        sHiddenRangeCapacity = newCap;
+    if (count >= maxCount) {
+        return;
     }
-    sHiddenRanges[sHiddenRangeCount++] = (LCStealthAddrRange){ start, end };
+    ranges[count] = (LCStealthAddrRange){ start, end };
+    atomic_store_explicit(countAtomic, count + 1, memory_order_release);
 }
 
-static void lcRegisterSegmentsForHeader(const struct mach_header *header, intptr_t slide) {
-    if (!header || header->magic != MH_MAGIC_64) {
+static void lcRegisterSegmentsForHeader(const struct mach_header *header, intptr_t slide, bool addHostInfra, bool addHidden) {
+    if (!header || header->magic != MH_MAGIC_64 || (!addHostInfra && !addHidden)) {
         return;
     }
     const struct mach_header_64 *header64 = (const struct mach_header_64 *)header;
     const uint8_t *cursor = (const uint8_t *)(header64 + 1);
 
-    os_unfair_lock_lock(&sRangeLock);
+    os_unfair_lock_lock(&sRangeWriteLock);
     for (uint32_t i = 0; i < header64->ncmds; ++i) {
         const struct load_command *cmd = (const struct load_command *)cursor;
         if (cmd->cmdsize == 0) break;
@@ -160,12 +267,17 @@ static void lcRegisterSegmentsForHeader(const struct mach_header *header, intptr
             if (seg->vmsize > 0 && strcmp(seg->segname, "__PAGEZERO") != 0) {
                 uintptr_t start = (uintptr_t)((intptr_t)seg->vmaddr + slide);
                 uintptr_t end = start + (uintptr_t)seg->vmsize;
-                lcAppendHiddenRangeLocked(start, end);
+                if (addHostInfra) {
+                    lcAppendRangeLocked(sHostInfraRanges, &sHostInfraCount, LC_STEALTH_MAX_HOST_INFRA_RANGES, start, end);
+                }
+                if (addHidden) {
+                    lcAppendRangeLocked(sHiddenRanges, &sHiddenCount, LC_STEALTH_MAX_HIDDEN_RANGES, start, end);
+                }
             }
         }
         cursor += cmd->cmdsize;
     }
-    os_unfair_lock_unlock(&sRangeLock);
+    os_unfair_lock_unlock(&sRangeWriteLock);
 }
 
 static const char *lcFindImageNameForHeader(const struct mach_header *header) {
@@ -192,12 +304,14 @@ static void lcStealthImageAdded(const struct mach_header *header, intptr_t slide
     } else {
         path = lcFindImageNameForHeader(header);
     }
-    if (LCStealthIsHiddenPath(path)) {
-        lcRegisterSegmentsForHeader(header, slide);
+    bool isHostInfra = lcIsHostInfraPath(path);
+    bool isHidden = isHostInfra || LCStealthIsHiddenPath(path);
+    if (isHostInfra || isHidden) {
+        lcRegisterSegmentsForHeader(header, slide, isHostInfra, isHidden);
     }
 }
 
-bool LCStealthIsInternalAddress(const void *addr) {
+static bool lcAddressInRanges(const void *addr, const LCStealthAddrRange *ranges, const _Atomic size_t *countAtomic) {
     if (!addr) return false;
 #ifdef __PTRAUTH_INTRINSICS__
     uintptr_t p = (uintptr_t)ptrauth_strip((void *)addr, ptrauth_key_return_address);
@@ -205,18 +319,21 @@ bool LCStealthIsInternalAddress(const void *addr) {
     uintptr_t p = (uintptr_t)addr;
 #endif
     p &= 0x0000FFFFFFFFFFFFULL;
-    os_unfair_lock_lock(&sRangeLock);
-    bool found = false;
-    for (size_t i = 0; i < sHiddenRangeCount; ++i) {
-        uintptr_t start = sHiddenRanges[i].start & 0x0000FFFFFFFFFFFFULL;
-        uintptr_t end = sHiddenRanges[i].end & 0x0000FFFFFFFFFFFFULL;
-        if (p >= start && p < end) {
-            found = true;
-            break;
+    size_t count = atomic_load_explicit(countAtomic, memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
+        if (p >= ranges[i].start && p < ranges[i].end) {
+            return true;
         }
     }
-    os_unfair_lock_unlock(&sRangeLock);
-    return found;
+    return false;
+}
+
+bool LCStealthIsInternalAddress(const void *addr) {
+    return lcAddressInRanges(addr, sHostInfraRanges, &sHostInfraCount);
+}
+
+BOOL LCStealthIsHiddenAddress(const void *addr) {
+    return lcAddressInRanges(addr, sHiddenRanges, &sHiddenCount) ? YES : NO;
 }
 
 static const char * _Nonnull *hook_objc_copyImageNames(unsigned int *outCount) {
@@ -254,7 +371,7 @@ static const char *hook_class_getImageName(Class cls) {
         return name;
     }
     if (LCStealthIsHiddenPath(name)) {
-        return NULL;
+        return "";
     }
     return name;
 }
@@ -273,8 +390,10 @@ static int hook_proc_regionfilename(int pid, uint64_t address, void *buffer, uin
     if (LCStealthIsInternalAddress(__builtin_return_address(0))) {
         return ret;
     }
-    bool hiddenAddr = (address != 0 && LCStealthIsInternalAddress((const void *)(uintptr_t)address));
-    bool hiddenPath = (ret > 0 && buffer && LCStealthIsHiddenPath((const char *)buffer));
+    bool hiddenAddr = (address != 0 && LCStealthIsHiddenAddress((const void *)(uintptr_t)address));
+    bool hiddenPath = (ret > 0 && buffer && buffersize > 0 &&
+                       strnlen((const char *)buffer, buffersize) < buffersize &&
+                       LCStealthIsHiddenPath((const char *)buffer));
     if (hiddenAddr || hiddenPath) {
         if (buffer && buffersize > 0) {
             ((char *)buffer)[0] = '\0';
@@ -284,20 +403,89 @@ static int hook_proc_regionfilename(int pid, uint64_t address, void *buffer, uin
     return ret;
 }
 
+static bool lcIsRegionWithPathHidden(const lc_proc_regionwithpathinfo *rwp) {
+    if (!rwp) return false;
+    const char *vipPath = rwp->prp_vip.vip_path;
+    bool pathHidden = (vipPath[0] != '\0' &&
+                       strnlen(vipPath, MAXPATHLEN) < MAXPATHLEN &&
+                       LCStealthIsHiddenPath(vipPath));
+    bool addrHidden = (rwp->prp_prinfo.pri_address != 0 &&
+                       LCStealthIsHiddenAddress((const void *)(uintptr_t)rwp->prp_prinfo.pri_address));
+    return pathHidden || addrHidden;
+}
+
 static int hook_proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize) {
-    int ret = orig_proc_pidinfo(pid, flavor, arg, buffer, buffersize);
     if (LCStealthIsInternalAddress(__builtin_return_address(0))) {
+        return orig_proc_pidinfo(pid, flavor, arg, buffer, buffersize);
+    }
+
+    if (flavor == PROC_PIDPATHINFO) {
+        int ret = orig_proc_pidinfo(pid, flavor, arg, buffer, buffersize);
+        if (pid == getpid() &&
+            ret > 0 && buffer != NULL && buffersize > 0 &&
+            lcGuestExecutablePath && lcGuestExecutablePath[0] != '\0') {
+            size_t cap = (size_t)buffersize;
+            char *buf = (char *)buffer;
+            if (strnlen(buf, cap) < cap && LCStealthIsHiddenPath(buf)) {
+                size_t copied = strlcpy(buf, lcGuestExecutablePath, cap);
+                return (int)(copied < cap ? copied : cap - 1);
+            }
+        }
         return ret;
     }
+
+    if (flavor == PROC_PIDREGIONPATHINFO2 &&
+        buffer != NULL && buffersize >= (int)sizeof(lc_proc_regionwithpathinfo)) {
+        uint64_t nextArg = arg;
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            int ret = orig_proc_pidinfo(pid, flavor, nextArg, buffer, buffersize);
+            if (ret < (int)sizeof(lc_proc_regionwithpathinfo)) {
+                return ret;
+            }
+            lc_proc_regionwithpathinfo *rwp = (lc_proc_regionwithpathinfo *)buffer;
+            if (!lcIsRegionWithPathHidden(rwp)) {
+                return ret;
+            }
+            uint64_t regionAddr = rwp->prp_prinfo.pri_address;
+            uint64_t regionSize = rwp->prp_prinfo.pri_size;
+            if (regionSize == 0 || regionAddr > UINT64_MAX - regionSize) {
+                memset(&rwp->prp_vip, 0, sizeof(rwp->prp_vip));
+                return ret;
+            }
+            uint64_t advanced = regionAddr + regionSize;
+            if (advanced <= nextArg) {
+                memset(&rwp->prp_vip, 0, sizeof(rwp->prp_vip));
+                return ret;
+            }
+            nextArg = advanced;
+        }
+        lc_proc_regionwithpathinfo *rwp = (lc_proc_regionwithpathinfo *)buffer;
+        memset(&rwp->prp_vip, 0, sizeof(rwp->prp_vip));
+        return (int)sizeof(lc_proc_regionwithpathinfo);
+    }
+
+    int ret = orig_proc_pidinfo(pid, flavor, arg, buffer, buffersize);
+    if (flavor == PROC_PIDREGIONPATHINFO &&
+        buffer != NULL && ret >= (int)sizeof(lc_proc_regionwithpathinfo)) {
+        lc_proc_regionwithpathinfo *rwp = (lc_proc_regionwithpathinfo *)buffer;
+        if (lcIsRegionWithPathHidden(rwp)) {
+            // Zero only vnode/path info while preserving pri_address and pri_size so VM region walkers advance cleanly.
+            memset(&rwp->prp_vip, 0, sizeof(rwp->prp_vip));
+        }
+        return ret;
+    }
+
     if ((flavor == PROC_PIDREGIONPATHINFO || flavor == PROC_PIDREGIONPATHINFO2 || flavor == PROC_PIDREGIONPATHINFO3) &&
         ret >= MAXPATHLEN && buffer != NULL) {
-        const char *vipPath = (const char *)buffer + (ret - MAXPATHLEN);
-        if (vipPath[0] != '\0' && LCStealthIsHiddenPath(vipPath)) {
-            if (buffersize > 0) {
-                memset(buffer, 0, (size_t)buffersize);
+        char *vipPath = (char *)buffer + (ret - MAXPATHLEN);
+        if (vipPath[0] != '\0' &&
+            strnlen(vipPath, MAXPATHLEN) < MAXPATHLEN &&
+            LCStealthIsHiddenPath(vipPath)) {
+            if (ret >= (int)sizeof(struct vnode_info_path)) {
+                memset((char *)buffer + (ret - (int)sizeof(struct vnode_info_path)), 0, sizeof(struct vnode_info_path));
+            } else {
+                memset(vipPath, 0, MAXPATHLEN);
             }
-            errno = EINVAL;
-            return 0;
         }
     }
     return ret;
@@ -309,8 +497,23 @@ static int hook_proc_pidpath(int pid, void *buffer, uint32_t buffersize) {
         !LCStealthIsInternalAddress(__builtin_return_address(0)) &&
         ret > 0 && buffer && buffersize > 0 &&
         lcGuestExecutablePath && lcGuestExecutablePath[0] != '\0' &&
+        strnlen((const char *)buffer, buffersize) < buffersize &&
         LCStealthIsHiddenPath((const char *)buffer)) {
         size_t copied = strlcpy((char *)buffer, lcGuestExecutablePath, buffersize);
+        return (int)(copied < buffersize ? copied : buffersize - 1);
+    }
+    return ret;
+}
+
+static int hook_proc_name(int pid, void *buffer, uint32_t buffersize) {
+    int ret = orig_proc_name(pid, buffer, buffersize);
+    if (pid == getpid() &&
+        !LCStealthIsInternalAddress(__builtin_return_address(0)) &&
+        buffer != NULL && buffersize > 0 &&
+        lcGuestExecutablePath && lcGuestExecutablePath[0] != '\0') {
+        const char *slash = strrchr(lcGuestExecutablePath, '/');
+        const char *baseName = (slash && slash[1] != '\0') ? (slash + 1) : lcGuestExecutablePath;
+        size_t copied = strlcpy((char *)buffer, baseName, buffersize);
         return (int)(copied < buffersize ? copied : buffersize - 1);
     }
     return ret;
@@ -369,16 +572,22 @@ static NSDictionary<NSString *, NSString *> *lcFilterEnvironmentDict(NSDictionar
         @"LC_GLOBAL_MODULES_FOLDER",
         @"LC_GLOBAL_TWEAKS_FOLDER",
         @"LC_HOME_PATH",
-        @"LP_HOME_PATH"
+        @"LP_HOME_PATH",
+        @"LC_DEBUG_MODE",
+        @"LC_DEBUG_STUDIO_HOSTED"
     ]];
+    NSString *globalModulesNS = (sGlobalModulesPath[0] != '\0') ? @(sGlobalModulesPath) : nil;
+    NSString *globalTweaksNS = (sGlobalTweaksPath[0] != '\0') ? @(sGlobalTweaksPath) : nil;
     for (NSString *key in [filtered allKeys]) {
         NSString *val = filtered[key];
         if ([key hasPrefix:@"DYLD_"] &&
             ([val containsString:@"LiveContainer"] ||
              [val containsString:@"ModuleLoader"] ||
              [val containsString:@"TweakLoader"] ||
-             [val containsString:@"/Modules/"] ||
-             [val containsString:@"/Tweaks/"])) {
+             (globalModulesNS.length > 0 && [val containsString:globalModulesNS]) ||
+             (globalTweaksNS.length > 0 && [val containsString:globalTweaksNS]) ||
+             [val containsString:@"/LiveContainer/Modules/"] ||
+             [val containsString:@"/LiveContainer/Tweaks/"])) {
             [filtered removeObjectForKey:key];
         }
     }
@@ -425,8 +634,25 @@ void LCStealthRegisterInternalRanges(void) {
             }
             lcCapturePathCString(bundlePath, sLcMainBundlePath, sizeof(sLcMainBundlePath));
         }
-        lcCapturePathCString([LCSharedUtils cachedGlobalModulesFolderPath], sGlobalModulesPath, sizeof(sGlobalModulesPath));
-        lcCapturePathCString(NSBundle.mainBundle.bundlePath, sGuestAppBundlePath, sizeof(sGuestAppBundlePath));
+        lcCapturePathCString(NSUserDefaults.lcMainBundle.executablePath, sHostExecutablePath, sizeof(sHostExecutablePath));
+        NSString *globalModules = [LCSharedUtils cachedGlobalModulesFolderPath];
+        lcCapturePathCString(globalModules, sGlobalModulesPath, sizeof(sGlobalModulesPath));
+        if (globalModules.length > 0) {
+            NSString *globalTweaks = [[globalModules stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"Tweaks"];
+            lcCapturePathCString(globalTweaks, sGlobalTweaksPath, sizeof(sGlobalTweaksPath));
+        }
+        NSString *guestBundlePath = NSBundle.mainBundle.bundlePath;
+        lcCapturePathCString(guestBundlePath, sGuestAppBundlePath, sizeof(sGuestAppBundlePath));
+        if ([guestBundlePath hasSuffix:@".appex"]) {
+            NSString *parentDir = guestBundlePath.stringByDeletingLastPathComponent;
+            if ([parentDir.lastPathComponent isEqualToString:@"PlugIns"]) {
+                NSString *parentAppPath = parentDir.stringByDeletingLastPathComponent;
+                if ([parentAppPath hasSuffix:@".app"]) {
+                    NSString *parentFrameworks = [parentAppPath stringByAppendingPathComponent:@"Frameworks"];
+                    lcCapturePathCString(parentFrameworks, sGuestParentFrameworksPath, sizeof(sGuestParentFrameworksPath));
+                }
+            }
+        }
 
         _dyld_register_func_for_add_image(lcStealthImageAdded);
     });
@@ -437,12 +663,20 @@ void LCStealthHideInit(void) {
     dispatch_once(&onceToken, ^{
         LCStealthRegisterInternalRanges();
 
+        LCRegisterGlobalRebind((void *)objc_copyImageNames, (void *)hook_objc_copyImageNames);
         litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, objc_copyImageNames, hook_objc_copyImageNames, nil);
+        LCRegisterGlobalRebind((void *)class_getImageName, (void *)hook_class_getImageName);
         litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, class_getImageName, hook_class_getImageName, nil);
+        LCRegisterGlobalRebind((void *)objc_copyClassNamesForImage, (void *)hook_objc_copyClassNamesForImage);
         litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, objc_copyClassNamesForImage, hook_objc_copyClassNamesForImage, nil);
+        LCRegisterGlobalRebind((void *)proc_regionfilename, (void *)hook_proc_regionfilename);
         litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, proc_regionfilename, hook_proc_regionfilename, nil);
+        LCRegisterGlobalRebind((void *)proc_pidinfo, (void *)hook_proc_pidinfo);
         litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, proc_pidinfo, hook_proc_pidinfo, nil);
+        LCRegisterGlobalRebind((void *)proc_pidpath, (void *)hook_proc_pidpath);
         litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, proc_pidpath, hook_proc_pidpath, nil);
+        LCRegisterGlobalRebind((void *)proc_name, (void *)hook_proc_name);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, proc_name, hook_proc_name, nil);
 
         Class bundleMeta = object_getClass(NSBundle.class);
         swizzle(bundleMeta, @selector(allBundles), @selector(lc_stealth_allBundles));

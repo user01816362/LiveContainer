@@ -6407,6 +6407,17 @@
         }
       }
     },
+    "lc.appSettings.containerIsolation" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Container Isolation & Compatibility"
+          }
+        }
+      }
+    },
     "lc.appSettings.dontInjectModuleLoader" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6605,6 +6616,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "不要載入ModuleLoader"
+          }
+        }
+      }
+    },
+    "lc.appSettings.exportModuleSymbolsGlobally" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export Module Symbols Globally (RTLD_GLOBAL)"
+          }
+        }
+      }
+    },
+    "lc.appSettings.exportModuleSymbolsGloballyDesc" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off (RTLD_LOCAL, recommended): isolates loaded module symbols from global lookup. On (RTLD_GLOBAL): exports module symbols globally for cross-dylib dependencies (increases symbol collisions). CydiaSubstrate loads automatically only when active modules exist."
           }
         }
       }
@@ -7773,7 +7806,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Might help bypass some app’s injection detection."
+            "value" : "Hides LiveContainer host images, environment variables, and paths from userland dyld/runtime APIs for better app compatibility."
           }
         },
         "es" : {
@@ -8441,6 +8474,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "鎖定 App"
+          }
+        }
+      }
+    },
+    "lc.appSettings.modulesAndLoader" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modules & Loader"
           }
         }
       }

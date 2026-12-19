@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libgen.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <sys/file.h>
@@ -39,12 +40,15 @@ typedef struct {
 
 uint32_t lcImageIndex = 0;
 uint32_t appMainImageIndex = 0;
+static _Atomic uint32_t sAppMainImageIndex = 0;
 void* appExecutableHandle = 0;
 bool hookedDlopen = false;
 bool moduleLoaderLoaded = false;
-bool appExecutableFileTypeOverwritten = false;
+static bool sHideLiveContainerEnabled = false;
 const char* lcMainBundlePath = NULL;
 const char* lcGuestExecutablePath = NULL;
+
+typedef void (*LCDyldImageCallback)(const struct mach_header *mh, intptr_t vmaddr_slide);
 
 void* (*orig_dlopen)(const char *path, int mode) = dlopen;
 void* (*orig_dlsym)(void * __handle, const char * __symbol) = dlsym;
@@ -53,6 +57,9 @@ uint32_t (*orig_dyld_image_count)(void) = _dyld_image_count;
 const struct mach_header* (*orig_dyld_get_image_header)(uint32_t image_index) = _dyld_get_image_header;
 intptr_t (*orig_dyld_get_image_vmaddr_slide)(uint32_t image_index) = _dyld_get_image_vmaddr_slide;
 const char* (*orig_dyld_get_image_name)(uint32_t image_index) = _dyld_get_image_name;
+static const struct mach_header* (*orig_dyld_image_header_containing_address)(const void *addr) = NULL;
+static void (*orig_dyld_register_func_for_add_image)(LCDyldImageCallback func) = _dyld_register_func_for_add_image;
+static void (*orig_dyld_register_func_for_remove_image)(LCDyldImageCallback func) = _dyld_register_func_for_remove_image;
 int (*orig_fcntl)(int fildes, int cmd, void *param) = 0;
 
 uint32_t guestAppSdkVersion = 0;
@@ -71,6 +78,43 @@ static inline void *lcStripPtr(void *ptr) {
 #endif
 }
 
+#define LC_MAX_GLOBAL_REBINDS 128
+
+typedef struct {
+    void *replacee;
+    void *replacement;
+    void *strippedReplacee;
+    void *strippedReplacement;
+} LCTrackedRebind;
+
+static LCTrackedRebind sTrackedRebinds[LC_MAX_GLOBAL_REBINDS];
+static _Atomic size_t sTrackedRebindCount = 0;
+static os_unfair_lock sTrackedRebindsWriteLock = OS_UNFAIR_LOCK_INIT;
+
+void LCRegisterGlobalRebind(void *replacee, void *replacement) {
+    if (!replacee || !replacement) return;
+    void *sReplacee = lcStripPtr(replacee);
+    void *sReplacement = lcStripPtr(replacement);
+    os_unfair_lock_lock(&sTrackedRebindsWriteLock);
+    size_t count = atomic_load_explicit(&sTrackedRebindCount, memory_order_relaxed);
+    if (count > 0 &&
+        sTrackedRebinds[count - 1].strippedReplacee == sReplacee &&
+        sTrackedRebinds[count - 1].strippedReplacement == sReplacement) {
+        os_unfair_lock_unlock(&sTrackedRebindsWriteLock);
+        return;
+    }
+    if (count < LC_MAX_GLOBAL_REBINDS) {
+        sTrackedRebinds[count] = (LCTrackedRebind){
+            .replacee = replacee,
+            .replacement = replacement,
+            .strippedReplacee = sReplacee,
+            .strippedReplacement = sReplacement
+        };
+        atomic_store_explicit(&sTrackedRebindCount, count + 1, memory_order_release);
+    }
+    os_unfair_lock_unlock(&sTrackedRebindsWriteLock);
+}
+
 static void ensureBreakpointExceptionHandler(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -83,77 +127,174 @@ static void ensureBreakpointExceptionHandler(void) {
     });
 }
 
-static void overwriteAppExecutableFileType(void) {
-    struct mach_header_64* appImageMachOHeader = (struct mach_header_64*) orig_dyld_get_image_header(appMainImageIndex);
-    if (!appImageMachOHeader) return;
-    kern_return_t kret = builtin_vm_protect(mach_task_self(), (vm_address_t)appImageMachOHeader, sizeof(struct mach_header_64), false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
-    if(kret != KERN_SUCCESS) {
-        NSLog(@"[LC] failed to change appImageMachOHeader to rw");
-    } else {
-        NSLog(@"[LC] changed appImageMachOHeader to rw");
-        appImageMachOHeader->filetype = MH_EXECUTE;
-        builtin_vm_protect(mach_task_self(), (vm_address_t)appImageMachOHeader, sizeof(struct mach_header_64), false,  PROT_READ);
+static bool lcAppHeaderPageContainsExecutableCode(const struct mach_header_64 *header) {
+    if (!header || header->magic != MH_MAGIC_64) {
+        return true;
     }
+    const uint8_t *cursor = (const uint8_t *)(header + 1);
+    const uint8_t *end = cursor + header->sizeofcmds;
+    uint32_t lowestExecOffset = UINT32_MAX;
+    bool foundExecSection = false;
+
+    for (uint32_t i = 0; i < header->ncmds; ++i) {
+        if (cursor + sizeof(struct load_command) > end) break;
+        const struct load_command *cmd = (const struct load_command *)cursor;
+        if (cmd->cmdsize == 0 || cursor + cmd->cmdsize > end) break;
+
+        if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
+            if (strncmp(seg->segname, SEG_TEXT, sizeof(seg->segname)) == 0) {
+                const struct section_64 *sections = (const struct section_64 *)(seg + 1);
+                size_t maxSections = (cmd->cmdsize - sizeof(struct segment_command_64)) / sizeof(struct section_64);
+                uint32_t nsects = seg->nsects < maxSections ? seg->nsects : (uint32_t)maxSections;
+                for (uint32_t s = 0; s < nsects; ++s) {
+                    uint32_t flags = sections[s].flags;
+                    if ((flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0) {
+                        foundExecSection = true;
+                        if (sections[s].offset < lowestExecOffset) {
+                            lowestExecOffset = sections[s].offset;
+                        }
+                    }
+                }
+            }
+        }
+        cursor += cmd->cmdsize;
+    }
+
+    if (!foundExecSection) {
+        return false;
+    }
+    return (uint64_t)lowestExecOffset < (uint64_t)vm_page_size;
 }
 
-static os_unfair_lock sVisibleImagesLock = OS_UNFAIR_LOCK_INIT;
-static uint32_t *sVisibleImageIndices = NULL;
-static uint32_t sVisibleImageCount = 0;
-static uint32_t sVisibleImageCapacity = 0;
-static uint32_t sCachedRawImageCount = 0;
-static uint32_t sCachedAppMainIndex = 0;
-
-static void rebuildVisibleImageTableLocked(void) {
-    uint32_t rawCount = orig_dyld_image_count();
-    uint32_t mainIdx = appMainImageIndex;
-    if (sVisibleImageIndices && sCachedRawImageCount == rawCount && sCachedAppMainIndex == mainIdx) {
+static void overwriteAppExecutableFileType(void) {
+    if (!sHideLiveContainerEnabled) {
         return;
     }
-    if (rawCount + 1 > sVisibleImageCapacity) {
-        uint32_t newCap = rawCount + 16;
-        uint32_t *newBuf = (uint32_t *)realloc(sVisibleImageIndices, sizeof(uint32_t) * newCap);
-        if (!newBuf) {
+    uint32_t mainIdx = LCGetAppMainImageIndex();
+    if (mainIdx <= lcImageIndex) {
+        return;
+    }
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        struct mach_header_64 *appImageMachOHeader = (struct mach_header_64 *)orig_dyld_get_image_header(LCGetAppMainImageIndex());
+        if (!appImageMachOHeader) return;
+        if (lcAppHeaderPageContainsExecutableCode(appImageMachOHeader)) {
+            NSLog(@"[LC] skipping overwriteAppExecutableFileType: executable section overlaps Mach-O header page");
             return;
         }
-        sVisibleImageIndices = newBuf;
-        sVisibleImageCapacity = newCap;
+        uintptr_t pageMask = vm_page_size - 1;
+        mach_vm_address_t pageStart = (mach_vm_address_t)((uintptr_t)appImageMachOHeader & ~pageMask);
+        mach_vm_size_t protectSize = (mach_vm_size_t)(((((uintptr_t)appImageMachOHeader + sizeof(struct mach_header_64) + pageMask) & ~pageMask)) - pageStart);
+        kern_return_t kret = builtin_vm_protect(mach_task_self(), pageStart, protectSize, false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
+        if (kret != KERN_SUCCESS) {
+            NSLog(@"[LC] failed to change appImageMachOHeader to rw");
+        } else {
+            NSLog(@"[LC] changed appImageMachOHeader to rw");
+            appImageMachOHeader->filetype = MH_EXECUTE;
+            builtin_vm_protect(mach_task_self(), pageStart, protectSize, false, PROT_READ);
+        }
+    });
+}
+
+#define LC_MAX_VISIBLE_IMAGES 4096
+#define LC_VISIBLE_SNAPSHOT_SLOTS 4
+
+typedef struct {
+    uint32_t indices[LC_MAX_VISIBLE_IMAGES];
+    uint32_t count;
+    uint32_t rawCount;
+    uint32_t mainIdx;
+} LCVisibleImageSnapshot;
+
+static LCVisibleImageSnapshot sVisibleSnapshots[LC_VISIBLE_SNAPSHOT_SLOTS];
+static _Atomic uint32_t sActiveSnapshotIdx = 0;
+static os_unfair_lock sVisibleImagesWriteLock = OS_UNFAIR_LOCK_INIT;
+static _Atomic bool sVisibleImagesDirty = true;
+
+static const LCVisibleImageSnapshot *rebuildVisibleImageTable(bool blockingLock) {
+    uint32_t rawCount = orig_dyld_image_count();
+    uint32_t mainIdx = LCGetAppMainImageIndex();
+    uint32_t activeIdx = atomic_load_explicit(&sActiveSnapshotIdx, memory_order_acquire);
+    const LCVisibleImageSnapshot *snap = &sVisibleSnapshots[activeIdx];
+    bool dirty = atomic_load_explicit(&sVisibleImagesDirty, memory_order_acquire);
+    if (!dirty && snap->rawCount == rawCount && snap->mainIdx == mainIdx) {
+        return snap;
     }
+
+    if (blockingLock) {
+        os_unfair_lock_lock(&sVisibleImagesWriteLock);
+    } else if (!os_unfair_lock_trylock(&sVisibleImagesWriteLock)) {
+        // Async-signal-safe fallback: return the latest published immutable snapshot.
+        return &sVisibleSnapshots[atomic_load_explicit(&sActiveSnapshotIdx, memory_order_acquire)];
+    }
+
+    activeIdx = atomic_load_explicit(&sActiveSnapshotIdx, memory_order_relaxed);
+    snap = &sVisibleSnapshots[activeIdx];
+    rawCount = orig_dyld_image_count();
+    mainIdx = LCGetAppMainImageIndex();
+    dirty = atomic_load_explicit(&sVisibleImagesDirty, memory_order_acquire);
+    if (!dirty && snap->rawCount == rawCount && snap->mainIdx == mainIdx) {
+        os_unfair_lock_unlock(&sVisibleImagesWriteLock);
+        return snap;
+    }
+
+    uint32_t nextIdx = (activeIdx + 1) % LC_VISIBLE_SNAPSHOT_SLOTS;
+    LCVisibleImageSnapshot *dst = &sVisibleSnapshots[nextIdx];
 
     uint32_t visibleCount = 0;
     bool guestLoaded = (mainIdx > lcImageIndex && mainIdx < rawCount);
-    if (guestLoaded) {
-        sVisibleImageIndices[visibleCount++] = mainIdx;
+    if (guestLoaded && visibleCount < LC_MAX_VISIBLE_IMAGES) {
+        dst->indices[visibleCount++] = mainIdx;
     }
-    for (uint32_t i = 0; i < rawCount; ++i) {
+    for (uint32_t i = 0; i < rawCount && visibleCount < LC_MAX_VISIBLE_IMAGES; ++i) {
         if (guestLoaded && (i == lcImageIndex || i == mainIdx)) {
+            continue;
+        }
+        if (i == lcImageIndex) {
             continue;
         }
         const char *imgName = orig_dyld_get_image_name(i);
         if (LCStealthIsHiddenPath(imgName)) {
             continue;
         }
-        sVisibleImageIndices[visibleCount++] = i;
+        const struct mach_header *mh = orig_dyld_get_image_header(i);
+        if (mh && LCStealthIsHiddenAddress(mh)) {
+            continue;
+        }
+        dst->indices[visibleCount++] = i;
     }
-    sVisibleImageCount = visibleCount;
-    sCachedRawImageCount = rawCount;
-    sCachedAppMainIndex = mainIdx;
+    dst->count = visibleCount;
+    dst->rawCount = rawCount;
+    dst->mainIdx = mainIdx;
+    atomic_store_explicit(&sVisibleImagesDirty, false, memory_order_release);
+    atomic_store_explicit(&sActiveSnapshotIdx, nextIdx, memory_order_release);
+
+    os_unfair_lock_unlock(&sVisibleImagesWriteLock);
+    return dst;
+}
+
+void LCSetAppMainImageIndex(uint32_t index) {
+    appMainImageIndex = index;
+    atomic_store_explicit(&sAppMainImageIndex, index, memory_order_release);
+    atomic_store_explicit(&sVisibleImagesDirty, true, memory_order_release);
+    if (sHideLiveContainerEnabled) {
+        rebuildVisibleImageTable(true);
+    }
+}
+
+uint32_t LCGetAppMainImageIndex(void) {
+    return atomic_load_explicit(&sAppMainImageIndex, memory_order_acquire);
 }
 
 static bool translateImageIndex(uint32_t origin, uint32_t *mappedOut) {
-    bool shouldOverwrite = false;
-    os_unfair_lock_lock(&sVisibleImagesLock);
-    rebuildVisibleImageTableLocked();
-    if (origin >= sVisibleImageCount) {
-        os_unfair_lock_unlock(&sVisibleImagesLock);
+    const LCVisibleImageSnapshot *snap = rebuildVisibleImageTable(false);
+    if (!snap || origin >= snap->count) {
         return false;
     }
-    uint32_t mapped = sVisibleImageIndices[origin];
-    if (origin == 0 && mapped == appMainImageIndex && appMainImageIndex > lcImageIndex && !appExecutableFileTypeOverwritten) {
-        appExecutableFileTypeOverwritten = true;
-        shouldOverwrite = true;
-    }
-    os_unfair_lock_unlock(&sVisibleImagesLock);
-    if (shouldOverwrite) {
+    uint32_t mapped = snap->indices[origin];
+    uint32_t mainIdx = LCGetAppMainImageIndex();
+    if (origin == 0 && mapped == mainIdx && mainIdx > lcImageIndex) {
         overwriteAppExecutableFileType();
     }
     if (mappedOut) {
@@ -167,14 +308,15 @@ int hook_dladdr(const void *addr, Dl_info *info) {
         return orig_dladdr(addr, info);
     }
     const void *queryAddr = addr;
-    for (int i = 0; i < gRebindCount; i++) {
-        global_rebind rebind = gRebinds[i];
-        if (rebind.replacement == queryAddr) {
-            queryAddr = rebind.replacee;
+    void *strippedQuery = lcStripPtr((void *)queryAddr);
+    size_t rebindCount = atomic_load_explicit(&sTrackedRebindCount, memory_order_acquire);
+    for (size_t i = rebindCount; i-- > 0; ) {
+        if (sTrackedRebinds[i].strippedReplacement == strippedQuery) {
+            queryAddr = sTrackedRebinds[i].replacee;
             break;
         }
     }
-    if (queryAddr == addr && LCStealthIsInternalAddress(queryAddr)) {
+    if (queryAddr == addr && LCStealthIsHiddenAddress(queryAddr)) {
         if (info) {
             memset(info, 0, sizeof(*info));
         }
@@ -189,27 +331,33 @@ int hook_dladdr(const void *addr, Dl_info *info) {
 }
 
 void* hook_dlsym(void * __handle, const char * __symbol) {
-    if(__handle == (void*)RTLD_MAIN_ONLY) {
-        if(__symbol && strcmp(__symbol, MH_EXECUTE_SYM) == 0) {
-            if(!appExecutableFileTypeOverwritten) {
+    if (__handle == (void *)RTLD_MAIN_ONLY) {
+        uint32_t mainIdx = LCGetAppMainImageIndex();
+        if (__symbol && strcmp(__symbol, MH_EXECUTE_SYM) == 0) {
+            if (mainIdx > lcImageIndex) {
                 overwriteAppExecutableFileType();
-                appExecutableFileTypeOverwritten = true;
             }
-            return (void*)orig_dyld_get_image_header(appMainImageIndex);
+            return (void *)orig_dyld_get_image_header(mainIdx);
         }
         __handle = appExecutableHandle;
     }
 
-    if (__handle != (void*)RTLD_SELF && __handle != (void*)RTLD_NEXT) {
-        void* ans = orig_dlsym(__handle, __symbol);
-        if(!ans) {
-            return 0;
+    if (__handle != (void *)RTLD_SELF && __handle != (void *)RTLD_NEXT) {
+        void *ans = orig_dlsym(__handle, __symbol);
+        if (!ans) {
+            return NULL;
         }
-        for(int i = 0; i < gRebindCount; i++) {
-            global_rebind rebind = gRebinds[i];
-            if(ans == rebind.replacee) {
-                return rebind.replacement;
+        void *strippedAns = lcStripPtr(ans);
+        size_t rebindCount = atomic_load_explicit(&sTrackedRebindCount, memory_order_acquire);
+        for (size_t i = rebindCount; i-- > 0; ) {
+            if (sTrackedRebinds[i].strippedReplacee == strippedAns) {
+                return sTrackedRebinds[i].replacement;
             }
+        }
+        if (sHideLiveContainerEnabled &&
+            !LCStealthIsInternalAddress(__builtin_return_address(0)) &&
+            LCStealthIsHiddenAddress(ans)) {
+            return NULL;
         }
         return ans;
     }
@@ -222,11 +370,8 @@ uint32_t hook_dyld_image_count(void) {
     if (LCStealthIsInternalAddress(__builtin_return_address(0))) {
         return orig_dyld_image_count();
     }
-    os_unfair_lock_lock(&sVisibleImagesLock);
-    rebuildVisibleImageTableLocked();
-    uint32_t count = sVisibleImageCount;
-    os_unfair_lock_unlock(&sVisibleImagesLock);
-    return count;
+    const LCVisibleImageSnapshot *snap = rebuildVisibleImageTable(false);
+    return snap ? snap->count : 0;
 }
 
 const struct mach_header* hook_dyld_get_image_header(uint32_t image_index) {
@@ -262,10 +407,154 @@ const char* hook_dyld_get_image_name(uint32_t image_index) {
     return orig_dyld_get_image_name(mapped);
 }
 
-void hideLiveContainerImageCallback(const struct mach_header* header, intptr_t vmaddr_slide) {
-    os_unfair_lock_lock(&sVisibleImagesLock);
-    sCachedRawImageCount = 0;
-    os_unfair_lock_unlock(&sVisibleImagesLock);
+static const struct mach_header *hook_dyld_image_header_containing_address(const void *addr) {
+    if (!orig_dyld_image_header_containing_address) {
+        return NULL;
+    }
+    if (!LCStealthIsInternalAddress(__builtin_return_address(0))) {
+        if (LCStealthIsHiddenAddress(addr)) {
+            return NULL;
+        }
+        const struct mach_header *mh = orig_dyld_image_header_containing_address(addr);
+        if (mh && LCStealthIsHiddenAddress(mh)) {
+            return NULL;
+        }
+        return mh;
+    }
+    return orig_dyld_image_header_containing_address(addr);
+}
+
+#define LC_MAX_GUEST_DYLD_CALLBACKS 32
+
+static os_unfair_lock sGuestAddCallbacksWriteLock = OS_UNFAIR_LOCK_INIT;
+static LCDyldImageCallback sGuestAddCallbacks[LC_MAX_GUEST_DYLD_CALLBACKS];
+static _Atomic size_t sGuestAddCallbackCount = 0;
+
+static os_unfair_lock sGuestRemoveCallbacksWriteLock = OS_UNFAIR_LOCK_INIT;
+static LCDyldImageCallback sGuestRemoveCallbacks[LC_MAX_GUEST_DYLD_CALLBACKS];
+static _Atomic size_t sGuestRemoveCallbackCount = 0;
+
+static bool lcIsDyldImageHidden(const struct mach_header *mh) {
+    if (!mh) return true;
+    if (LCStealthIsHiddenAddress(mh)) {
+        return true;
+    }
+    Dl_info info;
+    if (orig_dladdr(mh, &info) && info.dli_fname && LCStealthIsHiddenPath(info.dli_fname)) {
+        return true;
+    }
+    uint32_t rawCount = orig_dyld_image_count();
+    for (uint32_t i = 0; i < rawCount; ++i) {
+        if (orig_dyld_get_image_header(i) == mh) {
+            if (i == lcImageIndex) {
+                return true;
+            }
+            const char *name = orig_dyld_get_image_name(i);
+            if (LCStealthIsHiddenPath(name)) {
+                return true;
+            }
+            break;
+        }
+    }
+    return false;
+}
+
+static void lcDyldAddImageDispatcher(const struct mach_header *mh, intptr_t vmaddr_slide) {
+    atomic_store_explicit(&sVisibleImagesDirty, true, memory_order_release);
+    if (!mh || lcIsDyldImageHidden(mh)) {
+        return;
+    }
+    size_t count = atomic_load_explicit(&sGuestAddCallbackCount, memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
+        LCDyldImageCallback cb = sGuestAddCallbacks[i];
+        if (cb) {
+            cb(mh, vmaddr_slide);
+        }
+    }
+}
+
+static void lcDyldRemoveImageDispatcher(const struct mach_header *mh, intptr_t vmaddr_slide) {
+    atomic_store_explicit(&sVisibleImagesDirty, true, memory_order_release);
+    if (!mh || lcIsDyldImageHidden(mh)) {
+        return;
+    }
+    size_t count = atomic_load_explicit(&sGuestRemoveCallbackCount, memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
+        LCDyldImageCallback cb = sGuestRemoveCallbacks[i];
+        if (cb) {
+            cb(mh, vmaddr_slide);
+        }
+    }
+}
+
+static void hook_dyld_register_func_for_add_image(LCDyldImageCallback func) {
+    if (!func) {
+        return;
+    }
+    if (LCStealthIsInternalAddress(__builtin_return_address(0))) {
+        orig_dyld_register_func_for_add_image(func);
+        return;
+    }
+
+    // Replay currently loaded visible images with appMainImageIndex first, matching _dyld_image_count/dladdr.
+    const LCVisibleImageSnapshot *snap = rebuildVisibleImageTable(false);
+    if (snap) {
+        uint32_t count = snap->count;
+        uint32_t mainIdx = LCGetAppMainImageIndex();
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t rawIdx = snap->indices[i];
+            if (i == 0 && rawIdx == mainIdx && mainIdx > lcImageIndex) {
+                overwriteAppExecutableFileType();
+            }
+            const struct mach_header *mh = orig_dyld_get_image_header(rawIdx);
+            if (!mh) continue;
+            intptr_t slide = orig_dyld_get_image_vmaddr_slide(rawIdx);
+            func(mh, slide);
+        }
+    }
+
+    // Register for future dyld image loads in our bounded 32-entry callback registry.
+    void *strippedFunc = lcStripPtr((void *)func);
+    os_unfair_lock_lock(&sGuestAddCallbacksWriteLock);
+    size_t count = atomic_load_explicit(&sGuestAddCallbackCount, memory_order_relaxed);
+    bool exists = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (lcStripPtr((void *)sGuestAddCallbacks[i]) == strippedFunc) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists && count < LC_MAX_GUEST_DYLD_CALLBACKS) {
+        sGuestAddCallbacks[count] = func;
+        atomic_store_explicit(&sGuestAddCallbackCount, count + 1, memory_order_release);
+    }
+    os_unfair_lock_unlock(&sGuestAddCallbacksWriteLock);
+}
+
+static void hook_dyld_register_func_for_remove_image(LCDyldImageCallback func) {
+    if (!func) {
+        return;
+    }
+    if (LCStealthIsInternalAddress(__builtin_return_address(0))) {
+        orig_dyld_register_func_for_remove_image(func);
+        return;
+    }
+
+    void *strippedFunc = lcStripPtr((void *)func);
+    os_unfair_lock_lock(&sGuestRemoveCallbacksWriteLock);
+    size_t count = atomic_load_explicit(&sGuestRemoveCallbackCount, memory_order_relaxed);
+    bool exists = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (lcStripPtr((void *)sGuestRemoveCallbacks[i]) == strippedFunc) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists && count < LC_MAX_GUEST_DYLD_CALLBACKS) {
+        sGuestRemoveCallbacks[count] = func;
+        atomic_store_explicit(&sGuestRemoveCallbackCount, count + 1, memory_order_release);
+    }
+    os_unfair_lock_unlock(&sGuestRemoveCallbacksWriteLock);
 }
 
 void* getDSCAddr(void) {
@@ -418,7 +707,7 @@ bool performHookDyldApi(const char* functionName, uint32_t adrpOffset, void** or
         os_thread_self_restrict_tpro_to_rw();
         usedTpro = true;
     }
-    *origFunction = (void*)*(void**)vtableFunctionPtr;
+    *origFunction = lcStripPtr(*(void**)vtableFunctionPtr);
     *(uint64_t*)vtableFunctionPtr = (uint64_t)hookFunction;
     if (!usedTpro) {
         builtin_vm_protect(mach_task_self(), pageStart, protectSize, false, PROT_READ);
@@ -530,21 +819,49 @@ void DyldHooksInit(bool hideLiveContainer, bool hookDlopen, uint32_t spoofSDKVer
         lcGuestExecutablePath = strdup(guestExec.fileSystemRepresentation);
     }
     orig_dyld_get_image_header = _dyld_get_image_header;
+    sHideLiveContainerEnabled = hideLiveContainer;
     LCStealthRegisterInternalRanges();
 
-    // hook dlsym to solve RTLD_MAIN_ONLY, hook other functions to hide LiveContainer itself
-    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, dlsym, hook_dlsym, nil);
-    if(hideLiveContainer) {
-        LCStealthHideInit();
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_image_count, hook_dyld_image_count, nil);
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_get_image_header, hook_dyld_get_image_header, nil);
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_get_image_vmaddr_slide, hook_dyld_get_image_vmaddr_slide, nil);
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_get_image_name, hook_dyld_get_image_name, nil);
-        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, dladdr, hook_dladdr, nil);
-        _dyld_register_func_for_add_image((void (*)(const struct mach_header *, intptr_t))hideLiveContainerImageCallback);
+    // Snapshot any earlier litehook global rebinds (e.g. SecItem, NSSetUncaughtExceptionHandler)
+    // into our lock-free append-only table so hot paths never touch realloc'd gRebinds.
+    if (gRebinds && gRebindCount > 0) {
+        uint32_t snapshotCount = gRebindCount;
+        for (uint32_t i = 0; i < snapshotCount; ++i) {
+            LCRegisterGlobalRebind(gRebinds[i].replacee, gRebinds[i].replacement);
+        }
     }
-    
-    appExecutableFileTypeOverwritten = !hideLiveContainer;
+
+    // hook dlsym to solve RTLD_MAIN_ONLY, hook other functions to hide LiveContainer itself
+    LCRegisterGlobalRebind((void *)dlsym, (void *)hook_dlsym);
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, dlsym, hook_dlsym, nil);
+    if (hideLiveContainer) {
+        LCStealthHideInit();
+        rebuildVisibleImageTable(true);
+
+        LCRegisterGlobalRebind((void *)_dyld_image_count, (void *)hook_dyld_image_count);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_image_count, hook_dyld_image_count, nil);
+        LCRegisterGlobalRebind((void *)_dyld_get_image_header, (void *)hook_dyld_get_image_header);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_get_image_header, hook_dyld_get_image_header, nil);
+        LCRegisterGlobalRebind((void *)_dyld_get_image_vmaddr_slide, (void *)hook_dyld_get_image_vmaddr_slide);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_get_image_vmaddr_slide, hook_dyld_get_image_vmaddr_slide, nil);
+        LCRegisterGlobalRebind((void *)_dyld_get_image_name, (void *)hook_dyld_get_image_name);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_get_image_name, hook_dyld_get_image_name, nil);
+        LCRegisterGlobalRebind((void *)dladdr, (void *)hook_dladdr);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, dladdr, hook_dladdr, nil);
+
+        orig_dyld_image_header_containing_address = (const struct mach_header *(*)(const void *))orig_dlsym(RTLD_DEFAULT, "dyld_image_header_containing_address");
+        if (orig_dyld_image_header_containing_address) {
+            LCRegisterGlobalRebind((void *)orig_dyld_image_header_containing_address, (void *)hook_dyld_image_header_containing_address);
+            litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)orig_dyld_image_header_containing_address, (void *)hook_dyld_image_header_containing_address, nil);
+        }
+
+        orig_dyld_register_func_for_add_image(lcDyldAddImageDispatcher);
+        orig_dyld_register_func_for_remove_image(lcDyldRemoveImageDispatcher);
+        LCRegisterGlobalRebind((void *)_dyld_register_func_for_add_image, (void *)hook_dyld_register_func_for_add_image);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_register_func_for_add_image, hook_dyld_register_func_for_add_image, nil);
+        LCRegisterGlobalRebind((void *)_dyld_register_func_for_remove_image, (void *)hook_dyld_register_func_for_remove_image);
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, _dyld_register_func_for_remove_image, hook_dyld_register_func_for_remove_image, nil);
+    }
     
     if(spoofSDKVersion) {
         guestAppSdkVersion = spoofSDKVersion;
@@ -557,6 +874,7 @@ void DyldHooksInit(bool hideLiveContainer, bool hookDlopen, uint32_t spoofSDKVer
     
     hookedDlopen = hookDlopen;
     if(hookDlopen) {
+        LCRegisterGlobalRebind((void *)dlopen, (void *)jitless_hook_dlopen);
         litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, dlopen, jitless_hook_dlopen, nil);
     }
     
@@ -566,7 +884,7 @@ void DyldHooksInit(bool hideLiveContainer, bool hookDlopen, uint32_t spoofSDKVer
 }
 
 void* getGuestAppHeader(void) {
-    return (void*)orig_dyld_get_image_header(appMainImageIndex);
+    return (void*)orig_dyld_get_image_header(LCGetAppMainImageIndex());
 }
 
 #pragma mark - Fix black screen
@@ -821,10 +1139,15 @@ void *jitless_hook_dlopen(const char *path, int mode) {
     void *result;
     void *callerAddr = __builtin_return_address(0);
     struct dl_info info;
-    if (path && !strncmp(path, "@loader_path/", 13) && dladdr(callerAddr, &info)) {
+    if (path && !strncmp(path, "@loader_path/", 13) && orig_dladdr(callerAddr, &info) && info.dli_fname) {
+        char dirBuf[PATH_MAX];
         char resolvedPath[PATH_MAX];
-        snprintf(resolvedPath, sizeof(resolvedPath), "%s/%s", dirname((char *)info.dli_fname), path + 13);
-        result = orig_dlopen(resolvedPath, mode);
+        if (dirname_r(info.dli_fname, dirBuf) != NULL) {
+            snprintf(resolvedPath, sizeof(resolvedPath), "%s/%s", dirBuf, path + 13);
+            result = orig_dlopen(resolvedPath, mode);
+        } else {
+            result = orig_dlopen(path, mode);
+        }
     } else {
         result = orig_dlopen(path, mode);
     }

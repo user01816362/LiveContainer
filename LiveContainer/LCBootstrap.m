@@ -252,9 +252,13 @@ int hook__NSGetExecutablePath_overwriteExecPath(DyldAPI* dyldApiInstancePtr, cha
     size_t oldPathLen = strlen(dyldConfig->mainExecutablePath);
     size_t newPathLen = strlen(newPath);
 
-    kern_return_t ret = builtin_vm_protect(mach_task_self(), (mach_vm_address_t)dyldConfig, sizeof(DyldConfig), false, PROT_READ | PROT_WRITE);
+    uintptr_t pageMask = vm_page_size - 1;
+    mach_vm_address_t pageStart = (mach_vm_address_t)((uintptr_t)dyldConfig & ~pageMask);
+    mach_vm_size_t protectSize = (mach_vm_size_t)(((((uintptr_t)dyldConfig + sizeof(DyldConfig) + pageMask) & ~pageMask)) - pageStart);
+
+    kern_return_t ret = builtin_vm_protect(mach_task_self(), pageStart, protectSize, false, PROT_READ | PROT_WRITE);
     if (ret != KERN_SUCCESS) {
-        ret = builtin_vm_protect(mach_task_self(), (mach_vm_address_t)dyldConfig, sizeof(DyldConfig), false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
+        ret = builtin_vm_protect(mach_task_self(), pageStart, protectSize, false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
     }
     bool usedTpro = false;
     if (ret != KERN_SUCCESS) {
@@ -279,6 +283,8 @@ int hook__NSGetExecutablePath_overwriteExecPath(DyldAPI* dyldApiInstancePtr, cha
 
     if (usedTpro) {
         os_thread_self_restrict_tpro_to_ro();
+    } else {
+        builtin_vm_protect(mach_task_self(), pageStart, protectSize, false, PROT_READ);
     }
 
     return 0;
@@ -315,7 +321,86 @@ static void *getAppEntryPoint(void *handle) {
     return (void *)header + entryoff;
 }
 
+static uint32_t LCResolveLoadedMainImageIndex(void *appHandle, const char *execPath, uint32_t fallbackIndex) {
+    if (!orig_dyld_image_count || !orig_dyld_get_image_header || !orig_dyld_get_image_name) {
+        return fallbackIndex;
+    }
+    const void *targetHeader = NULL;
+    if (appHandle) {
+        targetHeader = dlsym(appHandle, MH_EXECUTE_SYM);
+        if (!targetHeader) {
+            targetHeader = dlsym(appHandle, MH_DYLIB_SYM);
+        }
+    }
+    uint32_t count = orig_dyld_image_count();
+    if (targetHeader) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if ((const void *)orig_dyld_get_image_header(i) == targetHeader) {
+                return i;
+            }
+        }
+    }
+    if (execPath && execPath[0] != '\0') {
+        const char *normTarget = (strncmp(execPath, "/private/", 9) == 0) ? (execPath + 8) : execPath;
+        for (uint32_t i = count; i-- > 0; ) {
+            const char *imgName = orig_dyld_get_image_name(i);
+            if (!imgName) continue;
+            const char *normImg = (strncmp(imgName, "/private/", 9) == 0) ? (imgName + 8) : imgName;
+            if (strcmp(normImg, normTarget) == 0) {
+                return i;
+            }
+        }
+    }
+    return fallbackIndex;
+}
+
+static void LCCleanupStealthEnvironment(BOOL debugModeActive) {
+    [LCSharedUtils cacheProcessEnvironmentPaths];
+    unsetenv("LC_HOME_PATH");
+    unsetenv("LP_HOME_PATH");
+    unsetenv("LC_GLOBAL_MODULES_FOLDER");
+    unsetenv("LC_GLOBAL_TWEAKS_FOLDER");
+    unsetenv("DYLD_INSERT_LIBRARIES");
+    unsetenv("LC_DEBUG_STUDIO_HOSTED");
+    if (!debugModeActive) {
+        unsetenv("LC_DEBUG_MODE");
+    }
+
+    NSString *modulesPath = [LCSharedUtils cachedGlobalModulesFolderPath];
+    const char *modulesPathCStr = (modulesPath.length > 0) ? modulesPath.fileSystemRepresentation : NULL;
+
+    NSMutableArray<NSString *> *dyldKeysToUnset = [NSMutableArray array];
+    if (environ != NULL) {
+        for (char **env = environ; *env != NULL; ++env) {
+            const char *entry = *env;
+            if (strncmp(entry, "DYLD_", 5) != 0) {
+                continue;
+            }
+            const char *eq = strchr(entry, '=');
+            if (!eq) {
+                continue;
+            }
+            const char *val = eq + 1;
+            BOOL matches = (strstr(val, "LiveContainer") != NULL ||
+                            strstr(val, "ModuleLoader") != NULL ||
+                            strstr(val, "TweakLoader") != NULL ||
+                            (modulesPathCStr && modulesPathCStr[0] != '\0' && strstr(val, modulesPathCStr) != NULL));
+            if (matches) {
+                NSString *key = [[NSString alloc] initWithBytes:entry length:(NSUInteger)(eq - entry) encoding:NSUTF8StringEncoding];
+                if (key.length > 0) {
+                    [dyldKeysToUnset addObject:key];
+                }
+            }
+        }
+    }
+    for (NSString *key in dyldKeysToUnset) {
+        unsetenv(key.UTF8String);
+    }
+}
+
 NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], char *envp[], char *apple[]) {
+    (void)envp;
+    (void)apple;
     lcMainBundle = NSBundle.mainBundle;
     lcUserDefaults = NSUserDefaults.standardUserDefaults;
     isLiveProcess = true;
@@ -361,12 +446,47 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
     setenv("CFFIXED_USER_HOME", homePath.fileSystemRepresentation, 1);
     setenv("TMPDIR", [[homePath stringByAppendingPathComponent:@"tmp"] stringByAppendingString:@"/"].fileSystemRepresentation, 1);
     [LCSharedUtils cacheProcessEnvironmentPaths];
+    unsetenv("LC_HOME_PATH");
+    unsetenv("LP_HOME_PATH");
     LCRecoverOrphanedJitlessMmapFiles();
     overwriteMainNSBundle(bundle);
     overwriteMainCFBundle();
-    const char *executablePath = strdup(bundle.executablePath.fileSystemRepresentation);
+    const char *rawExecutablePath = bundle.executablePath.fileSystemRepresentation;
+    if (!rawExecutablePath || rawExecutablePath[0] == '\0') {
+        return @"Guest extension executable path not found.";
+    }
+    const char *executablePath = strdup(rawExecutablePath);
+    if (!executablePath) {
+        return @"Out of memory duplicating guest extension executable path.";
+    }
     *_CFGetProcessPath() = executablePath;
     overwriteExecPath(executablePath);
+
+    NSMutableArray<NSString *> *objcArgv = NSProcessInfo.processInfo.arguments.mutableCopy ?: [NSMutableArray array];
+    if (objcArgv.count > 0) {
+        objcArgv[0] = bundle.executablePath;
+    } else {
+        [objcArgv addObject:bundle.executablePath];
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wundeclared-selector"
+    [NSProcessInfo.processInfo performSelector:@selector(setArguments:) withObject:objcArgv];
+#pragma clang diagnostic pop
+    NSString *extProcessName = bundle.infoDictionary[@"CFBundleExecutable"] ?: bundle.executablePath.lastPathComponent;
+    if (extProcessName.length > 0) {
+        NSProcessInfo.processInfo.processName = extProcessName;
+        const char *extProgNameCopy = strdup(NSProcessInfo.processInfo.processName.UTF8String ?: extProcessName.UTF8String);
+        if (extProgNameCopy) {
+            *_CFGetProgname() = extProgNameCopy;
+            setprogname(extProgNameCopy);
+        }
+    }
+    Class swiftNSProcessInfo = NSClassFromString(@"_NSSwiftProcessInfo");
+    if (swiftNSProcessInfo) {
+        SEL selector = @selector(arguments);
+        method_setImplementation(class_getInstanceMethod(swiftNSProcessInfo, selector), class_getMethodImplementation(NSProcessInfo.class, selector));
+    }
+
     NUDGuestHooksInit();
     NSFMGuestExtensionHooksInit(request[@"parentContainerPath"]);
     NSURLSCGuestHooksInit();
@@ -384,11 +504,13 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
 #endif
     }
     BOOL hookDlopen = !isSideStore && !isSharedBundle && jitLessConfigured;
-    DyldHooksInit([guestAppInfo[@"hideLiveContainer"] boolValue], hookDlopen, [guestAppInfo[@"spoofSDKVersion"] unsignedIntValue]);
-    appMainImageIndex = _dyld_image_count();
+    BOOL hideLiveContainer = [guestAppInfo[@"hideLiveContainer"] boolValue];
+    DyldHooksInit(hideLiveContainer, hookDlopen, [guestAppInfo[@"spoofSDKVersion"] unsignedIntValue]);
+    uint32_t preDlopenImageCount = orig_dyld_image_count ? orig_dyld_image_count() : _dyld_image_count();
+    LCSetAppMainImageIndex(preDlopenImageCount);
     __block void *handle = NULL;
     void (^load)(void) = ^{
-        handle = dlopen_nolock(bundle.executablePath.fileSystemRepresentation, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST);
+        handle = dlopen_nolock(executablePath, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST);
     };
     NSDictionary *patchInfo = [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@"LCAppExtension.plist"]];
     if ([patchInfo[@"segCountMismatch"] boolValue]) bypass_linkedit_checks(load);
@@ -398,12 +520,19 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
         return error ? @(error) : @"Unable to load the guest extension";
     }
     appExecutableHandle = handle;
+    LCSetAppMainImageIndex(LCResolveLoadedMainImageIndex(handle, executablePath, preDlopenImageCount));
     
     appMain = getAppEntryPoint(handle);
     if (!appMain) {
         return @"Could not find the main entry point";
     }
-    appMain(argc, argv, envp);
+    if (hideLiveContainer) {
+        LCCleanupStealthEnvironment(NO);
+    }
+    if (argc > 0 && argv) {
+        argv[0] = (char *)executablePath;
+    }
+    appMain(argc, argv, environ);
     
     return nil;
 }
@@ -615,6 +744,8 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     [fm createDirectoryAtPath:moduleFolder withIntermediateDirectories:YES attributes:nil error:nil];
     setenv("LC_GLOBAL_MODULES_FOLDER", moduleFolder.UTF8String, 1);
     [LCSharedUtils cacheProcessEnvironmentPaths];
+    unsetenv("LC_HOME_PATH");
+    unsetenv("LP_HOME_PATH");
 
     // Update ModuleLoader symlink
     NSString *moduleLoaderPath = [moduleFolder stringByAppendingPathComponent:@"ModuleLoader.dylib"];
@@ -647,7 +778,14 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     if (!appBundle.executablePath) {
         return @"App's executable path not found. Please try force re-signing or reinstalling this app.";
     }
-    const char *appExecPath = appBundle.executablePath.fileSystemRepresentation;
+    const char *rawAppExecPath = appBundle.executablePath.fileSystemRepresentation;
+    if (!rawAppExecPath || rawAppExecPath[0] == '\0') {
+        return @"App's executable path not found. Please try force re-signing or reinstalling this app.";
+    }
+    const char *appExecPath = strdup(rawAppExecPath);
+    if (!appExecPath) {
+        return @"Out of memory duplicating executable path.";
+    }
     *path = appExecPath;
     overwriteExecPath(appExecPath);
     
@@ -784,14 +922,25 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         return @"App's executable path not found. Please try force re-signing or reinstalling this app.";
     }
 
-    NSMutableArray<NSString *> *objcArgv = NSProcessInfo.processInfo.arguments.mutableCopy;
-    objcArgv[0] = appBundle.executablePath;
+    NSMutableArray<NSString *> *objcArgv = NSProcessInfo.processInfo.arguments.mutableCopy ?: [NSMutableArray array];
+    if (objcArgv.count > 0) {
+        objcArgv[0] = appBundle.executablePath;
+    } else {
+        [objcArgv addObject:appBundle.executablePath];
+    }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wundeclared-selector"
     [NSProcessInfo.processInfo performSelector:@selector(setArguments:) withObject:objcArgv];
 #pragma clang diagnostic pop
-    NSProcessInfo.processInfo.processName = appBundle.infoDictionary[@"CFBundleExecutable"];
-    *_CFGetProgname() = NSProcessInfo.processInfo.processName.UTF8String;
+    NSString *guestProcessName = appBundle.infoDictionary[@"CFBundleExecutable"] ?: appBundle.executablePath.lastPathComponent;
+    if (guestProcessName.length > 0) {
+        NSProcessInfo.processInfo.processName = guestProcessName;
+        const char *progNameCopy = strdup(NSProcessInfo.processInfo.processName.UTF8String ?: guestProcessName.UTF8String);
+        if (progNameCopy) {
+            *_CFGetProgname() = progNameCopy;
+            setprogname(progNameCopy);
+        }
+    }
     Class swiftNSProcessInfo = NSClassFromString(@"_NSSwiftProcessInfo");
     if(swiftNSProcessInfo) {
         // Swizzle the arguments method to return the ObjC arguments
@@ -813,6 +962,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         NSURLSCGuestHooksInit();
     }
     // ignore setting handler from guest app
+    LCRegisterGlobalRebind((void *)NSSetUncaughtExceptionHandler, (void *)hook_do_nothing);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, NSSetUncaughtExceptionHandler, hook_do_nothing, nil);
     
     BOOL hookDlopen = isLiveProcess && !isSideStore && !isSharedBundle && LCSharedUtils.isJITLessConfigured;
@@ -889,7 +1039,8 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     }
     
     // Preload executable to bypass RT_NOLOAD
-    appMainImageIndex = _dyld_image_count();
+    uint32_t preDlopenImageCount = orig_dyld_image_count ? orig_dyld_image_count() : _dyld_image_count();
+    LCSetAppMainImageIndex(preDlopenImageCount);
     __block void *appHandle = 0;
     void (^dlopenBlock)(void) = ^{
         appHandle = dlopen_nolock(appExecPath, RTLD_LAZY|RTLD_GLOBAL|RTLD_FIRST);
@@ -914,6 +1065,8 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         *path = oldPath;
         return appError;
     }
+
+    LCSetAppMainImageIndex(LCResolveLoadedMainImageIndex(appHandle, appExecPath, preDlopenImageCount));
     
     // Verify whether ModuleLoader actually loaded via guest Mach-O LC_LOAD_DYLIB;
     // unpatched binaries or dontInjectModuleLoader need explicit dlopen when debugging.
@@ -923,12 +1076,9 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         moduleLoaderLoaded = true;
         NSString *moduleLoaderRelative = isLiveProcess ? @"../../Frameworks/ModuleLoader.dylib" : @"Frameworks/ModuleLoader.dylib";
         NSString *moduleLoaderFullPath = [[lcMainBundle.bundlePath stringByAppendingPathComponent:moduleLoaderRelative] stringByStandardizingPath];
-        void *mlHandle = NULL;
-        if([guestAppInfo[@"hideLiveContainer"] boolValue] || debugModeActive) {
-            mlHandle = dlopen(moduleLoaderFullPath.UTF8String, RTLD_LAZY|RTLD_GLOBAL);
-        }
-        if (!mlHandle) {
-            mlHandle = dlopen("@loader_path/../ModuleLoader.dylib", RTLD_LAZY|RTLD_GLOBAL);
+        void *mlHandle = dlopen(moduleLoaderFullPath.fileSystemRepresentation, RTLD_LAZY|RTLD_GLOBAL);
+        if (!mlHandle && moduleLoaderPath.length > 0) {
+            mlHandle = dlopen(moduleLoaderPath.fileSystemRepresentation, RTLD_LAZY|RTLD_GLOBAL);
         }
         if (debugModeActive) {
             void (*initDebugAgent)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "LCDebugAgentInitIfNeeded");
@@ -973,13 +1123,11 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         return appError;
     }
 
+    [LCSharedUtils cacheProcessEnvironmentPaths];
+    unsetenv("LC_HOME_PATH");
+    unsetenv("LP_HOME_PATH");
     if ([guestAppInfo[@"hideLiveContainer"] boolValue]) {
-        [LCSharedUtils cacheProcessEnvironmentPaths];
-        unsetenv("LC_HOME_PATH");
-        unsetenv("LP_HOME_PATH");
-        unsetenv("LC_GLOBAL_MODULES_FOLDER");
-        unsetenv("LC_GLOBAL_TWEAKS_FOLDER");
-        unsetenv("DYLD_INSERT_LIBRARIES");
+        LCCleanupStealthEnvironment(debugModeActive);
     }
 
     // Go!
@@ -997,6 +1145,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
 
 __attribute__((visibility("default")))
 void LCRebindGlobalSymbol(void *replacee, void *replacement) {
+    LCRegisterGlobalRebind(replacee, replacement);
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, replacee, replacement, nil);
 }
 

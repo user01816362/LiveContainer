@@ -143,9 +143,10 @@ static BOOL isSubstrateCompatibleModuleName(NSString *name) {
 }
 
 static BOOL isModuleConflictingWithLoadedImage(NSURL *url, NSString *executableName) {
+    NSString *moduleName = url.lastPathComponent;
     NSString *bundleFrameworksPath = NSBundle.mainBundle.privateFrameworksPath;
-    if (bundleFrameworksPath.length > 0) {
-        NSString *candidate = [bundleFrameworksPath stringByAppendingPathComponent:url.lastPathComponent];
+    if (bundleFrameworksPath.length > 0 && moduleName.length > 0) {
+        NSString *candidate = [bundleFrameworksPath stringByAppendingPathComponent:moduleName];
         if ([NSFileManager.defaultManager fileExistsAtPath:candidate]) {
             return YES;
         }
@@ -154,15 +155,37 @@ static BOOL isModuleConflictingWithLoadedImage(NSURL *url, NSString *executableN
     if (executableName.length == 0) {
         return NO;
     }
-    NSString *frameworkSuffix = [NSString stringWithFormat:@"/%@.framework/%@", executableName, executableName];
-    NSString *dylibSuffix = [NSString stringWithFormat:@"/%@", executableName];
+
+    BOOL isFramework = [moduleName hasSuffix:@".framework"];
+    NSString *frameworkSuffix = isFramework
+        ? [NSString stringWithFormat:@".framework/%@", executableName]
+        : nil;
+    NSString *dylibSuffix = !isFramework
+        ? [NSString stringWithFormat:@"/%@", moduleName]
+        : nil;
+    BOOL isGenericSingleWordDylib = NO;
+    if (!isFramework) {
+        NSString *stem = [moduleName stringByDeletingPathExtension];
+        isGenericSingleWordDylib = (stem.length > 0 &&
+            [stem rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"._- "]].location == NSNotFound);
+    }
+
     uint32_t imageCount = _dyld_image_count();
     for (uint32_t i = 0; i < imageCount; ++i) {
         const char *imgC = _dyld_get_image_name(i);
         if (!imgC) continue;
         NSString *imgPath = [NSString stringWithUTF8String:imgC];
-        if ([imgPath hasSuffix:frameworkSuffix] || [imgPath hasSuffix:dylibSuffix]) {
-            return YES;
+        if (isFramework) {
+            if ([imgPath hasSuffix:frameworkSuffix]) {
+                return YES;
+            }
+        } else {
+            if (isGenericSingleWordDylib && [imgPath hasPrefix:@"/System/Library/"]) {
+                continue;
+            }
+            if ([imgPath hasSuffix:dylibSuffix]) {
+                return YES;
+            }
         }
     }
     return NO;
@@ -212,58 +235,191 @@ static NSString *loadModuleAtURL(NSURL *url) {
     }
 }
 
-static void loadModulesRecursively(NSURL *folderURL, NSURL *rootFolderURL, NSMutableArray *errors) {
-    NSArray<NSURL *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:folderURL includingPropertiesForKeys:@[NSURLIsDirectoryKey] options:0 error:nil];
+static BOOL isInternalModuleFileName(NSString *name) {
+    return [name isEqualToString:@"ModuleLoader.dylib"] ||
+           [name isEqualToString:@"TweakLoader.dylib"] ||
+           [name isEqualToString:@"ModuleInfo.plist"] ||
+           [name isEqualToString:@"TweakInfo.plist"];
+}
+
+static void collectLoadableModulesInFolder(NSURL *folderURL,
+                                           NSURL *rootFolderURL,
+                                           BOOL recursive,
+                                           NSSet<NSString *> *disabledSet,
+                                           NSMutableArray<NSURL *> *intoModules,
+                                           NSMutableSet<NSString *> *seenPaths) {
+    if (!folderURL || !intoModules) {
+        return;
+    }
+    NSSet<NSString *> *effectiveDisabled = disabledSet ?: disabledItemsForFolder(folderURL);
+    NSArray<NSURL *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtURL:folderURL
+                                                          includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                                             options:0
+                                                                               error:nil];
     for (NSURL *fileURL in items) {
         NSString *name = fileURL.lastPathComponent;
-        if ([name hasSuffix:@".disabled"] || isModuleURLDisabled(fileURL, rootFolderURL)) {
-            NSLog(@"Skipping disabled module %@", name);
+        if (name.length == 0 || [name hasPrefix:@"."]) {
             continue;
         }
-        NSNumber *isDirectory = nil;
-        [fileURL getResourceValue:&isDirectory forKey:NSURLIsDirectoryKey error:nil];
-        // a .framework is a directory but loads as a single module
-        if (isDirectory.boolValue && ![name hasSuffix:@".framework"]) {
-            loadModulesRecursively(fileURL, rootFolderURL, errors);
-        } else {
-            NSString *error = loadModuleAtURL(fileURL);
-            if (error) {
-                [errors addObject:error];
+        if (isInternalModuleFileName(name)) {
+            continue;
+        }
+        if ([name hasSuffix:@".disabled"] ||
+            [effectiveDisabled containsObject:name] ||
+            isModuleURLDisabled(fileURL, rootFolderURL)) {
+            NSLog(@"[ModuleLoader] Skipping disabled module %@", name);
+            continue;
+        }
+
+        BOOL isDirectory = NO;
+        if (![NSFileManager.defaultManager fileExistsAtPath:fileURL.path isDirectory:&isDirectory]) {
+            continue;
+        }
+
+        // A .framework is a directory bundle that loads as a single module.
+        if (isDirectory) {
+            if ([name hasSuffix:@".framework"]) {
+                NSString *standardizedPath = [fileURL.path stringByStandardizingPath];
+                if (![seenPaths containsObject:standardizedPath]) {
+                    [seenPaths addObject:standardizedPath];
+                    [intoModules addObject:fileURL];
+                }
+            } else if (recursive) {
+                collectLoadableModulesInFolder(fileURL,
+                                               rootFolderURL,
+                                               YES,
+                                               disabledItemsForFolder(fileURL),
+                                               intoModules,
+                                               seenPaths);
+            }
+            // Non-.framework directories in the top-level global Modules/ folder are skipped.
+        } else if ([name hasSuffix:@".dylib"]) {
+            NSString *standardizedPath = [fileURL.path stringByStandardizingPath];
+            if (![seenPaths containsObject:standardizedPath]) {
+                [seenPaths addObject:standardizedPath];
+                [intoModules addObject:fileURL];
             }
         }
     }
 }
 
-static void showDlerrAlert(NSString *error) {
-    UIWindowScene *scene = nil;
+static void sortLoadableModules(NSMutableArray<NSURL *> *modules) {
+    [modules sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        NSString *nameA = a.lastPathComponent ?: @"";
+        NSString *nameB = b.lastPathComponent ?: @"";
+        BOOL isFrameworkA = [nameA hasSuffix:@".framework"];
+        BOOL isFrameworkB = [nameB hasSuffix:@".framework"];
+        if (isFrameworkA != isFrameworkB) {
+            return isFrameworkA ? NSOrderedAscending : NSOrderedDescending;
+        }
+        NSComparisonResult nameOrder = [nameA localizedStandardCompare:nameB];
+        if (nameOrder != NSOrderedSame) {
+            return nameOrder;
+        }
+        NSUInteger depthA = a.pathComponents.count;
+        NSUInteger depthB = b.pathComponents.count;
+        if (depthA != depthB) {
+            return depthA < depthB ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return [a.path localizedStandardCompare:b.path];
+    }];
+}
+
+static NSString *pendingDlerrMessage = nil;
+static id pendingDlerrSceneObserver = nil;
+
+static UIWindowScene *findReadyForegroundWindowScene(void) {
     for (UIScene *connectedScene in UIApplication.sharedApplication.connectedScenes) {
         if (![connectedScene isKindOfClass:UIWindowScene.class]) continue;
         UIWindowScene *candidate = (UIWindowScene *)connectedScene;
-        if (candidate.activationState == UISceneActivationStateForegroundActive) {
-            scene = candidate;
-            break;
-        }
-        if (!scene) {
-            scene = candidate;
+        if (candidate.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *window in candidate.windows) {
+            if (window.rootViewController != nil) {
+                return candidate;
+            }
         }
     }
-    if (!scene) return;
+    return nil;
+}
+
+static void presentDlerrAlertOnScene(UIWindowScene *scene, NSString *error) {
+    if (!scene || error.length == 0) {
+        return;
+    }
     UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Failed to load modules" message:error preferredStyle:UIAlertControllerStyleAlert];
-    UIAlertAction* okAction = [UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction * action) {
+    UIAlertAction *okAction = [UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        window.hidden = YES;
         window.windowScene = nil;
     }];
     [alert addAction:okAction];
-    UIAlertAction* cancelAction = [UIAlertAction actionWithTitle:@"Copy" style:UIAlertActionStyleCancel handler:^(UIAlertAction * action) {
+    UIAlertAction *copyAction = [UIAlertAction actionWithTitle:@"Copy" style:UIAlertActionStyleCancel handler:^(UIAlertAction * _Nonnull action) {
         UIPasteboard.generalPasteboard.string = error;
+        window.hidden = YES;
         window.windowScene = nil;
     }];
-    [alert addAction:cancelAction];
+    [alert addAction:copyAction];
     window.rootViewController = [UIViewController new];
     window.windowLevel = 1000;
     [window makeKeyAndVisible];
     [window.rootViewController presentViewController:alert animated:YES completion:nil];
     objc_setAssociatedObject(alert, @"window", window, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void showDlerrAlert(NSString *error) {
+    if (error.length == 0) {
+        return;
+    }
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            showDlerrAlert(error);
+        });
+        return;
+    }
+
+    UIWindowScene *scene = findReadyForegroundWindowScene();
+    if (scene) {
+        presentDlerrAlertOnScene(scene, error);
+        return;
+    }
+
+    if (pendingDlerrMessage.length > 0) {
+        pendingDlerrMessage = [NSString stringWithFormat:@"%@\n%@", pendingDlerrMessage, error];
+    } else {
+        pendingDlerrMessage = [error copy];
+    }
+
+    if (pendingDlerrSceneObserver == nil) {
+        pendingDlerrSceneObserver = [NSNotificationCenter.defaultCenter addObserverForName:UISceneDidActivateNotification
+                                                                                    object:nil
+                                                                                     queue:NSOperationQueue.mainQueue
+                                                                                usingBlock:^(NSNotification * _Nonnull note) {
+            UIWindowScene *noteScene = [note.object isKindOfClass:UIWindowScene.class] ? (UIWindowScene *)note.object : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (pendingDlerrMessage.length == 0) {
+                    if (pendingDlerrSceneObserver) {
+                        [NSNotificationCenter.defaultCenter removeObserver:pendingDlerrSceneObserver];
+                        pendingDlerrSceneObserver = nil;
+                    }
+                    return;
+                }
+                UIWindowScene *targetScene = findReadyForegroundWindowScene();
+                if (!targetScene && noteScene && noteScene.activationState == UISceneActivationStateForegroundActive) {
+                    targetScene = noteScene;
+                }
+                if (!targetScene) {
+                    return;
+                }
+                NSString *messageToShow = pendingDlerrMessage;
+                pendingDlerrMessage = nil;
+                if (pendingDlerrSceneObserver) {
+                    [NSNotificationCenter.defaultCenter removeObserver:pendingDlerrSceneObserver];
+                    pendingDlerrSceneObserver = nil;
+                }
+                presentDlerrAlertOnScene(targetScene, messageToShow);
+            });
+        }];
+    }
 }
 
 extern void LCDebugAgentInitIfNeeded(void);
@@ -304,22 +460,54 @@ static void ModuleLoaderConstructor(void) {
         return;
     }
     NSURL *globalModuleFolderURL = [NSURL fileURLWithPath:globalModuleFolder];
-    
-    NSMutableArray *errors = [NSMutableArray new];
-    
-    NSArray<NSURL *> *globalModules = [NSFileManager.defaultManager contentsOfDirectoryAtURL:globalModuleFolderURL
-    includingPropertiesForKeys:@[] options:0 error:nil];
+    NSSet<NSString *> *globalDisabledSet = disabledItemsForFolder(globalModuleFolderURL);
+
+    NSMutableArray<NSURL *> *loadableModules = [NSMutableArray new];
+    NSMutableSet<NSString *> *seenPaths = [NSMutableSet new];
+
+    // Collect enabled global modules (non-recursive; ignores subfolders, plists, dotfiles, disabled items)
+    collectLoadableModulesInFolder(globalModuleFolderURL,
+                                   globalModuleFolderURL,
+                                   NO,
+                                   globalDisabledSet,
+                                   loadableModules,
+                                   seenPaths);
+
+    // Collect enabled modules from the assigned per-app module folder (recursive)
     NSString *moduleFolderName = NSUserDefaults.guestAppInfo[@"LCModuleFolder"];
     if (moduleFolderName.length == 0) {
         moduleFolderName = NSUserDefaults.guestAppInfo[@"LCTweakFolder"];
     }
-    
-    if([globalModules count] <= 1 && moduleFolderName.length == 0) {
-        // nothing to load
+    if (moduleFolderName.length > 0 &&
+        ![moduleFolderName hasPrefix:@"."] &&
+        ![moduleFolderName hasSuffix:@".disabled"]) {
+        NSURL *moduleFolderURL = [globalModuleFolderURL URLByAppendingPathComponent:moduleFolderName];
+        BOOL isFolderDir = NO;
+        if ([NSFileManager.defaultManager fileExistsAtPath:moduleFolderURL.path isDirectory:&isFolderDir] &&
+            isFolderDir &&
+            ![globalDisabledSet containsObject:moduleFolderName] &&
+            !isModuleURLDisabled(moduleFolderURL, globalModuleFolderURL)) {
+            collectLoadableModulesInFolder(moduleFolderURL,
+                                           globalModuleFolderURL,
+                                           YES,
+                                           disabledItemsForFolder(moduleFolderURL),
+                                           loadableModules,
+                                           seenPaths);
+        } else {
+            NSLog(@"[ModuleLoader] Skipping disabled or missing module folder %@", moduleFolderName);
+        }
+    }
+
+    if (loadableModules.count == 0) {
+        // Strictly lazy: skip dlopen(CydiaSubstrate.framework) when no active modules exist.
         return;
     }
 
-    // Load CydiaSubstrate
+    sortLoadableModules(loadableModules);
+
+    NSMutableArray *errors = [NSMutableArray new];
+
+    // Load CydiaSubstrate only once we know at least one active module will be loaded
     const char *lcMainBundlePath;
     if(NSUserDefaults.isLiveProcess) {
         lcMainBundlePath = NSUserDefaults.lcMainBundle.bundlePath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent.fileSystemRepresentation;
@@ -334,30 +522,12 @@ static void ModuleLoaderConstructor(void) {
         [errors addObject:@(substrateError)];
     }
 
-    // Load global modules
-    NSLog(@"Loading modules from the global folder");
-
-    for (NSURL *fileURL in globalModules) {
-        NSString *name = fileURL.lastPathComponent;
-        if ([name isEqualToString:@"ModuleLoader.dylib"] || [name isEqualToString:@"TweakLoader.dylib"]) {
-            // skip loading myself
-            continue;
-        }
-        if ([name hasSuffix:@".disabled"] || isModuleURLDisabled(fileURL, globalModuleFolderURL)) {
-            NSLog(@"Skipping disabled global module %@", name);
-            continue;
-        }
+    NSLog(@"[ModuleLoader] Loading %lu active module(s) in deterministic .framework-first order", (unsigned long)loadableModules.count);
+    for (NSURL *fileURL in loadableModules) {
         NSString *error = loadModuleAtURL(fileURL);
         if (error) {
             [errors addObject:error];
         }
-    }
-
-    // Load selected module folder, recursively
-    if (moduleFolderName.length > 0) {
-        NSLog(@"Loading modules from the selected folder");
-        NSURL *moduleFolderURL = [globalModuleFolderURL URLByAppendingPathComponent:moduleFolderName];
-        loadModulesRecursively(moduleFolderURL, globalModuleFolderURL, errors);
     }
 
     if (errors.count > 0) {

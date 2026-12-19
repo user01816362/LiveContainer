@@ -137,7 +137,7 @@ struct LCAppSettingsView: View {
                             Text("lc.appSettings.moduleFolder".loc)
                                 .foregroundColor(.primary)
                             Spacer()
-                            Text(model.uiModuleFolder == nil ? "None" : model.uiModuleFolder!)
+                            Text(model.uiModuleFolder == nil ? "lc.common.none".loc : model.uiModuleFolder!)
                                 .multilineTextAlignment(.trailing)
                         }
                     }
@@ -410,26 +410,9 @@ struct LCAppSettingsView: View {
                 }
             }
             
-            Section {
-                Toggle(isOn: $model.uiHideLiveContainer) {
-                    Text("lc.appSettings.hideLiveContainer".loc)
-                }
+            modulesAndLoaderSection
 
-                Toggle(isOn: $model.uiDontInjectModuleLoader) {
-                    Text("lc.appSettings.dontInjectModuleLoader".loc)
-                }.disabled(model.uiModuleLoaderInjectFailed)
-                
-                if model.uiDontInjectModuleLoader {
-                    Toggle(isOn: $model.uiDontLoadModuleLoader) {
-                        Text("lc.appSettings.dontLoadModuleLoader".loc)
-                    }
-                } else {
-                    Toggle("Export Module Symbols Globally (RTLD_GLOBAL)", isOn: $model.uiExportModuleSymbolsGlobally)
-                }
-                
-            } footer: {
-                Text("lc.appSettings.hideLiveContainerDesc".loc)
-            }
+            containerIsolationSection
 
             Section {
                 Toggle("Enable Developer Live Debugging Mode", isOn: $model.uiDebugModeEnabled)
@@ -550,7 +533,7 @@ struct LCAppSettingsView: View {
                         .foregroundStyle(.gray)
                 }
             } header: {
-                Text("lc.common.statistics")
+                Text("lc.common.statistics".loc)
             }
 
         }
@@ -656,6 +639,94 @@ struct LCAppSettingsView: View {
         if let current = allApps.first(where: { $0.appInfo.relativeBundlePath == relPath }), current !== model {
             dismiss()
         }
+    }
+
+    @ViewBuilder
+    private var modulesAndLoaderSection: some View {
+        Section {
+            if model.uiDontInjectModuleLoader, let moduleFolder = model.uiModuleFolder, !moduleFolder.isEmpty {
+                inlineWarningRow("Selected module folder is ignored while Don't Inject ModuleLoader is enabled.")
+            }
+
+            Toggle(isOn: $model.uiDontInjectModuleLoader) {
+                Text("lc.appSettings.dontInjectModuleLoader".loc)
+            }
+            .disabled(model.uiModuleLoaderInjectFailed)
+
+            if model.uiModuleLoaderInjectFailed {
+                Text("Disabled automatically — this binary's Mach-O header has no free space for a load command.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if model.uiDontInjectModuleLoader {
+                Toggle(isOn: $model.uiDontLoadModuleLoader) {
+                    Text("lc.appSettings.dontLoadModuleLoader".loc)
+                }
+
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(model.uiDontLoadModuleLoader ? .orange : .secondary)
+                        .font(.caption)
+                        .padding(.top, 2)
+                    Text("Enabling Don't Load ModuleLoader disables LiveContainer runtime fixes (File Picker, Notifications, Background Tasks, Orientation Lock), WebView isolation, Strict Mode, and Spoof Profiles.")
+                        .font(.caption)
+                        .foregroundStyle(model.uiDontLoadModuleLoader ? .orange : .secondary)
+                }
+                .padding(.vertical, 2)
+            } else {
+                Toggle(isOn: $model.uiExportModuleSymbolsGlobally) {
+                    Text("lc.appSettings.exportModuleSymbolsGlobally".loc)
+                }
+            }
+        } header: {
+            Text("lc.appSettings.modulesAndLoader".loc)
+        } footer: {
+            if !model.uiDontInjectModuleLoader {
+                Text("lc.appSettings.exportModuleSymbolsGloballyDesc".loc)
+            } else if !model.uiDontLoadModuleLoader {
+                Text("Late-loaded mode: ModuleLoader hooks still run before main(), after early static initializers, while user modules are not loaded.")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var containerIsolationSection: some View {
+        Section {
+            Toggle(isOn: $model.uiHideLiveContainer) {
+                Text("lc.appSettings.hideLiveContainer".loc)
+            }
+
+            if model.uiHideLiveContainer && model.uiExportModuleSymbolsGlobally && !model.uiDontInjectModuleLoader {
+                inlineWarningRow("Exporting module symbols globally (RTLD_GLOBAL) contradicts symbol isolation while Hide LiveContainer from dyld API is enabled.")
+            }
+
+            if model.uiHideLiveContainer && model.uiDebugModeEnabled {
+                inlineWarningRow("Live Debugging opens a local server and injects debug hooks while Hide LiveContainer from dyld API is enabled.")
+            }
+
+            if model.uiDontInjectModuleLoader && model.uiDontLoadModuleLoader && model.uiDebugModeEnabled {
+                inlineWarningRow("Live Debugging overrides \"Don't Load ModuleLoader\" and loads ModuleLoader at launch.")
+            }
+        } header: {
+            Text("lc.appSettings.containerIsolation".loc)
+        } footer: {
+            Text("lc.appSettings.hideLiveContainerDesc".loc)
+        }
+    }
+
+    @ViewBuilder
+    private func inlineWarningRow(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .font(.caption)
+                .padding(.top, 2)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
     }
 
     @ViewBuilder
@@ -1310,6 +1381,10 @@ private func lcIsNoSuchFileError(_ error: Error) -> Bool {
 extension LCAppSettingsView : LCContainerViewDelegate {
     func isModuleLoaderInjectionDisabled() -> Bool {
         model.uiDontInjectModuleLoader
+    }
+
+    func isModuleLoaderLoadDisabled() -> Bool {
+        model.uiDontLoadModuleLoader
     }
 
     func getBundleId() -> String {

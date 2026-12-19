@@ -1008,7 +1008,11 @@ enum LCAgentExtendedAppTools {
         case "telemetry":
             return profileTelemetry(container: container)
         case "audit":
-            let report = LCProfileLeakAnalyzer.analyze(container: container, dontInjectModuleLoader: app.uiDontInjectModuleLoader)
+            let report = LCProfileLeakAnalyzer.analyze(
+                container: container,
+                dontInjectModuleLoader: app.uiDontInjectModuleLoader,
+                dontLoadModuleLoader: app.uiDontLoadModuleLoader
+            )
             return LCAgentToolExecutionOutcome(content: LCAgentKeychain.scrubSecrets(from: formatAuditReport(report, container: container)))
         case "save_preset":
             let presetName = trimmedArg(args, "preset_name")
@@ -1030,14 +1034,22 @@ enum LCAgentExtendedAppTools {
         case "update":
             return profileUpdate(args: args, app: app, container: container)
         case "autofix":
-            let before = LCProfileLeakAnalyzer.analyze(container: container, dontInjectModuleLoader: app.uiDontInjectModuleLoader)
+            let before = LCProfileLeakAnalyzer.analyze(
+                container: container,
+                dontInjectModuleLoader: app.uiDontInjectModuleLoader,
+                dontLoadModuleLoader: app.uiDontLoadModuleLoader
+            )
             LCProfileLeakAnalyzer.autoFixCoherence(for: container)
             do {
                 try persistContainerProfile(app: app, container: container)
             } catch {
                 return errorOutcome(error.localizedDescription)
             }
-            let after = LCProfileLeakAnalyzer.analyze(container: container, dontInjectModuleLoader: app.uiDontInjectModuleLoader)
+            let after = LCProfileLeakAnalyzer.analyze(
+                container: container,
+                dontInjectModuleLoader: app.uiDontInjectModuleLoader,
+                dontLoadModuleLoader: app.uiDontLoadModuleLoader
+            )
             let summary = "Auto-fixed coherence for '\(container.name)'.\nBefore: \(before.status.title) (\(before.findings.count) finding(s))\nAfter:  \(after.status.title) (\(after.findings.count) finding(s))\n\n\(formatAuditReport(after, container: container))"
             return LCAgentToolExecutionOutcome(content: LCAgentKeychain.scrubSecrets(from: summary))
         case "apply_hardware":
