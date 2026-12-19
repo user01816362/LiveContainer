@@ -2030,21 +2030,26 @@ final class LCAgentSessionManager {
                     currentThread.loadedToolGroups.formUnion(autoGroups)
                 }
 
-                let dumpREMemorySummary: String?
-                if !activeDumpIDs.isEmpty && !isAppleOnDevice {
-                    dumpREMemorySummary = await Task.detached(priority: .utility) {
-                        LCAgentContextCompactor.loadDumpREMemorySummary(forActiveDumpIDs: activeDumpIDs)
-                    }.value
-                } else {
-                    dumpREMemorySummary = nil
-                }
+                let promptProjectIdForMemory = activeRunProjectId ?? activeProjectId
+                let (dumpREMemorySummary, agentsInstructions): (String?, String?) = await Task.detached(priority: .utility) {
+                    let dumpSummary: String? = (!activeDumpIDs.isEmpty && !isAppleOnDevice)
+                        ? LCAgentContextCompactor.loadDumpREMemorySummary(forActiveDumpIDs: activeDumpIDs)
+                        : nil
+                    let instructions: String? = !isAppleOnDevice
+                        ? Self.loadWorkspaceAgentsInstructions(activeProjectId: promptProjectIdForMemory)
+                        : nil
+                    return (dumpSummary, instructions)
+                }.value
 
                 let systemPrompt = buildSystemPrompt(
                     compactForOnDevice: isAppleOnDevice,
-                    dumpREMemorySummary: dumpREMemorySummary
+                    dumpREMemorySummary: dumpREMemorySummary,
+                    agentsInstructions: agentsInstructions
                 )
+                let dynamicMCPTools = LCMCPClientManager.shared.activeToolDefinitions()
+                let combinedTools = LCAgentToolRegistry.allDefinitions + dynamicMCPTools
                 let toolsToSend = LCAgentToolsetRouter.selectToolsForTurn(
-                    allTools: LCAgentToolRegistry.allDefinitions,
+                    allTools: combinedTools,
                     config: config,
                     loadedGroups: currentThread.loadedToolGroups,
                     isAppleOnDevice: isAppleOnDevice
@@ -2066,7 +2071,7 @@ final class LCAgentSessionManager {
                 let fallbackConfig = resolvedFallbackConfigIfReady()
                 let fallbackToolsToSend: [LCAgentToolDefinition]? = fallbackConfig.map { fbConfig in
                     LCAgentToolsetRouter.selectToolsForTurn(
-                        allTools: LCAgentToolRegistry.allDefinitions,
+                        allTools: combinedTools,
                         config: fbConfig,
                         loadedGroups: currentThread.loadedToolGroups,
                         isAppleOnDevice: fbConfig.activeWireFormat == .appleOnDevice || fbConfig.activeProvider == .appleFoundationModels
@@ -2325,7 +2330,10 @@ final class LCAgentSessionManager {
                 let pinnedProjectId = activeRunProjectId
                 let bridge = buildBridge
                 let mergedOutcomes = await LCAgentParallelExecutor.executeParallelRun(entries) { call in
-                    await LCAgentToolRegistry.execute(
+                    if LCMCPClientManager.isMCPToolName(call.name) {
+                        return await LCMCPClientManager.shared.executeToolCall(call)
+                    }
+                    return await LCAgentToolRegistry.execute(
                         call: call,
                         activeProjectId: pinnedProjectId,
                         buildBridge: bridge,
@@ -2366,6 +2374,8 @@ final class LCAgentSessionManager {
                         allTools: LCAgentToolRegistry.allDefinitions,
                         loadedGroups: &currentThread.loadedToolGroups
                     )
+                } else if LCMCPClientManager.isMCPToolName(call.name) {
+                    outcome = await LCMCPClientManager.shared.executeToolCall(call)
                 } else {
                     // Take a lazy automatic APFS snapshot right before the first mutating project edit in this run.
                     if config.autoCheckpoint && !didAutoCheckpointThisRun && Self.isMutatingProjectTool(call.name) {
@@ -2522,9 +2532,70 @@ final class LCAgentSessionManager {
         return "LiveContainer State: \(sharedModel.apps.count) installed app(s), \(hiddenSummary), \(runningVirtualCount + runningNativeCount) running Multitask window(s), \(sourcesSummary), \(activeDownloadsCount) active download(s), \(dumpsSummary), instance=\(sharedModel.multiLCStatus == 2 ? "secondary" : "primary")."
     }
 
+    private nonisolated static func loadWorkspaceAgentsInstructions(activeProjectId: String?) -> String? {
+        let fm = FileManager.default
+        let maxTotalChars = 6_000
+        let candidateSources: [(label: String, dir: URL)] = {
+            var list: [(String, URL)] = [
+                ("Global (AgentData)", LCPath.agentDataPath),
+                ("Global (Documents)", LCPath.docPath)
+            ]
+            if let projectId = activeProjectId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !projectId.isEmpty {
+                list.append(("Active Project", LCStudioProjectStore.projectDirectory(id: projectId)))
+            }
+            list.append(("Linux Shared", LCPath.linuxSharedPath))
+            return list
+        }()
+
+        var seenPaths: Set<String> = []
+        var sections: [String] = []
+        var usedChars = 0
+
+        for source in candidateSources {
+            if usedChars >= maxTotalChars { break }
+            let fileNames = ["AGENTS.md", "CLAUDE.md"]
+            var loadedForSource: (name: String, content: String)? = nil
+
+            for fileName in fileNames {
+                let candidateURL = source.dir.appendingPathComponent(fileName)
+                guard fm.fileExists(atPath: candidateURL.path) else { continue }
+                let canonical = candidateURL.resolvingSymlinksInPath().standardizedFileURL.path
+                guard !seenPaths.contains(canonical) else { continue }
+                guard let raw = try? String(contentsOf: candidateURL, encoding: .utf8) else { continue }
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                seenPaths.insert(canonical)
+                loadedForSource = (fileName, trimmed)
+                break
+            }
+
+            guard let loaded = loadedForSource else { continue }
+            let scrubbed = LCAgentKeychain.scrubSecrets(from: loaded.content)
+            let remaining = maxTotalChars - usedChars
+            guard remaining > 64 else { break }
+
+            let header = "### \(source.label) (\(loaded.name))\n"
+            let bodyBudget = max(0, remaining - header.count)
+            let clippedBody: String
+            if scrubbed.count > bodyBudget {
+                clippedBody = String(scrubbed.prefix(bodyBudget)) + "\n… [truncated]"
+            } else {
+                clippedBody = scrubbed
+            }
+            let block = header + clippedBody
+            sections.append(block)
+            usedChars += block.count + 2
+        }
+
+        guard !sections.isEmpty else { return nil }
+        return "Workspace Instructions (auto-loaded from AGENTS.md / CLAUDE.md):\n\n" + sections.joined(separator: "\n\n")
+    }
+
     private func buildSystemPrompt(
         compactForOnDevice: Bool = false,
-        dumpREMemorySummary: String? = nil
+        dumpREMemorySummary: String? = nil,
+        agentsInstructions: String? = nil
     ) -> String {
         let promptProjectId = isRunning ? activeRunProjectId : activeProjectId
 
@@ -2576,17 +2647,21 @@ final class LCAgentSessionManager {
                - Inspect 64-bit/FAT ARM64 Mach-O headers, `LC_UUID`, FairPlay `cryptid`, `vmaddr <-> file_offset` mapping, hex/ARM64 bytes, and `__TEXT` hex patterns.
                - Apply atomic, UUID- and `expected_hex`-verified ARM64 byte patches (`ret`, `nop`, `return_0`/`return_1`, or custom hex, with `dry_run` & stock `.lc_patch_backup` revert).
                - Repack any installed app or local `.ipa`/`.app` into `Documents/PatchedIPAs/<name>.ipa` with composed binary patches, `.dylib`/`.framework`/`.deb` injection (auto ElleKit/Substrate & `@rpath` remapping), Mach-O load-command edits, component removal, Info.plist metadata edits, signing (`livecontainer_cert` / `unsigned` / `adhoc`), and optional direct install into LiveContainer.
-            6. Builder IDE, On-Device Toolchain, Multi-SDK Build/Export, Web/GitHub & Live Debug Studio (`list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `studio_manage`, `sdk_manage`, `web_fetch`, `github_search`, `download_file`, `open_app_debug_studio`, `debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`, `debug_inspect`, `debug_script`, `apple_docs_lookup`, `ask_user`):
-               - `studio_manage`: Builder project select/update/clone/delete, settings, `build` (with `build_only`/`install_only`/`install_and_stage`/`install_and_multitask`/`install_and_debug_studio`), `build_and_install_module`, `cancel_build`, `diagnostics`, `cache_manage`, `export_artifact`, `export_zip`/`import_zip`/`import_github`, `open_builder`, `remote_builder_script`, `test_remote_builder`, and full on-device toolchain lifecycle: `toolchain_status`, `toolchain_list_releases`, `toolchain_download`, `toolchain_import_local`, `toolchain_resign`, `toolchain_verify`, `toolchain_delete` (`confirm: true`).
+            6. Builder IDE, On-Device Toolchain, Multi-Language Projects, Multi-SDK Build/Export, Live Web Search/GitHub & Live Debug Studio (`web_search`, `list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `studio_manage`, `sdk_manage`, `web_fetch`, `github_search`, `download_file`, `open_app_debug_studio`, `debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`, `debug_inspect`, `debug_script`, `apple_docs_lookup`, `ask_user`):
+               - `web_search` (always available immediately in core tools!): searches the live internet via DuckDuckGo by default (zero API key required, with automatic Wikipedia/StackOverflow fallback) or Brave/Tavily/Exa/Serper/SearXNG if configured in Agent Settings. Pair with `web_fetch` to read full pages or docs.
+               - `create_project` & `studio_manage`: supports native iOS (`swiftui`, `tabbed`, `uikit`, `module_dylib`, `module_dylib_objc`, `module_dylib_c`, `framework`, `multi_target`) AND multi-language Linux-runtime projects (`python` target with automatic isolated `.venv` via `python_app` / `python_fastapi`; `web_app` target via `node_ts`, `react_vite`, `nextjs`, `webapp_static`). `studio_manage` handles project select/update/clone/delete, settings, `build` (with `build_only`/`install_only`/`install_and_stage`/`install_and_multitask`/`install_and_debug_studio`), `build_and_install_module`, `cancel_build`, `diagnostics`, `cache_manage`, `export_artifact`, `export_zip`/`import_zip`/`import_github`, `open_builder`, `remote_builder_script`, `test_remote_builder`, and full on-device toolchain lifecycle: `toolchain_status`, `toolchain_list_releases`, `toolchain_download`, `toolchain_import_local`, `toolchain_resign`, `toolchain_verify`, `toolchain_delete` (`confirm: true`).
                - `sdk_manage`: search online SDK catalogs (`search_online`), download (`download`), import local (`import_local`), verify (`verify`), repair (`repair`), export, set default, delete (`confirm: true`), and clear module caches (`confirm: true`).
                - `web_fetch`, `github_search`, `download_file`: fetch web pages/APIs (HTML stripped to clean text, JSON pretty-printed), search GitHub repos/releases/contents/files (`search_repos`, `list_releases`, `list_contents`, `read_file`), and stream-download files (≤512 MB, SHA-256 verified, sandbox-safe) into `tmp`, `documents`, or `studio_projects`.
                - `debug_inspect`: FLEX-style rich UI tree (`ui_tree_rich` with `obj_N` handles/constraints/gestures/targets), live object & KVC inspection (`object_inspect`, `object_kvc`), heap tools (`heap_choose`, `heap_snapshot`, `heap_refs`), notification observers & leak detector (`notifications_observers`), live sandbox SQLite & FS (`db_list`, `db_query`, `fs_list`, `fs_read`), network body/replay/HAR, export logs, events, dylibs, ObjC, JIT-less method trace, memory peek, runtime diagnostics, sandbox, Frida, overlays, memory warning, clear, network settings, Mac LAN, JIT attach, close.
                - `debug_script`: 100% JIT-less `JavaScriptCore` + ObjC runtime bridge inside the live guest app (`ObjC.choose`, `ObjC.inspect`, `ObjC.trace`, `UI.*`, `Memory.read`, `Modules.*`, `Net.*`, `Notifications.*`, `DB.*`, `Console.*`) with `eval`, `start`, `list`, and `stop` — no JIT needed.
                - `debug_capture_screenshot` / `debug_drive_ui`: supports `tap_xy`, `enter`, and `clear`, automatic screen-settling, `ScreenTrust` batch guard (stops on layout change), and requires `confirm_risky: true` for flagged risky UI actions (send/pay/buy/delete/confirm).
-            7. Linux CLI Workspace & Authenticated GitHub (`linux_os_manage`, `linux_exec`, `linux_fs`, `github_manage` in `linux_cli` toolset):
+            7. Linux CLI Workspace, Headless Browser & Authenticated GitHub (`linux_os_manage`, `linux_exec`, `linux_fs`, `linux_browser`, `github_manage` in `linux_cli` toolset):
                - `linux_os_manage`: browse optional distro catalog (Alpine & Debian recommended), create/install/start/stop/restart/delete Linux OS containers, import/export OS archives, toggle host mounts (`/mnt/projects`, `/mnt/shared`, `/mnt/dumps`, `/mnt/modules`), manage port forwards, and open the Linux CLI Workspace (`open_cli`).
                - `linux_exec` & `linux_fs`: run headless Linux shell commands (`git`, `gh`, `python3`, `node`, build/analysis scripts — auto-booting the container if stopped) with automatic secret scrubbing, and read/write/list/mkdir/rename/delete files directly inside the guest OS filesystem.
+               - `linux_browser`: drive and inspect live web pages/localhost dev servers inside the Linux Workspace browser (`list_tabs`, `snapshot`, `read_console`, `read_network`, navigation, clicks, JS eval, screenshots).
                - `github_manage`: check GitHub auth/scopes/rate-limit & `gh`/`git` bridge status, list/create repos, list/create PRs & issues, list/dispatch Actions workflows, list releases, and perform read-only authenticated `api_get` queries (`github_search` also uses the saved GitHub token automatically for 5,000 req/hr and private repo access).
+            8. External MCP Servers (Streamable HTTP `2025-06-18` & Legacy SSE):
+               - Any enabled and connected MCP server configured in Agent Settings automatically exposes its tools directly in core tools (`mcp__<server>__<tool>`) along with `mcp_list_resources` / `mcp_read_resource` when resources are available.
 
             **Rich Visual Rendering (Native Chat Blocks):**
             When presenting metrics, comparisons, structured summaries, diagrams, or code patches, prefer the chat UI's native visual fenced code blocks over plain ASCII art:
@@ -2647,6 +2722,14 @@ final class LCAgentSessionManager {
 
         if let dumpREMemorySummary, !dumpREMemorySummary.isEmpty {
             sections.append(dumpREMemorySummary)
+        }
+
+        if let agentsInstructions, !agentsInstructions.isEmpty {
+            sections.append(agentsInstructions)
+        }
+
+        if let mcpSummary = LCMCPClientManager.shared.connectedSummaryForPrompt(), !mcpSummary.isEmpty {
+            sections.append(mcpSummary)
         }
 
         if sections.count > 1 {

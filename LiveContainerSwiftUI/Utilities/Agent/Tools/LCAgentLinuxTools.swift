@@ -13,6 +13,9 @@
 //    `write`, `mkdir`, `rename`, `delete`).
 //  - `github_manage`: Authenticated GitHub API/repo/PR/issue/workflow/release
 //    management and auth/rate-limit/bridge status with automatic secret scrubbing.
+//  - `linux_browser`: Native WKWebView browser tab control with localhost
+//    loopback preview, DevTools console/network inspection, live JS evaluation,
+//    and JPEG viewport snapshots.
 //
 
 import Foundation
@@ -33,7 +36,8 @@ enum LCAgentLinuxTools {
         linuxOSManageDefinition,
         linuxExecDefinition,
         linuxFSDefinition,
-        githubManageDefinition
+        githubManageDefinition,
+        linuxBrowserDefinition
     ]
 
     private static let linuxOSManageDefinition = LCAgentToolDefinition(
@@ -88,9 +92,10 @@ enum LCAgentLinuxTools {
                 "port": prop("integer", "Guest/host port number (1-65535) for 'ports'."),
                 "protocol": enumProp(["tcp", "udp"], "Transport protocol for 'ports' (default 'tcp')."),
                 "enabled": prop("boolean", "Enable or disable the specified mount ('mounts') or forwarded port ('ports')."),
-                "tab": enumProp(["terminal", "files", "systems", "settings"], "Target Linux CLI Workspace tab for 'open_cli' (default 'terminal')."),
+                "tab": enumProp(["terminal", "browser", "files", "systems", "settings"], "Target Linux CLI Workspace tab for 'open_cli' (default 'terminal', or 'browser' when 'url' is provided)."),
                 "working_directory": prop("string", "Optional initial guest working directory for 'open_cli' (e.g. '/mnt/projects')."),
                 "command": prop("string", "Optional command to queue in the terminal for 'open_cli'."),
+                "url": prop("string", "Optional URL or search query to load in the Linux Browser tab for 'open_cli'."),
                 "confirm": prop("boolean", "Must be true for destructive 'delete' action.")
             ],
             required: ["action"]
@@ -187,6 +192,30 @@ enum LCAgentLinuxTools {
         )
     )
 
+    private static let linuxBrowserDefinition = LCAgentToolDefinition(
+        name: "linux_browser",
+        description: "Control LiveContainer's native Linux Workspace WKWebView Browser tab: navigate to localhost loopback dev servers (e.g. http://127.0.0.1:3000, localhost:5173) or external websites/Google searches, list open tabs and forwarded ports, read captured JavaScript console logs (log/info/warn/error/debug) and network requests (fetch/XHR), evaluate JavaScript expressions live against the page, capture JPEG viewport snapshots for visual inspection, and close tabs.",
+        inputSchema: schema(
+            properties: [
+                "action": enumProp(
+                    ["navigate", "list_tabs", "read_console", "read_network", "eval_js", "snapshot", "close_tab"],
+                    "Browser action to execute."
+                ),
+                "url": prop("string", "Target URL (e.g. 'http://127.0.0.1:3000', 'localhost:5173', 'https://example.com') or Google search query for 'navigate'."),
+                "new_tab": prop("boolean", "Open 'url' in a new browser tab on 'navigate' (default false)."),
+                "open_ui": prop("boolean", "Present the Linux Workspace Hub on the Browser tab on 'navigate' (default false)."),
+                "tab_id": prop("string", "Optional target browser tab UUID (defaults to the active tab)."),
+                "level": enumProp(
+                    ["all", "log", "info", "warn", "error", "debug"],
+                    "Optional console log level filter for 'read_console' (default 'all')."
+                ),
+                "limit": prop("integer", "Maximum entries to return for 'read_console' (default 50, max 300) or 'read_network' (default 50, max 200)."),
+                "script": prop("string", "JavaScript expression or script to evaluate against the page for 'eval_js'.")
+            ],
+            required: ["action"]
+        )
+    )
+
     // MARK: - Execution Dispatcher
 
     static func execute(
@@ -204,6 +233,8 @@ enum LCAgentLinuxTools {
             return await executeLinuxFS(args: args, progressHandler: progressHandler)
         case "github_manage":
             return await executeGitHubManage(args: args, progressHandler: progressHandler)
+        case "linux_browser":
+            return await executeLinuxBrowser(args: args, progressHandler: progressHandler)
         default:
             return nil
         }
@@ -462,24 +493,30 @@ enum LCAgentLinuxTools {
             } else if let parsed = LCLinuxTab(rawValue: tabRaw) {
                 tab = parsed
             } else {
-                return errorOutcome("Invalid tab '\(tabRaw)'. Allowed: terminal, files, systems, settings.")
+                return errorOutcome("Invalid tab '\(tabRaw)'. Allowed: terminal, browser, files, systems, settings.")
             }
             let workingDirectory = nonEmptyArg(args, "working_directory")
             let command = nonEmptyArg(args, "command")
+            let browserURL = nonEmptyArg(args, "url")
             DataManager.shared.model.openLinuxWorkspace(
                 tab: tab,
                 workingDirectory: workingDirectory,
-                command: command
+                command: command,
+                url: browserURL
             )
+            let effectiveTab: LCLinuxTab = (tab == .terminal && browserURL != nil && command == nil) ? .browser : tab
             var lines: [String] = [
                 "Opened Linux CLI Workspace:",
-                "- tab: \(tab.rawValue)"
+                "- tab: \(effectiveTab.rawValue)"
             ]
             if let workingDirectory {
                 lines.append("- working_directory: \(workingDirectory)")
             }
             if let command {
                 lines.append("- queued_command: \(LCAgentKeychain.scrubSecrets(from: command))")
+            }
+            if let browserURL {
+                lines.append("- url: \(LCAgentKeychain.scrubSecrets(from: browserURL))")
             }
             return scrubbedOutcome(lines.joined(separator: "\n"))
 
@@ -1424,6 +1461,235 @@ enum LCAgentLinuxTools {
             }
         }
         return errorOutcome(parts.joined(separator: " — "))
+    }
+
+    // MARK: - 5. linux_browser
+
+    @MainActor
+    private static func executeLinuxBrowser(
+        args: [String: LCJSONValue],
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)?
+    ) async -> LCAgentToolExecutionOutcome {
+        let action = trimmedArg(args, "action").lowercased()
+        guard !action.isEmpty else {
+            return errorOutcome("Missing required parameter 'action'.")
+        }
+
+        let browser = LCLinuxBrowserManager.shared
+        browser.ensureInitialTab()
+
+        let requestedTabIdRaw = nonEmptyArg(args, "tab_id")
+        let parsedTabId: UUID?
+        if let requestedTabIdRaw {
+            guard let uuid = UUID(uuidString: requestedTabIdRaw) else {
+                return errorOutcome("Invalid 'tab_id' UUID: '\(requestedTabIdRaw)'.")
+            }
+            guard browser.tabs.contains(where: { $0.id == uuid }) else {
+                return errorOutcome("Browser tab '\(requestedTabIdRaw)' not found. Call linux_browser(action: 'list_tabs') to see open tab IDs.")
+            }
+            parsedTabId = uuid
+        } else {
+            parsedTabId = nil
+        }
+
+        switch action {
+        case "navigate":
+            guard let rawURL = nonEmptyArg(args, "url") else {
+                return errorOutcome("Missing required parameter 'url' for linux_browser(action: 'navigate').")
+            }
+            let openNewTab = args["new_tab"]?.boolValue ?? false
+            let openUI = args["open_ui"]?.boolValue ?? false
+            progressHandler?("Loading in Linux Browser…", rawURL)
+
+            let targetTab: LCLinuxBrowserTabModel
+            if openNewTab {
+                targetTab = browser.newTab(urlString: rawURL, select: true)
+            } else {
+                browser.navigate(rawURL, inTabId: parsedTabId)
+                guard let tab = browser.tab(for: parsedTabId) else {
+                    return errorOutcome("Failed to resolve browser tab.")
+                }
+                targetTab = tab
+            }
+
+            if openUI {
+                DataManager.shared.model.openLinuxWorkspace(tab: .browser)
+            }
+
+            // Allow a short settle window (up to ~2s) for localhost/fast pages to finish loading.
+            for _ in 0..<20 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if !targetTab.isLoading && !targetTab.urlString.isEmpty {
+                    break
+                }
+            }
+
+            var lines: [String] = [
+                "Linux Browser navigated:",
+                "- tab_id: \(targetTab.id.uuidString)",
+                "- requested: \(rawURL)",
+                "- current_url: \(targetTab.urlString.isEmpty ? "(loading)" : targetTab.urlString)",
+                "- title: \(targetTab.displayTitle)",
+                "- is_loading: \(targetTab.isLoading)",
+                "- console_errors: \(targetTab.errorConsoleCount)"
+            ]
+            if let lastError = targetTab.lastError, !lastError.isEmpty {
+                lines.append("- last_error: \(lastError)")
+            }
+            if openUI {
+                lines.append("- ui_opened: true")
+            }
+            return scrubbedOutcome(lines.joined(separator: "\n"))
+
+        case "list_tabs":
+            let linuxManager = LCLinuxWorkspaceManager.shared
+            linuxManager.ensureLoaded()
+            let activeId = browser.activeTab?.id
+            var lines: [String] = [
+                "Linux Browser Tabs (\(browser.tabs.count)):"
+            ]
+            for tab in browser.tabs {
+                let marker = (tab.id == activeId) ? " [active]" : ""
+                lines.append("- \(tab.displayTitle)\(marker)")
+                lines.append("  id: \(tab.id.uuidString)")
+                lines.append("  url: \(tab.urlString.isEmpty ? "(start page)" : tab.urlString)")
+                lines.append("  loading: \(tab.isLoading) | ua: \(tab.userAgentMode.rawValue) | console: \(tab.consoleLogs.count) (\(tab.errorConsoleCount) errors) | network: \(tab.networkLogs.count)")
+                if let err = tab.lastError, !err.isEmpty {
+                    lines.append("  last_error: \(err)")
+                }
+            }
+            let tcpPorts = linuxManager.forwardedPorts.filter { $0.transportProtocol == .tcp }
+            if !tcpPorts.isEmpty {
+                lines.append("")
+                lines.append("Forwarded Localhost Ports:")
+                for port in tcpPorts {
+                    lines.append("  • http://127.0.0.1:\(port.number)")
+                }
+            }
+            return scrubbedOutcome(lines.joined(separator: "\n"))
+
+        case "read_console":
+            guard let targetTab = browser.tab(for: parsedTabId) else {
+                return errorOutcome("No active browser tab.")
+            }
+            let levelRaw = trimmedArg(args, "level").lowercased()
+            let filterLevel: LCBrowserConsoleLevel?
+            if levelRaw.isEmpty || levelRaw == "all" {
+                filterLevel = nil
+            } else if let parsedLevel = LCBrowserConsoleLevel(rawValue: levelRaw) {
+                filterLevel = parsedLevel
+            } else {
+                return errorOutcome("Invalid console level '\(levelRaw)'. Allowed: all, log, info, warn, error, debug.")
+            }
+            let limit = max(1, min(args["limit"]?.intValue ?? 50, 300))
+            let filtered = targetTab.consoleLogs.filter { entry in
+                guard let filterLevel else { return true }
+                return entry.level == filterLevel
+            }
+            let slice = Array(filtered.suffix(limit))
+            var lines: [String] = [
+                "Browser Console Logs (showing \(slice.count) of \(filtered.count) matching, tab: \(targetTab.displayTitle), url: \(targetTab.urlString)):"
+            ]
+            if slice.isEmpty {
+                lines.append("  (no console entries)")
+            } else {
+                let formatter = ISO8601DateFormatter()
+                for entry in slice {
+                    let ts = formatter.string(from: entry.timestamp)
+                    let src = entry.source.isEmpty ? "" : " (\(entry.source))"
+                    lines.append("[\(ts)] [\(entry.level.rawValue.uppercased())] \(entry.message)\(src)")
+                }
+            }
+            let (output, wasTruncated) = truncateCharacters(lines.joined(separator: "\n"), limit: maxExecOutputChars)
+            return scrubbedOutcome(wasTruncated ? output + "\n… [truncated]" : output)
+
+        case "read_network":
+            guard let targetTab = browser.tab(for: parsedTabId) else {
+                return errorOutcome("No active browser tab.")
+            }
+            let limit = max(1, min(args["limit"]?.intValue ?? 50, 200))
+            let slice = Array(targetTab.networkLogs.suffix(limit))
+            var lines: [String] = [
+                "Browser Network Requests (showing \(slice.count) of \(targetTab.networkLogs.count), tab: \(targetTab.displayTitle), url: \(targetTab.urlString)):"
+            ]
+            if slice.isEmpty {
+                lines.append("  (no network requests captured)")
+            } else {
+                for entry in slice {
+                    let statusText = entry.status == 0 ? "ERR" : "\(entry.status)"
+                    var row = "- [\(entry.kind.rawValue.uppercased())] \(entry.method) \(statusText) (\(entry.durationMs)ms) \(entry.url)"
+                    if let err = entry.error, !err.isEmpty {
+                        row += " — error: \(err)"
+                    }
+                    lines.append(row)
+                }
+            }
+            let (output, wasTruncated) = truncateCharacters(lines.joined(separator: "\n"), limit: maxExecOutputChars)
+            return scrubbedOutcome(wasTruncated ? output + "\n… [truncated]" : output)
+
+        case "eval_js":
+            guard let script = nonEmptyArg(args, "script") else {
+                return errorOutcome("Missing required parameter 'script' for linux_browser(action: 'eval_js').")
+            }
+            guard let targetTab = browser.tab(for: parsedTabId) else {
+                return errorOutcome("No active browser tab.")
+            }
+            progressHandler?("Evaluating JavaScript…", targetTab.displayTitle)
+            do {
+                let rawResult = try await browser.evaluateJavaScript(script, tabId: targetTab.id)
+                let (clamped, wasTruncated) = truncateCharacters(rawResult, limit: maxExecOutputChars)
+                let body = """
+                JavaScript Result (tab: \(targetTab.displayTitle), url: \(targetTab.urlString)):
+                \(clamped)\(wasTruncated ? "\n… [truncated]" : "")
+                """
+                return scrubbedOutcome(body)
+            } catch {
+                return errorOutcome(error.localizedDescription)
+            }
+
+        case "snapshot":
+            guard let targetTab = browser.tab(for: parsedTabId) else {
+                return errorOutcome("No active browser tab.")
+            }
+            progressHandler?("Capturing browser snapshot…", targetTab.displayTitle)
+            do {
+                let jpegData = try await browser.captureSnapshotJPEG(tabId: targetTab.id)
+                let base64 = jpegData.base64EncodedString()
+                let summary = """
+                Captured browser JPEG snapshot:
+                - tab_id: \(targetTab.id.uuidString)
+                - title: \(targetTab.displayTitle)
+                - url: \(targetTab.urlString.isEmpty ? "(start page)" : targetTab.urlString)
+                - bytes: \(jpegData.count)
+                - console_errors: \(targetTab.errorConsoleCount)
+                """
+                return LCAgentToolExecutionOutcome(
+                    content: LCAgentKeychain.scrubSecrets(from: summary),
+                    isError: false,
+                    imageBase64: base64
+                )
+            } catch {
+                return errorOutcome(error.localizedDescription)
+            }
+
+        case "close_tab":
+            guard let targetTab = browser.tab(for: parsedTabId) else {
+                return errorOutcome("No browser tab available to close.")
+            }
+            let closedId = targetTab.id.uuidString
+            let closedTitle = targetTab.displayTitle
+            browser.closeTab(id: targetTab.id)
+            return scrubbedOutcome(
+                """
+                Closed browser tab '\(closedTitle)' (\(closedId)).
+                - remaining_tabs: \(browser.tabs.count)
+                - active_tab_id: \(browser.activeTab?.id.uuidString ?? "none")
+                """
+            )
+
+        default:
+            return errorOutcome("Unknown linux_browser action '\(action)'. Allowed: navigate, list_tabs, read_console, read_network, eval_js, snapshot, close_tab.")
+        }
     }
 
     // MARK: - Resolution & Validation Helpers

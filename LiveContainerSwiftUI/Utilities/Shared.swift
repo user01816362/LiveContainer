@@ -160,6 +160,7 @@ class SharedModel: ObservableObject {
     @Published var activeLinuxTab: LCLinuxTab = .terminal
     @Published var linuxRequestedDirectoryPath: String? = nil
     @Published var linuxRequestedCommand: String? = nil
+    @Published var linuxRequestedBrowserURL: String? = nil
 
     func openBuilder(
         tab: LCBuilderTab = .projects,
@@ -205,15 +206,25 @@ class SharedModel: ObservableObject {
     func openLinuxWorkspace(
         tab: LCLinuxTab = .terminal,
         workingDirectory: String? = nil,
-        command: String? = nil
+        command: String? = nil,
+        url: String? = nil
     ) {
         if let workingDirectory, !workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             linuxRequestedDirectoryPath = workingDirectory
         }
-        if let command, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            linuxRequestedCommand = command
+        let trimmedCommand = command?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedCommand, !trimmedCommand.isEmpty {
+            linuxRequestedCommand = trimmedCommand
         }
-        activeLinuxTab = tab
+        let trimmedURL = url?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedURL, !trimmedURL.isEmpty {
+            linuxRequestedBrowserURL = trimmedURL
+        }
+        if tab == .terminal, let trimmedURL, !trimmedURL.isEmpty, (trimmedCommand?.isEmpty ?? true) {
+            activeLinuxTab = .browser
+        } else {
+            activeLinuxTab = tab
+        }
         let hadOtherModal = isStudioPresented || isBuilderPresented
         isStudioPresented = false
         isBuilderPresented = false

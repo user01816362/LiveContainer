@@ -25,9 +25,11 @@ struct LCStudioCodeEditorView: View {
     @Binding var jumpToLine: Int?
     let isEditable: Bool
     var readOnlyLabel: String = "Agent Editing — Read Only"
+    var isDiagnosticsStale: Bool = false
     var onSaveShortcut: (() -> Void)? = nil
     var onBeginEditing: (() -> Void)? = nil
     var onAskAgentSelection: ((String, Int, Int) -> Void)? = nil
+    var onInspectLineDiagnostics: ((Int, [LCStudioDiagnostic]) -> Void)? = nil
 
     var body: some View {
         LCCodeTextViewRepresentable(
@@ -36,9 +38,11 @@ struct LCStudioCodeEditorView: View {
             diagnostics: diagnostics,
             jumpToLine: $jumpToLine,
             isEditable: isEditable,
+            isDiagnosticsStale: isDiagnosticsStale,
             onSaveShortcut: onSaveShortcut,
             onBeginEditing: onBeginEditing,
-            onAskAgentSelection: onAskAgentSelection
+            onAskAgentSelection: onAskAgentSelection,
+            onInspectLineDiagnostics: onInspectLineDiagnostics
         )
         .overlay(alignment: .topTrailing) {
             if !isEditable {
@@ -77,6 +81,8 @@ private struct LCStudioReadOnlyPill: View {
 private enum LCCodeSyntaxLanguage: Equatable {
     case swift
     case cFamily
+    case javascript
+    case css
     case json
     case xml
     case markdown
@@ -106,9 +112,13 @@ private enum LCCodeSyntaxLanguage: Equatable {
             return .swift
         case "m", "mm", "h", "c", "cc", "cpp", "cxx", "hpp":
             return .cFamily
+        case "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx":
+            return .javascript
+        case "css", "scss":
+            return .css
         case "json":
             return .json
-        case "plist", "xml", "entitlements", "storyboard", "xib", "svg":
+        case "plist", "xml", "entitlements", "storyboard", "xib", "svg", "html", "htm":
             return .xml
         case "md", "markdown":
             return .markdown
@@ -431,10 +441,60 @@ private enum LCCodeSyntaxRules {
         LCCodeSyntaxRule(#"^-(?!-- )[^\n]*"#, options: [.anchorsMatchLines], color: \.diffRemoved)
     ]
 
+    static let javascriptRules: [LCCodeSyntaxRule] = [
+        // Capitalized type / component names
+        LCCodeSyntaxRule(#"\b[A-Z][A-Za-z0-9_]*\b"#, color: \.typeName),
+        // Numeric literals
+        LCCodeSyntaxRule(#"\b(?:0[xX][0-9A-Fa-f_]+|0[bB][01_]+|0[oO][0-7_]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?[\d_]+)?n?)\b"#, color: \.number),
+        // JS / TS keywords
+        LCCodeSyntaxRule(
+            #"\b(?:abstract|any|as|async|await|boolean|break|case|catch|class|const|continue|debugger|declare|default|delete|do|else|enum|export|extends|false|finally|for|from|function|get|if|implements|import|in|infer|instanceof|interface|is|keyof|let|module|namespace|never|new|null|number|object|of|override|package|private|protected|public|readonly|return|satisfies|set|static|string|super|switch|symbol|this|throw|true|try|type|typeof|undefined|unique|unknown|var|void|while|with|yield)\b"#,
+            color: \.keyword
+        ),
+        // Decorators (@Component, @Injectable)
+        LCCodeSyntaxRule(#"@[A-Za-z_][A-Za-z0-9_]*"#, color: \.attribute),
+        // JSX opening/closing tags
+        LCCodeSyntaxRule(#"</?[A-Za-z][A-Za-z0-9_.-]*"#, color: \.directive)
+    ]
+
+    static let javascriptStringOrCommentRegex: NSRegularExpression = {
+        (try? NSRegularExpression(
+            pattern: #"(`(?:\\.|[^`\\])*`|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*')|(/\*[\s\S]*?\*/|//[^\n]*)"#,
+            options: []
+        )) ?? NSRegularExpression()
+    }()
+
+    static let cssRules: [LCCodeSyntaxRule] = [
+        // At-rules (@media, @import, @keyframes, @layer)
+        LCCodeSyntaxRule(#"@[A-Za-z-]+"#, color: \.directive),
+        // Hex colors & numeric units
+        LCCodeSyntaxRule(#"#[0-9A-Fa-f]{3,8}\b|\b\d+(?:\.\d+)?(?:px|rem|em|vh|vw|vmin|vmax|%|deg|s|ms|fr)?\b"#, color: \.number),
+        // CSS property names
+        LCCodeSyntaxRule(#"^[ \t]*([A-Za-z-][A-Za-z0-9-]*)(?=[ \t]*:)"#, options: [.anchorsMatchLines], color: \.jsonKey, group: 1),
+        // Pseudo-classes & pseudo-elements
+        LCCodeSyntaxRule(#"::?[A-Za-z-]+"#, color: \.attribute),
+        // Class & ID selectors
+        LCCodeSyntaxRule(#"[.#][A-Za-z_-][A-Za-z0-9_-]*"#, color: \.typeName),
+        // Common CSS value keywords & !important
+        LCCodeSyntaxRule(
+            #"!important|\b(?:none|auto|inherit|initial|unset|block|inline|inline-block|flex|grid|absolute|relative|fixed|sticky|solid|dashed|dotted|hidden|visible|transparent|currentColor)\b"#,
+            color: \.keyword
+        )
+    ]
+
+    static let cssStringOrCommentRegex: NSRegularExpression = {
+        (try? NSRegularExpression(
+            pattern: #"(\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*')|(/\*[\s\S]*?\*/|//[^\n]*)"#,
+            options: []
+        )) ?? NSRegularExpression()
+    }()
+
     static func rules(for language: LCCodeSyntaxLanguage) -> [LCCodeSyntaxRule] {
         switch language {
         case .swift: return swiftRules
         case .cFamily: return cFamilyRules
+        case .javascript: return javascriptRules
+        case .css: return cssRules
         case .json: return jsonRules
         case .xml: return xmlRules
         case .markdown: return markdownRules
@@ -453,19 +513,39 @@ private enum LCCodeSyntaxRules {
 @MainActor
 private final class LCCodeGutterView: UIView {
     weak var textView: LCCodeTextView?
+    private var renderedLineFrames: [(line: Int, minY: CGFloat, maxY: CGFloat)] = []
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isOpaque = true
         contentMode = .redraw
-        isUserInteractionEnabled = false
+        isUserInteractionEnabled = true
+
+        let tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleGutterTap(_:)))
+        addGestureRecognizer(tapGesture)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    @objc private func handleGutterTap(_ gesture: UITapGestureRecognizer) {
+        guard gesture.state == .ended, let textView else { return }
+        let point = gesture.location(in: self)
+        let tolerance: CGFloat = 4.0
+
+        let tappedLine: Int? = renderedLineFrames.first { frame in
+            point.y >= (frame.minY - tolerance) && point.y <= (frame.maxY + tolerance)
+        }?.line
+
+        guard let tappedLine else { return }
+        let lineDiags = textView.diagnostics(forLine: tappedLine)
+        guard !lineDiags.isEmpty else { return }
+        textView.onInspectLineDiagnostics?(tappedLine, lineDiags)
+    }
+
     override func draw(_ rect: CGRect) {
+        renderedLineFrames.removeAll(keepingCapacity: true)
         guard let textView else { return }
         let palette = LCCodeSyntaxPalette.adaptive
         let traits = traitCollection
@@ -519,11 +599,13 @@ private final class LCCodeGutterView: UIView {
         guard visibleGlyphRange.length > 0 else {
             // Draw line 1 for empty document
             let firstLineY = textInsetTop - contentOffsetY
+            renderedLineFrames.append((line: 1, minY: firstLineY, maxY: firstLineY + baseFont.lineHeight))
             drawGutterRow(
                 lineNumber: 1,
                 y: firstLineY,
                 height: baseFont.lineHeight,
                 severity: diagnosticMap[1],
+                isStale: textView.isLineStale(1),
                 isActive: activeLine == 1,
                 normalAttrs: normalAttrs,
                 activeAttrs: activeAttrs,
@@ -546,17 +628,21 @@ private final class LCCodeGutterView: UIView {
 
             if !drawnLines.contains(lineNumber) {
                 drawnLines.insert(lineNumber)
+                self.renderedLineFrames.append((line: lineNumber, minY: y, maxY: y + lineRect.height))
                 self.drawGutterRow(
                     lineNumber: lineNumber,
                     y: y,
                     height: lineRect.height,
                     severity: diagnosticMap[lineNumber],
+                    isStale: textView.isLineStale(lineNumber),
                     isActive: lineNumber == activeLine,
                     normalAttrs: normalAttrs,
                     activeAttrs: activeAttrs,
                     palette: palette,
                     traits: traits
                 )
+            } else if let idx = self.renderedLineFrames.lastIndex(where: { $0.line == lineNumber }) {
+                self.renderedLineFrames[idx].maxY = max(self.renderedLineFrames[idx].maxY, y + lineRect.height)
             }
         }
 
@@ -564,11 +650,13 @@ private final class LCCodeGutterView: UIView {
         if textView.text.hasSuffix("\n") {
             let trailingLine = lineStarts.count
             if !drawnLines.contains(trailingLine) && lastLineRectMaxY < bounds.height {
+                renderedLineFrames.append((line: trailingLine, minY: lastLineRectMaxY, maxY: lastLineRectMaxY + lastLineHeight))
                 drawGutterRow(
                     lineNumber: trailingLine,
                     y: lastLineRectMaxY,
                     height: lastLineHeight,
                     severity: diagnosticMap[trailingLine],
+                    isStale: textView.isLineStale(trailingLine),
                     isActive: trailingLine == activeLine,
                     normalAttrs: normalAttrs,
                     activeAttrs: activeAttrs,
@@ -584,6 +672,7 @@ private final class LCCodeGutterView: UIView {
         y: CGFloat,
         height: CGFloat,
         severity: LCStudioDiagnosticSeverity?,
+        isStale: Bool,
         isActive: Bool,
         normalAttrs: [NSAttributedString.Key: Any],
         activeAttrs: [NSAttributedString.Key: Any],
@@ -591,13 +680,14 @@ private final class LCCodeGutterView: UIView {
         traits: UITraitCollection
     ) {
         if let severity {
+            let staleAlpha: CGFloat = isStale ? 0.45 : 1.0
             let bgColor: UIColor
             switch severity {
             case .error: bgColor = palette.errorLineTint
             case .warning: bgColor = palette.warningLineTint
             case .note: bgColor = palette.noteLineTint
             }
-            bgColor.resolvedColor(with: traits).setFill()
+            bgColor.resolvedColor(with: traits).withAlphaComponent(bgColor.resolvedColor(with: traits).cgColor.alpha * staleAlpha).setFill()
             UIRectFill(CGRect(x: 0, y: y, width: bounds.width - 1, height: height))
 
             let dotColor: UIColor
@@ -613,7 +703,7 @@ private final class LCCodeGutterView: UIView {
                 width: dotSize,
                 height: dotSize
             )
-            dotColor.resolvedColor(with: traits).setFill()
+            dotColor.resolvedColor(with: traits).withAlphaComponent(staleAlpha).setFill()
             UIBezierPath(ovalIn: dotRect).fill()
         }
 
@@ -857,10 +947,13 @@ final class LCCodeTextView: UITextView {
 
     fileprivate var language: LCCodeSyntaxLanguage = .swift
     private(set) var diagnostics: [LCStudioDiagnostic] = []
+    private(set) var isDiagnosticsStale: Bool = false
     var onSaveShortcut: (() -> Void)?
+    var onInspectLineDiagnostics: ((Int, [LCStudioDiagnostic]) -> Void)?
 
     private(set) var lineStartOffsets: [Int] = [0]
     private(set) var highestSeverityByLine: [Int: LCStudioDiagnosticSeverity] = [:]
+    private(set) var diagnosticsByLine: [Int: [LCStudioDiagnostic]] = [:]
     private(set) var currentCursorLine: Int = 1
 
     var codeFont: UIFont {
@@ -995,14 +1088,30 @@ final class LCCodeTextView: UITextView {
         needsFullFontPass = true
     }
 
-    func updateDiagnostics(_ newDiagnostics: [LCStudioDiagnostic], applyHighlight: Bool = true) {
-        guard diagnostics != newDiagnostics else { return }
+    func updateDiagnostics(
+        _ newDiagnostics: [LCStudioDiagnostic],
+        isStale: Bool = false,
+        applyHighlight: Bool = true
+    ) {
+        guard diagnostics != newDiagnostics || isDiagnosticsStale != isStale else { return }
         diagnostics = newDiagnostics
+        isDiagnosticsStale = isStale
         rebuildDiagnosticIndex()
         if applyHighlight {
             applySyntaxHighlightingNow()
         }
         gutterView.setNeedsDisplay()
+    }
+
+    func diagnostics(forLine line: Int) -> [LCStudioDiagnostic] {
+        diagnosticsByLine[line] ?? []
+    }
+
+    func isLineStale(_ line: Int) -> Bool {
+        guard isDiagnosticsStale else { return false }
+        let lineDiags = diagnosticsByLine[line] ?? []
+        guard !lineDiags.isEmpty else { return false }
+        return lineDiags.allSatisfy { $0.source == nil || $0.source == .build }
     }
 
     func syncGutterFrame() {
@@ -1173,8 +1282,10 @@ final class LCCodeTextView: UITextView {
 
     private func rebuildDiagnosticIndex() {
         var map: [Int: LCStudioDiagnosticSeverity] = [:]
+        var byLine: [Int: [LCStudioDiagnostic]] = [:]
         for diag in diagnostics {
             guard let line = diag.line, line > 0 else { continue }
+            byLine[line, default: []].append(diag)
             if let existing = map[line] {
                 if severityRank(diag.severity) > severityRank(existing) {
                     map[line] = diag.severity
@@ -1184,6 +1295,7 @@ final class LCCodeTextView: UITextView {
             }
         }
         highestSeverityByLine = map
+        diagnosticsByLine = byLine
     }
 
     private func severityRank(_ severity: LCStudioDiagnosticSeverity) -> Int {
@@ -1237,6 +1349,8 @@ final class LCCodeTextView: UITextView {
                 textStorage.addAttribute(.foregroundColor, value: plainColor, range: fullRange)
             }
             textStorage.removeAttribute(.backgroundColor, range: fullRange)
+            textStorage.removeAttribute(.underlineStyle, range: fullRange)
+            textStorage.removeAttribute(.underlineColor, range: fullRange)
 
             // Guard extremely huge files from blocking the main thread while still coloring full code files.
             let highlightLimit = min(totalLength, 200_000)
@@ -1262,6 +1376,8 @@ final class LCCodeTextView: UITextView {
             switch language {
             case .swift: combinedStringCommentRegex = LCCodeSyntaxRules.swiftStringOrCommentRegex
             case .cFamily: combinedStringCommentRegex = LCCodeSyntaxRules.cFamilyStringOrCommentRegex
+            case .javascript: combinedStringCommentRegex = LCCodeSyntaxRules.javascriptStringOrCommentRegex
+            case .css: combinedStringCommentRegex = LCCodeSyntaxRules.cssStringOrCommentRegex
             case .shell: combinedStringCommentRegex = LCCodeSyntaxRules.shellStringOrCommentRegex
             case .python: combinedStringCommentRegex = LCCodeSyntaxRules.pythonStringOrCommentRegex
             case .yaml: combinedStringCommentRegex = LCCodeSyntaxRules.yamlStringOrCommentRegex
@@ -1289,7 +1405,7 @@ final class LCCodeTextView: UITextView {
                 }
             }
 
-            // Apply line-level diagnostic tints
+            // Apply line-level diagnostic tints (dimmed when build diagnostics are stale)
             for (line, severity) in highestSeverityByLine {
                 guard let lineRange = utf16Range(forLine: line, totalLength: totalLength) else { continue }
                 let bgColor: UIColor
@@ -1298,11 +1414,35 @@ final class LCCodeTextView: UITextView {
                 case .warning: bgColor = palette.warningLineTint
                 case .note: bgColor = palette.noteLineTint
                 }
+                let resolved = bgColor.resolvedColor(with: traits)
+                let finalColor = isLineStale(line)
+                    ? resolved.withAlphaComponent(resolved.cgColor.alpha * 0.45)
+                    : resolved
                 textStorage.addAttribute(
                     .backgroundColor,
-                    value: bgColor.resolvedColor(with: traits),
+                    value: finalColor,
                     range: lineRange
                 )
+            }
+
+            // Apply column-accurate inline dotted underlines (squiggles), lowest severity first so errors win.
+            let nsString = rawString as NSString
+            let underlineStyleValue = NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.single.rawValue
+            let sortedForSquiggles = diagnostics.sorted { severityRank($0.severity) < severityRank($1.severity) }
+            for diag in sortedForSquiggles {
+                guard let spanRange = diagnosticTokenRange(for: diag, in: nsString, totalLength: totalLength) else { continue }
+                let baseColor: UIColor
+                switch diag.severity {
+                case .error: baseColor = .systemRed
+                case .warning: baseColor = .systemOrange
+                case .note: baseColor = .systemBlue
+                }
+                let isStaleDiag = isDiagnosticsStale && (diag.source == nil || diag.source == .build)
+                let underlineColor = baseColor.resolvedColor(with: traits).withAlphaComponent(isStaleDiag ? 0.45 : 1.0)
+                textStorage.addAttributes([
+                    .underlineStyle: underlineStyleValue,
+                    .underlineColor: underlineColor
+                ], range: spanRange)
             }
 
             // Temporary jump-to-line flash tint
@@ -1328,6 +1468,73 @@ final class LCCodeTextView: UITextView {
                 selectedRange = savedSelection
             }
         }
+    }
+
+    private func diagnosticTokenRange(
+        for diag: LCStudioDiagnostic,
+        in nsString: NSString,
+        totalLength: Int
+    ) -> NSRange? {
+        guard let line = diag.line, line > 0,
+              let rawLineRange = utf16Range(forLine: line, totalLength: totalLength) else {
+            return nil
+        }
+
+        // Strip trailing line break characters so underlines never extend onto empty newline space.
+        var lineEnd = NSMaxRange(rawLineRange)
+        while lineEnd > rawLineRange.location {
+            let ch = nsString.character(at: lineEnd - 1)
+            if ch == 0x0A || ch == 0x0D {
+                lineEnd -= 1
+            } else {
+                break
+            }
+        }
+        guard lineEnd > rawLineRange.location else { return nil }
+
+        if let col = diag.column, col > 0 {
+            let startOffset = min(rawLineRange.location + (col - 1), lineEnd - 1)
+            if let endCol = diag.endColumn, endCol > col, (diag.endLine == nil || diag.endLine == line) {
+                let endOffset = min(rawLineRange.location + (endCol - 1), lineEnd)
+                let len = max(1, endOffset - startOffset)
+                return NSRange(location: startOffset, length: min(len, totalLength - startOffset))
+            }
+            if let endLine = diag.endLine, endLine > line,
+               let endLineRange = utf16Range(forLine: endLine, totalLength: totalLength) {
+                let endCol = max(1, diag.endColumn ?? 1)
+                let endOffset = min(endLineRange.location + (endCol - 1), totalLength)
+                if endOffset > startOffset {
+                    return NSRange(location: startOffset, length: endOffset - startOffset)
+                }
+            }
+
+            // Expand from column across the identifier token so single-column compiler diagnostics underline the full word.
+            var endOffset = startOffset
+            while endOffset < lineEnd {
+                let ch = nsString.character(at: endOffset)
+                let isIdent = (ch >= 0x30 && ch <= 0x39)
+                    || (ch >= 0x41 && ch <= 0x5A)
+                    || (ch >= 0x61 && ch <= 0x7A)
+                    || ch == 0x5F
+                    || ch == 0x24
+                if isIdent {
+                    endOffset += 1
+                } else {
+                    break
+                }
+            }
+            let len = max(1, endOffset - startOffset)
+            return NSRange(location: startOffset, length: min(len, lineEnd - startOffset))
+        }
+
+        // No column provided: underline trimmed non-whitespace range of the line.
+        var trimStart = rawLineRange.location
+        while trimStart < lineEnd {
+            let ch = nsString.character(at: trimStart)
+            if ch == 0x20 || ch == 0x09 { trimStart += 1 } else { break }
+        }
+        let len = lineEnd - trimStart
+        return len > 0 ? NSRange(location: trimStart, length: len) : nil
     }
 
     private func utf16Range(forLine line: Int, totalLength: Int) -> NSRange? {
@@ -1373,9 +1580,11 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
     let diagnostics: [LCStudioDiagnostic]
     @Binding var jumpToLine: Int?
     let isEditable: Bool
+    let isDiagnosticsStale: Bool
     let onSaveShortcut: (() -> Void)?
     let onBeginEditing: (() -> Void)?
     let onAskAgentSelection: ((String, Int, Int) -> Void)?
+    let onInspectLineDiagnostics: ((Int, [LCStudioDiagnostic]) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1387,9 +1596,10 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
         textView.language = LCCodeSyntaxLanguage.detect(from: filePath)
         textView.isEditable = isEditable
         textView.onSaveShortcut = onSaveShortcut
+        textView.onInspectLineDiagnostics = onInspectLineDiagnostics
         textView.text = text
         textView.markNeedsFullFontPass()
-        textView.updateDiagnostics(diagnostics, applyHighlight: false)
+        textView.updateDiagnostics(diagnostics, isStale: isDiagnosticsStale, applyHighlight: false)
         textView.accessibilityLabel = "Code editor for \((filePath as NSString).lastPathComponent)"
         textView.prepareLineMetricsWithoutHighlighting()
         if let initialJumpLine = jumpToLine {
@@ -1407,6 +1617,7 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
     func updateUIView(_ uiView: LCCodeTextView, context: Context) {
         context.coordinator.parent = self
         uiView.onSaveShortcut = onSaveShortcut
+        uiView.onInspectLineDiagnostics = onInspectLineDiagnostics
 
         let detectedLanguage = LCCodeSyntaxLanguage.detect(from: filePath)
         let languageChanged = uiView.language != detectedLanguage
@@ -1422,9 +1633,9 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
             uiView.updateInputAccessoryVisibility()
         }
 
-        let diagnosticsChanged = uiView.diagnostics != diagnostics
+        let diagnosticsChanged = uiView.diagnostics != diagnostics || uiView.isDiagnosticsStale != isDiagnosticsStale
         if diagnosticsChanged {
-            uiView.updateDiagnostics(diagnostics, applyHighlight: false)
+            uiView.updateDiagnostics(diagnostics, isStale: isDiagnosticsStale, applyHighlight: false)
         }
 
         let isFileSwitch = context.coordinator.lastFilePath != filePath

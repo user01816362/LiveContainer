@@ -334,6 +334,7 @@ struct LCTabView: View {
             var tab: LCLinuxTab = .terminal
             var workingDirectory: String? = nil
             var command: String? = nil
+            var urlParam: String? = nil
             if let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
                 let queryItems = components.queryItems ?? []
                 if let tabRaw = queryItems.first(where: { $0.name.lowercased() == "tab" })?.value?.lowercased(),
@@ -348,8 +349,9 @@ struct LCTabView: View {
                     let name = $0.name.lowercased()
                     return name == "cmd" || name == "command"
                 })?.value
+                urlParam = queryItems.first(where: { $0.name.lowercased() == "url" })?.value
             }
-            sharedModel.openLinuxWorkspace(tab: tab, workingDirectory: workingDirectory, command: command)
+            sharedModel.openLinuxWorkspace(tab: tab, workingDirectory: workingDirectory, command: command, url: urlParam)
         case "agent", "studio":
             if let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
                 let queryItems = components.queryItems ?? []

@@ -15,6 +15,7 @@ struct LCBuilderSettingsTab: View {
 
     private let sdkManager = LCSDKManager.shared
     private let buildManager = LCStudioBuildManager.shared
+    private let linuxManager = LCLinuxWorkspaceManager.shared
 
     @State private var settings = LCStudioBuildSettings()
     @State private var loadedProjectId: String?
@@ -24,6 +25,8 @@ struct LCBuilderSettingsTab: View {
     @State private var bridgingHeaderText = ""
     @State private var conditionsText = ""
     @State private var linkerFlagsText = ""
+    @State private var linuxDevPortText = ""
+    @State private var linuxEntryCommandText = ""
     @State private var saveDebounceTask: Task<Void, Never>?
 
     private var activeProject: LCStudioProjectInfo? {
@@ -64,13 +67,28 @@ struct LCBuilderSettingsTab: View {
         )
     }
 
+    private var linuxContainerBinding: Binding<String> {
+        Binding(
+            get: { settings.linuxContainerId ?? "" },
+            set: { newValue in
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                settings.linuxContainerId = trimmed.isEmpty ? nil : trimmed
+                persistImmediately()
+            }
+        )
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 if let project = activeProject {
                     targetAndIdentitySection(project: project)
-                    sdkAndDeploymentSection
-                    compilerAndFlagsSection
+                    if settings.targetType.isLinuxRuntimeTarget {
+                        linuxRuntimeSection
+                    } else {
+                        sdkAndDeploymentSection
+                        compilerAndFlagsSection
+                    }
                 } else {
                     Section("Active Project") {
                         Text("Select or create a project in the Projects tab to configure per-project target and compiler settings.")
@@ -78,12 +96,14 @@ struct LCBuilderSettingsTab: View {
                     }
                 }
 
-                LCBuilderToolchainSection(
-                    projectId: activeProject?.id,
-                    projectName: activeProject?.name ?? "Builder Project",
-                    settings: $settings,
-                    onPersistSettings: persistImmediately
-                )
+                if !settings.targetType.isLinuxRuntimeTarget {
+                    LCBuilderToolchainSection(
+                        projectId: activeProject?.id,
+                        projectName: activeProject?.name ?? "Builder Project",
+                        settings: $settings,
+                        onPersistSettings: persistImmediately
+                    )
+                }
 
                 LCBuilderPerformanceAndModuleSection(selectedProjectId: activeProject?.id)
             }
@@ -114,6 +134,8 @@ struct LCBuilderSettingsTab: View {
             .onChange(of: bridgingHeaderText) { _, _ in scheduleDebouncedSave() }
             .onChange(of: conditionsText) { _, _ in scheduleDebouncedSave() }
             .onChange(of: linkerFlagsText) { _, _ in scheduleDebouncedSave() }
+            .onChange(of: linuxDevPortText) { _, _ in scheduleDebouncedSave() }
+            .onChange(of: linuxEntryCommandText) { _, _ in scheduleDebouncedSave() }
         }
     }
 
@@ -122,27 +144,70 @@ struct LCBuilderSettingsTab: View {
     private func targetAndIdentitySection(project: LCStudioProjectInfo) -> some View {
         Section("Target & Identity") {
             LabeledContent("Project", value: project.name)
-            HStack {
-                Text("Bundle ID")
-                Spacer()
-                Text(project.bundleIdentifier).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            if !settings.targetType.isLinuxRuntimeTarget {
+                HStack {
+                    Text("Bundle ID")
+                    Spacer()
+                    Text(project.bundleIdentifier).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
             }
             Picker("Target Type", selection: $settings.targetType) {
                 ForEach(LCStudioTargetType.allCases) { kind in
                     Label(kind.displayName, systemImage: kind.systemImage).tag(kind)
                 }
             }
+            if !settings.targetType.isLinuxRuntimeTarget {
+                HStack {
+                    Text("Version")
+                    Spacer()
+                    TextField("1.0", text: $settings.marketingVersion)
+                        .multilineTextAlignment(.trailing)
+                        .keyboardType(.numbersAndPunctuation)
+                        .frame(maxWidth: 110)
+                }
+                Stepper(value: $settings.buildNumber, in: 1...99_999) {
+                    LabeledContent("Build", value: "\(settings.buildNumber)")
+                }
+            }
+        }
+    }
+
+    private var linuxRuntimeSection: some View {
+        Section {
+            Picker("Preferred OS Container", selection: linuxContainerBinding) {
+                Text("Auto (Debian → Ubuntu → Active)").tag("")
+                ForEach(linuxManager.containers) { container in
+                    Text("\(container.name) (\(container.distro.displayName))")
+                        .tag(container.id)
+                }
+            }
+
             HStack {
-                Text("Version")
+                Text("Dev Port")
                 Spacer()
-                TextField("1.0", text: $settings.marketingVersion)
+                TextField("Auto", text: $linuxDevPortText)
                     .multilineTextAlignment(.trailing)
-                    .keyboardType(.numbersAndPunctuation)
+                    .keyboardType(.numberPad)
+                    .font(.subheadline.monospacedDigit())
                     .frame(maxWidth: 110)
             }
-            Stepper(value: $settings.buildNumber, in: 1...99_999) {
-                LabeledContent("Build", value: "\(settings.buildNumber)")
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Custom Entry Command").font(.subheadline)
+                TextField(
+                    settings.targetType == .python
+                        ? "Auto (e.g. uvicorn main:app --host 0.0.0.0 --port 8000)"
+                        : "Auto (e.g. npm run dev)",
+                    text: $linuxEntryCommandText
+                )
+                .font(.caption.monospaced())
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
             }
+        } header: {
+            Text("Linux Runtime")
+        } footer: {
+            Text("Debian (glibc) is recommended for Python binary wheels and Next.js/Vite native modules. Leave Dev Port and Custom Entry Command empty to auto-detect from project files.")
         }
     }
 
@@ -219,6 +284,7 @@ struct LCBuilderSettingsTab: View {
 
     private func loadSettingsForActiveProject() {
         sdkManager.reloadSDKs()
+        linuxManager.ensureLoaded()
         guard let project = activeProject else { loadedProjectId = nil; return }
         let loaded = buildManager.loadSettings(for: project.id)
         settings = loaded
@@ -227,6 +293,8 @@ struct LCBuilderSettingsTab: View {
         bridgingHeaderText = loaded.bridgingHeaderPath ?? ""
         conditionsText = loaded.customCompilationConditions.joined(separator: ", ")
         linkerFlagsText = loaded.extraLinkerFlags.joined(separator: " ")
+        linuxDevPortText = loaded.linuxDevPort.map(String.init) ?? ""
+        linuxEntryCommandText = loaded.linuxEntryCommand ?? ""
         loadedProjectId = project.id
     }
 
@@ -265,6 +333,14 @@ struct LCBuilderSettingsTab: View {
             .split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace })
             .map(String.init).filter { !$0.isEmpty }
         final.extraLinkerFlags = Self.splitTokens(linkerFlagsText)
+        let trimmedPort = linuxDevPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsedPort = Int(trimmedPort), (1...65535).contains(parsedPort) {
+            final.linuxDevPort = parsedPort
+        } else if trimmedPort.isEmpty {
+            final.linuxDevPort = nil
+        }
+        let trimmedCmd = linuxEntryCommandText.trimmingCharacters(in: .whitespacesAndNewlines)
+        final.linuxEntryCommand = trimmedCmd.isEmpty ? nil : trimmedCmd
         buildManager.saveSettings(final, for: projectId)
     }
 

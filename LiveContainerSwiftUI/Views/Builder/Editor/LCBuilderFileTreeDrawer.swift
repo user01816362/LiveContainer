@@ -210,7 +210,10 @@ struct LCBuilderFileTreeDrawer: View {
         } catch { errorMessage = error.localizedDescription }
     }
 
-    private static let skippedNames: Set<String> = [".build", ".git", ".DS_Store", "build-settings.json"]
+    private static let skippedNames: Set<String> = [
+        ".build", ".git", ".DS_Store", "build-settings.json",
+        ".venv", "node_modules", ".next", "__pycache__", ".vite", "dist"
+    ]
 
     private static func scanDirectory(at url: URL, relativePrefix: String) -> [LCBuilderFileNode] {
         guard let entries = try? FileManager.default.contentsOfDirectory(

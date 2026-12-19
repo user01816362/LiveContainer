@@ -183,16 +183,55 @@ enum LCStudioProjectStore {
         let testsDir = projectDir.appendingPathComponent("Tests", isDirectory: true)
         let agentDir = projectDir.appendingPathComponent("agent", isDirectory: true)
 
-        try fm.createDirectory(at: sourcesDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: testsDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: agentDir, withIntermediateDirectories: true)
-
         let typePrefix = makeSwiftIdentifier(from: trimmedName)
         let canonicalTemplate = normalizeTemplateName(template)
         let targetType: LCStudioTargetType
 
-        switch canonicalTemplate {
+        if let multiLangTargetType = LCStudioMultiLangTemplates.targetType(for: canonicalTemplate),
+           let multiLangFiles = LCStudioMultiLangTemplates.files(for: canonicalTemplate, projectName: trimmedName) {
+            targetType = multiLangTargetType
+            try fm.createDirectory(at: projectDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: agentDir, withIntermediateDirectories: true)
+
+            let canonicalProjectRootURL = projectDir.resolvingSymlinksInPath().standardizedFileURL
+            let canonicalProjectRoot = canonicalProjectRootURL.path
+            let rootPrefix = canonicalProjectRoot.hasSuffix("/") ? canonicalProjectRoot : canonicalProjectRoot + "/"
+
+            for (relativePath, content) in multiLangFiles.sorted(by: { $0.key < $1.key }) {
+                let trimmedPath = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                guard !trimmedPath.isEmpty,
+                      !trimmedPath.contains(".."),
+                      !trimmedPath.contains("\\"),
+                      !trimmedPath.contains("\0") else {
+                    continue
+                }
+                let fileURL = canonicalProjectRootURL.appendingPathComponent(trimmedPath).standardizedFileURL
+                guard fileURL.path.hasPrefix(rootPrefix) else { continue }
+                try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try content.write(to: fileURL, atomically: true, encoding: .utf8)
+            }
+
+            if multiLangFiles["agent/notes.md"] == nil {
+                let notesMarkdown = """
+                # \(trimmedName) — Agent Notes
+
+                - Bundle Identifier: `\(resolvedBundleId)`
+                - Template: `\(canonicalTemplate)`
+                - Target Type: `\(multiLangTargetType.rawValue)`
+                - Runtime: On-device Linux OS Workspace
+
+                ## Architecture & Decisions
+                - Initial multi-language `\(canonicalTemplate)` scaffold created.
+                """
+                try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+            }
+        } else {
+            try fm.createDirectory(at: sourcesDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: testsDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: agentDir, withIntermediateDirectories: true)
+
+            switch canonicalTemplate {
         case "module_dylib":
             targetType = .moduleDylib
             let moduleEntrySwift = """
@@ -359,12 +398,16 @@ enum LCStudioProjectStore {
             try contentViewSwift.write(to: sourcesDir.appendingPathComponent("ContentView.swift"), atomically: true, encoding: .utf8)
             try starterTestSwift.write(to: testsDir.appendingPathComponent("\(typePrefix)Tests.swift"), atomically: true, encoding: .utf8)
             try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+            }
         }
 
         var initialSettings = LCStudioBuildSettings()
         initialSettings.sdkVersion = info.sdkVersion
         initialSettings.minimumIOSVersion = info.minimumIOSVersion
         initialSettings.targetType = targetType
+        if let defaultPort = LCStudioMultiLangTemplates.defaultPort(for: canonicalTemplate) {
+            initialSettings.linuxDevPort = defaultPort
+        }
         let settingsEncoder = JSONEncoder()
         settingsEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let settingsData = try settingsEncoder.encode(initialSettings)
@@ -580,7 +623,10 @@ enum LCStudioProjectStore {
             return []
         }
 
-        let skippedNames: Set<String> = [".build", ".git", ".DS_Store", "build-settings.json"]
+        let skippedNames: Set<String> = [
+            ".build", ".git", ".DS_Store", "build-settings.json",
+            ".venv", "node_modules", ".next", "__pycache__", ".vite", "dist"
+        ]
 
         var files: [String] = []
         for case let fileURL as URL in enumerator {
@@ -893,6 +939,18 @@ enum LCStudioProjectStore {
             return "framework"
         case "multi_target", "multitarget", "app_and_module":
             return "multi_target"
+        case "python_app", "python", "py":
+            return "python_app"
+        case "python_fastapi", "fastapi":
+            return "python_fastapi"
+        case "node_ts", "node", "typescript", "ts":
+            return "node_ts"
+        case "react_vite", "react", "vite":
+            return "react_vite"
+        case "nextjs", "next", "next_js":
+            return "nextjs"
+        case "webapp_static", "webapp", "web", "html", "static_web":
+            return "webapp_static"
         default:
             return "swiftui"
         }
@@ -1258,7 +1316,7 @@ enum LCAgentToolRegistry {
         ),
         LCAgentToolDefinition(
             name: "create_project",
-            description: "Create a new Studio project using one of 8 templates: SwiftUI app ('swiftui', 'tabbed'), UIKit app ('uikit'), LiveContainer Module dylib ('module_dylib' Swift, 'module_dylib_objc' ObjC, 'module_dylib_c' C), dynamic Framework ('framework'), or App + Module helper ('multi_target').",
+            description: "Create a new Studio project using iOS or multi-language templates: SwiftUI app ('swiftui', 'tabbed'), UIKit app ('uikit'), LiveContainer Module dylib ('module_dylib' Swift, 'module_dylib_objc' ObjC, 'module_dylib_c' C), dynamic Framework ('framework'), App + Module helper ('multi_target'), Python ('python_app', 'python_fastapi'), or Web/Node ('node_ts', 'react_vite', 'nextjs', 'webapp_static').",
             inputSchema: schema(
                 properties: [
                     "name": prop("string", "Display name for the new project."),
@@ -1273,7 +1331,13 @@ enum LCAgentToolRegistry {
                             .string("module_dylib_objc"),
                             .string("module_dylib_c"),
                             .string("framework"),
-                            .string("multi_target")
+                            .string("multi_target"),
+                            .string("python_app"),
+                            .string("python_fastapi"),
+                            .string("node_ts"),
+                            .string("react_vite"),
+                            .string("nextjs"),
+                            .string("webapp_static")
                         ]),
                         "description": .string("Starter template (default 'swiftui').")
                     ]),
@@ -1794,7 +1858,7 @@ enum LCAgentToolRegistry {
                 args: args,
                 progressHandler: progressHandler
             )
-        case "web_fetch", "github_search", "download_file":
+        case "web_search", "web_fetch", "github_search", "download_file":
             if let webOutcome = await LCAgentWebTools.execute(
                 toolCall: call,
                 progressHandler: progressHandler
@@ -1805,7 +1869,7 @@ enum LCAgentToolRegistry {
                 content: "Unknown web tool '\(call.name)'.",
                 isError: true
             )
-        case "linux_os_manage", "linux_exec", "linux_fs", "github_manage":
+        case "linux_os_manage", "linux_exec", "linux_fs", "linux_browser", "github_manage":
             if let linuxOutcome = await LCAgentLinuxTools.execute(
                 toolCall: call,
                 progressHandler: progressHandler
@@ -1927,13 +1991,17 @@ enum LCAgentToolRegistry {
         let minIOSVersion = args["minimum_ios_version"]?.stringValue
         let canonicalTemplate = LCStudioProjectStore.normalizeTemplateName(template)
         let targetTypeLabel: String
-        switch canonicalTemplate {
-        case "module_dylib", "module_dylib_objc", "module_dylib_c":
-            targetTypeLabel = "module_dylib"
-        case "framework":
-            targetTypeLabel = "framework"
-        default:
-            targetTypeLabel = "app"
+        if let multiLangTarget = LCStudioMultiLangTemplates.targetType(for: canonicalTemplate) {
+            targetTypeLabel = multiLangTarget.rawValue
+        } else {
+            switch canonicalTemplate {
+            case "module_dylib", "module_dylib_objc", "module_dylib_c":
+                targetTypeLabel = "module_dylib"
+            case "framework":
+                targetTypeLabel = "framework"
+            default:
+                targetTypeLabel = "app"
+            }
         }
         do {
             let project = try LCStudioProjectStore.createProject(

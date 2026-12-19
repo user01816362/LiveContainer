@@ -15,6 +15,7 @@ enum LCBuilderTargetPresentation {
         case .app: return .installAndStage
         case .moduleDylib: return .installOnly
         case .framework, .swiftTests: return .buildOnly
+        case .python, .webApp: return .runInLinux
         }
     }
 
@@ -24,6 +25,8 @@ enum LCBuilderTargetPresentation {
         case .moduleDylib: return "Build & Install"
         case .framework: return "Build Framework"
         case .swiftTests: return "Build Tests"
+        case .python: return "Run Python"
+        case .webApp: return "Run Web App"
         }
     }
 
@@ -33,6 +36,8 @@ enum LCBuilderTargetPresentation {
         case .moduleDylib: return "arrow.down.circle.fill"
         case .framework: return "hammer.fill"
         case .swiftTests: return "checkmark.diamond.fill"
+        case .python: return "play.fill"
+        case .webApp: return "globe"
         }
     }
 
@@ -41,6 +46,7 @@ enum LCBuilderTargetPresentation {
         case .app, .swiftTests: return "Export .ipa"
         case .moduleDylib: return "Export .dylib"
         case .framework: return "Export .framework"
+        case .python, .webApp: return "Export Project (.zip)"
         }
     }
 
@@ -49,20 +55,48 @@ enum LCBuilderTargetPresentation {
         case .app, .swiftTests: return "ipa"
         case .moduleDylib: return "dylib"
         case .framework: return "framework"
+        case .python, .webApp: return "project_zip"
         }
     }
 
     static func badgeLabel(for projectId: String, targetType: LCStudioTargetType) -> String {
         let files = LCStudioProjectStore.listRelativeFiles(projectId: projectId)
-        let hasSwift = files.contains { $0.hasSuffix(".swift") }
-        let hasObjC = files.contains { $0.hasSuffix(".m") || $0.hasSuffix(".mm") }
-        let hasC = files.contains { $0.hasSuffix(".c") }
-        let lang = hasSwift ? "Swift" : (hasObjC ? "ObjC" : (hasC ? "C" : "Swift"))
         switch targetType {
-        case .app: return "App · \(lang)"
-        case .moduleDylib: return "Module · \(lang)"
-        case .framework: return "Framework · \(lang)"
-        case .swiftTests: return "Tests · \(lang)"
+        case .python:
+            let hasRequirements = files.contains("requirements.txt")
+            if hasRequirements,
+               let reqURL = try? LCStudioProjectStore.resolveSafePath(projectId: projectId, relativePath: "requirements.txt"),
+               let content = try? String(contentsOf: reqURL, encoding: .utf8).lowercased() {
+                if content.contains("fastapi") { return "Python · FastAPI" }
+                if content.contains("flask") { return "Python · Flask" }
+            }
+            return "Python · .venv"
+        case .webApp:
+            if files.contains(where: { $0 == "next.config.mjs" || $0 == "next.config.js" || $0 == "next.config.ts" }) {
+                return "Web · Next.js"
+            }
+            if files.contains(where: { $0 == "vite.config.ts" || $0 == "vite.config.js" || $0 == "vite.config.mjs" }) {
+                return "Web · React+Vite"
+            }
+            if files.contains("tsconfig.json") {
+                return "Node · TS"
+            }
+            if files.contains("package.json") {
+                return "Node.js"
+            }
+            return "Web · Static"
+        case .app, .moduleDylib, .framework, .swiftTests:
+            let hasSwift = files.contains { $0.hasSuffix(".swift") }
+            let hasObjC = files.contains { $0.hasSuffix(".m") || $0.hasSuffix(".mm") }
+            let hasC = files.contains { $0.hasSuffix(".c") }
+            let lang = hasSwift ? "Swift" : (hasObjC ? "ObjC" : (hasC ? "C" : "Swift"))
+            switch targetType {
+            case .app: return "App · \(lang)"
+            case .moduleDylib: return "Module · \(lang)"
+            case .framework: return "Framework · \(lang)"
+            case .swiftTests: return "Tests · \(lang)"
+            case .python, .webApp: return targetType.displayName
+            }
         }
     }
 }
@@ -125,7 +159,10 @@ struct LCBuilderProjectRow: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(badgeTint.opacity(0.14), in: Capsule())
-                    Text("iOS \(project.sdkVersion)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(targetType.isLinuxRuntimeTarget ? "Linux OS" : "iOS \(project.sdkVersion)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
                 lastBuildSubtitle
@@ -170,7 +207,11 @@ struct LCBuilderProjectRow: View {
             .font(.caption)
             .lineLimit(1)
         } else {
-            Text(project.bundleIdentifier).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            Text(targetType.isLinuxRuntimeTarget ? targetType.displayName : project.bundleIdentifier)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
     }
 
@@ -194,6 +235,8 @@ struct LCBuilderProjectRow: View {
         case .moduleDylib: return [.indigo, .purple]
         case .framework: return [.teal, .cyan]
         case .swiftTests: return [.green, .mint]
+        case .python: return [.blue, .teal]
+        case .webApp: return [.purple, .pink]
         }
     }
 
@@ -203,6 +246,8 @@ struct LCBuilderProjectRow: View {
         case .moduleDylib: return .indigo
         case .framework: return .teal
         case .swiftTests: return .green
+        case .python: return .blue
+        case .webApp: return .pink
         }
     }
 
@@ -212,11 +257,14 @@ struct LCBuilderProjectRow: View {
         case .moduleDylib: return "puzzlepiece.extension.fill"
         case .framework: return "shippingbox.fill"
         case .swiftTests: return "checkmark.diamond.fill"
+        case .python: return "terminal.fill"
+        case .webApp: return "globe"
         }
     }
 
     private var accessibilitySummary: String {
-        var parts = [project.name, languageBadge, "SDK iOS \(project.sdkVersion)"]
+        let runtimeText = targetType.isLinuxRuntimeTarget ? "Linux OS" : "SDK iOS \(project.sdkVersion)"
+        var parts = [project.name, languageBadge, runtimeText]
         if isBuilding { parts.append("Building") }
         else if let lastBuild {
             parts.append(lastBuild.succeeded ? "Last build succeeded" : "Last build failed with \(lastBuild.errorCount) errors")

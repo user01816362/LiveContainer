@@ -32,6 +32,13 @@ enum LCStudioDiagnosticSeverity: String, CaseIterable, Codable, Hashable, Sendab
     }
 }
 
+enum LCStudioDiagnosticSource: String, Codable, Hashable, Sendable {
+    case build
+    case liveTypecheck
+    case staticLint
+    case linuxLinter
+}
+
 struct LCStudioDiagnostic: Identifiable, Codable, Hashable, Sendable {
     let id: UUID
     let filePath: String?
@@ -39,6 +46,12 @@ struct LCStudioDiagnostic: Identifiable, Codable, Hashable, Sendable {
     let column: Int?
     let severity: LCStudioDiagnosticSeverity
     let message: String
+    let source: LCStudioDiagnosticSource?
+    let ruleId: String?
+    let endLine: Int?
+    let endColumn: Int?
+    let quickFixTitle: String?
+    let quickFixReplacement: String?
 
     init(
         id: UUID = UUID(),
@@ -46,7 +59,13 @@ struct LCStudioDiagnostic: Identifiable, Codable, Hashable, Sendable {
         line: Int? = nil,
         column: Int? = nil,
         severity: LCStudioDiagnosticSeverity,
-        message: String
+        message: String,
+        source: LCStudioDiagnosticSource? = nil,
+        ruleId: String? = nil,
+        endLine: Int? = nil,
+        endColumn: Int? = nil,
+        quickFixTitle: String? = nil,
+        quickFixReplacement: String? = nil
     ) {
         self.id = id
         self.filePath = filePath
@@ -54,6 +73,12 @@ struct LCStudioDiagnostic: Identifiable, Codable, Hashable, Sendable {
         self.column = column
         self.severity = severity
         self.message = message
+        self.source = source
+        self.ruleId = ruleId
+        self.endLine = endLine
+        self.endColumn = endColumn
+        self.quickFixTitle = quickFixTitle
+        self.quickFixReplacement = quickFixReplacement
     }
 
     enum CodingKeys: String, CodingKey {
@@ -63,6 +88,12 @@ struct LCStudioDiagnostic: Identifiable, Codable, Hashable, Sendable {
         case column
         case severity
         case message
+        case source
+        case ruleId
+        case endLine
+        case endColumn
+        case quickFixTitle
+        case quickFixReplacement
     }
 
     init(from decoder: Decoder) throws {
@@ -73,6 +104,12 @@ struct LCStudioDiagnostic: Identifiable, Codable, Hashable, Sendable {
         self.column = try container.decodeIfPresent(Int.self, forKey: .column)
         self.severity = (try? container.decode(LCStudioDiagnosticSeverity.self, forKey: .severity)) ?? .error
         self.message = (try? container.decode(String.self, forKey: .message)) ?? ""
+        self.source = try container.decodeIfPresent(LCStudioDiagnosticSource.self, forKey: .source)
+        self.ruleId = try container.decodeIfPresent(String.self, forKey: .ruleId)
+        self.endLine = try container.decodeIfPresent(Int.self, forKey: .endLine)
+        self.endColumn = try container.decodeIfPresent(Int.self, forKey: .endColumn)
+        self.quickFixTitle = try container.decodeIfPresent(String.self, forKey: .quickFixTitle)
+        self.quickFixReplacement = try container.decodeIfPresent(String.self, forKey: .quickFixReplacement)
     }
 
     var locationText: String? {
@@ -95,6 +132,7 @@ enum LCStudioLaunchMode: String, CaseIterable, Identifiable, Codable, Hashable, 
     case installAndStage = "install_and_stage"
     case installAndMultitask
     case installAndDebugStudio
+    case runInLinux = "run_in_linux"
 
     var id: String { rawValue }
 
@@ -110,6 +148,8 @@ enum LCStudioLaunchMode: String, CaseIterable, Identifiable, Codable, Hashable, 
             return "Build & Run"
         case .installAndDebugStudio:
             return "Build & Debug"
+        case .runInLinux:
+            return "Run in Linux"
         }
     }
 
@@ -125,6 +165,8 @@ enum LCStudioLaunchMode: String, CaseIterable, Identifiable, Codable, Hashable, 
             return "play.fill"
         case .installAndDebugStudio:
             return "ladybug.fill"
+        case .runInLinux:
+            return "terminal.fill"
         }
     }
 }
@@ -313,8 +355,9 @@ enum LCDiagnosticsParser {
         let message: String
     }
 
-    /// Parses Swift, Clang, `ld64`, `ld64.lld`, and `xcodebuild` output logs into
-    /// deduplicated, project-relative diagnostics.
+    /// Parses Swift, Clang, `ld64`, `ld64.lld`, `xcodebuild`, `tsc`, `eslint` compact,
+    /// `ruff`/`pyflakes`, and `shellcheck -f gcc` output logs into deduplicated,
+    /// project-relative diagnostics.
     static func parse(_ log: String, projectRootPath: String? = nil) -> [LCStudioDiagnostic] {
         guard !log.isEmpty else { return [] }
 
@@ -332,7 +375,9 @@ enum LCDiagnosticsParser {
             line: Int?,
             column: Int?,
             severity: LCStudioDiagnosticSeverity,
-            message: String
+            message: String,
+            source: LCStudioDiagnosticSource? = nil,
+            ruleId: String? = nil
         ) {
             let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedMessage.isEmpty else { return }
@@ -355,7 +400,9 @@ enum LCDiagnosticsParser {
                 line: normalizedLine,
                 column: normalizedColumn,
                 severity: severity,
-                message: trimmedMessage
+                message: trimmedMessage,
+                source: source,
+                ruleId: ruleId
             ))
         }
 
@@ -420,19 +467,64 @@ enum LCDiagnosticsParser {
                 continue
             }
 
-            // 3. Swift / Clang compiler diagnostics: `<path>:<line>:<col>: error|warning|note: <msg>`
+            // 3. TypeScript compiler (`tsc`): `file.ts(line,col): error TS1234: msg`
+            if let tscDiag = parseTypeScriptLine(trimmed) {
+                appendUnique(
+                    filePath: tscDiag.filePath,
+                    line: tscDiag.line,
+                    column: tscDiag.column,
+                    severity: tscDiag.severity,
+                    message: tscDiag.message,
+                    source: tscDiag.source,
+                    ruleId: tscDiag.ruleId
+                )
+                continue
+            }
+
+            // 4. ESLint compact format: `file.js: line N, col M, Error - msg (rule)`
+            if let eslintDiag = parseESLintCompactLine(trimmed) {
+                appendUnique(
+                    filePath: eslintDiag.filePath,
+                    line: eslintDiag.line,
+                    column: eslintDiag.column,
+                    severity: eslintDiag.severity,
+                    message: eslintDiag.message,
+                    source: eslintDiag.source,
+                    ruleId: eslintDiag.ruleId
+                )
+                continue
+            }
+
+            // 5. Swift / Clang / shellcheck -f gcc diagnostics:
+            //    `<path>:<line>:<col>: error|warning|note: <msg>` (plus optional `[SC2086]`)
             if let compilerDiag = parseCompilerDiagnosticLine(trimmed) {
                 appendUnique(
                     filePath: compilerDiag.filePath,
                     line: compilerDiag.line,
                     column: compilerDiag.column,
                     severity: compilerDiag.severity,
-                    message: compilerDiag.message
+                    message: compilerDiag.message,
+                    source: compilerDiag.source,
+                    ruleId: compilerDiag.ruleId
                 )
                 continue
             }
 
-            // 4. Bare diagnostics without path: `error: ...`, `fatal error: ...`, `warning: ...`, `note: ...`
+            // 6. Ruff / Pyflakes diagnostics: `file.py:line:col: E123 msg`
+            if let pyDiag = parseRuffOrPyflakesLine(trimmed) {
+                appendUnique(
+                    filePath: pyDiag.filePath,
+                    line: pyDiag.line,
+                    column: pyDiag.column,
+                    severity: pyDiag.severity,
+                    message: pyDiag.message,
+                    source: pyDiag.source,
+                    ruleId: pyDiag.ruleId
+                )
+                continue
+            }
+
+            // 7. Bare diagnostics without path: `error: ...`, `fatal error: ...`, `warning: ...`, `note: ...`
             if let bareDiag = parseBareDiagnosticLine(trimmed) {
                 appendUnique(
                     filePath: nil,
@@ -456,6 +548,26 @@ enum LCDiagnosticsParser {
         let column: Int?
         let severity: LCStudioDiagnosticSeverity
         let message: String
+        let source: LCStudioDiagnosticSource?
+        let ruleId: String?
+
+        init(
+            filePath: String?,
+            line: Int?,
+            column: Int?,
+            severity: LCStudioDiagnosticSeverity,
+            message: String,
+            source: LCStudioDiagnosticSource? = nil,
+            ruleId: String? = nil
+        ) {
+            self.filePath = filePath
+            self.line = line
+            self.column = column
+            self.severity = severity
+            self.message = message
+            self.source = source
+            self.ruleId = ruleId
+        }
     }
 
     private static let severityMarkers: [(token: String, severity: LCStudioDiagnosticSeverity)] = [
@@ -496,6 +608,20 @@ enum LCDiagnosticsParser {
         }
 
         let (filePath, lineNumber, columnNumber) = splitLocationPrefix(prefix)
+
+        // Detect shellcheck `-f gcc` suffix `[SC2086]`
+        if let scParsed = extractShellCheckRule(from: message) {
+            return ParsedLine(
+                filePath: filePath,
+                line: lineNumber,
+                column: columnNumber,
+                severity: match.severity,
+                message: scParsed.message,
+                source: .linuxLinter,
+                ruleId: scParsed.ruleId
+            )
+        }
+
         return ParsedLine(
             filePath: filePath,
             line: lineNumber,
@@ -503,6 +629,190 @@ enum LCDiagnosticsParser {
             severity: match.severity,
             message: message
         )
+    }
+
+    /// Extracts trailing `[SCxxxx]` rule tag from `shellcheck -f gcc` diagnostics.
+    private static func extractShellCheckRule(from message: String) -> (message: String, ruleId: String)? {
+        guard message.hasSuffix("]"), let openBracket = message.lastIndex(of: "[") else {
+            return nil
+        }
+        let code = String(message[message.index(after: openBracket)..<message.index(before: message.endIndex)])
+        guard code.hasPrefix("SC"), code.count >= 4, code.dropFirst(2).allSatisfy(\.isNumber) else {
+            return nil
+        }
+        let cleaned = String(message[..<openBracket]).trimmingCharacters(in: .whitespaces)
+        return (cleaned.isEmpty ? message : cleaned, code)
+    }
+
+    /// Parses TypeScript (`tsc`) diagnostics:
+    /// `file.ts(line,col): error TS1234: msg` or `file.ts(line,col): warning TS1234: msg`
+    private static func parseTypeScriptLine(_ line: String) -> ParsedLine? {
+        guard let markerRange = line.range(of: "): ") else { return nil }
+        let locPrefix = String(line[..<markerRange.lowerBound])
+        guard let openParen = locPrefix.lastIndex(of: "(") else { return nil }
+        let filePath = String(locPrefix[..<openParen]).trimmingCharacters(in: .whitespaces)
+        let coords = String(locPrefix[locPrefix.index(after: openParen)...])
+        let coordParts = coords.split(separator: ",")
+        guard !filePath.isEmpty,
+              coordParts.count == 2,
+              let lineNum = Int(coordParts[0].trimmingCharacters(in: .whitespaces)),
+              let colNum = Int(coordParts[1].trimmingCharacters(in: .whitespaces)) else {
+            return nil
+        }
+
+        let tail = String(line[markerRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+        let severity: LCStudioDiagnosticSeverity
+        let afterSeverity: String
+        if tail.hasPrefix("error ") {
+            severity = .error
+            afterSeverity = String(tail.dropFirst("error ".count))
+        } else if tail.hasPrefix("warning ") {
+            severity = .warning
+            afterSeverity = String(tail.dropFirst("warning ".count))
+        } else if tail.hasPrefix("message ") {
+            severity = .note
+            afterSeverity = String(tail.dropFirst("message ".count))
+        } else {
+            return nil
+        }
+
+        guard let colonIdx = afterSeverity.firstIndex(of: ":") else { return nil }
+        let code = String(afterSeverity[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+        guard code.hasPrefix("TS"), code.count >= 3, code.dropFirst(2).allSatisfy(\.isNumber) else {
+            return nil
+        }
+        let message = String(afterSeverity[afterSeverity.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
+        guard !message.isEmpty else { return nil }
+
+        return ParsedLine(
+            filePath: filePath,
+            line: lineNum,
+            column: colNum,
+            severity: severity,
+            message: message,
+            source: .linuxLinter,
+            ruleId: code
+        )
+    }
+
+    /// Parses ESLint compact format:
+    /// `file.js: line N, col M, Error - msg (rule)`
+    private static func parseESLintCompactLine(_ line: String) -> ParsedLine? {
+        guard let lineMarker = line.range(of: ": line ") else { return nil }
+        let filePath = String(line[..<lineMarker.lowerBound]).trimmingCharacters(in: .whitespaces)
+        guard !filePath.isEmpty else { return nil }
+
+        let rest = String(line[lineMarker.upperBound...])
+        guard let colMarker = rest.range(of: ", col ") else { return nil }
+        guard let lineNum = Int(String(rest[..<colMarker.lowerBound]).trimmingCharacters(in: .whitespaces)) else {
+            return nil
+        }
+
+        let afterCol = String(rest[colMarker.upperBound...])
+        guard let commaAfterCol = afterCol.firstIndex(of: ",") else { return nil }
+        guard let colNum = Int(String(afterCol[..<commaAfterCol]).trimmingCharacters(in: .whitespaces)) else {
+            return nil
+        }
+
+        let severityAndMsg = String(afterCol[afterCol.index(after: commaAfterCol)...]).trimmingCharacters(in: .whitespaces)
+        let severity: LCStudioDiagnosticSeverity
+        let rawMsg: String
+        if severityAndMsg.hasPrefix("Error - ") {
+            severity = .error
+            rawMsg = String(severityAndMsg.dropFirst("Error - ".count))
+        } else if severityAndMsg.hasPrefix("Warning - ") {
+            severity = .warning
+            rawMsg = String(severityAndMsg.dropFirst("Warning - ".count))
+        } else {
+            return nil
+        }
+
+        var message = rawMsg.trimmingCharacters(in: .whitespaces)
+        var ruleId: String? = nil
+        if message.hasSuffix(")"), let openParen = message.lastIndex(of: "(") {
+            let candidateRule = String(message[message.index(after: openParen)..<message.index(before: message.endIndex)])
+                .trimmingCharacters(in: .whitespaces)
+            if !candidateRule.isEmpty && !candidateRule.contains(" ") {
+                ruleId = candidateRule
+                message = String(message[..<openParen]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        guard !message.isEmpty else { return nil }
+
+        return ParsedLine(
+            filePath: filePath,
+            line: lineNum,
+            column: colNum,
+            severity: severity,
+            message: message,
+            source: .linuxLinter,
+            ruleId: ruleId
+        )
+    }
+
+    /// Parses Ruff and Pyflakes diagnostics:
+    /// `file.py:line:col: E123 msg` or `file.py:line:col: 'os' imported but unused`
+    private static func parseRuffOrPyflakesLine(_ line: String) -> ParsedLine? {
+        guard let sepRange = line.range(of: ": ") else { return nil }
+        let locPrefix = String(line[..<sepRange.lowerBound])
+        let (filePath, lineNum, colNum) = splitLocationPrefix(locPrefix)
+        guard let filePath, let lineNum, lineNum > 0 else { return nil }
+
+        let body = String(line[sepRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+        guard !body.isEmpty else { return nil }
+
+        // Check for Ruff/Flake8 rule code token (e.g. E123, F401, W291, UP035, B006)
+        if let firstSpace = body.firstIndex(of: " ") {
+            let token = String(body[..<firstSpace])
+            let msg = String(body[body.index(after: firstSpace)...]).trimmingCharacters(in: .whitespaces)
+            if isRuffRuleCode(token), !msg.isEmpty {
+                let isError = token.hasPrefix("E") || token.hasPrefix("F")
+                return ParsedLine(
+                    filePath: filePath,
+                    line: lineNum,
+                    column: colNum,
+                    severity: isError ? .error : .warning,
+                    message: msg,
+                    source: .linuxLinter,
+                    ruleId: token
+                )
+            }
+        }
+
+        // Pyflakes without rule code — restrict strictly to `.py` files with line[:col]
+        if filePath.lowercased().hasSuffix(".py") {
+            let lowerBody = body.lowercased()
+            let isSyntaxOrUndefined = lowerBody.contains("invalid syntax")
+                || lowerBody.contains("syntaxerror")
+                || lowerBody.contains("undefined name")
+                || lowerBody.contains("indentationerror")
+            return ParsedLine(
+                filePath: filePath,
+                line: lineNum,
+                column: colNum,
+                severity: isSyntaxOrUndefined ? .error : .warning,
+                message: body,
+                source: .linuxLinter,
+                ruleId: nil
+            )
+        }
+
+        return nil
+    }
+
+    private static func isRuffRuleCode(_ token: String) -> Bool {
+        guard token.count >= 2 && token.count <= 10 else { return false }
+        let chars = Array(token)
+        var letterCount = 0
+        while letterCount < chars.count, chars[letterCount].isASCII, chars[letterCount].isUppercase {
+            letterCount += 1
+        }
+        guard letterCount >= 1 && letterCount <= 4 else { return false }
+        let digitPart = chars[letterCount...]
+        guard !digitPart.isEmpty, digitPart.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return false
+        }
+        return true
     }
 
     /// Splits `<path>:<line>:<col>`, `<path>:<line>`, or `<path>` from the right so file paths

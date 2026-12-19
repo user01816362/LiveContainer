@@ -220,9 +220,9 @@ enum LCLinuxSoftwarePreset: String, CaseIterable, Identifiable, Codable, Hashabl
         case .minimal:
             return "Stock base image with fastest boot and lowest disk usage"
         case .devGitHub:
-            return "git, GitHub CLI (gh), Python 3, curl, jq, OpenSSH, bash"
+            return "git, GitHub CLI (gh), Python 3 + pip/venv, curl, jq, OpenSSH, bash"
         case .fullPolyglot:
-            return "Dev + GitHub CLI plus Node.js, C/C++ build tools, clang, cmake, vim"
+            return "Dev + GitHub CLI plus Node.js, Python venv/pip, C/C++ build tools, clang, cmake, vim"
         }
     }
 
@@ -235,29 +235,29 @@ enum LCLinuxSoftwarePreset: String, CaseIterable, Identifiable, Codable, Hashabl
         case .devGitHub:
             switch distro {
             case .alpine:
-                return "apk update && apk add --no-cache git github-cli python3 curl jq openssh-client bash ca-certificates"
+                return "apk update && apk add --no-cache git github-cli python3 py3-pip curl jq openssh-client bash ca-certificates"
             case .debian, .ubuntu, .kali:
-                return "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git gh python3 curl jq openssh-client ca-certificates && rm -rf /var/lib/apt/lists/*"
+                return "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git gh python3 python3-venv python3-pip curl jq openssh-client ca-certificates && rm -rf /var/lib/apt/lists/*"
             case .arch:
-                return "pacman -Sy --noconfirm git github-cli python curl jq openssh ca-certificates"
+                return "pacman -Sy --noconfirm git github-cli python python-pip curl jq openssh ca-certificates"
             case .fedora:
-                return "dnf install -y git gh python3 curl jq openssh-clients ca-certificates && dnf clean all"
+                return "dnf install -y git gh python3 python3-pip curl jq openssh-clients ca-certificates && dnf clean all"
             case .voidLinux:
-                return "xbps-install -Sy git github-cli python3 curl jq openssh ca-certificates"
+                return "xbps-install -Sy git github-cli python3 python3-pip curl jq openssh ca-certificates"
             case .nixos:
-                return "nix-env -iA nixpkgs.git nixpkgs.gh nixpkgs.python3 nixpkgs.curl nixpkgs.jq nixpkgs.openssh"
+                return "nix-env -iA nixpkgs.git nixpkgs.gh nixpkgs.python3 nixpkgs.python3Packages.pip nixpkgs.curl nixpkgs.jq nixpkgs.openssh"
             case .customOCI, .customArchive:
                 return """
                 if command -v apk >/dev/null 2>&1; then
-                  apk update && apk add --no-cache git github-cli python3 curl jq openssh-client bash ca-certificates
+                  apk update && apk add --no-cache git github-cli python3 py3-pip curl jq openssh-client bash ca-certificates
                 elif command -v apt-get >/dev/null 2>&1; then
-                  apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git gh python3 curl jq openssh-client ca-certificates && rm -rf /var/lib/apt/lists/*
+                  apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git gh python3 python3-venv python3-pip curl jq openssh-client ca-certificates && rm -rf /var/lib/apt/lists/*
                 elif command -v dnf >/dev/null 2>&1; then
-                  dnf install -y git gh python3 curl jq openssh-clients ca-certificates && dnf clean all
+                  dnf install -y git gh python3 python3-pip curl jq openssh-clients ca-certificates && dnf clean all
                 elif command -v pacman >/dev/null 2>&1; then
-                  pacman -Sy --noconfirm git github-cli python curl jq openssh ca-certificates
+                  pacman -Sy --noconfirm git github-cli python python-pip curl jq openssh ca-certificates
                 elif command -v xbps-install >/dev/null 2>&1; then
-                  xbps-install -Sy git github-cli python3 curl jq openssh ca-certificates
+                  xbps-install -Sy git github-cli python3 python3-pip curl jq openssh ca-certificates
                 fi
                 """
             }
@@ -267,7 +267,7 @@ enum LCLinuxSoftwarePreset: String, CaseIterable, Identifiable, Codable, Hashabl
             case .alpine:
                 return "apk update && apk add --no-cache git github-cli python3 py3-pip nodejs npm build-base clang cmake curl jq openssh-client bash vim nano ca-certificates"
             case .debian, .ubuntu, .kali:
-                return "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git gh python3 python3-pip nodejs npm build-essential clang cmake curl jq openssh-client vim nano ca-certificates && rm -rf /var/lib/apt/lists/*"
+                return "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git gh python3 python3-venv python3-pip nodejs npm build-essential clang cmake curl jq openssh-client vim nano ca-certificates && rm -rf /var/lib/apt/lists/*"
             case .arch:
                 return "pacman -Sy --noconfirm git github-cli python python-pip nodejs npm base-devel clang cmake curl jq openssh vim nano ca-certificates"
             case .fedora:
@@ -275,13 +275,13 @@ enum LCLinuxSoftwarePreset: String, CaseIterable, Identifiable, Codable, Hashabl
             case .voidLinux:
                 return "xbps-install -Sy git github-cli python3 python3-pip nodejs base-devel clang cmake curl jq openssh vim nano ca-certificates"
             case .nixos:
-                return "nix-env -iA nixpkgs.git nixpkgs.gh nixpkgs.python3 nixpkgs.nodejs nixpkgs.clang nixpkgs.cmake nixpkgs.curl nixpkgs.jq nixpkgs.vim"
+                return "nix-env -iA nixpkgs.git nixpkgs.gh nixpkgs.python3 nixpkgs.python3Packages.pip nixpkgs.nodejs nixpkgs.clang nixpkgs.cmake nixpkgs.curl nixpkgs.jq nixpkgs.vim"
             case .customOCI, .customArchive:
                 return """
                 if command -v apk >/dev/null 2>&1; then
                   apk update && apk add --no-cache git github-cli python3 py3-pip nodejs npm build-base clang cmake curl jq openssh-client bash vim nano ca-certificates
                 elif command -v apt-get >/dev/null 2>&1; then
-                  apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git gh python3 python3-pip nodejs npm build-essential clang cmake curl jq openssh-client vim nano ca-certificates && rm -rf /var/lib/apt/lists/*
+                  apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git gh python3 python3-venv python3-pip nodejs npm build-essential clang cmake curl jq openssh-client vim nano ca-certificates && rm -rf /var/lib/apt/lists/*
                 elif command -v dnf >/dev/null 2>&1; then
                   dnf install -y git gh python3 python3-pip nodejs npm gcc gcc-c++ make clang cmake curl jq openssh-clients vim nano ca-certificates && dnf clean all
                 elif command -v pacman >/dev/null 2>&1; then

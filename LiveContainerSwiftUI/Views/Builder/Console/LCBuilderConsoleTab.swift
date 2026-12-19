@@ -164,10 +164,12 @@ struct LCBuilderConsoleTab: View {
                     }
                     .buttonStyle(.glass).controlSize(.small)
                 }
-                Button { runBuild(project: project, launchMode: .buildOnly, clean: true) } label: {
-                    Label("Clean Build", systemImage: "arrow.triangle.2.circlepath").font(.caption.weight(.semibold))
+                if !targetType.isLinuxRuntimeTarget {
+                    Button { runBuild(project: project, launchMode: .buildOnly, clean: true) } label: {
+                        Label("Clean Build", systemImage: "arrow.triangle.2.circlepath").font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.glass).controlSize(.small)
                 }
-                .buttonStyle(.glass).controlSize(.small)
 
                 if let exportMeta = exportMetadata(for: targetType) {
                     Button { exportArtifact(project: project, artifact: exportMeta.artifact) } label: {
@@ -263,6 +265,8 @@ struct LCBuilderConsoleTab: View {
         case .moduleDylib: return ("Build & Install Module", "wrench.and.screwdriver.fill", .installOnly)
         case .framework: return ("Build Framework", "shippingbox.fill", .buildOnly)
         case .swiftTests: return ("Build Swift Tests", "checkmark.diamond.fill", .buildOnly)
+        case .python: return ("Run Python in Linux", "play.fill", .runInLinux)
+        case .webApp: return ("Run Web App in Linux", "globe", .runInLinux)
         }
     }
 
@@ -272,6 +276,7 @@ struct LCBuilderConsoleTab: View {
         case .moduleDylib: return ("Export .dylib", .dylib)
         case .framework: return ("Export .framework", .framework)
         case .swiftTests: return nil
+        case .python, .webApp: return ("Export Project (.zip)", .projectZip)
         }
     }
 }

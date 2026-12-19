@@ -118,6 +118,9 @@ final class LCBuilderGlobalPreferences {
         static let autoEnableBuiltModules = "LCStudio.Builder.AutoEnableBuiltModules"
         static let defaultModuleAssignBundleID = "LCStudio.Builder.DefaultModuleAssignBundleID"
         static let customToolchainURL = "LCStudio.Builder.CustomToolchainURL"
+        static let liveLintEnabled = "LCStudio.Builder.LiveLintEnabled"
+        static let liveTypecheckEnabled = "LCStudio.Builder.LiveTypecheckEnabled"
+        static let liveLinuxLintEnabled = "LCStudio.Builder.LiveLinuxLintEnabled"
     }
 
     /// Memory budget cap in MB (`0` = Auto, `512`, `768`, `1024`, `1536`).
@@ -186,6 +189,27 @@ final class LCBuilderGlobalPreferences {
         }
     }
 
+    /// Tier 1: Real-time structural & static lint diagnostics (zero compiler cost).
+    var liveLintEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(liveLintEnabled, forKey: Keys.liveLintEnabled)
+        }
+    }
+
+    /// Tier 2: Background on-device Swift `-typecheck` and Clang `-fsyntax-only` diagnostics.
+    var liveTypecheckEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(liveTypecheckEnabled, forKey: Keys.liveTypecheckEnabled)
+        }
+    }
+
+    /// Tier 3: Background Linux OS CLI linters (`tsc`, `eslint`, `ruff`, `shellcheck`) when Linux OS is running.
+    var liveLinuxLintEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(liveLinuxLintEnabled, forKey: Keys.liveLinuxLintEnabled)
+        }
+    }
+
     private init() {
         let defaults = UserDefaults.standard
 
@@ -213,6 +237,24 @@ final class LCBuilderGlobalPreferences {
 
         self.defaultModuleAssignBundleID = defaults.string(forKey: Keys.defaultModuleAssignBundleID) ?? ""
         self.customToolchainURL = defaults.string(forKey: Keys.customToolchainURL) ?? ""
+
+        if defaults.object(forKey: Keys.liveLintEnabled) != nil {
+            self.liveLintEnabled = defaults.bool(forKey: Keys.liveLintEnabled)
+        } else {
+            self.liveLintEnabled = true
+        }
+
+        if defaults.object(forKey: Keys.liveTypecheckEnabled) != nil {
+            self.liveTypecheckEnabled = defaults.bool(forKey: Keys.liveTypecheckEnabled)
+        } else {
+            self.liveTypecheckEnabled = true
+        }
+
+        if defaults.object(forKey: Keys.liveLinuxLintEnabled) != nil {
+            self.liveLinuxLintEnabled = defaults.bool(forKey: Keys.liveLinuxLintEnabled)
+        } else {
+            self.liveLinuxLintEnabled = true
+        }
     }
 
     // MARK: - Memory Telemetry
@@ -320,5 +362,8 @@ final class LCBuilderGlobalPreferences {
         autoEnableBuiltModules = true
         defaultModuleAssignBundleID = ""
         customToolchainURL = ""
+        liveLintEnabled = true
+        liveTypecheckEnabled = true
+        liveLinuxLintEnabled = true
     }
 }

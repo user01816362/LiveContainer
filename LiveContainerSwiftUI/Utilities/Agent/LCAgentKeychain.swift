@@ -26,6 +26,8 @@ enum LCAgentKeychain {
     private static let remoteBuilderService = "com.livecontainer.studio.remoteBuilder.tokens"
     private static let awsService = "com.livecontainer.studio.agent.aws"
     private static let githubService = "com.livecontainer.studio.github.tokens"
+    private static let mcpService = "com.livecontainer.studio.agent.mcp"
+    private static let webSearchService = "com.livecontainer.studio.agent.websearch"
 
     private static let githubTokenAccount = "github.accessToken"
     private static let githubRefreshTokenAccount = "github.refreshToken"
@@ -404,6 +406,78 @@ enum LCAgentKeychain {
         return maskedPreview(for: token)
     }
 
+    // MARK: - MCP Server Auth Tokens
+
+    static func saveMCPToken(_ token: String, for serverId: String) throws {
+        let cleaned = sanitizeSecret(token)
+        let account = mcpAccount(for: serverId)
+        if cleaned.isEmpty {
+            deleteItem(service: mcpService, account: account)
+            return
+        }
+        try saveItem(cleaned, service: mcpService, account: account)
+    }
+
+    static func loadMCPToken(for serverId: String) -> String? {
+        guard let raw = loadItem(service: mcpService, account: mcpAccount(for: serverId)) else {
+            return nil
+        }
+        let cleaned = sanitizeSecret(raw)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    static func deleteMCPToken(for serverId: String) {
+        deleteItem(service: mcpService, account: mcpAccount(for: serverId))
+    }
+
+    static func hasMCPToken(for serverId: String) -> Bool {
+        if let token = loadMCPToken(for: serverId), !token.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    static func maskedMCPTokenPreview(for serverId: String) -> String? {
+        guard let token = loadMCPToken(for: serverId), !token.isEmpty else { return nil }
+        return maskedPreview(for: token)
+    }
+
+    // MARK: - Web Search API Keys
+
+    static func saveWebSearchAPIKey(_ key: String, for provider: LCWebSearchProviderKind) throws {
+        let cleaned = sanitizeSecret(key)
+        let account = webSearchAccount(for: provider)
+        if cleaned.isEmpty {
+            deleteItem(service: webSearchService, account: account)
+            return
+        }
+        try saveItem(cleaned, service: webSearchService, account: account)
+    }
+
+    static func loadWebSearchAPIKey(for provider: LCWebSearchProviderKind) -> String? {
+        guard let raw = loadItem(service: webSearchService, account: webSearchAccount(for: provider)) else {
+            return nil
+        }
+        let cleaned = sanitizeSecret(raw)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    static func deleteWebSearchAPIKey(for provider: LCWebSearchProviderKind) {
+        deleteItem(service: webSearchService, account: webSearchAccount(for: provider))
+    }
+
+    static func hasWebSearchAPIKey(for provider: LCWebSearchProviderKind) -> Bool {
+        if let key = loadWebSearchAPIKey(for: provider), !key.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    static func maskedWebSearchAPIKeyPreview(for provider: LCWebSearchProviderKind) -> String? {
+        guard let key = loadWebSearchAPIKey(for: provider), !key.isEmpty else { return nil }
+        return maskedPreview(for: key)
+    }
+
     // MARK: - Secret Scrubbing
 
     static func scrubSecrets(from text: String) -> String {
@@ -440,6 +514,12 @@ enum LCAgentKeychain {
         }
         for githubSecret in loadAllItems(service: githubService) where githubSecret.count >= 6 {
             knownSecrets.append(githubSecret)
+        }
+        for mcpSecret in loadAllItems(service: mcpService) where mcpSecret.count >= 6 {
+            knownSecrets.append(mcpSecret)
+        }
+        for webSearchSecret in loadAllItems(service: webSearchService) where webSearchSecret.count >= 6 {
+            knownSecrets.append(webSearchSecret)
         }
 
         // Replace longest secrets first to avoid partial substring remnants
@@ -509,6 +589,14 @@ enum LCAgentKeychain {
 
     private static func remoteBuilderAccount(for projectId: String) -> String {
         "remoteBuilder.\(projectId)"
+    }
+
+    private static func mcpAccount(for serverId: String) -> String {
+        "mcp.\(serverId)"
+    }
+
+    private static func webSearchAccount(for provider: LCWebSearchProviderKind) -> String {
+        "websearch.\(provider.rawValue)"
     }
 
     private static func loadAllItems(service: String) -> [String] {

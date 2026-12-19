@@ -2,9 +2,9 @@
 //  LCLinuxHubView.swift
 //  LiveContainerSwiftUI
 //
-//  Dedicated 4-tab Liquid Glass Linux Workspace Hub (`Terminal`, `Files`,
-//  `Systems`, `Settings`) mirroring `LCBuilderHubView`, with cross-tab
-//  directory/command routing and `.tabBarMinimizeBehavior(.onScrollDown)`.
+//  Dedicated 5-tab Liquid Glass Linux Workspace Hub (`Terminal`, `Browser`,
+//  `Files`, `Systems`, `Settings`) mirroring `LCBuilderHubView`, with cross-tab
+//  directory/command/URL routing and `.tabBarMinimizeBehavior(.onScrollDown)`.
 //
 
 import SwiftUI
@@ -28,6 +28,10 @@ struct LCLinuxHubView: View {
                     },
                     onDismissHub: dismissHub
                 )
+            }
+
+            Tab("Browser", systemImage: "globe", value: LCLinuxTab.browser) {
+                LCLinuxBrowserTab(onDismissHub: dismissHub)
             }
 
             Tab("Files", systemImage: "folder", value: LCLinuxTab.files) {
@@ -72,6 +76,9 @@ struct LCLinuxHubView: View {
         .onChange(of: sharedModel.linuxRequestedCommand) { _, _ in
             consumeRoutingRequestIfNeeded()
         }
+        .onChange(of: sharedModel.linuxRequestedBrowserURL) { _, _ in
+            consumeRoutingRequestIfNeeded()
+        }
     }
 
     private func dismissHub() {
@@ -79,23 +86,33 @@ struct LCLinuxHubView: View {
     }
 
     private func consumeRoutingRequestIfNeeded() {
-        var didConsume = false
+        var didConsumeTerminal = false
 
         if let requestedDir = sharedModel.linuxRequestedDirectoryPath,
            !requestedDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             terminalRequestedDirectoryPath = requestedDir
             sharedModel.linuxRequestedDirectoryPath = nil
-            didConsume = true
+            didConsumeTerminal = true
         }
 
         if let requestedCmd = sharedModel.linuxRequestedCommand,
            !requestedCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             terminalRequestedCommand = requestedCmd
             sharedModel.linuxRequestedCommand = nil
-            didConsume = true
+            didConsumeTerminal = true
         }
 
-        if didConsume {
+        var didConsumeBrowser = false
+        if let requestedURL = sharedModel.linuxRequestedBrowserURL,
+           !requestedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sharedModel.linuxRequestedBrowserURL = nil
+            LCLinuxBrowserManager.shared.navigate(requestedURL)
+            didConsumeBrowser = true
+        }
+
+        if didConsumeBrowser && !didConsumeTerminal {
+            sharedModel.activeLinuxTab = .browser
+        } else if didConsumeTerminal {
             sharedModel.activeLinuxTab = .terminal
         }
     }

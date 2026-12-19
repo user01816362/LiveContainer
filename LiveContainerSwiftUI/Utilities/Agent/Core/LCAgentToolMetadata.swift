@@ -17,10 +17,13 @@ enum LCAgentToolMetadata {
     }
 
     private static let table: [String: Classification] = [
-        // MARK: Core Tools (17 tools — always loaded eagerly)
+        // MARK: Core Tools (always loaded eagerly)
         "ask_user": Classification(executionMode: .interactive, group: .core, deferLoading: false),
         "read_tool_output": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "load_toolset": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
+        "web_search": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
+        "mcp_list_resources": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
+        "mcp_read_resource": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "lc_file_manager": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
         "list_installed_apps": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "app_get_details": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
@@ -101,10 +104,11 @@ enum LCAgentToolMetadata {
         "github_search": Classification(executionMode: .parallelReadOnly, group: .studioIDE, deferLoading: true),
         "download_file": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
 
-        // MARK: Linux OS & GitHub CLI Workspace (4 tools — deferred)
+        // MARK: Linux OS, Browser & GitHub CLI Workspace (5 tools — deferred)
         "linux_os_manage": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true),
         "linux_exec": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true),
         "linux_fs": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true),
+        "linux_browser": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true),
         "github_manage": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true)
     ]
 
@@ -130,6 +134,7 @@ enum LCAgentToolMetadata {
         "debug_script": ["list"],
         "linux_os_manage": ["list", "catalog", "status"],
         "linux_fs": ["list", "read"],
+        "linux_browser": ["list_tabs", "read_console", "read_network", "snapshot"],
         "github_manage": [
             "status",
             "list_repos",

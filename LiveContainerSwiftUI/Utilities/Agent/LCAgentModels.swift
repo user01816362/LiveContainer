@@ -16,7 +16,7 @@ enum LCBuilderTab: String, CaseIterable, Identifiable, Hashable, Codable, Sendab
 }
 
 enum LCLinuxTab: String, CaseIterable, Identifiable, Hashable, Codable, Sendable {
-    case terminal, files, systems, settings
+    case terminal, browser, files, systems, settings
     var id: String { rawValue }
 }
 

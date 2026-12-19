@@ -15,6 +15,8 @@ enum LCStudioTargetType: String, CaseIterable, Identifiable, Codable, Sendable {
     case moduleDylib = "module_dylib"
     case framework = "framework"
     case swiftTests = "swift_tests"
+    case python = "python"
+    case webApp = "web_app"
 
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -28,6 +30,10 @@ enum LCStudioTargetType: String, CaseIterable, Identifiable, Codable, Sendable {
             self = .framework
         case "swift_tests":
             self = .swiftTests
+        case "python":
+            self = .python
+        case "web_app", "webapp":
+            self = .webApp
         default:
             throw DecodingError.dataCorruptedError(
                 in: container,
@@ -48,6 +54,10 @@ enum LCStudioTargetType: String, CaseIterable, Identifiable, Codable, Sendable {
             return "Dynamic Framework (.framework)"
         case .swiftTests:
             return "Swift Tests"
+        case .python:
+            return "Python App (.venv)"
+        case .webApp:
+            return "Web / Node.js App"
         }
     }
 
@@ -61,7 +71,19 @@ enum LCStudioTargetType: String, CaseIterable, Identifiable, Codable, Sendable {
             return "shippingbox.fill"
         case .swiftTests:
             return "checkmark.diamond"
+        case .python:
+            return "terminal.fill"
+        case .webApp:
+            return "globe"
         }
+    }
+
+    var isLinuxRuntimeTarget: Bool {
+        self == .python || self == .webApp
+    }
+
+    var requiresIOSSDK: Bool {
+        !isLinuxRuntimeTarget
     }
 }
 
@@ -184,6 +206,9 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
     var entitlements: [String: LCJSONValue] = [:]
     var maxCompileJobs: Int = 0
     var lowMemoryMode: Bool = false
+    var linuxContainerId: String? = nil
+    var linuxEntryCommand: String? = nil
+    var linuxDevPort: Int? = nil
 
     var resolvedOptimizationLevel: LCStudioOptimizationLevel {
         get { LCStudioOptimizationLevel.from(optimizationLevel) }
@@ -214,7 +239,10 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         infoPlistEntries: [String: LCJSONValue] = [:],
         entitlements: [String: LCJSONValue] = [:],
         maxCompileJobs: Int = 0,
-        lowMemoryMode: Bool = false
+        lowMemoryMode: Bool = false,
+        linuxContainerId: String? = nil,
+        linuxEntryCommand: String? = nil,
+        linuxDevPort: Int? = nil
     ) {
         self.sdkVersion = sdkVersion
         self.minimumIOSVersion = minimumIOSVersion
@@ -240,6 +268,9 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         self.entitlements = entitlements
         self.maxCompileJobs = maxCompileJobs
         self.lowMemoryMode = lowMemoryMode
+        self.linuxContainerId = linuxContainerId
+        self.linuxEntryCommand = linuxEntryCommand
+        self.linuxDevPort = linuxDevPort
     }
 
     enum CodingKeys: String, CodingKey {
@@ -267,6 +298,9 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         case entitlements
         case maxCompileJobs
         case lowMemoryMode
+        case linuxContainerId
+        case linuxEntryCommand
+        case linuxDevPort
     }
 
     init(from decoder: Decoder) throws {
@@ -295,6 +329,9 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         self.entitlements = try container.decodeIfPresent([String: LCJSONValue].self, forKey: .entitlements) ?? [:]
         self.maxCompileJobs = try container.decodeIfPresent(Int.self, forKey: .maxCompileJobs) ?? 0
         self.lowMemoryMode = try container.decodeIfPresent(Bool.self, forKey: .lowMemoryMode) ?? false
+        self.linuxContainerId = try container.decodeIfPresent(String.self, forKey: .linuxContainerId)
+        self.linuxEntryCommand = try container.decodeIfPresent(String.self, forKey: .linuxEntryCommand)
+        self.linuxDevPort = try container.decodeIfPresent(Int.self, forKey: .linuxDevPort)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -324,6 +361,9 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         try container.encode(entitlements, forKey: .entitlements)
         try container.encode(maxCompileJobs, forKey: .maxCompileJobs)
         try container.encode(lowMemoryMode, forKey: .lowMemoryMode)
+        try container.encodeIfPresent(linuxContainerId, forKey: .linuxContainerId)
+        try container.encodeIfPresent(linuxEntryCommand, forKey: .linuxEntryCommand)
+        try container.encodeIfPresent(linuxDevPort, forKey: .linuxDevPort)
     }
 }
 

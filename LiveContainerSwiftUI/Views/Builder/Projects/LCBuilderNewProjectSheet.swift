@@ -3,7 +3,8 @@
 //  LiveContainerSwiftUI
 //
 //  New Builder project creation sheet with auto-generated Bundle Identifier
-//  and visual template picker covering all 8 supported Builder templates.
+//  and grouped visual template picker covering iOS/LiveContainer targets plus
+//  Python (.venv) and Web / Node.js Linux-runtime templates.
 //
 
 import SwiftUI
@@ -38,7 +39,7 @@ struct LCBuilderNewProjectSheet: View {
         NavigationStack {
             Form {
                 Section("Project Details") {
-                    TextField("Project Name (e.g. GlassTimer)", text: $projectName)
+                    TextField(selectedTemplate.namePlaceholder, text: $projectName)
                         .autocorrectionDisabled()
                         .onChange(of: projectName) { _, newValue in
                             if !didManuallyEditBundleID {
@@ -46,20 +47,22 @@ struct LCBuilderNewProjectSheet: View {
                             }
                         }
 
-                    TextField("Bundle Identifier", text: $bundleIdentifier)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.subheadline.monospaced())
-                        .onChange(of: bundleIdentifier) { _, newValue in
-                            let expected = Self.autoBundleID(for: projectName)
-                            if newValue != expected {
-                                didManuallyEditBundleID = true
+                    if !selectedTemplate.isLinuxRuntime {
+                        TextField("Bundle Identifier", text: $bundleIdentifier)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.subheadline.monospaced())
+                            .onChange(of: bundleIdentifier) { _, newValue in
+                                let expected = Self.autoBundleID(for: projectName)
+                                if newValue != expected {
+                                    didManuallyEditBundleID = true
+                                }
                             }
-                        }
+                    }
                 }
 
-                Section("Template") {
-                    ForEach(LCBuilderTemplateOption.allCases) { option in
+                Section("iOS & LiveContainer Templates") {
+                    ForEach(LCBuilderTemplateOption.iosTemplates) { option in
                         Button {
                             selectedTemplate = option
                         } label: {
@@ -69,16 +72,33 @@ struct LCBuilderNewProjectSheet: View {
                     }
                 }
 
-                Section("Target Environment") {
-                    Picker("iOS SDK", selection: $sdkVersion) {
-                        ForEach(availableSDKVersions, id: \.self) { ver in
-                            Text("iOS \(ver)").tag(ver)
+                Section {
+                    ForEach(LCBuilderTemplateOption.linuxTemplates) { option in
+                        Button {
+                            selectedTemplate = option
+                        } label: {
+                            templateRow(option)
                         }
+                        .buttonStyle(.plain)
                     }
+                } header: {
+                    Text("Python & Web Apps (Linux OS)")
+                } footer: {
+                    Text("Runs on-device in Linux OS. Debian (glibc) is recommended for Python wheels and Next.js/Vite native binaries; Alpine is great for lightweight scripts.")
+                }
 
-                    Picker("Minimum iOS", selection: $minimumIOSVersion) {
-                        ForEach(["16.0", "17.0", "18.0", "26.0", "27.0"], id: \.self) { ver in
-                            Text("iOS \(ver)").tag(ver)
+                if !selectedTemplate.isLinuxRuntime {
+                    Section("Target Environment") {
+                        Picker("iOS SDK", selection: $sdkVersion) {
+                            ForEach(availableSDKVersions, id: \.self) { ver in
+                                Text("iOS \(ver)").tag(ver)
+                            }
+                        }
+
+                        Picker("Minimum iOS", selection: $minimumIOSVersion) {
+                            ForEach(["16.0", "17.0", "18.0", "26.0", "27.0"], id: \.self) { ver in
+                                Text("iOS \(ver)").tag(ver)
+                            }
                         }
                     }
                 }
@@ -139,14 +159,47 @@ struct LCBuilderNewProjectSheet: View {
 
     private func createProject() {
         let trimmedBundleID = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let templateKey = selectedTemplate.rawValue
         do {
             let project = try LCStudioProjectStore.createProject(
                 name: trimmedName,
-                bundleIdentifier: trimmedBundleID.isEmpty ? nil : trimmedBundleID,
-                template: selectedTemplate.rawValue,
+                bundleIdentifier: selectedTemplate.isLinuxRuntime ? nil : (trimmedBundleID.isEmpty ? nil : trimmedBundleID),
+                template: templateKey,
                 sdkVersion: sdkVersion,
                 minimumIOSVersion: minimumIOSVersion
             )
+
+            // Ensure multi-language starter files & Linux build settings are scaffolded via LCStudioMultiLangTemplates
+            if let multiTarget = LCStudioMultiLangTemplates.targetType(for: templateKey),
+               let templateFiles = LCStudioMultiLangTemplates.files(for: templateKey, projectName: trimmedName) {
+                let projectDir = LCStudioProjectStore.projectDirectory(id: project.id)
+                let fm = FileManager.default
+                var settings = LCStudioBuildManager.shared.loadSettings(for: project.id)
+
+                if settings.targetType != multiTarget {
+                    for dirName in ["Sources", "Resources", "Tests"] {
+                        let dirURL = projectDir.appendingPathComponent(dirName, isDirectory: true)
+                        if fm.fileExists(atPath: dirURL.path) {
+                            try? fm.removeItem(at: dirURL)
+                        }
+                    }
+                }
+
+                for (relativePath, content) in templateFiles {
+                    let fileURL = try LCStudioProjectStore.resolveSafePath(projectId: project.id, relativePath: relativePath)
+                    if !fm.fileExists(atPath: fileURL.path) {
+                        try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try content.write(to: fileURL, atomically: true, encoding: .utf8)
+                    }
+                }
+
+                settings.targetType = multiTarget
+                if settings.linuxDevPort == nil {
+                    settings.linuxDevPort = LCStudioMultiLangTemplates.defaultPort(for: templateKey)
+                }
+                LCStudioBuildManager.shared.saveSettings(settings, for: project.id)
+            }
+
             onCreated(project)
             dismiss()
         } catch {
@@ -181,8 +234,38 @@ private enum LCBuilderTemplateOption: String, CaseIterable, Identifiable {
     case moduleDylibC = "module_dylib_c"
     case framework = "framework"
     case multiTarget = "multi_target"
+    case pythonApp = "python_app"
+    case pythonFastAPI = "python_fastapi"
+    case nodeTS = "node_ts"
+    case reactVite = "react_vite"
+    case nextJS = "nextjs"
+    case webAppStatic = "webapp_static"
 
     var id: String { rawValue }
+
+    static var iosTemplates: [LCBuilderTemplateOption] {
+        [.swiftui, .tabbed, .uikit, .moduleDylib, .moduleDylibObjC, .moduleDylibC, .framework, .multiTarget]
+    }
+
+    static var linuxTemplates: [LCBuilderTemplateOption] {
+        [.pythonApp, .pythonFastAPI, .nodeTS, .reactVite, .nextJS, .webAppStatic]
+    }
+
+    var isLinuxRuntime: Bool {
+        LCStudioMultiLangTemplates.targetType(for: rawValue)?.isLinuxRuntimeTarget == true
+    }
+
+    var namePlaceholder: String {
+        switch self {
+        case .pythonApp: return "Project Name (e.g. DataScraper)"
+        case .pythonFastAPI: return "Project Name (e.g. NotesAPI)"
+        case .nodeTS: return "Project Name (e.g. SyncServer)"
+        case .reactVite: return "Project Name (e.g. DashboardUI)"
+        case .nextJS: return "Project Name (e.g. PortfolioSite)"
+        case .webAppStatic: return "Project Name (e.g. QuickPad)"
+        default: return "Project Name (e.g. GlassTimer)"
+        }
+    }
 
     var title: String {
         switch self {
@@ -194,6 +277,12 @@ private enum LCBuilderTemplateOption: String, CaseIterable, Identifiable {
         case .moduleDylibC: return "Module (.dylib) — C"
         case .framework: return "Dynamic Framework"
         case .multiTarget: return "Multi-Target"
+        case .pythonApp: return "Python App (.venv)"
+        case .pythonFastAPI: return "Python FastAPI"
+        case .nodeTS: return "Node.js + TypeScript"
+        case .reactVite: return "React + Vite"
+        case .nextJS: return "Next.js App Router"
+        case .webAppStatic: return "Static WebApp"
         }
     }
 
@@ -207,6 +296,12 @@ private enum LCBuilderTemplateOption: String, CaseIterable, Identifiable {
         case .moduleDylibC: return "Pure C module (.dylib) with __attribute__((constructor))."
         case .framework: return "Reusable arm64 .framework bundle with public Swift API."
         case .multiTarget: return "Combined app + shared framework / module multi-target layout."
+        case .pythonApp: return "Python 3 CLI script with automatic isolated .venv & requirements.txt."
+        case .pythonFastAPI: return "FastAPI + Uvicorn server on :8000 with HTML landing & /api/health."
+        case .nodeTS: return "TypeScript HTTP server (tsx) binding 0.0.0.0:3000 with live reload."
+        case .reactVite: return "React 18 + Vite dev server on :5173 with polling hot reload."
+        case .nextJS: return "Next.js App Router starter listening on 0.0.0.0:3000."
+        case .webAppStatic: return "Zero-npm HTML/CSS/JS app served instantly on :8080."
         }
     }
 
@@ -220,6 +315,12 @@ private enum LCBuilderTemplateOption: String, CaseIterable, Identifiable {
         case .moduleDylibC: return "cpu.fill"
         case .framework: return "shippingbox.fill"
         case .multiTarget: return "square.stack.3d.up.fill"
+        case .pythonApp: return "terminal.fill"
+        case .pythonFastAPI: return "bolt.horizontal.circle.fill"
+        case .nodeTS: return "server.rack"
+        case .reactVite: return "atom"
+        case .nextJS: return "globe.americas.fill"
+        case .webAppStatic: return "safari.fill"
         }
     }
 
@@ -229,6 +330,11 @@ private enum LCBuilderTemplateOption: String, CaseIterable, Identifiable {
         case .moduleDylib, .moduleDylibObjC, .moduleDylibC: return .indigo
         case .framework: return .teal
         case .multiTarget: return .purple
+        case .pythonApp, .pythonFastAPI: return .blue
+        case .nodeTS: return .green
+        case .reactVite: return .cyan
+        case .nextJS: return .purple
+        case .webAppStatic: return .pink
         }
     }
 }

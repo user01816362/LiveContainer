@@ -162,7 +162,7 @@ enum LCAgentExtendedDevTools {
                             "swift_language_version": enumProp(["5", "6"], "Swift language version."),
                             "strict_concurrency": enumProp(["minimal", "targeted", "complete"], "Strict concurrency level."),
                             "optimization_level": enumProp(["debug", "release", "size"], "Default optimization level."),
-                            "target_type": enumProp(["app", "module_dylib", "framework", "swift_tests"], "Build target kind."),
+                            "target_type": enumProp(["app", "module_dylib", "framework", "swift_tests", "python", "web_app"], "Build target kind."),
                             "marketing_version": prop("string", "CFBundleShortVersionString (e.g. '1.0')."),
                             "build_number": prop("integer", "CFBundleVersion (1-99999)."),
                             "custom_compilation_conditions": .object([
@@ -201,6 +201,9 @@ enum LCAgentExtendedDevTools {
                             ]),
                             "max_compile_jobs": prop("integer", "Per-project max parallel compile jobs (0 = inherit global, 1-4)."),
                             "low_memory_mode": prop("boolean", "Per-project low-memory mode (disables -g & WMO to prevent Jetsam OOM)."),
+                            "linux_container_id": prop("string", "Preferred Linux OS container ID for python/web_app targets ('' = auto)."),
+                            "linux_entry_command": prop("string", "Custom Linux launch command for python/web_app targets ('' = auto)."),
+                            "linux_dev_port": prop("integer", "Optional TCP dev server port (1-65535; 0 = auto) for python/web_app targets."),
                             "preferred_backend": enumProp(["auto", "on_device", "remote_builder", "custom"], "Preferred compiler backend."),
                             "remote_builder_url": prop("string", "Remote builder URL (https or LAN http; '' clears)."),
                             "remote_builder_auth_mode": enumProp(["none", "bearer", "xAPIKey", "customHeader"], "Remote builder auth mode."),
@@ -884,7 +887,7 @@ enum LCAgentExtendedDevTools {
             case "target_type":
                 guard let raw = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                       let parsed = LCStudioTargetType(rawValue: raw) else {
-                    errors.append("target_type: expected 'app', 'module_dylib', 'framework', or 'swift_tests'.")
+                    errors.append("target_type: expected 'app', 'module_dylib', 'framework', 'swift_tests', 'python', or 'web_app'.")
                     continue
                 }
                 let before = settings.targetType.rawValue
@@ -1089,6 +1092,39 @@ enum LCAgentExtendedDevTools {
                 let before = settings.lowMemoryMode
                 settings.lowMemoryMode = flag
                 changes.append("low_memory_mode: \(before) -> \(flag)")
+
+            case "linux_container_id":
+                guard let raw = value.stringValue else {
+                    errors.append("linux_container_id: expected string ('' = auto).")
+                    continue
+                }
+                let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                settings.linuxContainerId = cleaned.isEmpty ? nil : cleaned
+                changes.append("linux_container_id: \(cleaned.isEmpty ? "auto" : cleaned)")
+
+            case "linux_entry_command":
+                guard let raw = value.stringValue else {
+                    errors.append("linux_entry_command: expected string ('' = auto).")
+                    continue
+                }
+                let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                settings.linuxEntryCommand = cleaned.isEmpty ? nil : cleaned
+                changes.append("linux_entry_command: \(cleaned.isEmpty ? "auto" : cleaned)")
+
+            case "linux_dev_port":
+                guard let raw = value.intValue else {
+                    errors.append("linux_dev_port: expected integer (0 = auto, or 1-65535).")
+                    continue
+                }
+                if raw == 0 {
+                    settings.linuxDevPort = nil
+                    changes.append("linux_dev_port: auto")
+                } else if (1...65535).contains(raw) {
+                    settings.linuxDevPort = raw
+                    changes.append("linux_dev_port: \(raw)")
+                } else {
+                    errors.append("linux_dev_port: must be 0 (auto) or 1-65535.")
+                }
 
             case "preferred_backend":
                 guard let raw = value.stringValue,
@@ -1817,8 +1853,10 @@ enum LCAgentExtendedDevTools {
             launchMode = .installAndMultitask
         case "install_and_debug_studio", "installanddebugstudio", "debug":
             launchMode = .installAndDebugStudio
+        case "run_in_linux", "runinlinux", "linux":
+            launchMode = .runInLinux
         default:
-            return errorOutcome("Invalid mode '\(rawMode)'. Allowed: build_only, install_only, install_and_stage, install_and_multitask, install_and_debug_studio.")
+            return errorOutcome("Invalid mode '\(rawMode)'. Allowed: build_only, install_only, install_and_stage, install_and_multitask, install_and_debug_studio, run_in_linux.")
         }
 
         let rawConfig = trimmedArg(args, "configuration").lowercased()
@@ -2363,6 +2401,8 @@ enum LCAgentExtendedDevTools {
             case .framework:
                 resolvedArtifact = "framework"
             case .swiftTests:
+                resolvedArtifact = "project_zip"
+            case .python, .webApp:
                 resolvedArtifact = "project_zip"
             }
         } else {
