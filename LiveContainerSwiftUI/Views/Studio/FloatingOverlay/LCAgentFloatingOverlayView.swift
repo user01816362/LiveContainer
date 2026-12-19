@@ -535,8 +535,7 @@ struct LCAgentFloatingOverlayView: View {
                 },
                 onOpenDump: { _ in
                     overlayManager.setExpanded(false)
-                    sharedModel.activeStudioSection = .dumps
-                    sharedModel.isStudioPresented = true
+                    sharedModel.openStudio(section: .dumps)
                 },
                 presentationMode: .floatingOverlay
             )

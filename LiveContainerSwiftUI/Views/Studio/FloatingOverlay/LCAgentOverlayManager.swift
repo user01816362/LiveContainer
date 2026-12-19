@@ -195,9 +195,7 @@ final class LCAgentOverlayManager {
         setExpanded(false)
         releaseKeyWindowToPrimaryHost()
 
-        let model = DataManager.shared.model
-        model.activeStudioSection = .agent
-        model.isStudioPresented = true
+        DataManager.shared.model.openStudio(section: .agent)
     }
 
     // MARK: - Single-Window Overlay Plumbing
@@ -229,17 +227,14 @@ final class LCAgentOverlayManager {
         host.view.isOpaque = false
         host.safeAreaRegions = .all
 
-        if let rootVC = primaryWindow.rootViewController {
-            rootVC.addChild(host)
-            hostView.addSubview(host.view)
-            host.view.frame = hostView.bounds
-            host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            host.didMove(toParent: rootVC)
-        } else {
-            hostView.addSubview(host.view)
-            host.view.frame = hostView.bounds
-            host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        }
+        // Mount `host.view` inside `hostView` without attaching `host` as a child of
+        // `primaryWindow.rootViewController` (mirroring MultitaskDockManager).
+        // `hostView` is added directly onto `primaryWindow` as a sibling of `rootVC.view`
+        // and any fullScreenCover `UITransitionView`; calling `rootVC.addChild(host)`
+        // causes UIKit to raise `UIViewControllerHierarchyInconsistency` on `addSubview`.
+        hostView.addSubview(host.view)
+        host.view.frame = hostView.bounds
+        host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
 
         primaryWindow.addSubview(hostView)
         bringHostViewToFrontIfSafe(hostView, in: primaryWindow)
@@ -251,9 +246,16 @@ final class LCAgentOverlayManager {
 
     private func detachOverlayHierarchy() {
         if let host = hostingController {
-            host.willMove(toParent: nil)
-            host.view.removeFromSuperview()
-            host.removeFromParent()
+            if host.presentedViewController != nil {
+                host.dismiss(animated: false)
+            }
+            if host.parent != nil {
+                host.willMove(toParent: nil)
+                host.view.removeFromSuperview()
+                host.removeFromParent()
+            } else {
+                host.view.removeFromSuperview()
+            }
             hostingController = nil
         }
         if let hostView = overlayHostView {
@@ -292,6 +294,9 @@ final class LCAgentOverlayManager {
     private func bringHostViewToFrontIfSafe(_ hostView: LCAgentOverlayHostView, in window: UIWindow) {
         let model = DataManager.shared.model
         if model.isStudioPresented {
+            return
+        }
+        if let overlayPresented = hostingController?.presentedViewController, !overlayPresented.isBeingDismissed {
             return
         }
         // Keep the floating overlay above LCBuilderHubView (and Framed Debug Studio) fullScreenCover

@@ -165,24 +165,46 @@ class SharedModel: ObservableObject {
         if let filePath { builderRequestedFilePath = filePath }
         if let line { builderRequestedLine = line }
         activeBuilderTab = tab
+        let wasStudioPresented = isStudioPresented
         isStudioPresented = false
-        isBuilderPresented = true
+        if wasStudioPresented {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                self?.isBuilderPresented = true
+            }
+        } else {
+            isBuilderPresented = true
+        }
     }
 
-    func openAgent(prompt: String? = nil, floating: Bool = false) {
+    func openStudio(section: LCStudioSection = .agent, prompt: String? = nil) {
         if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             studioInitialPrompt = prompt
         }
+        activeStudioSection = section
+        let wasBuilderPresented = isBuilderPresented
+        isBuilderPresented = false
+        if wasBuilderPresented {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                self?.isStudioPresented = true
+            }
+        } else {
+            isStudioPresented = true
+        }
+    }
+
+    func openAgent(prompt: String? = nil, floating: Bool = false) {
+        let trimmedPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
         if floating {
             isStudioPresented = false
             LCAgentOverlayManager.shared.enterUniversalFloatingMode(startExpanded: true)
-            if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let prompt, let trimmedPrompt, !trimmedPrompt.isEmpty {
                 studioInitialPrompt = nil
                 LCAgentSessionManager.shared.sendUserMessage(prompt)
             }
         } else {
-            activeStudioSection = .agent
-            isStudioPresented = true
+            openStudio(section: .agent, prompt: prompt)
         }
     }
     
