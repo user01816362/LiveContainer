@@ -301,8 +301,8 @@ final class LCAppInstaller {
     private static var installLockQueue: [CheckedContinuation<Void, Never>] = []
     private static var isInstallingSerial = false
 
-    private static let minimumUnknownDiskSpaceBytes: Int64 = 150 * 1024 * 1024
-    private static let minimumKnownDiskSpaceBytes: Int64 = 100 * 1024 * 1024
+    private nonisolated static let minimumUnknownDiskSpaceBytes: Int64 = 150 * 1024 * 1024
+    private nonisolated static let minimumKnownDiskSpaceBytes: Int64 = 100 * 1024 * 1024
 
     nonisolated static func requiredDiskSpaceBytes(forExpectedSize expectedBytes: Int64?) -> Int64 {
         if let expectedBytes, expectedBytes > 0 {

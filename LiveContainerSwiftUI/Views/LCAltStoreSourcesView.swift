@@ -954,7 +954,7 @@ enum AltStoreSourceLoader {
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             return formatter
         }()
-        private nonisolated(unsafe) static let shortFormatter: DateFormatter = {
+        private static let shortFormatter: DateFormatter = {
             let formatter = DateFormatter()
             formatter.dateFormat = "yyyy-MM-dd"
             formatter.locale = Locale(identifier: "en_US_POSIX")
