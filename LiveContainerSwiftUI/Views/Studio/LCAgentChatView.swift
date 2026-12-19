@@ -168,6 +168,10 @@ struct LCAgentChatView: View {
                     onOpenSettings: { showSettingsSheet = true },
                     onNewSession: {
                         manager.createNewSession(projectId: manager.activeProjectId)
+                    },
+                    onEnterFloatingMode: {
+                        DataManager.shared.model.isStudioPresented = false
+                        LCAgentOverlayManager.shared.enterUniversalFloatingMode(startExpanded: false)
                     }
                 )
             }
@@ -654,6 +658,7 @@ private struct LCAgentChatHeaderBar: View {
     let onOpenReview: () -> Void
     let onOpenSettings: () -> Void
     let onNewSession: () -> Void
+    let onEnterFloatingMode: () -> Void
 
     var body: some View {
         let trimmedProjectName = LCAgentDisplayHelpers.nonEmpty(activeProjectName)
@@ -706,6 +711,17 @@ private struct LCAgentChatHeaderBar: View {
 
                 // Right Action Cluster (44x44 touch targets)
                 HStack(spacing: 0) {
+                    Button(action: onEnterFloatingMode) {
+                        Image(systemName: "pip.enter")
+                            .font(.subheadline)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Switch to Floating Mode")
+                    .accessibilityShowsLargeContentViewer {
+                        Label("Floating Mode", systemImage: "pip.enter")
+                    }
+
                     if horizontalSizeClass == .regular {
                         Button(action: onOpenSessions) {
                             Image(systemName: "clock")

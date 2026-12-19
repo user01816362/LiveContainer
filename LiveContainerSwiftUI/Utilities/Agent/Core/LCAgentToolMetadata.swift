@@ -94,8 +94,8 @@ enum LCAgentToolMetadata {
         "edit_file": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
         "delete_file": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
         "update_project_notes": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
-        "build_project": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
         "studio_manage": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
+        "sdk_manage": Classification(executionMode: .serialMutating, group: .studioIDE, deferLoading: true),
         "apple_docs_lookup": Classification(executionMode: .parallelReadOnly, group: .studioIDE, deferLoading: true)
     ]
 
@@ -107,7 +107,8 @@ enum LCAgentToolMetadata {
         "downloads_manage": ["list"],
         "livecontainer_settings": ["get", "sort_get"],
         "container_profile_manage": ["get", "audit", "telemetry", "list_catalog", "list_presets", "export_presets_json"],
-        "studio_manage": ["get_settings", "toolchain_status", "diagnostics", "sdk_list"],
+        "studio_manage": ["get_settings", "toolchain_status", "diagnostics"],
+        "sdk_manage": ["list"],
         "dumps_manage": ["list_headers"],
         "binary_patch_macho": ["list_revisions"],
         "debug_script": ["list"],
@@ -168,11 +169,23 @@ enum LCAgentToolMetadata {
         guard let readActions = readOnlyActionsByTool[call.name] else {
             return .serialMutating
         }
-        let action = (call.decodedArguments()?["action"]?.stringValue ?? "")
+        let decodedArgs = call.decodedArguments()
+        let action = (decodedArgs?["action"]?.stringValue ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         if action.isEmpty && call.name == "update_project_notes" {
             return .parallelReadOnly
+        }
+        if call.name == "studio_manage" {
+            if action == "cache_manage" {
+                let cacheAction = (decodedArgs?["cache_action"]?.stringValue ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                return cacheAction == "status" ? .parallelReadOnly : .serialMutating
+            }
+            if action == "sdk_list" {
+                return .parallelReadOnly
+            }
         }
         return readActions.contains(action) ? .parallelReadOnly : .serialMutating
     }

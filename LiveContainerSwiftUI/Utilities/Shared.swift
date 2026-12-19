@@ -149,6 +149,42 @@ class SharedModel: ObservableObject {
     @Published var activeStudioSection: LCStudioSection = .agent
     @Published var studioInitialPrompt: String? = nil
     @Published var activeDebugManager: LCDebugStudioManager? = nil
+    @Published var isBuilderPresented: Bool = false
+    @Published var activeBuilderTab: LCBuilderTab = .projects
+    @Published var builderRequestedProjectId: String? = nil
+    @Published var builderRequestedFilePath: String? = nil
+    @Published var builderRequestedLine: Int? = nil
+
+    func openBuilder(
+        tab: LCBuilderTab = .projects,
+        projectId: String? = nil,
+        filePath: String? = nil,
+        line: Int? = nil
+    ) {
+        if let projectId { builderRequestedProjectId = projectId }
+        if let filePath { builderRequestedFilePath = filePath }
+        if let line { builderRequestedLine = line }
+        activeBuilderTab = tab
+        isStudioPresented = false
+        isBuilderPresented = true
+    }
+
+    func openAgent(prompt: String? = nil, floating: Bool = false) {
+        if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            studioInitialPrompt = prompt
+        }
+        if floating {
+            isStudioPresented = false
+            LCAgentOverlayManager.shared.enterUniversalFloatingMode(startExpanded: true)
+            if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                studioInitialPrompt = nil
+                LCAgentSessionManager.shared.sendUserMessage(prompt)
+            }
+        } else {
+            activeStudioSection = .agent
+            isStudioPresented = true
+        }
+    }
     
     static let isPhone: Bool = {
         UIDevice.current.userInterfaceIdiom == .phone

@@ -8,11 +8,15 @@
 
 import Foundation
 
-// MARK: - Studio Navigation
+// MARK: - Studio & Builder Navigation
+
+enum LCBuilderTab: String, CaseIterable, Identifiable, Hashable, Codable, Sendable {
+    case projects, editor, console, sdks, settings
+    var id: String { rawValue }
+}
 
 enum LCStudioSection: String, CaseIterable, Identifiable, Codable, Sendable {
     case agent
-    case ide
     case dumps
 
     var id: String { rawValue }
@@ -21,8 +25,6 @@ enum LCStudioSection: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .agent:
             return "Agent"
-        case .ide:
-            return "IDE"
         case .dumps:
             return "Dumps"
         }
@@ -32,8 +34,6 @@ enum LCStudioSection: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .agent:
             return "sparkles"
-        case .ide:
-            return "chevron.left.forwardslash.chevron.right"
         case .dumps:
             return "cpu"
         }
@@ -1688,19 +1688,25 @@ struct LCAgentStatusSummary: Equatable, Sendable {
     let detailText: String
     let hasPendingQuestions: Bool
     let sessionTitle: String
+    var liveResponseSnippet: String = ""
+    var lastAssistantSnippet: String = ""
 
     init(
         isRunning: Bool,
         phaseText: String,
         detailText: String,
         hasPendingQuestions: Bool,
-        sessionTitle: String
+        sessionTitle: String,
+        liveResponseSnippet: String = "",
+        lastAssistantSnippet: String = ""
     ) {
         self.isRunning = isRunning
         self.phaseText = phaseText
         self.detailText = detailText
         self.hasPendingQuestions = hasPendingQuestions
         self.sessionTitle = sessionTitle
+        self.liveResponseSnippet = liveResponseSnippet
+        self.lastAssistantSnippet = lastAssistantSnippet
     }
 
     static let idle = LCAgentStatusSummary(
@@ -1708,7 +1714,9 @@ struct LCAgentStatusSummary: Equatable, Sendable {
         phaseText: "Idle",
         detailText: "",
         hasPendingQuestions: false,
-        sessionTitle: ""
+        sessionTitle: "",
+        liveResponseSnippet: "",
+        lastAssistantSnippet: ""
     )
 }
 

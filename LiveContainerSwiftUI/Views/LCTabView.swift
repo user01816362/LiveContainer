@@ -18,6 +18,7 @@ struct LCTabView: View {
     @EnvironmentObject var downloadManager: LCDownloadManager
     @ObservedObject var sourcesViewModel = AltStoreSourcesViewModel.shared
     private let agentManager = LCAgentSessionManager.shared
+    private let overlayManager = LCAgentOverlayManager.shared
     @State private var studioDetent: PresentationDetent = .medium
     @State private var shouldToggleMainWindowOpen = false
     @State private var lastPresentedDownloadRequest: LCPendingDownloadPreInstallRequest?
@@ -28,7 +29,7 @@ struct LCTabView: View {
     let pub = NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)
 
     private var isAgentBottomAccessoryEnabled: Bool {
-        agentManager.statusSummary.isRunning || agentManager.statusSummary.hasPendingQuestions
+        !overlayManager.isPresented && (agentManager.statusSummary.isRunning || agentManager.statusSummary.hasPendingQuestions)
     }
 
     private var availableStudioDetents: Set<PresentationDetent> {
@@ -107,6 +108,19 @@ struct LCTabView: View {
                 agentManager.ensureLoaded()
                 if sharedModel.activeStudioSection != .agent || agentManager.statusSummary.hasPendingQuestions {
                     studioDetent = .large
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $sharedModel.isBuilderPresented) {
+            LCBuilderHubView()
+        }
+        .onChange(of: sharedModel.isBuilderPresented) { _, isPresented in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                LCAgentOverlayManager.shared.bringToFrontIfNeeded()
+            }
+            if isPresented {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    LCAgentOverlayManager.shared.bringToFrontIfNeeded()
                 }
             }
         }
@@ -276,14 +290,53 @@ struct LCTabView: View {
         case "source":
             sharedModel.selectedTab = .sources
             sharedModel.deepLink = url
+        case "builder":
+            var tab: LCBuilderTab = .projects
+            var projectId: String? = nil
+            var filePath: String? = nil
+            var line: Int? = nil
+            if let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                let queryItems = components.queryItems ?? []
+                if let tabRaw = queryItems.first(where: { $0.name.lowercased() == "tab" })?.value?.lowercased(),
+                   let parsedTab = LCBuilderTab(rawValue: tabRaw) {
+                    tab = parsedTab
+                }
+                projectId = queryItems.first(where: {
+                    let name = $0.name.lowercased()
+                    return name == "projectid" || name == "project"
+                })?.value
+                filePath = queryItems.first(where: {
+                    let name = $0.name.lowercased()
+                    return name == "filepath" || name == "file"
+                })?.value
+                if let lineRaw = queryItems.first(where: { $0.name.lowercased() == "line" })?.value {
+                    line = Int(lineRaw)
+                }
+                if filePath != nil && queryItems.first(where: { $0.name.lowercased() == "tab" }) == nil {
+                    tab = .editor
+                }
+            }
+            sharedModel.openBuilder(tab: tab, projectId: projectId, filePath: filePath, line: line)
         case "agent", "studio":
             if let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
                 let queryItems = components.queryItems ?? []
                 if let sectionRaw = queryItems.first(where: { $0.name.lowercased() == "section" })?.value?.lowercased() {
                     switch sectionRaw {
-                    case "ide":
-                        sharedModel.activeStudioSection = .ide
-                        studioDetent = .large
+                    case "ide", "builder":
+                        let projectId = queryItems.first(where: {
+                            let name = $0.name.lowercased()
+                            return name == "projectid" || name == "project"
+                        })?.value
+                        let filePath = queryItems.first(where: {
+                            let name = $0.name.lowercased()
+                            return name == "filepath" || name == "file"
+                        })?.value
+                        sharedModel.openBuilder(
+                            tab: filePath != nil ? .editor : .projects,
+                            projectId: projectId,
+                            filePath: filePath
+                        )
+                        return
                     case "dumps":
                         sharedModel.activeStudioSection = .dumps
                         studioDetent = .large
@@ -293,8 +346,13 @@ struct LCTabView: View {
                 } else {
                     sharedModel.activeStudioSection = .agent
                 }
-                if let prompt = queryItems.first(where: { $0.name.lowercased() == "prompt" })?.value,
-                   !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let prompt = queryItems.first(where: { $0.name.lowercased() == "prompt" })?.value
+                let floatingRaw = queryItems.first(where: { $0.name.lowercased() == "floating" })?.value?.lowercased()
+                if floatingRaw == "1" || floatingRaw == "true" {
+                    sharedModel.openAgent(prompt: prompt, floating: true)
+                    return
+                }
+                if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     sharedModel.studioInitialPrompt = prompt
                 }
             } else {

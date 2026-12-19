@@ -9,6 +9,7 @@
 //  managing per-SDK module caches, and resolving deployment targets.
 //
 
+import CryptoKit
 import Foundation
 import Observation
 
@@ -33,6 +34,8 @@ final class LCSDKManager {
     private(set) var isImporting = false
     private(set) var importStatus = ""
     private(set) var importProgress: Double = 0
+    private(set) var isDownloadPaused: Bool = false
+    private(set) var activeDownloadURL: String? = nil
     var lastError: String?
 
     /// Concise shell script users can run on a Mac with Xcode 27 installed to
@@ -54,6 +57,7 @@ final class LCSDKManager {
     @ObservationIgnored private static let defaultSDKVersionKey = "LCStudio.DefaultSDKVersion"
     @ObservationIgnored private static let fallbackDeploymentTargets = ["16.0", "17.0", "18.0", "26.0", "27.0"]
     @ObservationIgnored private var currentImportCancelHandler: (@Sendable () -> Void)?
+    @ObservationIgnored private var activeDownloadController: LCSDKDownloadController?
 
     // MARK: - Initialization
 
@@ -171,7 +175,254 @@ final class LCSDKManager {
     }
 
     func cancelImport() {
+        isDownloadPaused = false
+        activeDownloadController?.cancel()
         currentImportCancelHandler?()
+    }
+
+    func pauseDownload() {
+        guard isImporting, let controller = activeDownloadController, !isDownloadPaused else { return }
+        isDownloadPaused = true
+        importStatus = "Download paused"
+        controller.pause()
+    }
+
+    func resumeDownload() {
+        guard isImporting, let controller = activeDownloadController, isDownloadPaused else { return }
+        isDownloadPaused = false
+        importStatus = "Resuming SDK download…"
+        controller.resume()
+    }
+
+    // MARK: - HTTPS SDK Download (Archive & Range-Index Manifest) + Export
+
+    func downloadSDK(
+        from url: URL,
+        expectedSHA256: String? = nil,
+        progressHandler: (@MainActor @Sendable (Double, String) -> Void)? = nil
+    ) async throws -> LCInstalledSDK {
+        guard !isImporting else {
+            throw LCSDKManagerError.extractionFailed("Another SDK import or download is already in progress.")
+        }
+
+        let validatedURL: URL
+        do {
+            validatedURL = try LCAgentEndpointValidator.validate(url.absoluteString)
+        } catch {
+            throw LCSDKManagerError.networkError(error.localizedDescription)
+        }
+
+        isImporting = true
+        isDownloadPaused = false
+        activeDownloadURL = validatedURL.absoluteString
+        importStatus = "Connecting to \(validatedURL.host ?? validatedURL.lastPathComponent)…"
+        importProgress = 0.01
+        lastError = nil
+        progressHandler?(0.01, importStatus)
+
+        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "LCSDKDownload-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        let downloadedFileURL = workDir.appendingPathComponent(
+            validatedURL.lastPathComponent.isEmpty ? "sdk-download.bin" : validatedURL.lastPathComponent
+        )
+        let progressBox = LCSDKProgressBox()
+
+        defer {
+            isImporting = false
+            isDownloadPaused = false
+            activeDownloadURL = nil
+            activeDownloadController = nil
+            currentImportCancelHandler = nil
+            try? FileManager.default.removeItem(at: workDir)
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+            let controller = LCSDKDownloadController(
+                url: validatedURL,
+                destinationURL: downloadedFileURL,
+                onProgress: { [weak self] fraction, written, expected in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isImporting, !self.isDownloadPaused else { return }
+                        let mapped = 0.02 + max(0, min(1, fraction)) * 0.48
+                        let writtenMB = Double(written) / Double(1024 * 1024)
+                        let status: String
+                        if expected > 0 {
+                            let expectedMB = Double(expected) / Double(1024 * 1024)
+                            status = String(format: "Downloading SDK… %.1f / %.1f MB", writtenMB, expectedMB)
+                        } else {
+                            status = String(format: "Downloading SDK… %.1f MB", writtenMB)
+                        }
+                        self.importProgress = mapped
+                        self.importStatus = status
+                        progressHandler?(mapped, status)
+                    }
+                }
+            )
+            activeDownloadController = controller
+            currentImportCancelHandler = {
+                progressBox.cancel()
+                controller.cancel()
+            }
+
+            let localFileURL = try await withTaskCancellationHandler {
+                try await controller.start()
+            } onCancel: {
+                controller.cancel()
+            }
+            activeDownloadController = nil
+            isDownloadPaused = false
+
+            try Task.checkCancellation()
+
+            // Optional streaming SHA-256 verification.
+            if let expected = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !expected.isEmpty {
+                importProgress = 0.52
+                importStatus = "Verifying SHA-256 checksum…"
+                progressHandler?(0.52, importStatus)
+                let actual = try await Task.detached(priority: .userInitiated) {
+                    try LCSDKImportPipeline.sha256Hex(ofFileAt: localFileURL)
+                }.value
+                guard actual.lowercased() == expected else {
+                    throw LCSDKManagerError.invalidArchive(
+                        "SHA-256 verification failed (expected \(expected.prefix(12))…, got \(actual.prefix(12))…)."
+                    )
+                }
+            }
+
+            let sdksRootURL = LCPath.studioSDKsPath
+            let installed: LCInstalledSDK
+
+            if let manifest = LCSDKImportPipeline.decodeRangeIndexIfPresent(at: localFileURL) {
+                importProgress = 0.55
+                importStatus = "Downloading iOS \(manifest.sdkVersion) SDK via range index…"
+                progressHandler?(0.55, importStatus)
+
+                let rangeTask = Task<LCInstalledSDK, Error>.detached(priority: .userInitiated) {
+                    try await LCSDKImportPipeline.importRangeIndex(
+                        manifest: manifest,
+                        into: sdksRootURL,
+                        onStage: { [weak self] progress, status in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isImporting else { return }
+                                self.importProgress = progress
+                                self.importStatus = status
+                                progressHandler?(progress, status)
+                            }
+                        }
+                    )
+                }
+                currentImportCancelHandler = { rangeTask.cancel() }
+                installed = try await withTaskCancellationHandler {
+                    try await rangeTask.value
+                } onCancel: {
+                    rangeTask.cancel()
+                }
+            } else {
+                let tickerTask = Task { @MainActor [weak self] in
+                    while !Task.isCancelled {
+                        guard let self, self.isImporting else { break }
+                        if progressBox.isExtracting {
+                            let mapped = 0.54 + max(0, min(1, progressBox.fractionCompleted)) * 0.24
+                            self.importProgress = mapped
+                            progressHandler?(mapped, self.importStatus)
+                        }
+                        try? await Task.sleep(for: .milliseconds(120))
+                    }
+                }
+                defer { tickerTask.cancel() }
+
+                let archiveTask = Task.detached(priority: .userInitiated) {
+                    try LCSDKImportPipeline.importArchive(
+                        from: localFileURL,
+                        into: sdksRootURL,
+                        progressBox: progressBox,
+                        sourceKind: "download",
+                        onStage: { [weak self] stageProgress, status in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isImporting else { return }
+                                let mapped = 0.52 + max(0, min(1, stageProgress)) * 0.46
+                                self.importProgress = mapped
+                                self.importStatus = status
+                                progressHandler?(mapped, status)
+                            }
+                        }
+                    )
+                }
+                currentImportCancelHandler = {
+                    progressBox.cancel()
+                    archiveTask.cancel()
+                }
+                installed = try await withTaskCancellationHandler {
+                    try await archiveTask.value
+                } onCancel: {
+                    progressBox.cancel()
+                    archiveTask.cancel()
+                }
+            }
+
+            reloadSDKs()
+            if !installedSDKs.contains(where: { $0.version == defaultSDKVersion }) {
+                setDefaultSDK(installed.version)
+            }
+            importProgress = 1.0
+            importStatus = "Installed \(installed.displayName)"
+            progressHandler?(1.0, importStatus)
+            return installed
+        } catch is CancellationError {
+            importStatus = ""
+            importProgress = 0
+            throw CancellationError()
+        } catch {
+            lastError = error.localizedDescription
+            importStatus = ""
+            importProgress = 0
+            throw error
+        }
+    }
+
+    func exportSDK(version: String) async throws -> URL {
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let sdk = installedSDKs.first(where: { $0.version == trimmed }) else {
+            throw LCSDKManagerError.notFound("iOS \(trimmed) SDK is not installed.")
+        }
+
+        let sanitizedVer = LCSDKImportPipeline.sanitizeVersionToken(sdk.version)
+        let sdkRootPath = sdk.rootPath
+
+        return try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager()
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: sdkRootPath, isDirectory: &isDir), isDir.boolValue else {
+                throw LCSDKManagerError.notFound("SDK directory missing for iOS \(sdk.version).")
+            }
+
+            let fileName = "iPhoneOS\(sanitizedVer).sdk.zip"
+            let exportURL = try lcExportArtifactFileURL(fileName: fileName, fileManager: fm)
+            if fm.fileExists(atPath: exportURL.path) {
+                try fm.removeItem(at: exportURL)
+            }
+
+            let mappings: [[String: Any]] = [[
+                "sourcePath": sdkRootPath,
+                "archivePrefix": "iPhoneOS\(sanitizedVer).sdk",
+                "skipSymlinks": false,
+                "excludedNames": [LCSDKImportPipeline.metadataFilename, ".DS_Store"],
+            ]]
+            if let archiveError = LCCreateZipArchive(exportURL.path, mappings) {
+                try? fm.removeItem(at: exportURL)
+                throw LCSDKManagerError.extractionFailed("Failed to export SDK archive: \(archiveError)")
+            }
+            guard fm.fileExists(atPath: exportURL.path) else {
+                throw LCSDKManagerError.extractionFailed("Exported SDK archive was not created.")
+            }
+            return exportURL
+        }.value
     }
 
     // MARK: - Legal SDK Import (Archive & Folder)
@@ -445,6 +696,221 @@ private final class LCSDKProgressBox: @unchecked Sendable {
     }
 }
 
+// MARK: - Streaming Pause/Resume Download Controller
+
+private final class LCSDKDownloadController: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let originalURL: URL
+    private let destinationURL: URL
+    private let onProgress: @Sendable (Double, Int64, Int64) -> Void
+
+    private var session: URLSession?
+    private var activeTask: URLSessionDownloadTask?
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var resumeData: Data?
+    private var isPausing = false
+    private var isCancelled = false
+    private var isFinished = false
+
+    init(
+        url: URL,
+        destinationURL: URL,
+        onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void
+    ) {
+        self.originalURL = url
+        self.destinationURL = destinationURL
+        self.onProgress = onProgress
+        super.init()
+    }
+
+    func start() async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            let config = URLSessionConfiguration.ephemeral
+            config.waitsForConnectivity = true
+            config.timeoutIntervalForRequest = 60
+            config.timeoutIntervalForResource = 3600
+            config.httpAdditionalHeaders = [
+                "User-Agent": "LiveContainerStudio/1.0 (iOS; LiveContainer)"
+            ]
+
+            let queue = OperationQueue()
+            queue.maxConcurrentOperationCount = 1
+            let createdSession = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+            let downloadTask = createdSession.downloadTask(with: originalURL)
+
+            lock.lock()
+            if isCancelled {
+                lock.unlock()
+                createdSession.invalidateAndCancel()
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            self.session = createdSession
+            self.activeTask = downloadTask
+            self.continuation = continuation
+            lock.unlock()
+
+            downloadTask.resume()
+        }
+    }
+
+    func pause() {
+        lock.lock()
+        guard !isFinished, !isCancelled, let task = activeTask else {
+            lock.unlock()
+            return
+        }
+        isPausing = true
+        activeTask = nil
+        lock.unlock()
+
+        task.cancel { [weak self] data in
+            guard let self else { return }
+            self.lock.lock()
+            if let data, !data.isEmpty {
+                self.resumeData = data
+            }
+            self.lock.unlock()
+        }
+    }
+
+    func resume() {
+        lock.lock()
+        guard !isFinished, !isCancelled, let session else {
+            lock.unlock()
+            return
+        }
+        isPausing = false
+        let saved = resumeData
+        resumeData = nil
+        let newTask: URLSessionDownloadTask
+        if let saved, !saved.isEmpty {
+            newTask = session.downloadTask(withResumeData: saved)
+        } else {
+            newTask = session.downloadTask(with: originalURL)
+        }
+        activeTask = newTask
+        lock.unlock()
+
+        newTask.resume()
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        isPausing = false
+        let task = activeTask
+        activeTask = nil
+        let sess = session
+        session = nil
+        resumeData = nil
+        let cont = finishLocked()
+        lock.unlock()
+
+        task?.cancel()
+        sess?.invalidateAndCancel()
+        cont?.resume(throwing: CancellationError())
+    }
+
+    private func finishLocked() -> CheckedContinuation<URL, Error>? {
+        guard !isFinished else { return nil }
+        isFinished = true
+        let cont = continuation
+        continuation = nil
+        return cont
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        let fraction: Double
+        if totalBytesExpectedToWrite > 0 {
+            fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        } else {
+            fraction = min(0.95, Double(totalBytesWritten) / Double(80 * 1024 * 1024))
+        }
+        onProgress(fraction, totalBytesWritten, totalBytesExpectedToWrite)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        if let http = downloadTask.response as? HTTPURLResponse,
+           !(200...299).contains(http.statusCode) {
+            lock.lock()
+            let sess = self.session
+            self.session = nil
+            self.activeTask = nil
+            let cont = finishLocked()
+            lock.unlock()
+            sess?.invalidateAndCancel()
+            cont?.resume(throwing: LCSDKManagerError.networkError("Server returned HTTP \(http.statusCode) for \(originalURL.lastPathComponent)."))
+            return
+        }
+
+        let fm = FileManager()
+        do {
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+            try fm.moveItem(at: location, to: destinationURL)
+
+            lock.lock()
+            let sess = self.session
+            self.session = nil
+            self.activeTask = nil
+            let cont = finishLocked()
+            lock.unlock()
+            sess?.finishTasksAndInvalidate()
+            cont?.resume(returning: destinationURL)
+        } catch {
+            lock.lock()
+            let sess = self.session
+            self.session = nil
+            self.activeTask = nil
+            let cont = finishLocked()
+            lock.unlock()
+            sess?.invalidateAndCancel()
+            cont?.resume(throwing: LCSDKManagerError.extractionFailed("Failed to save downloaded SDK: \(error.localizedDescription)"))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let error else { return }
+        let nsErr = error as NSError
+
+        lock.lock()
+        if isPausing && !isCancelled {
+            if resumeData == nil,
+               let fallbackData = nsErr.userInfo[NSURLSessionDownloadTaskResumeData] as? Data,
+               !fallbackData.isEmpty {
+                resumeData = fallbackData
+            }
+            lock.unlock()
+            return
+        }
+        let cancelled = isCancelled || (error as? URLError)?.code == .cancelled
+        let sess = self.session
+        self.session = nil
+        self.activeTask = nil
+        let cont = finishLocked()
+        lock.unlock()
+
+        sess?.invalidateAndCancel()
+        if cancelled {
+            cont?.resume(throwing: CancellationError())
+        } else {
+            cont?.resume(throwing: LCSDKManagerError.networkError(error.localizedDescription))
+        }
+    }
+}
+
 // MARK: - Nonisolated SDK Import & Metadata Pipeline
 
 private enum LCSDKImportPipeline: Sendable {
@@ -472,6 +938,7 @@ private enum LCSDKImportPipeline: Sendable {
         from zipURL: URL,
         into sdksRootURL: URL,
         progressBox: LCSDKProgressBox,
+        sourceKind: String = "archive",
         onStage: @Sendable (Double, String) -> Void
     ) throws -> LCInstalledSDK {
         try Task.checkCancellation()
@@ -526,9 +993,131 @@ private enum LCSDKImportPipeline: Sendable {
             from: sdkRoot,
             moveSource: true,
             into: sdksRootURL,
-            sourceKind: "archive",
+            sourceKind: sourceKind,
             fileManager: fm,
             onStage: onStage
+        )
+    }
+
+    // MARK: - Range Index Manifest Import & SHA-256 Helper
+
+    static func sha256Hex(ofFileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = try handle.read(upToCount: 65_536) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func decodeRangeIndexIfPresent(at fileURL: URL) -> LCSDKIndexManifest? {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0, size <= 32 * 1024 * 1024,
+              let data = try? Data(contentsOf: fileURL),
+              let firstNonWS = data.first(where: { $0 != 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D }),
+              firstNonWS == UInt8(ascii: "{") else {
+            return nil
+        }
+        guard let manifest = try? JSONDecoder().decode(LCSDKIndexManifest.self, from: data),
+              !manifest.sdkVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !manifest.xipURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !manifest.files.isEmpty else {
+            return nil
+        }
+        return manifest
+    }
+
+    static func importRangeIndex(
+        manifest: LCSDKIndexManifest,
+        into sdksRootURL: URL,
+        onStage: @Sendable (Double, String) -> Void
+    ) async throws -> LCInstalledSDK {
+        try Task.checkCancellation()
+        let xipURL: URL
+        do {
+            xipURL = try LCAgentEndpointValidator.validate(manifest.xipURL)
+        } catch {
+            throw LCSDKManagerError.invalidIndex("Invalid xipURL in manifest: \(error.localizedDescription)")
+        }
+
+        let fm = FileManager()
+        let workDir = fm.temporaryDirectory.appendingPathComponent("LCSDKRange-\(UUID().uuidString)", isDirectory: true)
+        let stageRoot = workDir.appendingPathComponent("iPhoneOS\(sanitizeVersionToken(manifest.sdkVersion)).sdk", isDirectory: true)
+        try fm.createDirectory(at: stageRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 60
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        let totalCount = max(1, manifest.files.count)
+        let canonicalRoot = stageRoot.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+
+        for (idx, entry) in manifest.files.enumerated() {
+            try Task.checkCancellation()
+            let cleanRel = entry.path.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !cleanRel.isEmpty,
+                  !cleanRel.contains(".."),
+                  !cleanRel.contains("\0"),
+                  entry.offset >= 0,
+                  entry.length >= 0 else {
+                throw LCSDKManagerError.invalidIndex("Unsafe or invalid range entry '\(entry.path)'.")
+            }
+
+            let destURL = stageRoot.appendingPathComponent(cleanRel).standardizedFileURL
+            guard destURL.path.hasPrefix(rootPrefix) else {
+                throw LCSDKManagerError.invalidIndex("Path traversal blocked for '\(entry.path)'.")
+            }
+            try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+            let payload: Data
+            if entry.length == 0 {
+                payload = Data()
+            } else {
+                let endByte = entry.offset + entry.length - 1
+                var req = URLRequest(url: xipURL)
+                req.setValue("bytes=\(entry.offset)-\(endByte)", forHTTPHeaderField: "Range")
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode),
+                      Int64(data.count) == entry.length else {
+                    throw LCSDKManagerError.networkError("Range fetch failed for '\(cleanRel)'.")
+                }
+                payload = data
+            }
+
+            let expectedHash = entry.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !expectedHash.isEmpty {
+                let actualHash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+                guard actualHash == expectedHash else {
+                    throw LCSDKManagerError.invalidIndex("SHA-256 mismatch for '\(cleanRel)'.")
+                }
+            }
+
+            try payload.write(to: destURL, options: .atomic)
+
+            if idx == 0 || idx % 25 == 0 || idx == totalCount - 1 {
+                let frac = Double(idx + 1) / Double(totalCount)
+                onStage(0.55 + frac * 0.25, "Fetching SDK files (\(idx + 1)/\(totalCount))…")
+            }
+        }
+
+        let sdkRoot = locateSDKRoot(in: workDir, fileManager: fm) ?? stageRoot
+        return try finalizeSDKInstall(
+            from: sdkRoot,
+            moveSource: true,
+            into: sdksRootURL,
+            sourceKind: "range-index",
+            fileManager: fm,
+            onStage: { stageP, msg in
+                onStage(0.80 + max(0, min(1, stageP)) * 0.19, msg)
+            }
         )
     }
 

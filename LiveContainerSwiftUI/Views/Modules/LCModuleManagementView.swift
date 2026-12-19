@@ -232,8 +232,13 @@ private struct LCManagedModuleFolderView: View {
             ToolbarItem(placement: .topBarLeading) {
                 if let destinationMode, isRoot {
                     Button("lc.common.close".loc, action: destinationMode.onClose)
+                } else if isRoot && !isDestinationMode {
+                    LCBuilderTopBarButton {
+                        sharedModel.openBuilder(tab: .projects, projectId: nil, filePath: nil, line: nil)
+                    }
                 }
             }
+            .visibilityPriority(.high)
 
             ToolbarItem(placement: .topBarTrailing) {
                 if let destinationMode {
@@ -269,6 +274,14 @@ private struct LCManagedModuleFolderView: View {
                                 Task { await createNewFolder() }
                             } label: {
                                 Label("lc.moduleView.newFolder".loc, systemImage: "folder.badge.plus")
+                            }
+
+                            Divider()
+
+                            Button {
+                                sharedModel.openBuilder(tab: .projects, projectId: nil, filePath: nil, line: nil)
+                            } label: {
+                                Label("Create Module in Builder…", systemImage: "hammer.circle")
                             }
                         } label: {
                             Label("add", systemImage: "plus")

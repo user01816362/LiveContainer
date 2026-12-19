@@ -247,7 +247,7 @@ struct LCAgentFloatingOverlayView: View {
                     HStack(spacing: 7) {
                         pillStatusIndicator
 
-                        VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 1) {
                             Text(pillPrimaryLabel)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.primary)
@@ -256,7 +256,8 @@ struct LCAgentFloatingOverlayView: View {
                                 Text(subtitle)
                                     .font(.caption2)
                                     .foregroundStyle(pillSubtitleColor)
-                                    .lineLimit(1)
+                                    .lineLimit(pillSubtitleAllowsTwoLines ? 2 : 1)
+                                    .contentTransition(.opacity)
                             }
                         }
                     }
@@ -292,7 +293,7 @@ struct LCAgentFloatingOverlayView: View {
                 .disabled(isPillVoiceFinishing)
                 .accessibilityLabel(isPillVoiceActive ? "Stop Voice Dictation and Send" : "Quick Voice Command")
 
-                // Quick Stop button while Agent is actively running
+                // Quick Stop button while Agent is actively running, or Close Float when pinned idle
                 if status.isRunning {
                     Button {
                         agentManager.cancelRun()
@@ -305,13 +306,40 @@ struct LCAgentFloatingOverlayView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Stop Agent Run")
+                } else if overlayManager.isUserPinnedFloating {
+                    Button {
+                        overlayManager.exitFloatingMode()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 26, height: 26)
+                            .background(Color.primary.opacity(0.08), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close Floating Mode")
                 }
             }
             .padding(.leading, 12)
             .padding(.trailing, 8)
             .padding(.vertical, 6)
-            .frame(maxWidth: 290)
+            .frame(maxWidth: 304)
             .glassEffect(.regular, in: .capsule)
+            .contextMenu {
+                Button("Expand Chat", systemImage: "arrow.up.left.and.arrow.down.right") {
+                    overlayManager.setExpanded(true)
+                }
+                Button("Open Full Chat", systemImage: "macwindow") {
+                    overlayManager.openFullStudio()
+                }
+                Button("Open Builder", systemImage: "hammer") {
+                    sharedModel.openBuilder(tab: sharedModel.activeBuilderTab)
+                }
+                Divider()
+                Button("Close Floating Mode", systemImage: "xmark", role: .destructive) {
+                    overlayManager.exitFloatingMode()
+                }
+            }
             .overlay {
                 if status.hasPendingQuestions {
                     Capsule()
@@ -376,7 +404,7 @@ struct LCAgentFloatingOverlayView: View {
         if status.isRunning {
             return status.phaseText.isEmpty ? "Working…" : status.phaseText
         }
-        return resolvedAppName
+        return pillContextTitle
     }
 
     private var pillSecondaryLabel: String? {
@@ -393,16 +421,45 @@ struct LCAgentFloatingOverlayView: View {
             return pillVoiceError
         }
         if status.hasPendingQuestions {
+            if let prompt = agentManager.pendingQuestions.first?.prompt
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !prompt.isEmpty {
+                return prompt
+            }
             return "Tap to answer"
+        }
+        let liveSnippet = status.liveResponseSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !liveSnippet.isEmpty {
+            return liveSnippet
         }
         if status.isRunning {
             let detail = status.detailText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return detail.isEmpty ? resolvedAppName : detail
+            return detail.isEmpty ? pillContextTitle : detail
+        }
+        let lastSnippet = status.lastAssistantSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !lastSnippet.isEmpty {
+            return lastSnippet
         }
         if let debugManager = activeDebugManager, debugManager.isConnected {
             return "Debug Live · Tap to chat"
         }
-        return "AI Agent"
+        return "Tap to chat"
+    }
+
+    private var pillSubtitleAllowsTwoLines: Bool {
+        if isPillVoiceActive || pillVoiceError != nil {
+            return false
+        }
+        if status.hasPendingQuestions {
+            return true
+        }
+        if !status.liveResponseSnippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if !status.isRunning && !status.lastAssistantSnippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
     }
 
     private var pillSubtitleColor: Color {
@@ -467,8 +524,23 @@ struct LCAgentFloatingOverlayView: View {
                 .opacity(0.22)
 
             // Embedded Live Agent Chat in floatingOverlay presentation mode
-            LCAgentChatView(presentationMode: .floatingOverlay)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            LCAgentChatView(
+                onOpenFileInIDE: { filePath in
+                    overlayManager.setExpanded(false)
+                    sharedModel.openBuilder(
+                        tab: .editor,
+                        projectId: agentManager.activeProjectId,
+                        filePath: filePath
+                    )
+                },
+                onOpenDump: { _ in
+                    overlayManager.setExpanded(false)
+                    sharedModel.activeStudioSection = .dumps
+                    sharedModel.isStudioPresented = true
+                },
+                presentationMode: .floatingOverlay
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity)
         .frame(height: interactiveHeight)
@@ -543,12 +615,17 @@ struct LCAgentFloatingOverlayView: View {
             Button {
                 overlayManager.openFullStudio()
             } label: {
-                Label("Studio", systemImage: "macwindow")
-                    .font(.caption.weight(.semibold))
+                if activeDebugManager != nil {
+                    Image(systemName: "macwindow")
+                        .font(.caption.weight(.semibold))
+                } else {
+                    Label("Full Chat", systemImage: "macwindow")
+                        .font(.caption.weight(.semibold))
+                }
             }
             .buttonStyle(.glass)
             .controlSize(.small)
-            .accessibilityLabel("Open Full Studio")
+            .accessibilityLabel("Open Full Chat")
 
             Button {
                 overlayManager.setExpanded(false)
@@ -559,10 +636,43 @@ struct LCAgentFloatingOverlayView: View {
             .buttonStyle(.glass)
             .controlSize(.small)
             .accessibilityLabel("Collapse Overlay to Pill")
+
+            Button {
+                overlayManager.exitFloatingMode()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
+            .accessibilityLabel("Close Floating Agent")
         }
     }
 
     // MARK: - Helpers
+
+    private var activeBuilderProjectName: String? {
+        guard sharedModel.isBuilderPresented else { return nil }
+        let targetId = sharedModel.builderRequestedProjectId ?? agentManager.activeProjectId
+        if let targetId,
+           let match = agentManager.projects.first(where: { $0.id == targetId }) {
+            return match.name
+        }
+        return agentManager.projects.first?.name
+    }
+
+    private var pillContextTitle: String {
+        if let name = overlayManager.appName, !name.isEmpty {
+            return name
+        }
+        if let debugApp = sharedModel.activeDebugApp {
+            return debugApp.displayName
+        }
+        if let builderProject = activeBuilderProjectName, !builderProject.isEmpty {
+            return builderProject
+        }
+        return "AI Agent"
+    }
 
     private var resolvedAppName: String {
         if let name = overlayManager.appName, !name.isEmpty {
@@ -571,7 +681,10 @@ struct LCAgentFloatingOverlayView: View {
         if let debugApp = sharedModel.activeDebugApp {
             return debugApp.displayName
         }
-        return "LiveContainer Agent"
+        if let builderProject = activeBuilderProjectName, !builderProject.isEmpty {
+            return builderProject
+        }
+        return "AI Agent"
     }
 
     private var headerStatusColor: Color {

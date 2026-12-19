@@ -1081,6 +1081,18 @@ final class LCAgentSessionManager {
 
     // MARK: - Prompting, Mid-Run Steering & Structured Questions
 
+    func sendUserMessage(
+        _ rawPrompt: String,
+        contextAttachments: [String] = [],
+        imageAttachments: [LCAgentImageAttachment] = []
+    ) {
+        sendPrompt(
+            rawPrompt,
+            contextAttachments: contextAttachments,
+            imageAttachments: imageAttachments
+        )
+    }
+
     func sendPrompt(
         _ rawPrompt: String,
         contextAttachments: [String] = [],
@@ -1859,11 +1871,16 @@ final class LCAgentSessionManager {
             liveThinking += pendingThinkingDelta
             pendingThinkingDelta.removeAll(keepingCapacity: true)
         }
+        var didUpdateLiveText = false
         if !pendingTextDelta.isEmpty {
             liveText += pendingTextDelta
             pendingTextDelta.removeAll(keepingCapacity: true)
+            didUpdateLiveText = true
         }
         lastLiveFlushUptime = DispatchTime.now().uptimeNanoseconds
+        if didUpdateLiveText {
+            refreshStatusSummary()
+        }
     }
 
     private func resetLiveStreamingBuffers() {
@@ -2548,8 +2565,9 @@ final class LCAgentSessionManager {
                - Inspect 64-bit/FAT ARM64 Mach-O headers, `LC_UUID`, FairPlay `cryptid`, `vmaddr <-> file_offset` mapping, hex/ARM64 bytes, and `__TEXT` hex patterns.
                - Apply atomic, UUID- and `expected_hex`-verified ARM64 byte patches (`ret`, `nop`, `return_0`/`return_1`, or custom hex, with `dry_run` & stock `.lc_patch_backup` revert).
                - Repack any installed app or local `.ipa`/`.app` into `Documents/PatchedIPAs/<name>.ipa` with composed binary patches, `.dylib`/`.framework`/`.deb` injection (auto ElleKit/Substrate & `@rpath` remapping), Mach-O load-command edits, component removal, Info.plist metadata edits, signing (`livecontainer_cert` / `unsigned` / `adhoc`), and optional direct install into LiveContainer.
-            6. Studio IDE, Multi-SDK Build/Export & Live Debug Studio (`list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `build_project`, `studio_manage`, `open_app_debug_studio`, `debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`, `debug_inspect`, `debug_script`, `apple_docs_lookup`, `ask_user`):
-               - `studio_manage`: Studio projects delete, settings, toolchain, remote builder test, build/cancel, diagnostics, zip/GitHub import/export, SDKs.
+            6. Studio IDE, Multi-SDK Build/Export & Live Debug Studio (`list_projects`, `create_project`, `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `grep_files`, `update_project_notes`, `build_project`, `studio_manage`, `sdk_manage`, `open_app_debug_studio`, `debug_status`, `debug_read_logs`, `debug_read_network`, `debug_capture_screenshot`, `debug_drive_ui`, `debug_view_hierarchy`, `debug_read_tests`, `debug_inspect`, `debug_script`, `apple_docs_lookup`, `ask_user`):
+               - `studio_manage`: Studio projects delete, `clone_project`, settings, toolchain, remote builder test, `build` (with `install_and_stage`) / `build_and_install_module` / cancel, diagnostics, `cache_manage`, `export_artifact`, zip/GitHub import/export, SDKs.
+               - `sdk_manage`: install, download, inspect, validate, and manage iOS SDKs and module caches for on-device and remote builds.
                - `debug_inspect`: FLEX-style rich UI tree (`ui_tree_rich` with `obj_N` handles/constraints/gestures/targets), live object & KVC inspection (`object_inspect`, `object_kvc`), heap tools (`heap_choose`, `heap_snapshot`, `heap_refs`), notification observers & leak detector (`notifications_observers`), live sandbox SQLite & FS (`db_list`, `db_query`, `fs_list`, `fs_read`), network body/replay/HAR, export logs, events, dylibs, ObjC, JIT-less method trace, memory peek, runtime diagnostics, sandbox, Frida, overlays, memory warning, clear, network settings, Mac LAN, JIT attach, close.
                - `debug_script`: 100% JIT-less `JavaScriptCore` + ObjC runtime bridge inside the live guest app (`ObjC.choose`, `ObjC.inspect`, `ObjC.trace`, `UI.*`, `Memory.read`, `Modules.*`, `Net.*`, `Notifications.*`, `DB.*`, `Console.*`) with `eval`, `start`, `list`, and `stop` — no JIT needed.
                - `debug_capture_screenshot` / `debug_drive_ui`: supports `tap_xy`, `enter`, and `clear`, automatic screen-settling, `ScreenTrust` batch guard (stops on layout change), and requires `confirm_risky: true` for flagged risky UI actions (send/pay/buy/delete/confirm).
@@ -2620,13 +2638,70 @@ final class LCAgentSessionManager {
         activeContextWindow
     }
 
+    private static func makeCleanResponseSnippet(from rawText: String, maxChars: Int = 120) -> String {
+        guard !rawText.isEmpty else { return "" }
+        let tailWindow = rawText.count > 480 ? String(rawText.suffix(480)) : rawText
+        var lines: [String] = []
+        lines.reserveCapacity(8)
+        for rawLine in tailWindow.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("```") || line.hasPrefix("~~~") { continue }
+            while line.hasPrefix("#") {
+                line.removeFirst()
+            }
+            if line.hasPrefix("> ") {
+                line = String(line.dropFirst(2))
+            }
+            line = line.replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "__", with: "")
+                .replacingOccurrences(of: "`", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty {
+                lines.append(line)
+            }
+        }
+        let collapsed = lines.joined(separator: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return "" }
+        if collapsed.count <= maxChars {
+            return collapsed
+        }
+        let tail = String(collapsed.suffix(maxChars))
+        if let firstSpace = tail.firstIndex(of: " "),
+           tail.distance(from: tail.startIndex, to: firstSpace) < 20 {
+            let trimmedTail = String(tail[tail.index(after: firstSpace)...]).trimmingCharacters(in: .whitespaces)
+            if !trimmedTail.isEmpty {
+                return "…" + trimmedTail
+            }
+        }
+        return "…" + tail.trimmingCharacters(in: .whitespaces)
+    }
+
+    private func latestAssistantTextSnippet() -> String {
+        for message in currentThread.messages.reversed() where message.role == .assistant {
+            for block in message.blocks.reversed() {
+                if case .text(let text) = block {
+                    let snippet = Self.makeCleanResponseSnippet(from: text)
+                    if !snippet.isEmpty {
+                        return snippet
+                    }
+                }
+            }
+        }
+        return ""
+    }
+
     private func refreshStatusSummary() {
         let next = LCAgentStatusSummary(
             isRunning: isRunning,
             phaseText: phaseText,
             detailText: detailText,
             hasPendingQuestions: !pendingQuestions.isEmpty,
-            sessionTitle: currentThread.title
+            sessionTitle: currentThread.title,
+            liveResponseSnippet: Self.makeCleanResponseSnippet(from: liveText),
+            lastAssistantSnippet: latestAssistantTextSnippet()
         )
         if statusSummary != next {
             statusSummary = next

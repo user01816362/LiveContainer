@@ -13,6 +13,7 @@ import Foundation
 enum LCStudioTargetType: String, CaseIterable, Identifiable, Codable, Sendable {
     case app = "app"
     case moduleDylib = "module_dylib"
+    case framework = "framework"
     case swiftTests = "swift_tests"
 
     init(from decoder: Decoder) throws {
@@ -23,6 +24,8 @@ enum LCStudioTargetType: String, CaseIterable, Identifiable, Codable, Sendable {
             self = .app
         case "module_dylib", "tweak_dylib":
             self = .moduleDylib
+        case "framework":
+            self = .framework
         case "swift_tests":
             self = .swiftTests
         default:
@@ -41,6 +44,8 @@ enum LCStudioTargetType: String, CaseIterable, Identifiable, Codable, Sendable {
             return "iOS App (.app / .ipa)"
         case .moduleDylib:
             return "LiveContainer Module (.dylib)"
+        case .framework:
+            return "Dynamic Framework (.framework)"
         case .swiftTests:
             return "Swift Tests"
         }
@@ -52,6 +57,8 @@ enum LCStudioTargetType: String, CaseIterable, Identifiable, Codable, Sendable {
             return "app.badge.checkmark"
         case .moduleDylib:
             return "wrench.and.screwdriver"
+        case .framework:
+            return "shippingbox.fill"
         case .swiftTests:
             return "checkmark.diamond"
         }
@@ -62,6 +69,7 @@ enum LCStudioToolchainBackendKind: String, CaseIterable, Identifiable, Codable, 
     case auto = "auto"
     case onDevice = "on_device"
     case remoteBuilder = "remote_builder"
+    case custom = "custom"
 
     var id: String { rawValue }
 
@@ -73,6 +81,8 @@ enum LCStudioToolchainBackendKind: String, CaseIterable, Identifiable, Codable, 
             return "On-Device Toolchain"
         case .remoteBuilder:
             return "Remote Mac Xcode Builder"
+        case .custom:
+            return "Custom Toolchain URL"
         }
     }
 
@@ -84,6 +94,64 @@ enum LCStudioToolchainBackendKind: String, CaseIterable, Identifiable, Codable, 
             return "iphone.gen3"
         case .remoteBuilder:
             return "desktopcomputer"
+        case .custom:
+            return "link.circle"
+        }
+    }
+}
+
+enum LCStudioOptimizationLevel: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case debug = "debug"
+    case release = "release"
+    case size = "size"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .debug:
+            return "Debug (-Onone)"
+        case .release:
+            return "Release (-O)"
+        case .size:
+            return "Size (-Osize / -Oz)"
+        }
+    }
+
+    var swiftFlag: String {
+        switch self {
+        case .debug:
+            return "-Onone"
+        case .release:
+            return "-O"
+        case .size:
+            return "-Osize"
+        }
+    }
+
+    var clangFlag: String {
+        switch self {
+        case .debug:
+            return "-O0"
+        case .release:
+            return "-O2"
+        case .size:
+            return "-Oz"
+        }
+    }
+
+    var isOptimized: Bool {
+        self != .debug
+    }
+
+    static func from(_ rawValue: String) -> LCStudioOptimizationLevel {
+        switch rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "release", "speed", "-o", "o":
+            return .release
+        case "size", "osize", "-osize", "-oz", "oz":
+            return .size
+        default:
+            return .debug
         }
     }
 }
@@ -108,6 +176,19 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
     var remoteBuilderAuthMode: LCAgentAuthMode = .bearer
     var remoteBuilderAuthHeaderName: String = "X-API-Key"
     var preferredBackend: LCStudioToolchainBackendKind = .auto
+    var linkedFrameworks: [String] = []
+    var swiftFlags: [String] = []
+    var cFlags: [String] = []
+    var bridgingHeaderPath: String? = nil
+    var infoPlistEntries: [String: LCJSONValue] = [:]
+    var entitlements: [String: LCJSONValue] = [:]
+    var maxCompileJobs: Int = 0
+    var lowMemoryMode: Bool = false
+
+    var resolvedOptimizationLevel: LCStudioOptimizationLevel {
+        get { LCStudioOptimizationLevel.from(optimizationLevel) }
+        set { optimizationLevel = newValue.rawValue }
+    }
 
     init(
         sdkVersion: String = "27.2",
@@ -125,7 +206,15 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         remoteBuilderToken: String = "",
         preferredBackend: LCStudioToolchainBackendKind = .auto,
         remoteBuilderAuthMode: LCAgentAuthMode = .bearer,
-        remoteBuilderAuthHeaderName: String = "X-API-Key"
+        remoteBuilderAuthHeaderName: String = "X-API-Key",
+        linkedFrameworks: [String] = [],
+        swiftFlags: [String] = [],
+        cFlags: [String] = [],
+        bridgingHeaderPath: String? = nil,
+        infoPlistEntries: [String: LCJSONValue] = [:],
+        entitlements: [String: LCJSONValue] = [:],
+        maxCompileJobs: Int = 0,
+        lowMemoryMode: Bool = false
     ) {
         self.sdkVersion = sdkVersion
         self.minimumIOSVersion = minimumIOSVersion
@@ -143,6 +232,14 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         self.remoteBuilderAuthMode = remoteBuilderAuthMode
         self.remoteBuilderAuthHeaderName = remoteBuilderAuthHeaderName
         self.preferredBackend = preferredBackend
+        self.linkedFrameworks = linkedFrameworks
+        self.swiftFlags = swiftFlags
+        self.cFlags = cFlags
+        self.bridgingHeaderPath = bridgingHeaderPath
+        self.infoPlistEntries = infoPlistEntries
+        self.entitlements = entitlements
+        self.maxCompileJobs = maxCompileJobs
+        self.lowMemoryMode = lowMemoryMode
     }
 
     enum CodingKeys: String, CodingKey {
@@ -162,6 +259,14 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         case remoteBuilderAuthMode
         case remoteBuilderAuthHeaderName
         case preferredBackend
+        case linkedFrameworks
+        case swiftFlags
+        case cFlags
+        case bridgingHeaderPath
+        case infoPlistEntries
+        case entitlements
+        case maxCompileJobs
+        case lowMemoryMode
     }
 
     init(from decoder: Decoder) throws {
@@ -182,6 +287,14 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         self.remoteBuilderAuthMode = try container.decodeIfPresent(LCAgentAuthMode.self, forKey: .remoteBuilderAuthMode) ?? .bearer
         self.remoteBuilderAuthHeaderName = try container.decodeIfPresent(String.self, forKey: .remoteBuilderAuthHeaderName) ?? "X-API-Key"
         self.preferredBackend = try container.decodeIfPresent(LCStudioToolchainBackendKind.self, forKey: .preferredBackend) ?? .auto
+        self.linkedFrameworks = try container.decodeIfPresent([String].self, forKey: .linkedFrameworks) ?? []
+        self.swiftFlags = try container.decodeIfPresent([String].self, forKey: .swiftFlags) ?? []
+        self.cFlags = try container.decodeIfPresent([String].self, forKey: .cFlags) ?? []
+        self.bridgingHeaderPath = try container.decodeIfPresent(String.self, forKey: .bridgingHeaderPath)
+        self.infoPlistEntries = try container.decodeIfPresent([String: LCJSONValue].self, forKey: .infoPlistEntries) ?? [:]
+        self.entitlements = try container.decodeIfPresent([String: LCJSONValue].self, forKey: .entitlements) ?? [:]
+        self.maxCompileJobs = try container.decodeIfPresent(Int.self, forKey: .maxCompileJobs) ?? 0
+        self.lowMemoryMode = try container.decodeIfPresent(Bool.self, forKey: .lowMemoryMode) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -203,6 +316,14 @@ struct LCStudioBuildSettings: Codable, Equatable, Sendable {
         try container.encode(remoteBuilderAuthMode, forKey: .remoteBuilderAuthMode)
         try container.encode(remoteBuilderAuthHeaderName, forKey: .remoteBuilderAuthHeaderName)
         try container.encode(preferredBackend, forKey: .preferredBackend)
+        try container.encode(linkedFrameworks, forKey: .linkedFrameworks)
+        try container.encode(swiftFlags, forKey: .swiftFlags)
+        try container.encode(cFlags, forKey: .cFlags)
+        try container.encodeIfPresent(bridgingHeaderPath, forKey: .bridgingHeaderPath)
+        try container.encode(infoPlistEntries, forKey: .infoPlistEntries)
+        try container.encode(entitlements, forKey: .entitlements)
+        try container.encode(maxCompileJobs, forKey: .maxCompileJobs)
+        try container.encode(lowMemoryMode, forKey: .lowMemoryMode)
     }
 }
 
@@ -287,6 +408,28 @@ struct LCSDKCatalogEntry: Identifiable, Codable, Hashable, Sendable {
             supportsSwiftTesting: true,
             xcodeVersionLabel: "Xcode 16.4",
             notes: "Pre-Liquid Glass iOS 18.5 SDK for legacy compatibility targets and older device deployments."
+        ),
+        LCSDKCatalogEntry(
+            version: "17.5",
+            displayName: "iOS 17.5 SDK",
+            minimumDeploymentTarget: "14.0",
+            validDeploymentTargets: ["14.0", "15.0", "16.0", "16.5", "17.0", "17.5"],
+            estimatedDownloadMB: 62,
+            installedSizeMB: 198,
+            supportsSwiftTesting: false,
+            xcodeVersionLabel: "Xcode 15.4",
+            notes: "iOS 17.5 SDK for older iOS 17 devices and C/ObjC/Swift compatibility builds."
+        ),
+        LCSDKCatalogEntry(
+            version: "16.5",
+            displayName: "iOS 16.5 SDK",
+            minimumDeploymentTarget: "13.0",
+            validDeploymentTargets: ["13.0", "14.0", "15.0", "16.0", "16.5"],
+            estimatedDownloadMB: 58,
+            installedSizeMB: 185,
+            supportsSwiftTesting: false,
+            xcodeVersionLabel: "Xcode 14.3",
+            notes: "iOS 16.5 SDK for legacy arm64 compatibility targets and classic module dylibs."
         )
     ]
 }

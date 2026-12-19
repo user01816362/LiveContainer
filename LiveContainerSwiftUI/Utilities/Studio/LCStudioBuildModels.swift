@@ -91,6 +91,8 @@ struct LCStudioDiagnostic: Identifiable, Codable, Hashable, Sendable {
 
 enum LCStudioLaunchMode: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
     case buildOnly
+    case installOnly = "install_only"
+    case installAndStage = "install_and_stage"
     case installAndMultitask
     case installAndDebugStudio
 
@@ -100,6 +102,10 @@ enum LCStudioLaunchMode: String, CaseIterable, Identifiable, Codable, Hashable, 
         switch self {
         case .buildOnly:
             return "Build Only"
+        case .installOnly:
+            return "Build & Install"
+        case .installAndStage:
+            return "Build & Run in Stage"
         case .installAndMultitask:
             return "Build & Run"
         case .installAndDebugStudio:
@@ -111,11 +117,51 @@ enum LCStudioLaunchMode: String, CaseIterable, Identifiable, Codable, Hashable, 
         switch self {
         case .buildOnly:
             return "hammer"
+        case .installOnly:
+            return "square.and.arrow.down.fill"
+        case .installAndStage:
+            return "rectangle.inset.filled"
         case .installAndMultitask:
             return "play.fill"
         case .installAndDebugStudio:
             return "ladybug.fill"
         }
+    }
+}
+
+// MARK: - Export Artifact & Phase Timing
+
+enum LCStudioExportArtifact: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case ipa = "ipa"
+    case dylib = "dylib"
+    case framework = "framework"
+    case deb = "deb"
+    case debRootful = "deb_rootful"
+    case projectZip = "project_zip"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .ipa: return "Standalone IPA (.ipa)"
+        case .dylib: return "Module Binary (.dylib)"
+        case .framework: return "Dynamic Framework (.framework.zip)"
+        case .deb: return "Rootless Debian Package (.deb)"
+        case .debRootful: return "Rootful Debian Package (.deb)"
+        case .projectZip: return "Studio Project Archive (.zip)"
+        }
+    }
+}
+
+struct LCStudioPhaseTiming: Identifiable, Hashable, Codable, Sendable {
+    let id: String
+    let name: String
+    let durationSeconds: Double
+
+    init(id: String = UUID().uuidString, name: String, durationSeconds: Double) {
+        self.id = id
+        self.name = name
+        self.durationSeconds = durationSeconds
     }
 }
 
@@ -136,6 +182,12 @@ struct LCStudioBuildResult: Identifiable, Codable, Equatable, Sendable {
     let outputIPAPath: String?
     let installedBundleId: String?
     let timestamp: Date
+    var phaseTimings: [LCStudioPhaseTiming] = []
+    var memoryBeforeBytes: UInt64 = 0
+    var memoryAfterBytes: UInt64 = 0
+    var cachedObjectCount: Int = 0
+    var compiledFileCount: Int = 0
+    var outputFrameworkPath: String? = nil
 
     init(
         id: UUID = UUID(),
@@ -151,7 +203,13 @@ struct LCStudioBuildResult: Identifiable, Codable, Equatable, Sendable {
         outputDylibPath: String? = nil,
         outputIPAPath: String? = nil,
         installedBundleId: String? = nil,
-        timestamp: Date = Date()
+        timestamp: Date = Date(),
+        phaseTimings: [LCStudioPhaseTiming] = [],
+        memoryBeforeBytes: UInt64 = 0,
+        memoryAfterBytes: UInt64 = 0,
+        cachedObjectCount: Int = 0,
+        compiledFileCount: Int = 0,
+        outputFrameworkPath: String? = nil
     ) {
         self.id = id
         self.projectId = projectId
@@ -167,6 +225,42 @@ struct LCStudioBuildResult: Identifiable, Codable, Equatable, Sendable {
         self.outputIPAPath = outputIPAPath
         self.installedBundleId = installedBundleId
         self.timestamp = timestamp
+        self.phaseTimings = phaseTimings
+        self.memoryBeforeBytes = memoryBeforeBytes
+        self.memoryAfterBytes = memoryAfterBytes
+        self.cachedObjectCount = cachedObjectCount
+        self.compiledFileCount = compiledFileCount
+        self.outputFrameworkPath = outputFrameworkPath
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, projectId, succeeded, durationSeconds, backendUsed, sdkVersion, minimumIOSVersion
+        case diagnostics, rawLog, outputAppPath, outputDylibPath, outputIPAPath, installedBundleId, timestamp
+        case phaseTimings, memoryBeforeBytes, memoryAfterBytes, cachedObjectCount, compiledFileCount, outputFrameworkPath
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.projectId = try c.decode(String.self, forKey: .projectId)
+        self.succeeded = try c.decode(Bool.self, forKey: .succeeded)
+        self.durationSeconds = try c.decode(Double.self, forKey: .durationSeconds)
+        self.backendUsed = try c.decode(String.self, forKey: .backendUsed)
+        self.sdkVersion = try c.decode(String.self, forKey: .sdkVersion)
+        self.minimumIOSVersion = try c.decode(String.self, forKey: .minimumIOSVersion)
+        self.diagnostics = try c.decodeIfPresent([LCStudioDiagnostic].self, forKey: .diagnostics) ?? []
+        self.rawLog = try c.decodeIfPresent(String.self, forKey: .rawLog) ?? ""
+        self.outputAppPath = try c.decodeIfPresent(String.self, forKey: .outputAppPath)
+        self.outputDylibPath = try c.decodeIfPresent(String.self, forKey: .outputDylibPath)
+        self.outputIPAPath = try c.decodeIfPresent(String.self, forKey: .outputIPAPath)
+        self.installedBundleId = try c.decodeIfPresent(String.self, forKey: .installedBundleId)
+        self.timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        self.phaseTimings = try c.decodeIfPresent([LCStudioPhaseTiming].self, forKey: .phaseTimings) ?? []
+        self.memoryBeforeBytes = try c.decodeIfPresent(UInt64.self, forKey: .memoryBeforeBytes) ?? 0
+        self.memoryAfterBytes = try c.decodeIfPresent(UInt64.self, forKey: .memoryAfterBytes) ?? 0
+        self.cachedObjectCount = try c.decodeIfPresent(Int.self, forKey: .cachedObjectCount) ?? 0
+        self.compiledFileCount = try c.decodeIfPresent(Int.self, forKey: .compiledFileCount) ?? 0
+        self.outputFrameworkPath = try c.decodeIfPresent(String.self, forKey: .outputFrameworkPath)
     }
 
     var errorCount: Int {

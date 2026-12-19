@@ -120,7 +120,9 @@ enum LCStudioProjectStore {
     static func createProject(
         name: String,
         bundleIdentifier: String? = nil,
-        template: String = "swiftui"
+        template: String = "swiftui",
+        sdkVersion: String? = nil,
+        minimumIOSVersion: String? = nil
     ) throws -> LCStudioProjectInfo {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
@@ -144,13 +146,34 @@ enum LCStudioProjectStore {
             resolvedBundleId = "com.livecontainer.studio.\(bundleSlug)"
         }
 
+        let resolvedSDKVersion: String = {
+            if let explicit = sdkVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !explicit.isEmpty {
+                return explicit
+            }
+            if let savedDefault = UserDefaults.standard.string(forKey: "LCStudio.DefaultSDKVersion")?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !savedDefault.isEmpty {
+                return savedDefault
+            }
+            return "27.2"
+        }()
+
+        let resolvedMinIOS: String = {
+            if let explicit = minimumIOSVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !explicit.isEmpty {
+                return explicit
+            }
+            return "17.0"
+        }()
+
         let now = Date()
         let info = LCStudioProjectInfo(
             id: projectId,
             name: trimmedName,
             bundleIdentifier: resolvedBundleId,
-            sdkVersion: "27.2",
-            minimumIOSVersion: "17.0",
+            sdkVersion: resolvedSDKVersion,
+            minimumIOSVersion: resolvedMinIOS,
             createdAt: now,
             updatedAt: now
         )
@@ -166,10 +189,12 @@ enum LCStudioProjectStore {
         try fm.createDirectory(at: agentDir, withIntermediateDirectories: true)
 
         let typePrefix = makeSwiftIdentifier(from: trimmedName)
-        let normalizedTemplate = template.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isModuleDylib = normalizedTemplate == "module_dylib" || normalizedTemplate == "module"
+        let canonicalTemplate = normalizeTemplateName(template)
+        let targetType: LCStudioTargetType
 
-        if isModuleDylib {
+        switch canonicalTemplate {
+        case "module_dylib":
+            targetType = .moduleDylib
             let moduleEntrySwift = """
             //
             //  ModuleEntry.swift
@@ -194,32 +219,136 @@ enum LCStudioProjectStore {
             - Target SDK: iOS \(info.sdkVersion) (min iOS \(info.minimumIOSVersion))
 
             ## Architecture & Decisions
-            - Initial LiveContainer module `.dylib` scaffold created with `@_cdecl("LCModuleInitialize")` entry point.
+            - Initial LiveContainer Swift module `.dylib` scaffold created with `@_cdecl("LCModuleInitialize")` entry point.
             """
             try moduleEntrySwift.write(to: sourcesDir.appendingPathComponent("ModuleEntry.swift"), atomically: true, encoding: .utf8)
             try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
 
-            let moduleSettings = LCStudioBuildSettings(
-                sdkVersion: info.sdkVersion,
-                minimumIOSVersion: info.minimumIOSVersion,
-                targetType: .moduleDylib
-            )
-            let settingsEncoder = JSONEncoder()
-            settingsEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let settingsData = try settingsEncoder.encode(moduleSettings)
-            try settingsData.write(to: projectDir.appendingPathComponent("build-settings.json"), options: .atomic)
-        } else {
+        case "module_dylib_objc":
+            targetType = .moduleDylib
+            let moduleEntryObjC = makeStarterObjCModuleSource(appName: trimmedName, typePrefix: typePrefix)
+            let notesMarkdown = """
+            # \(trimmedName) — Agent Notes
+
+            - Bundle Identifier: `\(resolvedBundleId)`
+            - Template: `module_dylib_objc`
+            - Target Type: `module_dylib` (Objective-C LiveContainer Module `.dylib`)
+            - Target SDK: iOS \(info.sdkVersion) (min iOS \(info.minimumIOSVersion))
+
+            ## Architecture & Decisions
+            - Initial Objective-C module `.dylib` scaffold created in `Sources/ModuleEntry.m` with `__attribute__((constructor))` and safe `objc/runtime.h` swizzle helper.
+            """
+            try moduleEntryObjC.write(to: sourcesDir.appendingPathComponent("ModuleEntry.m"), atomically: true, encoding: .utf8)
+            try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+
+        case "module_dylib_c":
+            targetType = .moduleDylib
+            let moduleEntryC = makeStarterCModuleSource(appName: trimmedName)
+            let notesMarkdown = """
+            # \(trimmedName) — Agent Notes
+
+            - Bundle Identifier: `\(resolvedBundleId)`
+            - Template: `module_dylib_c`
+            - Target Type: `module_dylib` (C LiveContainer Module `.dylib`)
+            - Target SDK: iOS \(info.sdkVersion) (min iOS \(info.minimumIOSVersion))
+
+            ## Architecture & Decisions
+            - Initial C module `.dylib` scaffold created in `Sources/module_entry.c` with `__attribute__((constructor))` and exported `LCModuleInitialize`.
+            """
+            try moduleEntryC.write(to: sourcesDir.appendingPathComponent("module_entry.c"), atomically: true, encoding: .utf8)
+            try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+
+        case "framework":
+            targetType = .framework
+            let headersDir = projectDir.appendingPathComponent("Headers", isDirectory: true)
+            let modulesDir = projectDir.appendingPathComponent("Modules", isDirectory: true)
+            try fm.createDirectory(at: headersDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: modulesDir, withIntermediateDirectories: true)
+
+            let frameworkSwift = makeStarterFrameworkSwift(typePrefix: typePrefix, appName: trimmedName)
+            let umbrellaHeader = makeStarterFrameworkHeader(typePrefix: typePrefix, appName: trimmedName)
+            let moduleMap = makeStarterFrameworkModuleMap(typePrefix: typePrefix)
+            let starterTestSwift = makeStarterTestsSwift(typePrefix: typePrefix, appName: trimmedName)
+            let notesMarkdown = """
+            # \(trimmedName) — Agent Notes
+
+            - Bundle Identifier: `\(resolvedBundleId)`
+            - Template: `framework`
+            - Target Type: `framework` (Dynamic `.framework`)
+            - Target SDK: iOS \(info.sdkVersion) (min iOS \(info.minimumIOSVersion))
+
+            ## Architecture & Decisions
+            - Initial iOS framework scaffold created with `Sources/\(typePrefix).swift`, `Headers/\(typePrefix).h`, and `Modules/module.modulemap`.
+            """
+            try frameworkSwift.write(to: sourcesDir.appendingPathComponent("\(typePrefix).swift"), atomically: true, encoding: .utf8)
+            try umbrellaHeader.write(to: headersDir.appendingPathComponent("\(typePrefix).h"), atomically: true, encoding: .utf8)
+            try moduleMap.write(to: modulesDir.appendingPathComponent("module.modulemap"), atomically: true, encoding: .utf8)
+            try starterTestSwift.write(to: testsDir.appendingPathComponent("\(typePrefix)Tests.swift"), atomically: true, encoding: .utf8)
+            try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+
+        case "uikit":
+            targetType = .app
+            let appDelegateSwift = makeStarterUIKitAppDelegate(appName: trimmedName)
+            let sceneDelegateSwift = makeStarterUIKitSceneDelegate(appName: trimmedName)
+            let viewControllerSwift = makeStarterUIKitViewController(appName: trimmedName)
+            let starterTestSwift = makeStarterTestsSwift(typePrefix: typePrefix, appName: trimmedName)
+            let notesMarkdown = """
+            # \(trimmedName) — Agent Notes
+
+            - Bundle Identifier: `\(resolvedBundleId)`
+            - Template: `uikit`
+            - Target Type: `app` (UIKit App)
+            - Target SDK: iOS \(info.sdkVersion) (min iOS \(info.minimumIOSVersion))
+
+            ## Architecture & Decisions
+            - Initial UIKit app scaffold created with `AppDelegate.swift`, `SceneDelegate.swift`, and `ViewController.swift`.
+            """
+            try appDelegateSwift.write(to: sourcesDir.appendingPathComponent("AppDelegate.swift"), atomically: true, encoding: .utf8)
+            try sceneDelegateSwift.write(to: sourcesDir.appendingPathComponent("SceneDelegate.swift"), atomically: true, encoding: .utf8)
+            try viewControllerSwift.write(to: sourcesDir.appendingPathComponent("ViewController.swift"), atomically: true, encoding: .utf8)
+            try starterTestSwift.write(to: testsDir.appendingPathComponent("\(typePrefix)Tests.swift"), atomically: true, encoding: .utf8)
+            try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+
+        case "multi_target":
+            targetType = .app
+            let helperDir = sourcesDir.appendingPathComponent("ModuleHelper", isDirectory: true)
+            try fm.createDirectory(at: helperDir, withIntermediateDirectories: true)
+
+            let appSwift = makeStarterAppSwift(typePrefix: typePrefix, appName: trimmedName)
+            let contentViewSwift = makeStarterMultiTargetContentViewSwift(typePrefix: typePrefix, appName: trimmedName)
+            let moduleBridgeSwift = makeStarterMultiTargetModuleHelperSwift(typePrefix: typePrefix, appName: trimmedName)
+            let starterTestSwift = makeStarterTestsSwift(typePrefix: typePrefix, appName: trimmedName)
+            let notesMarkdown = """
+            # \(trimmedName) — Agent Notes
+
+            - Bundle Identifier: `\(resolvedBundleId)`
+            - Template: `multi_target`
+            - Target Type: `app` (App + Module Helper multi-target layout)
+            - Target SDK: iOS \(info.sdkVersion) (min iOS \(info.minimumIOSVersion))
+
+            ## Architecture & Decisions
+            - Initial multi-target scaffold created with SwiftUI host app (`Sources/App.swift`, `Sources/ContentView.swift`) and shared module helper (`Sources/ModuleHelper/ModuleBridge.swift`).
+            """
+            try appSwift.write(to: sourcesDir.appendingPathComponent("App.swift"), atomically: true, encoding: .utf8)
+            try contentViewSwift.write(to: sourcesDir.appendingPathComponent("ContentView.swift"), atomically: true, encoding: .utf8)
+            try moduleBridgeSwift.write(to: helperDir.appendingPathComponent("ModuleBridge.swift"), atomically: true, encoding: .utf8)
+            try starterTestSwift.write(to: testsDir.appendingPathComponent("\(typePrefix)Tests.swift"), atomically: true, encoding: .utf8)
+            try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
+
+        default:
+            targetType = .app
             let appSwift = makeStarterAppSwift(typePrefix: typePrefix, appName: trimmedName)
             let contentViewSwift = makeStarterContentViewSwift(
                 appName: trimmedName,
-                template: normalizedTemplate
+                template: canonicalTemplate
             )
             let starterTestSwift = makeStarterTestsSwift(typePrefix: typePrefix, appName: trimmedName)
             let notesMarkdown = """
             # \(trimmedName) — Agent Notes
 
             - Bundle Identifier: `\(resolvedBundleId)`
-            - Template: `\(normalizedTemplate.isEmpty ? "swiftui" : normalizedTemplate)`
+            - Template: `\(canonicalTemplate)`
+            - Target Type: `app` (SwiftUI App)
             - Target SDK: iOS \(info.sdkVersion) (min iOS \(info.minimumIOSVersion))
 
             ## Architecture & Decisions
@@ -231,9 +360,184 @@ enum LCStudioProjectStore {
             try starterTestSwift.write(to: testsDir.appendingPathComponent("\(typePrefix)Tests.swift"), atomically: true, encoding: .utf8)
             try notesMarkdown.write(to: agentDir.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
         }
+
+        var initialSettings = LCStudioBuildSettings()
+        initialSettings.sdkVersion = info.sdkVersion
+        initialSettings.minimumIOSVersion = info.minimumIOSVersion
+        initialSettings.targetType = targetType
+        let settingsEncoder = JSONEncoder()
+        settingsEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let settingsData = try settingsEncoder.encode(initialSettings)
+        try settingsData.write(to: projectDir.appendingPathComponent("build-settings.json"), options: .atomic)
+
         try saveProjectInfo(info, to: projectDir.appendingPathComponent("project.json"))
 
         return info
+    }
+
+    static func cloneProject(
+        id: String,
+        newName: String,
+        newBundleIdentifier: String? = nil
+    ) throws -> LCStudioProjectInfo {
+        guard isSafeSingleComponent(id) else {
+            throw LCStudioProjectStoreError.invalidProjectId(id)
+        }
+        guard let sourceProject = loadProject(id: id) else {
+            throw LCStudioProjectStoreError.projectNotFound(id)
+        }
+        let trimmedName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw LCStudioProjectStoreError.invalidProjectName
+        }
+
+        let fm = FileManager.default
+        let sourceDir = projectDirectory(id: id)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: sourceDir.path, isDirectory: &isDir), isDir.boolValue else {
+            throw LCStudioProjectStoreError.projectNotFound(id)
+        }
+
+        let slug = makeSlug(from: trimmedName)
+        let shortUUID = String(UUID().uuidString.prefix(8)).lowercased()
+        let newId = "\(slug)-\(shortUUID)"
+        let destDir = rootURL.appendingPathComponent(newId, isDirectory: true)
+
+        let resolvedBundleId: String
+        if let explicit = newBundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            guard isValidBundleIdentifier(explicit) else {
+                throw LCStudioProjectStoreError.ioFailed("Invalid bundle identifier '\(explicit)'.")
+            }
+            resolvedBundleId = explicit
+        } else {
+            let bundleSlug = slug.replacingOccurrences(of: "_", with: "-")
+            resolvedBundleId = "com.livecontainer.studio.\(bundleSlug)"
+        }
+
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        let canonicalSourceRoot = sourceDir.resolvingSymlinksInPath().standardizedFileURL.path
+        let sourcePrefix = canonicalSourceRoot.hasSuffix("/") ? canonicalSourceRoot : canonicalSourceRoot + "/"
+
+        do {
+            try copyProjectContentsForClone(
+                from: sourceDir,
+                to: destDir,
+                sourcePrefix: sourcePrefix,
+                isProjectRoot: true,
+                fileManager: fm
+            )
+
+            // Ensure copied build-settings.json never retains a legacy plaintext remoteBuilderToken.
+            let destSettingsURL = destDir.appendingPathComponent("build-settings.json")
+            if fm.fileExists(atPath: destSettingsURL.path),
+               let data = try? Data(contentsOf: destSettingsURL) {
+                if var decoded = try? JSONDecoder().decode(LCStudioBuildSettings.self, from: data) {
+                    decoded.remoteBuilderToken = ""
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    let cleanData = try encoder.encode(decoded)
+                    try cleanData.write(to: destSettingsURL, options: .atomic)
+                } else if var jsonObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                    jsonObj["remoteBuilderToken"] = ""
+                    let cleanData = try JSONSerialization.data(withJSONObject: jsonObj, options: [.prettyPrinted, .sortedKeys])
+                    try cleanData.write(to: destSettingsURL, options: .atomic)
+                }
+            }
+
+            let now = Date()
+            let clonedInfo = LCStudioProjectInfo(
+                id: newId,
+                name: trimmedName,
+                bundleIdentifier: resolvedBundleId,
+                sdkVersion: sourceProject.sdkVersion,
+                minimumIOSVersion: sourceProject.minimumIOSVersion,
+                createdAt: now,
+                updatedAt: now
+            )
+            try saveProjectInfo(clonedInfo, to: destDir.appendingPathComponent("project.json"))
+            return clonedInfo
+        } catch {
+            try? fm.removeItem(at: destDir)
+            throw error
+        }
+    }
+
+    static func updateProjectMetadata(
+        id: String,
+        name: String? = nil,
+        bundleIdentifier: String? = nil
+    ) throws -> LCStudioProjectInfo {
+        guard isSafeSingleComponent(id) else {
+            throw LCStudioProjectStoreError.invalidProjectId(id)
+        }
+        guard var info = loadProject(id: id) else {
+            throw LCStudioProjectStoreError.projectNotFound(id)
+        }
+
+        if let name {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw LCStudioProjectStoreError.invalidProjectName
+            }
+            info.name = trimmed
+        }
+
+        if let bundleIdentifier {
+            let trimmed = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, isValidBundleIdentifier(trimmed) else {
+                throw LCStudioProjectStoreError.ioFailed("Invalid bundle identifier '\(bundleIdentifier)'.")
+            }
+            info.bundleIdentifier = trimmed
+        }
+
+        info.updatedAt = Date()
+        let manifestURL = projectDirectory(id: id).appendingPathComponent("project.json")
+        try saveProjectInfo(info, to: manifestURL)
+        return info
+    }
+
+    static func loadBuildSettings(projectId: String) -> LCStudioBuildSettings {
+        guard isSafeSingleComponent(projectId) else {
+            return LCStudioBuildSettings()
+        }
+        let settingsURL = projectDirectory(id: projectId).appendingPathComponent("build-settings.json")
+        if let data = try? Data(contentsOf: settingsURL),
+           var decoded = try? JSONDecoder().decode(LCStudioBuildSettings.self, from: data) {
+            decoded.remoteBuilderToken = ""
+            return decoded
+        }
+
+        var defaults = LCStudioBuildSettings()
+        if let project = loadProject(id: projectId) {
+            let projSDK = project.sdkVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !projSDK.isEmpty {
+                defaults.sdkVersion = projSDK
+            }
+            let projMin = project.minimumIOSVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !projMin.isEmpty {
+                defaults.minimumIOSVersion = projMin
+            }
+        }
+        return defaults
+    }
+
+    static func saveBuildSettings(_ settings: LCStudioBuildSettings, projectId: String) {
+        guard isSafeSingleComponent(projectId) else { return }
+        let projectDir = projectDirectory(id: projectId)
+        guard FileManager.default.fileExists(atPath: projectDir.path) else { return }
+
+        var scrubbed = settings
+        scrubbed.remoteBuilderToken = ""
+
+        let settingsURL = projectDir.appendingPathComponent("build-settings.json")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(scrubbed) {
+            try? data.write(to: settingsURL, options: .atomic)
+            touchProjectUpdatedAt(id: projectId)
+        }
     }
 
     static func deleteProject(id: String) throws {
@@ -570,6 +874,369 @@ enum LCStudioProjectStore {
         }
         """
     }
+
+    static func normalizeTemplateName(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "", "swiftui", "app", "list":
+            return "swiftui"
+        case "tabbed", "tabs":
+            return "tabbed"
+        case "uikit", "ui_kit":
+            return "uikit"
+        case "module_dylib", "module", "swift_module", "dylib":
+            return "module_dylib"
+        case "module_dylib_objc", "objc_module", "module_objc":
+            return "module_dylib_objc"
+        case "module_dylib_c", "c_module", "module_c":
+            return "module_dylib_c"
+        case "framework", "dynamic_framework":
+            return "framework"
+        case "multi_target", "multitarget", "app_and_module":
+            return "multi_target"
+        default:
+            return "swiftui"
+        }
+    }
+
+    private static func isValidBundleIdentifier(_ value: String) -> Bool {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
+        guard !value.isEmpty,
+              !value.hasPrefix("."),
+              !value.hasSuffix("."),
+              !value.contains("..") else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    private static func copyProjectContentsForClone(
+        from sourceDir: URL,
+        to destDir: URL,
+        sourcePrefix: String,
+        isProjectRoot: Bool,
+        fileManager fm: FileManager
+    ) throws {
+        let skippedNames: Set<String> = isProjectRoot
+            ? [".build", ".git", ".DS_Store", "__MACOSX", "project.json"]
+            : [".build", ".git", ".DS_Store", "__MACOSX"]
+
+        let items = try fm.contentsOfDirectory(
+            at: sourceDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        )
+
+        for item in items {
+            let name = item.lastPathComponent
+            if skippedNames.contains(name) { continue }
+
+            let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if vals?.isSymbolicLink == true { continue }
+
+            let resolved = item.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolved.hasPrefix(sourcePrefix) else { continue }
+
+            let target = destDir.appendingPathComponent(name, isDirectory: vals?.isDirectory == true)
+            if vals?.isDirectory == true {
+                try fm.createDirectory(at: target, withIntermediateDirectories: true)
+                try copyProjectContentsForClone(
+                    from: item,
+                    to: target,
+                    sourcePrefix: sourcePrefix,
+                    isProjectRoot: false,
+                    fileManager: fm
+                )
+            } else {
+                if fm.fileExists(atPath: target.path) {
+                    try fm.removeItem(at: target)
+                }
+                try fm.copyItem(at: item, to: target)
+            }
+        }
+    }
+
+    private static func makeStarterUIKitAppDelegate(appName: String) -> String {
+        """
+        //
+        //  AppDelegate.swift
+        //  \(appName)
+        //
+
+        import UIKit
+
+        @main
+        final class AppDelegate: UIResponder, UIApplicationDelegate {
+            func application(
+                _ application: UIApplication,
+                didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+            ) -> Bool {
+                return true
+            }
+
+            func application(
+                _ application: UIApplication,
+                configurationForConnecting connectingSceneSession: UISceneSession,
+                options: UIScene.ConnectionOptions
+            ) -> UISceneConfiguration {
+                let config = UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
+                config.delegateClass = SceneDelegate.self
+                return config
+            }
+        }
+        """
+    }
+
+    private static func makeStarterUIKitSceneDelegate(appName: String) -> String {
+        """
+        //
+        //  SceneDelegate.swift
+        //  \(appName)
+        //
+
+        import UIKit
+
+        final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+            var window: UIWindow?
+
+            func scene(
+                _ scene: UIScene,
+                willConnectTo session: UISceneSession,
+                options connectionOptions: UIScene.ConnectionOptions
+            ) {
+                guard let windowScene = scene as? UIWindowScene else { return }
+                let window = UIWindow(windowScene: windowScene)
+                let rootVC = UINavigationController(rootViewController: ViewController())
+                window.rootViewController = rootVC
+                window.makeKeyAndVisible()
+                self.window = window
+            }
+        }
+        """
+    }
+
+    private static func makeStarterUIKitViewController(appName: String) -> String {
+        """
+        //
+        //  ViewController.swift
+        //  \(appName)
+        //
+
+        import UIKit
+
+        final class ViewController: UIViewController {
+            private var tapCount = 0
+            private let countLabel = UILabel()
+
+            override func viewDidLoad() {
+                super.viewDidLoad()
+                title = "\(appName)"
+                view.backgroundColor = .systemBackground
+
+                countLabel.font = .preferredFont(forTextStyle: .title2)
+                countLabel.textAlignment = .center
+                countLabel.text = "Taps: 0"
+
+                var config = UIButton.Configuration.filled()
+                config.title = "Tap Me"
+                let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
+                    self?.incrementCounter()
+                })
+
+                let stack = UIStackView(arrangedSubviews: [countLabel, button])
+                stack.axis = .vertical
+                stack.spacing = 16
+                stack.alignment = .center
+                stack.translatesAutoresizingMaskIntoConstraints = false
+
+                view.addSubview(stack)
+                NSLayoutConstraint.activate([
+                    stack.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+                    stack.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor)
+                ])
+            }
+
+            private func incrementCounter() {
+                tapCount += 1
+                countLabel.text = "Taps: \\(tapCount)"
+            }
+        }
+        """
+    }
+
+    private static func makeStarterObjCModuleSource(appName: String, typePrefix: String) -> String {
+        """
+        //
+        //  ModuleEntry.m
+        //  \(appName) (Objective-C LiveContainer Module .dylib)
+        //
+
+        #import <Foundation/Foundation.h>
+        #import <objc/runtime.h>
+
+        static BOOL \(typePrefix)SwizzleInstanceMethod(Class cls, SEL originalSelector, SEL swizzledSelector) {
+            if (!cls) { return NO; }
+            Method originalMethod = class_getInstanceMethod(cls, originalSelector);
+            Method swizzledMethod = class_getInstanceMethod(cls, swizzledSelector);
+            if (!originalMethod || !swizzledMethod) { return NO; }
+
+            BOOL didAdd = class_addMethod(
+                cls,
+                originalSelector,
+                method_getImplementation(swizzledMethod),
+                method_getTypeEncoding(swizzledMethod)
+            );
+            if (didAdd) {
+                class_replaceMethod(
+                    cls,
+                    swizzledSelector,
+                    method_getImplementation(originalMethod),
+                    method_getTypeEncoding(originalMethod)
+                );
+            } else {
+                method_exchangeImplementations(originalMethod, swizzledMethod);
+            }
+            return YES;
+        }
+
+        __attribute__((visibility("default")))
+        void LCModuleInitialize(void) {
+            NSString *bundleId = NSBundle.mainBundle.bundleIdentifier ?: @"unknown";
+            NSLog(@"[%@] \(appName) Objective-C module initialized.", bundleId);
+        }
+
+        __attribute__((constructor))
+        static void \(typePrefix)ModuleConstructor(void) {
+            @autoreleasepool {
+                (void)\(typePrefix)SwizzleInstanceMethod;
+                LCModuleInitialize();
+            }
+        }
+        """
+    }
+
+    private static func makeStarterCModuleSource(appName: String) -> String {
+        """
+        /*
+         *  module_entry.c
+         *  \(appName) (C LiveContainer Module .dylib)
+         */
+
+        #include <stdint.h>
+        #include <stdio.h>
+
+        __attribute__((visibility("default")))
+        void LCModuleInitialize(void) {
+            fprintf(stderr, "[\(appName)] C module initialized via LiveContainer Studio.\\n");
+        }
+
+        __attribute__((constructor))
+        static void lc_module_constructor(void) {
+            LCModuleInitialize();
+        }
+        """
+    }
+
+    private static func makeStarterFrameworkSwift(typePrefix: String, appName: String) -> String {
+        """
+        //
+        //  \(typePrefix).swift
+        //  \(appName) Framework
+        //
+
+        import Foundation
+
+        public struct \(typePrefix)Kit: Sendable {
+            public static let version = "1.0.0"
+
+            public init() {}
+
+            public func greeting(for name: String = "\(appName)") -> String {
+                "Hello from \\(name) (\\(Self.version))"
+            }
+        }
+        """
+    }
+
+    private static func makeStarterFrameworkHeader(typePrefix: String, appName: String) -> String {
+        """
+        //
+        //  \(typePrefix).h
+        //  \(appName)
+        //
+
+        #import <Foundation/Foundation.h>
+
+        FOUNDATION_EXPORT double \(typePrefix)VersionNumber;
+        FOUNDATION_EXPORT const unsigned char \(typePrefix)VersionString[];
+        """
+    }
+
+    private static func makeStarterFrameworkModuleMap(typePrefix: String) -> String {
+        """
+        framework module \(typePrefix) {
+            umbrella header "\(typePrefix).h"
+            export *
+            module * { export * }
+        }
+        """
+    }
+
+    private static func makeStarterMultiTargetContentViewSwift(typePrefix: String, appName: String) -> String {
+        """
+        import SwiftUI
+
+        struct ContentView: View {
+            @State private var statusMessage = \(typePrefix)ModuleBridge.bannerText
+
+            var body: some View {
+                NavigationStack {
+                    VStack(spacing: 16) {
+                        Image(systemName: "square.stack.3d.up.fill")
+                            .font(.system(size: 44))
+                            .foregroundStyle(.tint)
+                        Text("\(appName)")
+                            .font(.title.bold())
+                        Text(statusMessage)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button("Ping Module Helper") {
+                            statusMessage = \(typePrefix)ModuleBridge.statusSnapshot()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding()
+                    .navigationTitle("\(appName)")
+                }
+            }
+        }
+        """
+    }
+
+    private static func makeStarterMultiTargetModuleHelperSwift(typePrefix: String, appName: String) -> String {
+        """
+        //
+        //  ModuleBridge.swift
+        //  \(appName) (Shared App + Module Helper)
+        //
+
+        import Foundation
+
+        public enum \(typePrefix)ModuleBridge: Sendable {
+            public static let bannerText = "\(appName) App + Module Helper ready"
+
+            public static func statusSnapshot() -> String {
+                let bundleId = Bundle.main.bundleIdentifier ?? "unknown"
+                return "Active in \\(bundleId) at \\(ISO8601DateFormatter().string(from: Date()))"
+            }
+        }
+
+        @_cdecl("LCModuleInitialize")
+        public func LCModuleInitialize() {
+            NSLog("[\\(Bundle.main.bundleIdentifier ?? "unknown")] \(appName) module helper initialized.")
+        }
+        """
+    }
 }
 
 // MARK: - Tool Registry & Execution Engine
@@ -591,12 +1258,27 @@ enum LCAgentToolRegistry {
         ),
         LCAgentToolDefinition(
             name: "create_project",
-            description: "Create a new Studio project: SwiftUI app ('swiftui'/'tabbed') or LiveContainer Module dylib ('module_dylib' with Sources/ModuleEntry.swift and @_cdecl(\"LCModuleInitialize\")).",
+            description: "Create a new Studio project using one of 8 templates: SwiftUI app ('swiftui', 'tabbed'), UIKit app ('uikit'), LiveContainer Module dylib ('module_dylib' Swift, 'module_dylib_objc' ObjC, 'module_dylib_c' C), dynamic Framework ('framework'), or App + Module helper ('multi_target').",
             inputSchema: schema(
                 properties: [
                     "name": prop("string", "Display name for the new project."),
                     "bundle_identifier": prop("string", "Optional bundle identifier (e.g., com.example.myapp)."),
-                    "template": prop("string", "Starter template: 'swiftui' (default), 'tabbed', or 'module_dylib'.")
+                    "template": .object([
+                        "type": .string("string"),
+                        "enum": .array([
+                            .string("swiftui"),
+                            .string("tabbed"),
+                            .string("uikit"),
+                            .string("module_dylib"),
+                            .string("module_dylib_objc"),
+                            .string("module_dylib_c"),
+                            .string("framework"),
+                            .string("multi_target")
+                        ]),
+                        "description": .string("Starter template (default 'swiftui').")
+                    ]),
+                    "sdk_version": prop("string", "Optional target iOS SDK version (defaults to default installed SDK or '27.2')."),
+                    "minimum_ios_version": prop("string", "Optional minimum iOS deployment target (default '17.0').")
                 ],
                 required: ["name"]
             )
@@ -1010,23 +1692,12 @@ enum LCAgentToolRegistry {
                 ],
                 required: ["questions"]
             )
-        ),
-        LCAgentToolDefinition(
-            name: "build_project",
-            description: "Trigger an on-device Studio project build or IPA export via the registered Multi-SDK Compiler bridge.",
-            inputSchema: schema(
-                properties: [
-                    "project_id": prop("string", "Optional project ID (defaults to active project)."),
-                    "configuration": prop("string", "Build configuration: 'debug' (default) or 'release'."),
-                    "action": prop("string", "Action: 'build' (default) or 'export_ipa'.")
-                ],
-                required: []
-            )
         )
     ] + [
         LCAgentToolSpilloverStore.toolDefinition,
         LCAgentToolsetRouter.toolDefinition,
-        LCAgentFileManagerTools.toolDefinition
+        LCAgentFileManagerTools.toolDefinition,
+        LCAgentSDKTools.toolDefinition
     ] + LCAgentLiveContainerTools.toolDefinitions
       + LCAgentBinaryPatchTools.toolDefinitions
       + LCAgentExtendedAppTools.toolDefinitions
@@ -1120,6 +1791,11 @@ enum LCAgentToolRegistry {
                 args: args,
                 activeProjectId: activeProjectId,
                 buildBridge: buildBridge,
+                progressHandler: progressHandler
+            )
+        case "sdk_manage":
+            return await LCAgentSDKTools.execute(
+                args: args,
                 progressHandler: progressHandler
             )
 
@@ -1229,20 +1905,33 @@ enum LCAgentToolRegistry {
         }
         let bundleId = args["bundle_identifier"]?.stringValue
         let template = args["template"]?.stringValue ?? "swiftui"
-        let normalizedTemplate = template.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isModuleDylib = normalizedTemplate == "module_dylib" || normalizedTemplate == "module"
+        let sdkVersion = args["sdk_version"]?.stringValue
+        let minIOSVersion = args["minimum_ios_version"]?.stringValue
+        let canonicalTemplate = LCStudioProjectStore.normalizeTemplateName(template)
+        let targetTypeLabel: String
+        switch canonicalTemplate {
+        case "module_dylib", "module_dylib_objc", "module_dylib_c":
+            targetTypeLabel = "module_dylib"
+        case "framework":
+            targetTypeLabel = "framework"
+        default:
+            targetTypeLabel = "app"
+        }
         do {
             let project = try LCStudioProjectStore.createProject(
                 name: name,
                 bundleIdentifier: bundleId,
-                template: template
+                template: canonicalTemplate,
+                sdkVersion: sdkVersion,
+                minimumIOSVersion: minIOSVersion
             )
             let files = LCStudioProjectStore.listRelativeFiles(projectId: project.id)
             let summary = """
             Created Studio project '\(project.name)'.
             - id: \(project.id)
             - bundleIdentifier: \(project.bundleIdentifier)
-            - targetType: \(isModuleDylib ? "module_dylib" : "app")
+            - template: \(canonicalTemplate)
+            - targetType: \(targetTypeLabel)
             - sdkVersion: \(project.sdkVersion) (min iOS \(project.minimumIOSVersion))
             - files:
             \(files.map { "  - \($0)" }.joined(separator: "\n"))

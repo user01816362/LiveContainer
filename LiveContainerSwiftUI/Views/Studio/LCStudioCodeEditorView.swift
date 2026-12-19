@@ -27,6 +27,7 @@ struct LCStudioCodeEditorView: View {
     var readOnlyLabel: String = "Agent Editing — Read Only"
     var onSaveShortcut: (() -> Void)? = nil
     var onBeginEditing: (() -> Void)? = nil
+    var onAskAgentSelection: ((String, Int, Int) -> Void)? = nil
 
     var body: some View {
         LCCodeTextViewRepresentable(
@@ -36,7 +37,8 @@ struct LCStudioCodeEditorView: View {
             jumpToLine: $jumpToLine,
             isEditable: isEditable,
             onSaveShortcut: onSaveShortcut,
-            onBeginEditing: onBeginEditing
+            onBeginEditing: onBeginEditing,
+            onAskAgentSelection: onAskAgentSelection
         )
         .overlay(alignment: .topTrailing) {
             if !isEditable {
@@ -1185,6 +1187,10 @@ final class LCCodeTextView: UITextView {
         return length > 0 ? NSRange(location: start, length: length) : nil
     }
 
+    func oneBasedLineNumber(forUTF16Offset offset: Int) -> Int {
+        Self.lineNumber(forUTF16Offset: offset, lineStarts: lineStartOffsets)
+    }
+
     private static func lineNumber(forUTF16Offset offset: Int, lineStarts: [Int]) -> Int {
         guard !lineStarts.isEmpty else { return 1 }
         var low = 0
@@ -1211,6 +1217,7 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
     let isEditable: Bool
     let onSaveShortcut: (() -> Void)?
     let onBeginEditing: (() -> Void)?
+    let onAskAgentSelection: ((String, Int, Int) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1350,14 +1357,45 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
             codeView.syncGutterFrame()
         }
 
+        private static let autoClosingPairs: [String: String] = [
+            "(": ")",
+            "{": "}",
+            "[": "]",
+            "\"": "\""
+        ]
+
         func textView(
             _ textView: UITextView,
             shouldChangeTextIn range: NSRange,
             replacementText text: String
         ) -> Bool {
-            guard text == "\n",
-                  textView.markedTextRange == nil,
+            guard textView.markedTextRange == nil,
                   let codeView = textView as? LCCodeTextView else {
+                return true
+            }
+
+            // Character-pair auto-closing for `(`, `{`, `[`, `"` when typing a single opening char.
+            if codeView.isEditable, text.count == 1, let closing = Self.autoClosingPairs[text] {
+                let nsString = (codeView.text ?? "") as NSString
+                // Avoid auto-closing escaped quotes (`\"`).
+                if text == "\"", range.location > 0, range.location <= nsString.length,
+                   nsString.character(at: range.location - 1) == 0x5C {
+                    return true
+                }
+                if range.length > 0, NSMaxRange(range) <= nsString.length,
+                   let targetRange = codeView.selectedTextRange {
+                    let inner = nsString.substring(with: range)
+                    codeView.replace(targetRange, withText: text + inner + closing)
+                    codeView.selectedRange = NSRange(location: range.location + 1, length: range.length)
+                    return false
+                } else if range.length == 0 {
+                    codeView.insertText(text + closing)
+                    codeView.selectedRange = NSRange(location: range.location + 1, length: 0)
+                    return false
+                }
+            }
+
+            guard text == "\n" else {
                 return true
             }
 
@@ -1387,6 +1425,34 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
                 return false
             }
             return true
+        }
+
+        func textView(
+            _ textView: UITextView,
+            editMenuForTextIn range: NSRange,
+            suggestedActions: [UIMenuElement]
+        ) -> UIMenu? {
+            guard range.length > 0,
+                  let onAskAgentSelection = parent.onAskAgentSelection,
+                  let codeView = textView as? LCCodeTextView else {
+                return UIMenu(children: suggestedActions)
+            }
+            let nsString = (codeView.text ?? "") as NSString
+            guard NSMaxRange(range) <= nsString.length else {
+                return UIMenu(children: suggestedActions)
+            }
+            let selectedText = nsString.substring(with: range)
+            let startLine = codeView.oneBasedLineNumber(forUTF16Offset: range.location)
+            let endOffset = max(range.location, NSMaxRange(range) - 1)
+            let endLine = codeView.oneBasedLineNumber(forUTF16Offset: endOffset)
+
+            let askAction = UIAction(
+                title: "Ask Agent",
+                image: UIImage(systemName: "sparkles")
+            ) { _ in
+                onAskAgentSelection(selectedText, startLine, endLine)
+            }
+            return UIMenu(children: [askAction] + suggestedActions)
         }
     }
 }

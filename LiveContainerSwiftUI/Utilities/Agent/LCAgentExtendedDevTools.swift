@@ -54,62 +54,97 @@ enum LCAgentExtendedDevTools {
     private static var studioManageDefinition: LCAgentToolDefinition {
         LCAgentToolDefinition(
             name: "studio_manage",
-            description: "Manage Studio projects, build settings (non-secret; remote builder tokens are set in UI), toolchain/remote builder, builds with launch mode, module_dylib build+install handoff, diagnostics, ZIP/GitHub import-export, and iOS SDKs. Destructive actions require confirm=true.",
+            description: "Full LiveContainer Builder & Studio control: select/update/clone/delete projects, inspect/update per-project & global build/memory settings (non-secret; remote builder tokens are set in UI), inspect toolchain & RAM headroom, test remote builder, build/install/launch apps (build_only, install_only, install_and_stage, install_and_multitask, install_and_debug_studio), build+install+relaunch module_dylibs in one turn, cancel builds, read diagnostics & raw build logs, export artifacts (auto/ipa/dylib/framework/deb/project_zip), ZIP/GitHub import-export, and inspect/clean build & module caches. For iOS SDK management use sdk_manage. Destructive actions require confirm=true.",
             inputSchema: schema(
                 properties: [
                     "action": enumProp(
                         [
+                            "select_project",
+                            "update_project",
+                            "clone_project",
                             "delete_project",
+                            "export_zip",
+                            "import_zip",
+                            "import_github",
                             "get_settings",
                             "update_settings",
                             "toolchain_status",
                             "test_remote_builder",
-                            "build_with_mode",
+                            "build",
                             "build_and_install_module",
                             "cancel_build",
                             "diagnostics",
-                            "export_zip",
-                            "import_zip",
-                            "import_github",
-                            "sdk_list",
-                            "sdk_set_default",
-                            "sdk_import",
-                            "sdk_delete",
-                            "sdk_clear_cache"
+                            "export_artifact",
+                            "cache_manage"
                         ],
-                        "Studio action to perform."
+                        "Studio / Builder action to perform."
                     ),
-                    "project_id": prop("string", "Studio project ID (defaults to active project, except delete_project)."),
+                    "project_id": prop("string", "Studio project ID (defaults to active project, except select_project and delete_project)."),
+                    "name": prop("string", "New display name for update_project."),
+                    "bundle_identifier": prop("string", "New bundle identifier for update_project."),
+                    "new_name": prop("string", "Display name for the cloned project (clone_project)."),
+                    "new_bundle_identifier": prop("string", "Optional bundle identifier for the cloned project (clone_project)."),
                     "mode": enumProp(
-                        ["build_only", "install_and_multitask", "install_and_debug_studio"],
-                        "Launch mode for build_with_mode (default build_only)."
+                        [
+                            "build_only",
+                            "install_only",
+                            "install_and_stage",
+                            "install_and_multitask",
+                            "install_and_debug_studio"
+                        ],
+                        "Launch mode for build (default build_only)."
                     ),
                     "configuration": enumProp(
-                        ["debug", "release"],
-                        "Optional optimization override for build_with_mode / build_and_install_module."
+                        ["debug", "release", "size"],
+                        "Optional optimization override for build / build_and_install_module."
                     ),
-                    "bundle_id": prop("string", "Optional target installed app bundle ID to assign moduleFolder for build_and_install_module."),
+                    "clean": prop("boolean", "Force a clean rebuild bypassing incremental .o cache (build / build_and_install_module; default false)."),
+                    "max_compile_jobs": prop("integer", "Optional compile parallelism override (1-4 for build / build_and_install_module; 0-4 global max_parallel_jobs update in cache_manage)."),
+                    "attach_debug": prop("boolean", "Attach LCDebugAgent when launching in stage/multitask/debug_studio (build) or relaunching target app (build_and_install_module)."),
+                    "show_floating_overlay": prop("boolean", "Show floating AI Agent overlay when launching/relaunching (build / build_and_install_module)."),
+                    "relaunch_mode": enumProp(
+                        ["none", "stage", "multitask"],
+                        "Optional post-install relaunch mode for target bundle_id in build_and_install_module (default 'none')."
+                    ),
+                    "bundle_id": prop("string", "Optional target installed app bundle ID to assign moduleFolder (and optionally relaunch) for build_and_install_module."),
                     "module_folder": prop("string", "Optional folder name inside Documents/Modules/ for build_and_install_module."),
+                    "artifact": enumProp(
+                        ["auto", "ipa", "dylib", "framework", "deb", "deb_rootful", "project_zip"],
+                        "Artifact format for export_artifact (default 'auto')."
+                    ),
                     "file_path": prop("string", "Optional relative file filter for diagnostics."),
                     "severity": enumProp(
                         ["all", "error", "warning", "note"],
                         "Optional severity filter for diagnostics."
                     ),
-                    "path": prop("string", "Local path inside Documents/, StudioProjects/, AppGroup/, or tmp/ (import_zip, sdk_import archive or .sdk folder)."),
+                    "include_raw_log": prop("boolean", "Include paginated raw compiler/linker log lines in diagnostics (default false)."),
+                    "log_offset": prop("integer", "0-based starting line offset for raw build log in diagnostics (default 0)."),
+                    "log_limit": prop("integer", "Maximum raw build log lines to return in diagnostics (default 200, max 500)."),
+                    "path": prop("string", "Local path inside Documents/, StudioProjects/, AppGroup/, or tmp/ (import_zip)."),
                     "repo_url": prop("string", "HTTPS github.com repository URL for import_github."),
                     "branch": prop("string", "Optional branch name for import_github."),
-                    "sdk_version": prop("string", "iOS SDK version (sdk_set_default, sdk_delete, optional sdk_clear_cache)."),
-                    "confirm": prop("boolean", "Must be true for delete_project, sdk_delete, and sdk_clear_cache."),
+                    "cache_action": enumProp(
+                        ["status", "clean"],
+                        "Sub-action for cache_manage (default 'status')."
+                    ),
+                    "scope": enumProp(
+                        ["project_build", "all_project_builds", "module_cache", "exports", "toolchain_temp", "all"],
+                        "Cache scope for cache_manage(cache_action: 'clean')."
+                    ),
+                    "sdk_version": prop("string", "Optional iOS SDK version scope for cache_manage(cache_action: 'clean', scope: 'module_cache')."),
+                    "memory_cap_mb": prop("integer", "Optional global memory cap in MB (0 = Auto, 0-4096) for cache_manage."),
+                    "low_memory_mode": prop("boolean", "Optional global low-memory mode toggle for cache_manage."),
+                    "confirm": prop("boolean", "Must be true for destructive actions: delete_project and cache_manage(cache_action: 'clean')."),
                     "settings": .object([
                         "type": .string("object"),
-                        "description": .string("Non-secret LCStudioBuildSettings fields to update (update_settings)."),
+                        "description": .string("Non-secret per-project LCStudioBuildSettings and/or global LCBuilderGlobalPreferences fields to update (update_settings)."),
                         "properties": .object([
                             "sdk_version": prop("string", "Target iOS SDK version (e.g. '27.2')."),
                             "minimum_ios_version": prop("string", "Minimum iOS deployment target (clamped to SDK)."),
                             "swift_language_version": enumProp(["5", "6"], "Swift language version."),
                             "strict_concurrency": enumProp(["minimal", "targeted", "complete"], "Strict concurrency level."),
-                            "optimization_level": enumProp(["debug", "release"], "Default optimization level."),
-                            "target_type": enumProp(["app", "module_dylib", "swift_tests"], "Build target kind."),
+                            "optimization_level": enumProp(["debug", "release", "size"], "Default optimization level."),
+                            "target_type": enumProp(["app", "module_dylib", "framework", "swift_tests"], "Build target kind."),
                             "marketing_version": prop("string", "CFBundleShortVersionString (e.g. '1.0')."),
                             "build_number": prop("integer", "CFBundleVersion (1-99999)."),
                             "custom_compilation_conditions": .object([
@@ -122,7 +157,33 @@ enum LCAgentExtendedDevTools {
                                 "items": .object(["type": .string("string")]),
                                 "description": .string("Replaces extra linker flags.")
                             ]),
-                            "preferred_backend": enumProp(["auto", "on_device", "remote_builder"], "Preferred compiler backend."),
+                            "linked_frameworks": .object([
+                                "type": .string("array"),
+                                "items": .object(["type": .string("string")]),
+                                "description": .string("Replaces extra system/custom frameworks to link (e.g. ['AVFoundation', 'Metal']).")
+                            ]),
+                            "swift_flags": .object([
+                                "type": .string("array"),
+                                "items": .object(["type": .string("string")]),
+                                "description": .string("Replaces extra swift-frontend flags.")
+                            ]),
+                            "c_flags": .object([
+                                "type": .string("array"),
+                                "items": .object(["type": .string("string")]),
+                                "description": .string("Replaces extra Clang C/ObjC flags.")
+                            ]),
+                            "bridging_header": prop("string", "Relative path to Objective-C bridging header inside project ('' clears)."),
+                            "info_plist_entries": .object([
+                                "type": .string("object"),
+                                "description": .string("Custom Info.plist key/value updates (set value to null to remove key).")
+                            ]),
+                            "entitlements": .object([
+                                "type": .string("object"),
+                                "description": .string("Custom entitlement key/value updates (set value to null to remove key).")
+                            ]),
+                            "max_compile_jobs": prop("integer", "Per-project max parallel compile jobs (0 = inherit global, 1-4)."),
+                            "low_memory_mode": prop("boolean", "Per-project low-memory mode (disables -g & WMO to prevent Jetsam OOM)."),
+                            "preferred_backend": enumProp(["auto", "on_device", "remote_builder", "custom"], "Preferred compiler backend."),
                             "remote_builder_url": prop("string", "Remote builder URL (https or LAN http; '' clears)."),
                             "remote_builder_auth_mode": enumProp(["none", "bearer", "xAPIKey", "customHeader"], "Remote builder auth mode."),
                             "remote_builder_auth_header_name": prop("string", "Custom auth header name when auth mode is customHeader."),
@@ -137,7 +198,15 @@ enum LCAgentExtendedDevTools {
                                     ]),
                                     "required": .array([.string("key"), .string("value")])
                                 ])
-                            ])
+                            ]),
+                            "memory_cap_mb": prop("integer", "Global Builder memory cap in MB (0 = Auto, 0-4096)."),
+                            "max_parallel_jobs": prop("integer", "Global Builder max parallel compile jobs (0 = Auto, 1-4)."),
+                            "global_low_memory_mode": prop("boolean", "Global Builder low-memory mode toggle."),
+                            "auto_install_built_modules": prop("boolean", "Global: auto-install built module_dylib targets into Modules/."),
+                            "default_module_folder": prop("string", "Global: default Modules/ subfolder for built modules ('' = global Modules/)."),
+                            "auto_enable_built_modules": prop("boolean", "Global: auto-enable module loading for assigned app after build."),
+                            "default_module_assign_bundle_id": prop("string", "Global: default target app bundle ID for built modules ('' = none)."),
+                            "custom_toolchain_url": prop("string", "Global: custom remote builder URL or local toolchain path for backend='custom' ('' clears).")
                         ])
                     ])
                 ],
@@ -335,6 +404,12 @@ enum LCAgentExtendedDevTools {
         }
 
         switch action {
+        case "select_project":
+            return studioSelectProject(args: args)
+        case "update_project":
+            return studioUpdateProject(args: args, activeProjectId: activeProjectId)
+        case "clone_project":
+            return studioCloneProject(args: args, activeProjectId: activeProjectId)
         case "delete_project":
             return studioDeleteProject(args: args)
         case "get_settings":
@@ -345,7 +420,7 @@ enum LCAgentExtendedDevTools {
             return studioToolchainStatus(args: args, activeProjectId: activeProjectId)
         case "test_remote_builder":
             return await studioTestRemoteBuilder(args: args, activeProjectId: activeProjectId)
-        case "build_with_mode":
+        case "build", "build_with_mode":
             return await studioBuildWithMode(
                 args: args,
                 activeProjectId: activeProjectId,
@@ -361,22 +436,41 @@ enum LCAgentExtendedDevTools {
             return studioCancelBuild()
         case "diagnostics":
             return studioDiagnostics(args: args, activeProjectId: activeProjectId)
+        case "export_artifact":
+            return await studioExportArtifact(
+                args: args,
+                activeProjectId: activeProjectId,
+                progressHandler: progressHandler
+            )
+        case "cache_manage":
+            return await studioCacheManage(args: args, activeProjectId: activeProjectId)
         case "export_zip":
             return await studioExportZip(args: args, activeProjectId: activeProjectId)
         case "import_zip":
             return await studioImportZip(args: args)
         case "import_github":
             return await studioImportGitHub(args: args)
+        // Legacy sdk_* compatibility fallbacks delegated to sdk_manage (LCAgentSDKTools).
         case "sdk_list":
-            return studioSDKList()
+            var forwarded = args
+            forwarded["action"] = .string("list")
+            return await LCAgentSDKTools.execute(args: forwarded, progressHandler: progressHandler)
         case "sdk_set_default":
-            return studioSDKSetDefault(args: args)
+            var forwarded = args
+            forwarded["action"] = .string("set_default")
+            return await LCAgentSDKTools.execute(args: forwarded, progressHandler: progressHandler)
         case "sdk_import":
-            return await studioSDKImport(args: args, progressHandler: progressHandler)
+            var forwarded = args
+            forwarded["action"] = .string("import_local")
+            return await LCAgentSDKTools.execute(args: forwarded, progressHandler: progressHandler)
         case "sdk_delete":
-            return await studioSDKDelete(args: args)
+            var forwarded = args
+            forwarded["action"] = .string("delete")
+            return await LCAgentSDKTools.execute(args: forwarded, progressHandler: progressHandler)
         case "sdk_clear_cache":
-            return await studioSDKClearCache(args: args)
+            var forwarded = args
+            forwarded["action"] = .string("clear_cache")
+            return await LCAgentSDKTools.execute(args: forwarded, progressHandler: progressHandler)
         default:
             return errorOutcome("Unknown studio_manage action '\(action)'.")
         }
@@ -406,6 +500,109 @@ enum LCAgentExtendedDevTools {
             return .failure(errorOutcome("Invalid Studio project_id '\(candidate)'."))
         }
         return .resolved(candidate)
+    }
+
+    @MainActor
+    private static func studioSelectProject(args: [String: LCJSONValue]) -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: nil, allowActiveDefault: false) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        guard let project = LCStudioProjectStore.loadProject(id: projectId) else {
+            return errorOutcome("Studio project '\(projectId)' was not found.")
+        }
+
+        LCAgentSessionManager.shared.selectProject(id: project.id)
+        DataManager.shared.model.builderRequestedProjectId = project.id
+        let settings = LCStudioBuildManager.shared.loadSettings(for: project.id)
+        return scrubbedCappedOutcome(
+            """
+            Selected Studio project '\(project.name)':
+            - project_id: \(project.id)
+            - bundle_identifier: \(project.bundleIdentifier)
+            - target_type: \(settings.targetType.rawValue)
+            - sdk_version: \(settings.sdkVersion) (min iOS \(settings.minimumIOSVersion))
+            """
+        )
+    }
+
+    @MainActor
+    private static func studioUpdateProject(
+        args: [String: LCJSONValue],
+        activeProjectId: String?
+    ) -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: activeProjectId, allowActiveDefault: true) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        let newNameArg = trimmedArg(args, "name")
+        let newBundleArg = trimmedArg(args, "bundle_identifier")
+        guard !newNameArg.isEmpty || !newBundleArg.isEmpty else {
+            return errorOutcome("Provide at least one of 'name' or 'bundle_identifier' for update_project.")
+        }
+
+        do {
+            let updated = try LCStudioProjectStore.updateProjectMetadata(
+                id: projectId,
+                name: newNameArg.isEmpty ? nil : newNameArg,
+                bundleIdentifier: newBundleArg.isEmpty ? nil : newBundleArg
+            )
+            LCAgentSessionManager.shared.reloadAll()
+            return scrubbedCappedOutcome(
+                """
+                Updated Studio project metadata:
+                - project_id: \(updated.id)
+                - name: \(updated.name)
+                - bundle_identifier: \(updated.bundleIdentifier)
+                - sdk_version: \(updated.sdkVersion) (min iOS \(updated.minimumIOSVersion))
+                """
+            )
+        } catch {
+            return errorOutcome(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))
+        }
+    }
+
+    @MainActor
+    private static func studioCloneProject(
+        args: [String: LCJSONValue],
+        activeProjectId: String?
+    ) -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: activeProjectId, allowActiveDefault: true) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        let newName = trimmedArg(args, "new_name").isEmpty ? trimmedArg(args, "name") : trimmedArg(args, "new_name")
+        guard !newName.isEmpty else {
+            return errorOutcome("Missing required parameter 'new_name' for clone_project.")
+        }
+        let newBundle = trimmedArg(args, "new_bundle_identifier")
+
+        do {
+            let cloned = try LCStudioProjectStore.cloneProject(
+                id: projectId,
+                newName: newName,
+                newBundleIdentifier: newBundle.isEmpty ? nil : newBundle
+            )
+            LCAgentSessionManager.shared.reloadAll()
+            let fileCount = LCStudioProjectStore.listRelativeFiles(projectId: cloned.id).count
+            return scrubbedCappedOutcome(
+                """
+                Cloned Studio project '\(projectId)' -> '\(cloned.name)':
+                - new_project_id: \(cloned.id)
+                - bundle_identifier: \(cloned.bundleIdentifier)
+                - sdk_version: \(cloned.sdkVersion) (min iOS \(cloned.minimumIOSVersion))
+                - files: \(fileCount)
+                """
+            )
+        } catch {
+            return errorOutcome(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))
+        }
     }
 
     @MainActor
@@ -459,6 +656,11 @@ enum LCAgentExtendedDevTools {
         // Never retain or inspect plaintext remoteBuilderToken.
         settings.remoteBuilderToken = ""
 
+        let prefs = LCBuilderGlobalPreferences.shared
+        let availMem = LCBuilderGlobalPreferences.availableMemoryBytes()
+        let footprint = LCBuilderGlobalPreferences.currentFootprintBytes()
+        let physMem = ProcessInfo.processInfo.physicalMemory
+
         let hasToken = LCAgentKeychain.hasRemoteBuilderToken(for: projectId)
         let isSDKInstalled = sdkManager.installedSDKs.contains { $0.version == settings.sdkVersion }
         let validTargets = sdkManager.validDeploymentTargets(for: settings.sdkVersion)
@@ -466,6 +668,10 @@ enum LCAgentExtendedDevTools {
         let scrubbedURL = trimmedURL.isEmpty
             ? "(not configured)"
             : LCAgentKeychain.scrubSecrets(from: trimmedURL)
+        let customToolchain = prefs.customToolchainURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scrubbedCustomToolchain = customToolchain.isEmpty
+            ? "(not configured)"
+            : LCAgentKeychain.scrubSecrets(from: customToolchain)
 
         var lines: [String] = [
             "Studio Build Settings: \(project.name) (\(project.id))",
@@ -480,6 +686,12 @@ enum LCAgentExtendedDevTools {
             "- optimization_level: \(settings.optimizationLevel)",
             "- custom_compilation_conditions: \(settings.customCompilationConditions.isEmpty ? "[]" : settings.customCompilationConditions.joined(separator: ", "))",
             "- extra_linker_flags: \(settings.extraLinkerFlags.isEmpty ? "[]" : settings.extraLinkerFlags.joined(separator: " "))",
+            "- linked_frameworks: \(settings.linkedFrameworks.isEmpty ? "[]" : settings.linkedFrameworks.joined(separator: ", "))",
+            "- swift_flags: \(settings.swiftFlags.isEmpty ? "[]" : settings.swiftFlags.joined(separator: " "))",
+            "- c_flags: \(settings.cFlags.isEmpty ? "[]" : settings.cFlags.joined(separator: " "))",
+            "- bridging_header: \((settings.bridgingHeaderPath?.isEmpty == false) ? settings.bridgingHeaderPath! : "(none)")",
+            "- max_compile_jobs: \(settings.maxCompileJobs == 0 ? "0 (inherit global)" : "\(settings.maxCompileJobs)")",
+            "- low_memory_mode: \(settings.lowMemoryMode)",
             "- preferred_backend: \(settings.preferredBackend.rawValue)",
             "- remote_builder_url: \(scrubbedURL)",
             "- remote_builder_auth_mode: \(settings.remoteBuilderAuthMode.rawValue)",
@@ -496,6 +708,40 @@ enum LCAgentExtendedDevTools {
             }
         }
 
+        if settings.infoPlistEntries.isEmpty {
+            lines.append("- info_plist_entries: {}")
+        } else {
+            lines.append("- info_plist_entries (\(settings.infoPlistEntries.count)):")
+            for key in settings.infoPlistEntries.keys.sorted() {
+                let valStr = settings.infoPlistEntries[key].map(formatJSONValueCompact) ?? ""
+                lines.append("  - \(key): \(valStr)")
+            }
+        }
+
+        if settings.entitlements.isEmpty {
+            lines.append("- entitlements: {}")
+        } else {
+            lines.append("- entitlements (\(settings.entitlements.count)):")
+            for key in settings.entitlements.keys.sorted() {
+                let valStr = settings.entitlements[key].map(formatJSONValueCompact) ?? ""
+                lines.append("  - \(key): \(valStr)")
+            }
+        }
+
+        lines.append("")
+        lines.append("Global Builder Preferences & Memory Telemetry:")
+        lines.append("- memory_cap_mb: \(prefs.memoryCapMB == 0 ? "0 (Auto)" : "\(prefs.memoryCapMB) MB")")
+        lines.append("- max_parallel_jobs: \(prefs.maxParallelJobs == 0 ? "0 (Auto)" : "\(prefs.maxParallelJobs)") (effective_jobs=\(prefs.effectiveCompileJobs))")
+        lines.append("- global_low_memory_mode: \(prefs.lowMemoryMode)")
+        lines.append("- auto_install_built_modules: \(prefs.autoInstallBuiltModules)")
+        lines.append("- default_module_folder: \(prefs.defaultModuleFolder.isEmpty ? "(global Modules/)" : prefs.defaultModuleFolder)")
+        lines.append("- auto_enable_built_modules: \(prefs.autoEnableBuiltModules)")
+        lines.append("- default_module_assign_bundle_id: \(prefs.defaultModuleAssignBundleID.isEmpty ? "(none)" : prefs.defaultModuleAssignBundleID)")
+        lines.append("- custom_toolchain_url: \(scrubbedCustomToolchain)")
+        lines.append("- os_proc_available_memory: \(formatMemoryMB(availMem)) (\(availMem) bytes)")
+        lines.append("- phys_footprint: \(formatMemoryMB(footprint)) (\(footprint) bytes)")
+        lines.append("- physical_memory: \(formatMemoryMB(physMem))")
+
         return scrubbedCappedOutcome(lines.joined(separator: "\n"))
     }
 
@@ -504,28 +750,47 @@ enum LCAgentExtendedDevTools {
         args: [String: LCJSONValue],
         activeProjectId: String?
     ) -> LCAgentToolExecutionOutcome {
-        let projectId: String
-        switch resolveProjectId(args: args, activeProjectId: activeProjectId, allowActiveDefault: true) {
-        case .resolved(let id): projectId = id
-        case .failure(let err): return err
-        }
-
-        guard let project = LCStudioProjectStore.loadProject(id: projectId) else {
-            return errorOutcome("Studio project '\(projectId)' was not found.")
-        }
-
         guard let patch = args["settings"]?.objectValue, !patch.isEmpty else {
             return errorOutcome("Missing or empty required object parameter 'settings'.")
+        }
+
+        let globalKeys: Set<String> = [
+            "memory_cap_mb",
+            "max_parallel_jobs",
+            "global_low_memory_mode",
+            "auto_install_built_modules",
+            "default_module_folder",
+            "auto_enable_built_modules",
+            "default_module_assign_bundle_id",
+            "custom_toolchain_url"
+        ]
+        let hasProjectKeys = patch.keys.contains { !globalKeys.contains($0) }
+
+        var resolvedProject: LCStudioProjectInfo? = nil
+        if hasProjectKeys {
+            switch resolveProjectId(args: args, activeProjectId: activeProjectId, allowActiveDefault: true) {
+            case .resolved(let id):
+                guard let project = LCStudioProjectStore.loadProject(id: id) else {
+                    return errorOutcome("Studio project '\(id)' was not found.")
+                }
+                resolvedProject = project
+            case .failure(let err):
+                return err
+            }
+        } else if case .resolved(let id) = resolveProjectId(args: args, activeProjectId: activeProjectId, allowActiveDefault: true) {
+            resolvedProject = LCStudioProjectStore.loadProject(id: id)
         }
 
         let buildManager = LCStudioBuildManager.shared
         let sdkManager = LCSDKManager.shared
         sdkManager.reloadSDKs()
+        let prefs = LCBuilderGlobalPreferences.shared
 
-        var settings = buildManager.loadSettings(for: projectId)
+        var settings = resolvedProject.map { buildManager.loadSettings(for: $0.id) } ?? LCStudioBuildSettings()
         settings.remoteBuilderToken = ""
 
         var changes: [String] = []
+        var globalUpdates: [() -> Void] = []
         var notes: [String] = []
         var errors: [String] = []
 
@@ -574,18 +839,18 @@ enum LCAgentExtendedDevTools {
 
             case "optimization_level":
                 guard let raw = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                      raw == "debug" || raw == "release" else {
-                    errors.append("optimization_level: expected 'debug' or 'release'.")
+                      let parsed = LCStudioOptimizationLevel(rawValue: raw) else {
+                    errors.append("optimization_level: expected 'debug', 'release', or 'size'.")
                     continue
                 }
                 let before = settings.optimizationLevel
-                settings.optimizationLevel = raw
-                changes.append("optimization_level: \(before) -> \(raw)")
+                settings.optimizationLevel = parsed.rawValue
+                changes.append("optimization_level: \(before) -> \(parsed.rawValue)")
 
             case "target_type":
                 guard let raw = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                       let parsed = LCStudioTargetType(rawValue: raw) else {
-                    errors.append("target_type: expected 'app', 'module_dylib', or 'swift_tests'.")
+                    errors.append("target_type: expected 'app', 'module_dylib', 'framework', or 'swift_tests'.")
                     continue
                 }
                 let before = settings.targetType.rawValue
@@ -656,10 +921,145 @@ enum LCAgentExtendedDevTools {
                 settings.extraLinkerFlags = parsed
                 changes.append("extra_linker_flags: [\(parsed.joined(separator: " "))]")
 
+            case "linked_frameworks":
+                guard let arr = value.arrayValue else {
+                    errors.append("linked_frameworks: expected array of framework name strings.")
+                    continue
+                }
+                var parsed: [String] = []
+                var seen = Set<String>()
+                for item in arr {
+                    guard let rawFw = item.stringValue else {
+                        errors.append("linked_frameworks: all items must be strings.")
+                        break
+                    }
+                    var fw = rawFw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if fw.hasSuffix(".framework") {
+                        fw = String(fw.dropLast(".framework".count))
+                    }
+                    guard !fw.isEmpty else { continue }
+                    if seen.insert(fw).inserted {
+                        parsed.append(fw)
+                    }
+                }
+                settings.linkedFrameworks = parsed
+                changes.append("linked_frameworks: [\(parsed.joined(separator: ", "))]")
+
+            case "swift_flags":
+                guard let arr = value.arrayValue else {
+                    errors.append("swift_flags: expected array of strings.")
+                    continue
+                }
+                var parsed: [String] = []
+                for item in arr {
+                    guard let rawFlag = item.stringValue else {
+                        errors.append("swift_flags: all items must be strings.")
+                        break
+                    }
+                    let flag = rawFlag.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !flag.isEmpty { parsed.append(flag) }
+                }
+                settings.swiftFlags = parsed
+                changes.append("swift_flags: [\(parsed.joined(separator: " "))]")
+
+            case "c_flags":
+                guard let arr = value.arrayValue else {
+                    errors.append("c_flags: expected array of strings.")
+                    continue
+                }
+                var parsed: [String] = []
+                for item in arr {
+                    guard let rawFlag = item.stringValue else {
+                        errors.append("c_flags: all items must be strings.")
+                        break
+                    }
+                    let flag = rawFlag.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !flag.isEmpty { parsed.append(flag) }
+                }
+                settings.cFlags = parsed
+                changes.append("c_flags: [\(parsed.joined(separator: " "))]")
+
+            case "bridging_header":
+                guard let raw = value.stringValue else {
+                    errors.append("bridging_header: expected string ('' clears).")
+                    continue
+                }
+                let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleaned.isEmpty {
+                    settings.bridgingHeaderPath = nil
+                    changes.append("bridging_header: cleared")
+                } else {
+                    if let project = resolvedProject {
+                        do {
+                            _ = try LCStudioProjectStore.resolveSafePath(projectId: project.id, relativePath: cleaned)
+                        } catch {
+                            errors.append("bridging_header: \(error.localizedDescription)")
+                            continue
+                        }
+                    }
+                    settings.bridgingHeaderPath = cleaned
+                    changes.append("bridging_header: \(cleaned)")
+                }
+
+            case "info_plist_entries":
+                guard let dict = value.objectValue else {
+                    errors.append("info_plist_entries: expected object of key/value pairs (null removes key).")
+                    continue
+                }
+                var updatedCount = 0
+                for (entryKey, entryVal) in dict {
+                    let cleanKey = entryKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleanKey.isEmpty else { continue }
+                    if case .null = entryVal {
+                        settings.infoPlistEntries.removeValue(forKey: cleanKey)
+                    } else {
+                        settings.infoPlistEntries[cleanKey] = entryVal
+                    }
+                    updatedCount += 1
+                }
+                changes.append("info_plist_entries: applied \(updatedCount) entry update(s) (total=\(settings.infoPlistEntries.count))")
+
+            case "entitlements":
+                guard let dict = value.objectValue else {
+                    errors.append("entitlements: expected object of key/value pairs (null removes key).")
+                    continue
+                }
+                var updatedCount = 0
+                for (entKey, entVal) in dict {
+                    let cleanKey = entKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleanKey.isEmpty else { continue }
+                    if case .null = entVal {
+                        settings.entitlements.removeValue(forKey: cleanKey)
+                    } else {
+                        settings.entitlements[cleanKey] = entVal
+                    }
+                    updatedCount += 1
+                }
+                changes.append("entitlements: applied \(updatedCount) entry update(s) (total=\(settings.entitlements.count))")
+
+            case "max_compile_jobs":
+                guard let raw = value.intValue else {
+                    errors.append("max_compile_jobs: expected integer (0-4).")
+                    continue
+                }
+                let clamped = max(0, min(raw, 4))
+                let before = settings.maxCompileJobs
+                settings.maxCompileJobs = clamped
+                changes.append("max_compile_jobs: \(before) -> \(clamped)")
+
+            case "low_memory_mode":
+                guard let flag = value.boolValue else {
+                    errors.append("low_memory_mode: expected boolean.")
+                    continue
+                }
+                let before = settings.lowMemoryMode
+                settings.lowMemoryMode = flag
+                changes.append("low_memory_mode: \(before) -> \(flag)")
+
             case "preferred_backend":
-                guard let raw = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                      let parsed = LCStudioToolchainBackendKind(rawValue: raw) else {
-                    errors.append("preferred_backend: expected 'auto', 'on_device', or 'remote_builder'.")
+                guard let raw = value.stringValue,
+                      let parsed = parseToolchainBackendKind(raw) else {
+                    errors.append("preferred_backend: expected 'auto', 'on_device', 'remote_builder', or 'custom'.")
                     continue
                 }
                 let before = settings.preferredBackend.rawValue
@@ -732,6 +1132,103 @@ enum LCAgentExtendedDevTools {
                 }
                 changes.append("usage_descriptions: applied \(updatedCount) entry update(s) (total=\(settings.usageDescriptions.count))")
 
+            // Global LCBuilderGlobalPreferences fields
+            case "memory_cap_mb":
+                guard let raw = value.intValue else {
+                    errors.append("memory_cap_mb: expected integer (0-4096).")
+                    continue
+                }
+                let clamped = max(0, min(raw, 4096))
+                let before = prefs.memoryCapMB
+                globalUpdates.append { prefs.memoryCapMB = clamped }
+                changes.append("global.memory_cap_mb: \(before) -> \(clamped)")
+
+            case "max_parallel_jobs":
+                guard let raw = value.intValue else {
+                    errors.append("max_parallel_jobs: expected integer (0-4).")
+                    continue
+                }
+                let clamped = max(0, min(raw, 4))
+                let before = prefs.maxParallelJobs
+                globalUpdates.append { prefs.maxParallelJobs = clamped }
+                changes.append("global.max_parallel_jobs: \(before) -> \(clamped)")
+
+            case "global_low_memory_mode":
+                guard let flag = value.boolValue else {
+                    errors.append("global_low_memory_mode: expected boolean.")
+                    continue
+                }
+                let before = prefs.lowMemoryMode
+                globalUpdates.append { prefs.lowMemoryMode = flag }
+                changes.append("global.low_memory_mode: \(before) -> \(flag)")
+
+            case "auto_install_built_modules":
+                guard let flag = value.boolValue else {
+                    errors.append("auto_install_built_modules: expected boolean.")
+                    continue
+                }
+                let before = prefs.autoInstallBuiltModules
+                globalUpdates.append { prefs.autoInstallBuiltModules = flag }
+                changes.append("global.auto_install_built_modules: \(before) -> \(flag)")
+
+            case "default_module_folder":
+                guard let raw = value.stringValue else {
+                    errors.append("default_module_folder: expected string ('' for global Modules/).")
+                    continue
+                }
+                let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty && !isSafeSingleComponent(cleaned) {
+                    errors.append("default_module_folder: invalid folder name '\(cleaned)'.")
+                    continue
+                }
+                let before = prefs.defaultModuleFolder
+                globalUpdates.append { prefs.defaultModuleFolder = cleaned }
+                changes.append("global.default_module_folder: '\(before)' -> '\(cleaned)'")
+
+            case "auto_enable_built_modules":
+                guard let flag = value.boolValue else {
+                    errors.append("auto_enable_built_modules: expected boolean.")
+                    continue
+                }
+                let before = prefs.autoEnableBuiltModules
+                globalUpdates.append { prefs.autoEnableBuiltModules = flag }
+                changes.append("global.auto_enable_built_modules: \(before) -> \(flag)")
+
+            case "default_module_assign_bundle_id":
+                guard let raw = value.stringValue else {
+                    errors.append("default_module_assign_bundle_id: expected string ('' clears).")
+                    continue
+                }
+                let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                let before = prefs.defaultModuleAssignBundleID
+                globalUpdates.append { prefs.defaultModuleAssignBundleID = cleaned }
+                changes.append("global.default_module_assign_bundle_id: '\(before)' -> '\(cleaned)'")
+
+            case "custom_toolchain_url":
+                guard let raw = value.stringValue else {
+                    errors.append("custom_toolchain_url: expected string ('' clears).")
+                    continue
+                }
+                let cleaned = raw
+                    .replacingOccurrences(of: "\r", with: "")
+                    .replacingOccurrences(of: "\n", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleaned.isEmpty {
+                    globalUpdates.append { prefs.customToolchainURL = "" }
+                    changes.append("global.custom_toolchain_url: cleared")
+                } else if cleaned.hasPrefix("/") {
+                    globalUpdates.append { prefs.customToolchainURL = cleaned }
+                    changes.append("global.custom_toolchain_url: \(cleaned)")
+                } else {
+                    do {
+                        let validated = try LCAgentEndpointValidator.validate(cleaned)
+                        globalUpdates.append { prefs.customToolchainURL = validated.absoluteString }
+                        changes.append("global.custom_toolchain_url: \(LCAgentKeychain.scrubSecrets(from: validated.absoluteString))")
+                    } catch {
+                        errors.append("custom_toolchain_url: \(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))")
+                    }
+                }
+
             case "remote_builder_token":
                 errors.append("remote_builder_token: remote builder tokens must be entered directly in Studio Build Settings UI (Keychain).")
 
@@ -744,27 +1241,36 @@ enum LCAgentExtendedDevTools {
             return errorOutcome("Refused to save Studio settings due to validation error(s):\n- " + errors.joined(separator: "\n- "))
         }
 
-        // Clamp minimumIOSVersion cleanly if it exceeds sdkVersion (or valid SDK target range).
-        let clampedMinOS = clampMinimumIOSVersion(
-            settings.minimumIOSVersion,
-            forSDK: settings.sdkVersion,
-            sdkManager: sdkManager
-        )
-        if clampedMinOS != settings.minimumIOSVersion {
-            notes.append("Clamped minimum_ios_version from \(settings.minimumIOSVersion) to \(clampedMinOS) for SDK \(settings.sdkVersion).")
-            settings.minimumIOSVersion = clampedMinOS
+        for update in globalUpdates {
+            update()
         }
 
-        settings.remoteBuilderToken = ""
-        buildManager.saveSettings(settings, for: projectId, remoteToken: nil)
+        if hasProjectKeys, let project = resolvedProject {
+            // Clamp minimumIOSVersion cleanly if it exceeds sdkVersion (or valid SDK target range).
+            let clampedMinOS = clampMinimumIOSVersion(
+                settings.minimumIOSVersion,
+                forSDK: settings.sdkVersion,
+                sdkManager: sdkManager
+            )
+            if clampedMinOS != settings.minimumIOSVersion {
+                notes.append("Clamped minimum_ios_version from \(settings.minimumIOSVersion) to \(clampedMinOS) for SDK \(settings.sdkVersion).")
+                settings.minimumIOSVersion = clampedMinOS
+            }
 
-        let hasToken = LCAgentKeychain.hasRemoteBuilderToken(for: projectId)
-        var lines: [String] = ["Updated Studio build settings for '\(project.name)' (\(project.id)):"]
+            settings.remoteBuilderToken = ""
+            buildManager.saveSettings(settings, for: project.id, remoteToken: nil)
+        }
+
+        let header = resolvedProject.map { "Updated Studio build settings for '\($0.name)' (\($0.id)):" }
+            ?? "Updated global Builder preferences:"
+        var lines: [String] = [header]
         lines.append(contentsOf: changes.map { "- \($0)" })
         for note in notes {
             lines.append("- note: \(note)")
         }
-        lines.append("- has_remote_builder_token: \(hasToken)")
+        if let project = resolvedProject {
+            lines.append("- has_remote_builder_token: \(LCAgentKeychain.hasRemoteBuilderToken(for: project.id))")
+        }
         return scrubbedCappedOutcome(lines.joined(separator: "\n"))
     }
 
@@ -775,12 +1281,17 @@ enum LCAgentExtendedDevTools {
     ) -> LCAgentToolExecutionOutcome {
         let buildManager = LCStudioBuildManager.shared
         let sdkManager = LCSDKManager.shared
+        let prefs = LCBuilderGlobalPreferences.shared
         buildManager.refreshToolchainAvailability()
         sdkManager.reloadSDKs()
 
         let avail = buildManager.toolchainAvailability
+        let availMem = LCBuilderGlobalPreferences.availableMemoryBytes()
+        let footprint = LCBuilderGlobalPreferences.currentFootprintBytes()
+        let physMem = ProcessInfo.processInfo.physicalMemory
+
         var lines: [String] = [
-            "Studio Toolchain Status:",
+            "Studio Toolchain & Memory Status:",
             "- on_device_available: \(avail.onDeviceFrameworkPresent)",
             "- description: \(avail.description)"
         ]
@@ -788,6 +1299,15 @@ enum LCAgentExtendedDevTools {
             lines.append("- on_device_path: \(path)")
         }
         lines.append("- is_building: \(buildManager.isBuilding)\(buildManager.buildStatus.isEmpty ? "" : " (\(buildManager.buildStatus))")")
+        lines.append("- os_proc_available_memory: \(formatMemoryMB(availMem)) (\(availMem) bytes)")
+        lines.append("- phys_footprint: \(formatMemoryMB(footprint)) (\(footprint) bytes)")
+        lines.append("- physical_memory: \(formatMemoryMB(physMem))")
+        lines.append("- memory_cap_mb: \(prefs.memoryCapMB == 0 ? "0 (Auto)" : "\(prefs.memoryCapMB) MB")")
+        lines.append("- max_parallel_jobs: \(prefs.maxParallelJobs == 0 ? "0 (Auto)" : "\(prefs.maxParallelJobs)") (effective_jobs=\(prefs.effectiveCompileJobs))")
+        lines.append("- global_low_memory_mode: \(prefs.lowMemoryMode)")
+        if !prefs.customToolchainURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("- custom_toolchain_url: \(LCAgentKeychain.scrubSecrets(from: prefs.customToolchainURL))")
+        }
         lines.append("- default_sdk_version: \(sdkManager.defaultSDKVersion)")
         lines.append("- installed_sdks (\(sdkManager.installedSDKs.count)):")
         if sdkManager.installedSDKs.isEmpty {
@@ -809,6 +1329,7 @@ enum LCAgentExtendedDevTools {
                 ? "(not configured)"
                 : LCAgentKeychain.scrubSecrets(from: trimmedRemote)
             lines.append("- project '\(project.name)' (\(project.id)):")
+            lines.append("  - target_type: \(settings.targetType.rawValue)")
             lines.append("  - preferred_backend: \(settings.preferredBackend.rawValue)")
             lines.append("  - configured_sdk: \(settings.sdkVersion) (resolved_local=\(resolvedSDK?.version ?? "none"))")
             lines.append("  - remote_builder_url: \(remoteURL)")
@@ -884,12 +1405,16 @@ enum LCAgentExtendedDevTools {
         switch rawMode {
         case "", "build_only", "buildonly":
             launchMode = .buildOnly
-        case "install_and_multitask", "installandmultitask", "run":
+        case "install_only", "installonly", "install":
+            launchMode = .installOnly
+        case "install_and_stage", "installandstage", "stage":
+            launchMode = .installAndStage
+        case "install_and_multitask", "installandmultitask", "run", "multitask":
             launchMode = .installAndMultitask
         case "install_and_debug_studio", "installanddebugstudio", "debug":
             launchMode = .installAndDebugStudio
         default:
-            return errorOutcome("Invalid mode '\(rawMode)'. Allowed: build_only, install_and_multitask, install_and_debug_studio.")
+            return errorOutcome("Invalid mode '\(rawMode)'. Allowed: build_only, install_only, install_and_stage, install_and_multitask, install_and_debug_studio.")
         }
 
         let rawConfig = trimmedArg(args, "configuration").lowercased()
@@ -897,11 +1422,19 @@ enum LCAgentExtendedDevTools {
         switch rawConfig {
         case "":
             optimizationOverride = nil
-        case "debug", "release":
+        case "debug", "release", "size":
             optimizationOverride = rawConfig
         default:
-            return errorOutcome("Invalid configuration '\(rawConfig)'. Allowed: debug, release.")
+            return errorOutcome("Invalid configuration '\(rawConfig)'. Allowed: debug, release, size.")
         }
+
+        let clean = args["clean"]?.boolValue ?? false
+        let maxCompileJobsOverride: Int? = {
+            guard let jobs = args["max_compile_jobs"]?.intValue, jobs > 0 else { return nil }
+            return max(1, min(jobs, 4))
+        }()
+        let attachDebug = args["attach_debug"]?.boolValue ?? (launchMode == .installAndDebugStudio || launchMode == .installAndStage)
+        let showFloatingOverlay = args["show_floating_overlay"]?.boolValue ?? (launchMode == .installAndStage || launchMode == .installAndMultitask)
 
         let buildManager = LCStudioBuildManager.shared
         let progressTask: Task<Void, Never>?
@@ -926,7 +1459,11 @@ enum LCAgentExtendedDevTools {
         let result = await buildManager.performBuild(
             projectId: projectId,
             launchMode: launchMode,
-            optimizationOverride: optimizationOverride
+            optimizationOverride: optimizationOverride,
+            clean: clean,
+            maxCompileJobsOverride: maxCompileJobsOverride,
+            attachDebug: attachDebug,
+            showFloatingOverlay: showFloatingOverlay
         )
         progressHandler?("Build finished", result.summaryText)
 
@@ -935,14 +1472,26 @@ enum LCAgentExtendedDevTools {
             "- project_id: \(result.projectId)",
             "- succeeded: \(result.succeeded)",
             "- mode: \(launchMode.rawValue)",
+            "- clean: \(clean)",
             "- backend: \(result.backendUsed)",
             "- sdk: iOS \(result.sdkVersion) (min iOS \(result.minimumIOSVersion))",
             "- duration_seconds: \(String(format: "%.2f", max(0, result.durationSeconds)))"
         ]
+        if result.compiledFileCount > 0 || result.cachedObjectCount > 0 {
+            lines.append("- incremental_cache: compiled=\(result.compiledFileCount), cached=\(result.cachedObjectCount)")
+        }
+        if result.memoryBeforeBytes > 0 || result.memoryAfterBytes > 0 {
+            lines.append("- memory_footprint: \(formatMemoryMB(result.memoryBeforeBytes)) -> \(formatMemoryMB(result.memoryAfterBytes))")
+        }
         if let appPath = result.outputAppPath { lines.append("- output_app_path: \(appPath)") }
         if let dylibPath = result.outputDylibPath { lines.append("- output_dylib_path: \(dylibPath)") }
+        if let fwPath = result.outputFrameworkPath { lines.append("- output_framework_path: \(fwPath)") }
         if let ipaPath = result.outputIPAPath { lines.append("- output_ipa_path: \(ipaPath)") }
         if let bundleId = result.installedBundleId { lines.append("- installed_bundle_id: \(bundleId)") }
+        if !result.phaseTimings.isEmpty {
+            let phaseText = result.phaseTimings.map { "\($0.name)=\(String(format: "%.2fs", $0.durationSeconds))" }.joined(separator: ", ")
+            lines.append("- phases: \(phaseText)")
+        }
 
         if !result.diagnostics.isEmpty {
             lines.append("- diagnostics (\(result.errorCount) error(s), \(result.warningCount) warning(s)):")
@@ -989,18 +1538,42 @@ enum LCAgentExtendedDevTools {
         switch rawConfig {
         case "":
             optimizationOverride = nil
-        case "debug", "release":
+        case "debug", "release", "size":
             optimizationOverride = rawConfig
         default:
-            return errorOutcome("Invalid configuration '\(rawConfig)'. Allowed: debug, release.")
+            return errorOutcome("Invalid configuration '\(rawConfig)'. Allowed: debug, release, size.")
         }
+
+        let clean = args["clean"]?.boolValue ?? false
+        let maxCompileJobsOverride: Int? = {
+            guard let jobs = args["max_compile_jobs"]?.intValue, jobs > 0 else { return nil }
+            return max(1, min(jobs, 4))
+        }()
+
+        let rawRelaunchMode = trimmedArg(args, "relaunch_mode").lowercased()
+        let relaunchMode: LCLiveLaunchMode?
+        switch rawRelaunchMode {
+        case "", "none":
+            relaunchMode = nil
+        case "stage":
+            relaunchMode = .stage
+        case "multitask":
+            relaunchMode = .multitask
+        default:
+            return errorOutcome("Invalid relaunch_mode '\(rawRelaunchMode)'. Allowed: none, stage, multitask.")
+        }
+        let attachDebug = args["attach_debug"]?.boolValue ?? true
+        let showFloatingOverlay = args["show_floating_overlay"]?.boolValue ?? true
 
         let requestedFolder = trimmedArg(args, "module_folder")
         if !requestedFolder.isEmpty && !isSafeSingleComponent(requestedFolder) {
             return errorOutcome("Invalid 'module_folder' value '\(requestedFolder)'. Must be a single safe folder name.")
         }
 
-        let targetBundleId = trimmedArg(args, "bundle_id")
+        let explicitBundleId = trimmedArg(args, "bundle_id")
+        let fallbackBundleId = LCBuilderGlobalPreferences.shared.defaultModuleAssignBundleID
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetBundleId = !explicitBundleId.isEmpty ? explicitBundleId : (relaunchMode != nil ? fallbackBundleId : "")
         var targetApp: LCAppModel? = nil
         if !targetBundleId.isEmpty {
             let model = DataManager.shared.model
@@ -1014,6 +1587,8 @@ enum LCAgentExtendedDevTools {
             guard targetApp != nil else {
                 return errorOutcome("Installed app matching bundle_id '\(targetBundleId)' was not found.")
             }
+        } else if relaunchMode != nil {
+            return errorOutcome("relaunch_mode='\(rawRelaunchMode)' requires 'bundle_id' (or a default_module_assign_bundle_id in global Builder preferences).")
         }
 
         let progressTask: Task<Void, Never>?
@@ -1038,7 +1613,11 @@ enum LCAgentExtendedDevTools {
         let result = await buildManager.performBuild(
             projectId: projectId,
             launchMode: .buildOnly,
-            optimizationOverride: optimizationOverride
+            optimizationOverride: optimizationOverride,
+            clean: clean,
+            maxCompileJobsOverride: maxCompileJobsOverride,
+            attachDebug: false,
+            showFloatingOverlay: false
         )
 
         guard result.succeeded else {
@@ -1076,13 +1655,22 @@ enum LCAgentExtendedDevTools {
         let assignedFolder: String? = {
             if !requestedFolder.isEmpty {
                 return requestedFolder
-            } else if let app = targetApp {
+            }
+            let prefFolder = LCBuilderGlobalPreferences.shared.defaultModuleFolder
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let app = targetApp {
                 let existing = (app.uiModuleFolder ?? app.appInfo.moduleFolder ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !existing.isEmpty && isSafeSingleComponent(existing) {
                     return existing
                 }
+                if !prefFolder.isEmpty && isSafeSingleComponent(prefFolder) {
+                    return prefFolder
+                }
                 return sanitizeModuleFolderName(project.name)
+            }
+            if !prefFolder.isEmpty && isSafeSingleComponent(prefFolder) {
+                return prefFolder
             }
             return nil
         }()
@@ -1155,7 +1743,24 @@ enum LCAgentExtendedDevTools {
             return errorOutcome("Module built, but failed to install/sign into \(destDir.path): \(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))")
         }
 
-        progressHandler?("Module installed", destURL.lastPathComponent)
+        // Optional one-turn target app relaunch in Stage or Multitask mode so the newly signed dylib loads cleanly.
+        var relaunchSummary: LCLiveLaunchResult? = nil
+        if let relaunchMode, let app = targetApp {
+            progressHandler?("Relaunching \(app.displayName)…", "Restarting in \(relaunchMode.rawValue) mode…")
+            let terminatedRunning = terminateRunningVirtualAppIfPresent(app: app)
+            if terminatedRunning {
+                try? await Task.sleep(for: .milliseconds(350))
+            }
+            relaunchSummary = await LCLiveRuntimeLauncher.launch(
+                app: app,
+                mode: relaunchMode,
+                attachDebug: attachDebug,
+                allowStandaloneRestart: false,
+                showFloatingAgentOverlay: showFloatingOverlay
+            )
+        }
+
+        progressHandler?("Module ready", destURL.lastPathComponent)
 
         let relInstalledPath = assignedFolder.map { "Modules/\($0)/\(destURL.lastPathComponent)" }
             ?? "Modules/\(destURL.lastPathComponent)"
@@ -1181,7 +1786,51 @@ enum LCAgentExtendedDevTools {
         if !patchWarnings.isEmpty {
             lines.append("- signing_warnings: \(patchWarnings.joined(separator: "; "))")
         }
-        return scrubbedCappedOutcome(lines.joined(separator: "\n"))
+        if let relaunch = relaunchSummary {
+            lines.append("- relaunch_ok: \(relaunch.ok)")
+            lines.append("- relaunch_mode: \(relaunch.modeUsed)")
+            if let pid = relaunch.pid {
+                lines.append("- relaunch_pid: \(pid)")
+            }
+            lines.append("- relaunch_message: \(relaunch.message)")
+        }
+        let overallError = (relaunchSummary?.ok == false)
+        return scrubbedCappedOutcome(lines.joined(separator: "\n"), isError: overallError)
+    }
+
+    @MainActor
+    private static func terminateRunningVirtualAppIfPresent(app: LCAppModel) -> Bool {
+        let dockManager = MultitaskDockManager.shared
+        let containerUUIDs = Set(app.uiContainers.map(\.folderName))
+        let targetBundleId = app.appInfo.bundleIdentifier() ?? ""
+
+        let matchingApps = dockManager.apps.filter { dockApp in
+            guard dockApp.view != nil else { return false }
+            if containerUUIDs.contains(dockApp.appUUID) { return true }
+            let decoratedVC = dockApp.view?._viewDelegate() as? DecoratedAppSceneViewController
+            let sceneBundle = decoratedVC?.appSceneVC?.bundleId ?? dockApp.appInfo?.bundleIdentifier() ?? ""
+            if !targetBundleId.isEmpty && sceneBundle.caseInsensitiveCompare(targetBundleId) == .orderedSame {
+                return true
+            }
+            return false
+        }
+
+        guard !matchingApps.isEmpty else { return false }
+        for dockApp in matchingApps {
+            let decoratedVC = dockApp.view?._viewDelegate() as? DecoratedAppSceneViewController
+            if let decoratedVC {
+                let closeSelector = NSSelectorFromString("closeWindow")
+                if decoratedVC.responds(to: closeSelector) {
+                    _ = decoratedVC.perform(closeSelector)
+                } else {
+                    decoratedVC.appSceneVC?.terminate()
+                    dockManager.removeRunningApp(dockApp.appUUID)
+                }
+            } else {
+                dockManager.removeRunningApp(dockApp.appUUID)
+            }
+        }
+        return true
     }
 
     private static func sanitizeModuleFolderName(_ raw: String) -> String {
@@ -1250,6 +1899,202 @@ enum LCAgentExtendedDevTools {
                 lines.append("… (\(items.count - 100) more diagnostic(s) omitted)")
             }
         }
+
+        let includeRawLog = args["include_raw_log"]?.boolValue ?? false
+        if includeRawLog {
+            let rawLines = result.rawLog
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map(String.init)
+            let totalLogLines = rawLines.count
+            let offset = max(0, args["log_offset"]?.intValue ?? 0)
+            let limit = min(max(1, args["log_limit"]?.intValue ?? 200), 500)
+            lines.append("")
+            if rawLines.isEmpty || offset >= totalLogLines {
+                lines.append("Raw build log (total_lines=\(totalLogLines), offset=\(offset)): (empty range)")
+            } else {
+                let end = min(totalLogLines, offset + limit)
+                lines.append("Raw build log (lines \(offset + 1)-\(end) of \(totalLogLines)):")
+                for idx in offset..<end {
+                    lines.append("\(idx + 1) | \(rawLines[idx])")
+                }
+                if end < totalLogLines {
+                    lines.append("… (\(totalLogLines - end) more line(s); pass log_offset=\(end))")
+                }
+            }
+        }
+
+        return scrubbedCappedOutcome(lines.joined(separator: "\n"))
+    }
+
+    @MainActor
+    private static func studioExportArtifact(
+        args: [String: LCJSONValue],
+        activeProjectId: String?,
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)?
+    ) async -> LCAgentToolExecutionOutcome {
+        let projectId: String
+        switch resolveProjectId(args: args, activeProjectId: activeProjectId, allowActiveDefault: true) {
+        case .resolved(let id): projectId = id
+        case .failure(let err): return err
+        }
+
+        guard let project = LCStudioProjectStore.loadProject(id: projectId) else {
+            return errorOutcome("Studio project '\(projectId)' was not found.")
+        }
+
+        let artifactArg = trimmedArg(args, "artifact").lowercased()
+        let allowedArtifacts: Set<String> = ["", "auto", "ipa", "dylib", "framework", "deb", "deb_rootful", "project_zip"]
+        guard allowedArtifacts.contains(artifactArg) else {
+            return errorOutcome("Invalid artifact '\(artifactArg)'. Allowed: auto, ipa, dylib, framework, deb, deb_rootful, project_zip.")
+        }
+        let resolvedArtifact: String
+        if artifactArg.isEmpty || artifactArg == "auto" {
+            let settings = LCStudioBuildManager.shared.loadSettings(for: projectId)
+            switch settings.targetType {
+            case .app:
+                resolvedArtifact = "ipa"
+            case .moduleDylib:
+                resolvedArtifact = "dylib"
+            case .framework:
+                resolvedArtifact = "framework"
+            case .swiftTests:
+                resolvedArtifact = "project_zip"
+            }
+        } else {
+            resolvedArtifact = artifactArg
+        }
+
+        progressHandler?("Exporting artifact…", "\(project.name) (\(resolvedArtifact))")
+        do {
+            let exportedURL = try await LCStudioBuildManager.shared.exportArtifact(
+                projectId: projectId,
+                artifact: resolvedArtifact
+            )
+            let bytes = fileByteSize(at: exportedURL)
+            progressHandler?("Exported artifact", exportedURL.lastPathComponent)
+            return scrubbedCappedOutcome(
+                """
+                Exported Studio build artifact for '\(project.name)':
+                - project_id: \(project.id)
+                - artifact: \(resolvedArtifact)
+                - path: \(exportedURL.path)
+                - file_name: \(exportedURL.lastPathComponent)
+                - size: \(formatBytes(bytes)) (\(bytes) bytes)
+                """
+            )
+        } catch {
+            return errorOutcome(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))
+        }
+    }
+
+    @MainActor
+    private static func studioCacheManage(
+        args: [String: LCJSONValue],
+        activeProjectId: String?
+    ) async -> LCAgentToolExecutionOutcome {
+        let cacheActionRaw = trimmedArg(args, "cache_action").lowercased()
+        let cacheAction = cacheActionRaw.isEmpty ? "status" : cacheActionRaw
+        guard cacheAction == "status" || cacheAction == "clean" else {
+            return errorOutcome("Invalid cache_action '\(cacheActionRaw)'. Allowed: status, clean.")
+        }
+
+        let explicitProjectId = trimmedArg(args, "project_id")
+        let effectiveProjectId: String? = {
+            if !explicitProjectId.isEmpty && isSafeSingleComponent(explicitProjectId) {
+                return explicitProjectId
+            }
+            if let active = activeProjectId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !active.isEmpty, isSafeSingleComponent(active) {
+                return active
+            }
+            return nil
+        }()
+
+        // Optional global memory/parallelism preference updates (safe alongside status or clean).
+        let prefs = LCBuilderGlobalPreferences.shared
+        var prefUpdates: [String] = []
+        if let capMB = args["memory_cap_mb"]?.intValue {
+            let clamped = max(0, min(capMB, 4096))
+            let before = prefs.memoryCapMB
+            prefs.memoryCapMB = clamped
+            prefUpdates.append("memory_cap_mb: \(before) -> \(clamped)")
+        }
+        if let jobs = args["max_compile_jobs"]?.intValue {
+            let clamped = max(0, min(jobs, 4))
+            let before = prefs.maxParallelJobs
+            prefs.maxParallelJobs = clamped
+            prefUpdates.append("max_parallel_jobs: \(before) -> \(clamped)")
+        }
+        if let lowMem = args["low_memory_mode"]?.boolValue {
+            let before = prefs.lowMemoryMode
+            prefs.lowMemoryMode = lowMem
+            prefUpdates.append("low_memory_mode: \(before) -> \(lowMem)")
+        }
+
+        let buildManager = LCStudioBuildManager.shared
+        var lines: [String] = []
+
+        if cacheAction == "clean" {
+            guard isConfirmed(args) else {
+                return confirmRequiredOutcome("cache_manage(cache_action: 'clean')")
+            }
+            let rawScope = trimmedArg(args, "scope").lowercased()
+            guard let scope = LCStudioCacheScope(rawValue: rawScope.isEmpty ? "project_build" : rawScope) else {
+                return errorOutcome("Invalid scope '\(rawScope)'. Allowed: project_build, all_project_builds, module_cache, exports, toolchain_temp, all.")
+            }
+            if scope == .projectBuild && effectiveProjectId == nil {
+                return errorOutcome("scope='project_build' requires 'project_id' or an active Studio project.")
+            }
+            let sdkVersionArg = trimmedArg(args, "sdk_version")
+            let freedBytes: Int64
+            do {
+                freedBytes = try await buildManager.cleanCaches(
+                    scope: scope,
+                    projectId: effectiveProjectId,
+                    sdkVersion: sdkVersionArg.isEmpty ? nil : sdkVersionArg
+                )
+            } catch {
+                return errorOutcome(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))
+            }
+            lines.append("Cleaned Studio cache scope '\(scope.rawValue)' (freed \(formatBytes(freedBytes))).")
+        }
+
+        let report = await buildManager.inspectCacheStatus(projectId: effectiveProjectId)
+        lines.append("Studio Cache & Memory Report:")
+        if !prefUpdates.isEmpty {
+            lines.append("- updated_global_preferences: \(prefUpdates.joined(separator: ", "))")
+        }
+        lines.append("- total_storage: \(formatBytes(report.totalStorageBytes)) (reclaimable_caches=\(formatBytes(report.totalReclaimableCacheBytes)))")
+        lines.append("- sdks_total: \(formatBytes(report.sdksTotalBytes))")
+        lines.append("- module_cache: \(formatBytes(report.moduleCacheBytes))")
+        lines.append("- all_project_builds: \(formatBytes(report.projectBuildsBytes))")
+        if let selectedBytes = report.selectedProjectBuildBytes, let pid = effectiveProjectId {
+            lines.append("- selected_project_build (\(pid)): \(formatBytes(selectedBytes))")
+        }
+        lines.append("- exports: \(formatBytes(report.exportsBytes))")
+        lines.append("- toolchain_storage: \(formatBytes(report.toolchainBytes))")
+        lines.append("- os_proc_available_memory: \(formatMemoryMB(report.availableMemoryBytes))")
+        lines.append("- phys_footprint: \(formatMemoryMB(report.currentFootprintBytes))")
+        lines.append("- physical_memory: \(formatMemoryMB(report.physicalMemoryBytes))")
+        lines.append("- global_memory_cap_mb: \(prefs.memoryCapMB == 0 ? "0 (Auto)" : "\(prefs.memoryCapMB) MB") | max_parallel_jobs=\(prefs.maxParallelJobs) (effective=\(prefs.effectiveCompileJobs)) | low_memory_mode=\(prefs.lowMemoryMode)")
+
+        if !report.perSDKBytes.isEmpty {
+            lines.append("- per_sdk (\(report.perSDKBytes.count)):")
+            for entry in report.perSDKBytes {
+                lines.append("  - iOS \(entry.version): sdk=\(formatBytes(entry.sdkBytes)), module_cache=\(formatBytes(entry.cacheBytes))")
+            }
+        }
+        if !report.perProjectBuildBytes.isEmpty {
+            lines.append("- per_project_builds (\(report.perProjectBuildBytes.count)):")
+            for entry in report.perProjectBuildBytes.prefix(20) {
+                lines.append("  - \(entry.name) (\(entry.projectId)): \(formatBytes(entry.bytes))")
+            }
+            if report.perProjectBuildBytes.count > 20 {
+                lines.append("  … (\(report.perProjectBuildBytes.count - 20) more project(s))")
+            }
+        }
+
         return scrubbedCappedOutcome(lines.joined(separator: "\n"))
     }
 
@@ -1347,174 +2192,6 @@ enum LCAgentExtendedDevTools {
     }
 
     @MainActor
-    private static func studioSDKList() -> LCAgentToolExecutionOutcome {
-        let sdkManager = LCSDKManager.shared
-        sdkManager.reloadSDKs()
-        let installedVersions = Set(sdkManager.installedSDKs.map(\.version))
-
-        var lines: [String] = [
-            "iOS SDK Manager:",
-            "- default_sdk_version: \(sdkManager.defaultSDKVersion)",
-            "- is_importing: \(sdkManager.isImporting)",
-            "- installed (\(sdkManager.installedSDKs.count)):"
-        ]
-        if sdkManager.installedSDKs.isEmpty {
-            lines.append("  (none installed)")
-        } else {
-            for sdk in sdkManager.installedSDKs {
-                let marker = sdk.version == sdkManager.defaultSDKVersion ? " [DEFAULT]" : ""
-                let range: String
-                if let first = sdk.validDeploymentTargets.first, let last = sdk.validDeploymentTargets.last {
-                    range = first == last ? "iOS \(first)" : "iOS \(first)-\(last)"
-                } else {
-                    range = "iOS"
-                }
-                lines.append("  - \(sdk.version) (\(sdk.displayName))\(marker) | \(range) | \(formatBytes(sdk.installedBytes)) | source=\(sdk.sourceKind) | tbd_arm64=\(sdk.tbdNormalizedForArm64) | swift_testing=\(sdk.hasSwiftTesting)")
-            }
-        }
-
-        lines.append("- catalog (\(LCSDKCatalogEntry.builtInCatalog.count)):")
-        for entry in LCSDKCatalogEntry.builtInCatalog {
-            let status = installedVersions.contains(entry.version) ? "installed" : "not_installed"
-            lines.append("  - \(entry.version) (\(entry.xcodeVersionLabel), min iOS \(entry.minimumDeploymentTarget), ~\(entry.installedSizeMB) MB) [\(status)]")
-        }
-
-        return scrubbedCappedOutcome(lines.joined(separator: "\n"))
-    }
-
-    @MainActor
-    private static func studioSDKSetDefault(args: [String: LCJSONValue]) -> LCAgentToolExecutionOutcome {
-        let version = trimmedArg(args, "sdk_version")
-        guard !version.isEmpty else {
-            return errorOutcome("Missing required parameter 'sdk_version' for sdk_set_default.")
-        }
-
-        let sdkManager = LCSDKManager.shared
-        sdkManager.reloadSDKs()
-        guard sdkManager.installedSDKs.contains(where: { $0.version == version }) else {
-            let installed = sdkManager.installedSDKs.map(\.version).joined(separator: ", ")
-            return errorOutcome("SDK '\(version)' is not installed. Installed SDKs: \(installed.isEmpty ? "(none)" : installed).")
-        }
-
-        sdkManager.setDefaultSDK(version)
-        return LCAgentToolExecutionOutcome(content: "Set default Studio iOS SDK to \(version).")
-    }
-
-    @MainActor
-    private static func studioSDKImport(
-        args: [String: LCJSONValue],
-        progressHandler: (@MainActor @Sendable (String, String) -> Void)?
-    ) async -> LCAgentToolExecutionOutcome {
-        let rawPath = trimmedArg(args, "path")
-        guard !rawPath.isEmpty else {
-            return errorOutcome("Missing required parameter 'path' for sdk_import (local .sdk.zip archive or .sdk folder; remote URL downloads are not supported by LCSDKManager).")
-        }
-
-        let sourceURL: URL
-        switch resolveAllowedLocalPath(rawPath) {
-        case .resolved(let url): sourceURL = url
-        case .failure(let err): return err
-        }
-
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: sourceURL.path, isDirectory: &isDir) else {
-            return errorOutcome("SDK archive or folder not found at '\(rawPath)'.")
-        }
-
-        let sdkManager = LCSDKManager.shared
-        let progressTask: Task<Void, Never>?
-        if let progressHandler {
-            progressHandler("Importing SDK…", sourceURL.lastPathComponent)
-            progressTask = Task { @MainActor in
-                var lastDetail = ""
-                while !Task.isCancelled {
-                    if sdkManager.isImporting {
-                        let pct = Int((min(max(sdkManager.importProgress, 0), 1) * 100).rounded())
-                        let detail = "\(pct)% · \(sdkManager.importStatus)"
-                        if detail != lastDetail {
-                            lastDetail = detail
-                            progressHandler("Importing SDK…", detail)
-                        }
-                    }
-                    try? await Task.sleep(for: .milliseconds(200))
-                }
-            }
-        } else {
-            progressTask = nil
-        }
-        defer { progressTask?.cancel() }
-
-        do {
-            let installed: LCInstalledSDK
-            if isDir.boolValue {
-                installed = try await sdkManager.importSDKFolder(from: sourceURL)
-            } else {
-                installed = try await sdkManager.importSDKArchive(from: sourceURL)
-            }
-            return LCAgentToolExecutionOutcome(
-                content: """
-                Imported \(installed.displayName):
-                - version: \(installed.version)
-                - platform: \(installed.platformName)
-                - size: \(formatBytes(installed.installedBytes))
-                - tbd_normalized_for_arm64: \(installed.tbdNormalizedForArm64)
-                - default_sdk_version: \(sdkManager.defaultSDKVersion)
-                """
-            )
-        } catch {
-            return errorOutcome(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))
-        }
-    }
-
-    @MainActor
-    private static func studioSDKDelete(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
-        guard isConfirmed(args) else {
-            return confirmRequiredOutcome("sdk_delete")
-        }
-        let version = trimmedArg(args, "sdk_version")
-        guard !version.isEmpty else {
-            return errorOutcome("Missing required parameter 'sdk_version' for sdk_delete.")
-        }
-
-        let sdkManager = LCSDKManager.shared
-        sdkManager.reloadSDKs()
-        let affected = sdkManager.projectsUsingSDK(version: version).map(\.name)
-
-        do {
-            try await sdkManager.deleteSDK(version: version)
-            var lines: [String] = [
-                "Deleted iOS \(version) SDK and its module cache.",
-                "- default_sdk_version: \(sdkManager.defaultSDKVersion)"
-            ]
-            if !affected.isEmpty {
-                lines.append("- projects_previously_configured: \(affected.joined(separator: ", "))")
-            }
-            return LCAgentToolExecutionOutcome(content: lines.joined(separator: "\n"))
-        } catch {
-            return errorOutcome(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))
-        }
-    }
-
-    @MainActor
-    private static func studioSDKClearCache(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
-        guard isConfirmed(args) else {
-            return confirmRequiredOutcome("sdk_clear_cache")
-        }
-        let versionArg = trimmedArg(args, "sdk_version")
-        let version: String? = versionArg.isEmpty ? nil : versionArg
-
-        do {
-            let freed = try await LCSDKManager.shared.clearModuleCache(for: version)
-            let scope = version.map { "iOS \($0) SDK" } ?? "all iOS SDKs"
-            return LCAgentToolExecutionOutcome(
-                content: "Cleared Studio module cache for \(scope) (freed \(formatBytes(freed)))."
-            )
-        } catch {
-            return errorOutcome(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))
-        }
-    }
-
-    @MainActor
     private static func clampMinimumIOSVersion(
         _ candidate: String,
         forSDK sdkVersion: String,
@@ -1548,6 +2225,25 @@ enum LCAgentExtendedDevTools {
         return valid.last(where: { LCSDKManager.compareVersions($0, trimmed) != .orderedDescending }) ?? first
     }
 
+    private static func parseToolchainBackendKind(_ raw: String) -> LCStudioToolchainBackendKind? {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let exact = LCStudioToolchainBackendKind(rawValue: lower) {
+            return exact
+        }
+        switch lower {
+        case "auto":
+            return .auto
+        case "on_device", "ondevice", "local":
+            return .onDevice
+        case "remote_builder", "remote_mac", "remotemac", "remotebuilder", "remote":
+            return .remoteBuilder
+        case "custom", "custom_toolchain":
+            return .custom
+        default:
+            return nil
+        }
+    }
+
     private static func parseRemoteBuilderAuthMode(_ raw: String) -> LCAgentAuthMode? {
         if let exact = LCAgentAuthMode(rawValue: raw), LCAgentAuthMode.remoteBuilderCases.contains(exact) {
             return exact
@@ -1559,6 +2255,19 @@ enum LCAgentExtendedDevTools {
         case "customheader", "custom_header", "custom": return .customHeader
         default: return nil
         }
+    }
+
+    private static func formatMemoryMB(_ bytes: UInt64) -> String {
+        let mb = Double(bytes) / Double(1024 * 1024)
+        return String(format: "%.1f MB", mb)
+    }
+
+    private static func formatJSONValueCompact(_ value: LCJSONValue) -> String {
+        if let data = try? JSONEncoder().encode(value),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return "\(value)"
     }
 
     // MARK: - 2. dumps_manage

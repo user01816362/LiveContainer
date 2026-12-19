@@ -202,7 +202,7 @@ final class LCLiveRuntimeSessionManager {
             activePID = nil
         }
         if MultitaskDockManager.shared.apps.isEmpty && DataManager.shared.model.activeDebugApp == nil {
-            LCAgentOverlayManager.shared.hideOverlay()
+            LCAgentOverlayManager.shared.handleGuestSessionEnded()
         }
     }
 
@@ -234,10 +234,10 @@ final class LCLiveRuntimeSessionManager {
             activePID = nil
         }
 
-        // Hide floating overlay automatically when no guest app remains active.
+        // Hide floating overlay automatically when no guest app remains active (unless user pinned floating mode).
         let remainingOtherApps = MultitaskDockManager.shared.apps.filter { $0.appUUID != dataUUID }
         if remainingOtherApps.isEmpty && DataManager.shared.model.activeDebugApp == nil {
-            LCAgentOverlayManager.shared.hideOverlay()
+            LCAgentOverlayManager.shared.handleGuestSessionEnded()
         }
     }
 

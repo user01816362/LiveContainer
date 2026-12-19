@@ -19,6 +19,7 @@ final class LCAgentOverlayManager {
 
     private(set) var isPresented: Bool = false
     private(set) var isExpanded: Bool = false
+    private(set) var isUserPinnedFloating: Bool = false
     var isFullHeightCard: Bool = false
     private(set) var appName: String? = nil
     private(set) var bundleID: String? = nil
@@ -44,12 +45,54 @@ final class LCAgentOverlayManager {
         self.isPresented = true
 
         ensureOverlayAttached()
-        applyOverlayVisibility()
+        applyHostViewVisibility()
+        bringToFrontIfNeeded()
+    }
+
+    func enterUniversalFloatingMode(startExpanded: Bool = false) {
+        isUserPinnedFloating = true
+        isPresented = true
+        isExpanded = startExpanded
+        if !startExpanded {
+            isFullHeightCard = false
+        }
+        if !DataManager.shared.model.isStudioPresented {
+            isTemporarilyHiddenForStudio = false
+        }
+
+        ensureOverlayAttached()
+        overlayHostView?.isOverlayExpanded = startExpanded
+        applyHostViewVisibility()
+        bringToFrontIfNeeded()
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            self?.bringToFrontIfNeeded()
+        }
+    }
+
+    func exitFloatingMode() {
+        isUserPinnedFloating = false
+        hideOverlay()
+    }
+
+    func handleGuestSessionEnded() {
+        appName = nil
+        bundleID = nil
+        pid = nil
+
+        if !isUserPinnedFloating {
+            hideOverlay()
+        } else {
+            applyHostViewVisibility()
+            bringToFrontIfNeeded()
+        }
     }
 
     func hideOverlay() {
         isPresented = false
         isExpanded = false
+        isUserPinnedFloating = false
         isFullHeightCard = false
         appName = nil
         bundleID = nil
@@ -78,7 +121,24 @@ final class LCAgentOverlayManager {
             releaseKeyWindowToPrimaryHost()
         }
 
-        applyOverlayVisibility()
+        applyHostViewVisibility()
+    }
+
+    func bringToFrontIfNeeded() {
+        guard isPresented, !isTemporarilyHiddenForStudio, !DataManager.shared.model.isStudioPresented else {
+            return
+        }
+        ensureOverlayAttached()
+        guard let hostView = overlayHostView else { return }
+        if hostView.isHidden {
+            hostView.isHidden = false
+        }
+        if let window = hostView.window ?? attachedWindow ?? primaryHostWindow() {
+            if hostView.frame != window.bounds {
+                hostView.frame = window.bounds
+            }
+            bringHostViewToFrontIfSafe(hostView, in: window)
+        }
     }
 
     // MARK: - Session & Studio Coordination
@@ -101,7 +161,13 @@ final class LCAgentOverlayManager {
         if hidden {
             releaseKeyWindowToPrimaryHost()
         }
-        applyOverlayVisibility()
+        applyHostViewVisibility()
+        if !hidden && isPresented {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                self?.bringToFrontIfNeeded()
+            }
+        }
     }
 
     func updateInteractiveFrame(_ frame: CGRect) {
@@ -200,7 +266,7 @@ final class LCAgentOverlayManager {
         attachedWindow = nil
     }
 
-    private func applyOverlayVisibility() {
+    private func applyHostViewVisibility() {
         let shouldShow = isPresented && !isTemporarilyHiddenForStudio && !DataManager.shared.model.isStudioPresented
         if shouldShow {
             ensureOverlayAttached()
@@ -224,8 +290,20 @@ final class LCAgentOverlayManager {
     }
 
     private func bringHostViewToFrontIfSafe(_ hostView: LCAgentOverlayHostView, in window: UIWindow) {
-        // Avoid covering an actively presented modal sheet/alert on the root view controller.
+        let model = DataManager.shared.model
+        if model.isStudioPresented {
+            return
+        }
+        // Keep the floating overlay above LCBuilderHubView (and Framed Debug Studio) fullScreenCover
+        // UITransitionViews, while avoiding covering unrelated system alerts or nested modal sheets.
         if let presented = window.rootViewController?.presentedViewController, !presented.isBeingDismissed {
+            if model.isBuilderPresented || model.activeDebugApp != nil {
+                if let nested = presented.presentedViewController, !nested.isBeingDismissed {
+                    return
+                }
+                window.bringSubviewToFront(hostView)
+                return
+            }
             return
         }
         window.bringSubviewToFront(hostView)
