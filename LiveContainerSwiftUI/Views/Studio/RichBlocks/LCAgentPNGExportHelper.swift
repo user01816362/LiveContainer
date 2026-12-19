@@ -14,7 +14,7 @@ import UniformTypeIdentifiers
 // MARK: - Environment Key for Builder File Navigation
 
 private struct LCAgentOpenFileInBuilderKey: EnvironmentKey {
-    static let defaultValue: ((String) -> Void)? = nil
+    static var defaultValue: ((String) -> Void)? { nil }
 }
 
 extension EnvironmentValues {
