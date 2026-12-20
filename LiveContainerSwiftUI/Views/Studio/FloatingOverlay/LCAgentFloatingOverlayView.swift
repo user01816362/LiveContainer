@@ -15,42 +15,42 @@ import SwiftUI
 import UIKit
 
 struct LCAgentFloatingOverlayView: View {
-    @Environment(\.appearsActive) private var appearsActive
-    @EnvironmentObject private var sharedModel: SharedModel
-    private let overlayManager = LCAgentOverlayManager.shared
-    private let agentManager = LCAgentSessionManager.shared
-    private let voiceController = LCAgentVoiceInputController.shared
+    @Environment(\.appearsActive) var appearsActive
+    @EnvironmentObject var sharedModel: SharedModel
+    let overlayManager = LCAgentOverlayManager.shared
+    let agentManager = LCAgentSessionManager.shared
+    let voiceController = LCAgentVoiceInputController.shared
 
-    private static let pillVoiceOwnerID = "floating_pill"
-    private static let overlayCoordinateSpaceName = "agentOverlaySpace"
+    static let pillVoiceOwnerID = "floating_pill"
+    static let overlayCoordinateSpaceName = "agentOverlaySpace"
 
     // Draggable pill offset relative to its default top-center anchor
-    @State private var pillOffset: CGSize = .zero
-    @GestureState private var pillDragTranslation: CGSize = .zero
-    @State private var pillSize: CGSize = CGSize(width: 286, height: 56)
-    @State private var lastPillDragEndedAt: Date = .distantPast
+    @State var pillOffset: CGSize = .zero
+    @GestureState var pillDragTranslation: CGSize = .zero
+    @State var pillSize: CGSize = CGSize(width: 286, height: 56)
+    @State var lastPillDragEndedAt: Date = .distantPast
 
     // Live floating window drag & resize deltas in overlay coordinate space
-    @GestureState private var floatingDragTranslation: CGSize = .zero
-    @GestureState private var floatingResizeDelta: CGSize = .zero
+    @GestureState var floatingDragTranslation: CGSize = .zero
+    @GestureState var floatingResizeDelta: CGSize = .zero
 
     // Pill quick-voice session tracking
     @State private var isPillVoiceSessionActive = false
-    @State private var pillVoiceTranscript = ""
-    @State private var pillVoiceError: String?
+    @State var pillVoiceTranscript = ""
+    @State var pillVoiceError: String?
 
     // Amber pulse animation when agent has pending ask_user questions
-    @State private var questionPulse = false
+    @State var questionPulse = false
 
     // Debug inspector & agent settings sheets
-    @State private var showInspectorSheet = false
-    @State private var showSettingsSheet = false
+    @State var showInspectorSheet = false
+    @State var showSettingsSheet = false
 
-    private var activeDebugManager: LCDebugStudioManager? {
+    var activeDebugManager: LCDebugStudioManager? {
         sharedModel.activeDebugManager ?? DataManager.shared.model.activeDebugManager
     }
 
-    private var status: LCAgentStatusSummary {
+    var status: LCAgentStatusSummary {
         agentManager.statusSummary
     }
 
@@ -58,23 +58,23 @@ struct LCAgentFloatingOverlayView: View {
         voiceController.activeOwnerID == Self.pillVoiceOwnerID
     }
 
-    private var isPillVoiceActive: Bool {
+    var isPillVoiceActive: Bool {
         isPillVoiceSessionActive && isPillVoiceOwned && voiceController.isActive
     }
 
-    private var isPillVoiceRecording: Bool {
+    var isPillVoiceRecording: Bool {
         isPillVoiceSessionActive && isPillVoiceOwned && (voiceController.isRecording || voiceController.isMuted)
     }
 
-    private var isPillVoiceStarting: Bool {
+    var isPillVoiceStarting: Bool {
         isPillVoiceSessionActive && isPillVoiceOwned && voiceController.isStarting
     }
 
-    private var isPillVoiceFinishing: Bool {
+    var isPillVoiceFinishing: Bool {
         isPillVoiceSessionActive && isPillVoiceOwned && voiceController.isFinishing
     }
 
-    private var isPillVoiceInteractive: Bool {
+    var isPillVoiceInteractive: Bool {
         isPillVoiceRecording && !isPillVoiceStarting && !isPillVoiceFinishing
     }
 
@@ -82,11 +82,11 @@ struct LCAgentFloatingOverlayView: View {
         pillDragTranslation != .zero
     }
 
-    private var isResizingFloating: Bool {
+    var isResizingFloating: Bool {
         floatingResizeDelta != .zero
     }
 
-    private var hasVisibleGuestTopBar: Bool {
+    var hasVisibleGuestTopBar: Bool {
         for app in MultitaskDockManager.shared.apps {
             guard let view = app.view, !view.isHidden, view.alpha >= 0.1 else { continue }
             if let vc = view._viewDelegate() as? DecoratedAppSceneViewController,
@@ -206,777 +206,9 @@ struct LCAgentFloatingOverlayView: View {
         }
     }
 
-    // MARK: - Mode 1: Minimized Pill
-
-    private func collapsedPillContainer(
-        in geo: GeometryProxy,
-        safeTop: CGFloat,
-        safeBottom: CGFloat,
-        safeLeading: CGFloat,
-        safeTrailing: CGFloat
-    ) -> some View {
-        let containerWidth = geo.size.width
-        let containerHeight = geo.size.height
-        let availableWidth = max(240, containerWidth - safeLeading - safeTrailing - 20)
-        let maxPillWidth = min(availableWidth, 368)
-
-        let halfPillWidth = min(max(pillSize.width * 0.5, 134), availableWidth * 0.5)
-        let halfPillHeight = max(pillSize.height * 0.5, 28)
-
-        let hasTopBar = hasVisibleGuestTopBar
-        let defaultTopY: CGFloat = hasTopBar ? (safeTop + 56) : (safeTop + 10)
-
-        let baseX = safeLeading + (containerWidth - safeLeading - safeTrailing) * 0.5
-        let baseY = defaultTopY + halfPillHeight
-
-        let minX = min(baseX, safeLeading + 10 + halfPillWidth)
-        let maxX = max(baseX, containerWidth - safeTrailing - 10 - halfPillWidth)
-        let minY = safeTop + 10 + halfPillHeight
-        let maxY = max(minY, containerHeight - safeBottom - 10 - halfPillHeight)
-
-        let rawX = baseX + pillOffset.width + pillDragTranslation.width
-        let rawY = baseY + pillOffset.height + pillDragTranslation.height
-        let clampedX = min(max(rawX, minX), maxX)
-        let clampedY = min(max(rawY, minY), maxY)
-
-        return collapsedPillContent(maxWidth: maxPillWidth)
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 8, coordinateSpace: .named(Self.overlayCoordinateSpaceName))
-                    .updating($pillDragTranslation) { value, state, _ in
-                        state = value.translation
-                    }
-                    .onEnded { value in
-                        let dragDistance = hypot(value.translation.width, value.translation.height)
-                        if dragDistance >= 8 {
-                            lastPillDragEndedAt = Date()
-                        }
-                        let projectedDX = value.translation.width
-                            + (value.predictedEndTranslation.width - value.translation.width) * 0.35
-                        let projectedDY = value.translation.height
-                            + (value.predictedEndTranslation.height - value.translation.height) * 0.35
-                        let finalRawX = baseX + pillOffset.width + projectedDX
-                        let finalRawY = baseY + pillOffset.height + projectedDY
-                        let finalClampedX = min(max(finalRawX, minX), maxX)
-                        let finalClampedY = min(max(finalRawY, minY), maxY)
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                            pillOffset = CGSize(
-                                width: finalClampedX - baseX,
-                                height: finalClampedY - baseY
-                            )
-                        }
-                    }
-            )
-            .onGeometryChange(for: CGRect.self) { proxy in
-                proxy.frame(in: .global)
-            } action: { frame in
-                if frame.size.width > 0 && frame.size.height > 0 {
-                    pillSize = frame.size
-                }
-                overlayManager.updateInteractiveFrame(frame, for: .minimized)
-            }
-            .position(x: clampedX, y: clampedY)
-    }
-
-    private func collapsedPillContent(maxWidth: CGFloat) -> some View {
-        let shouldHugWidth = !isPillVoiceInteractive && !status.isRunning && pillSecondaryLabel == nil
-        return GlassEffectContainer(spacing: 6) {
-            HStack(spacing: 8) {
-                // Zone 1: Leading Mute/Status + Center Transcript/Waveform (fills full middle width — zero dead margins!)
-                if isPillVoiceInteractive {
-                    pillVoiceMuteButton
-                    pillVoiceTranscriptColumn
-                } else {
-                    pillIdleContent(shouldHugWidth: shouldHugWidth)
-                }
-
-                // Trailing Action Cluster (flush-trailing, concentric 36pt controls)
-                pillTrailingActions
-            }
-            .padding(.leading, isPillVoiceInteractive ? 8 : 14)
-            .padding(.trailing, 8)
-            .padding(.vertical, 7)
-            .frame(minWidth: shouldHugWidth ? nil : 240, maxWidth: maxWidth, minHeight: 52, alignment: .leading)
-            .fixedSize(horizontal: shouldHugWidth, vertical: false)
-            .glassEffect(.regular, in: .capsule)
-            .sensoryFeedback(.selection, trigger: voiceController.isMuted)
-            .contextMenu {
-                Button("Floating Window", systemImage: "macwindow") {
-                    expandPillToFloatingChat()
-                }
-                Button("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") {
-                    handoffPillVoiceDraftIfNeeded()
-                    overlayManager.setMode(.fullscreen)
-                }
-                Button("Open Studio Hub", systemImage: "square.stack") {
-                    overlayManager.openFullStudio()
-                }
-                Button("Agent Settings", systemImage: "gearshape") {
-                    overlayManager.acquireKeyWindowForInput()
-                    showSettingsSheet = true
-                }
-                Button("Open Builder", systemImage: "hammer") {
-                    sharedModel.openBuilder(tab: sharedModel.activeBuilderTab)
-                }
-                Button("Open Linux CLI", systemImage: "terminal") {
-                    sharedModel.openLinuxWorkspace(tab: sharedModel.activeLinuxTab)
-                }
-                Divider()
-                Button("Close Agent", systemImage: "xmark", role: .destructive) {
-                    closeFloatingModeCompletely()
-                }
-            }
-            .overlay {
-                if status.hasPendingQuestions {
-                    Capsule()
-                        .strokeBorder(
-                            Color.orange.opacity(questionPulse ? 0.95 : 0.35),
-                            lineWidth: questionPulse ? 2.0 : 1.0
-                        )
-                        .opacity(appearsActive ? 1.0 : 0.55)
-                        .allowsHitTesting(false)
-                } else if agentManager.isIncognito {
-                    Capsule()
-                        .strokeBorder(Color.indigo.opacity(0.65), lineWidth: 1.4)
-                        .opacity(appearsActive ? 1.0 : 0.55)
-                        .allowsHitTesting(false)
-                }
-            }
-            .shadow(
-                color: status.hasPendingQuestions
-                    ? Color.orange.opacity((questionPulse ? 0.42 : 0.14) * (appearsActive ? 1.0 : 0.45))
-                    : (agentManager.isIncognito
-                        ? Color.indigo.opacity(appearsActive ? 0.24 : 0.11)
-                        : Color.black.opacity(appearsActive ? 0.18 : 0.08)),
-                radius: appearsActive ? (status.hasPendingQuestions ? 12 : 8) : 5,
-                y: appearsActive ? 4 : 2
-            )
-            .animation(.easeInOut(duration: 0.2), value: appearsActive)
-        }
-    }
-
-    private var pillVoiceMuteButton: some View {
-        let isMuted = voiceController.isMuted
-        let pulseScale: CGFloat = 1.0 + CGFloat(voiceController.audioLevel) * 0.22
-        let bgColor: Color = isMuted ? Color.secondary.opacity(0.16) : Color.red.opacity(0.18)
-
-        return Button {
-            togglePillVoiceMute()
-        } label: {
-            Image(systemName: isMuted ? "mic.slash.fill" : "mic.fill")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(isMuted ? Color.secondary : Color.red)
-                .contentTransition(.symbolEffect(.replace))
-                .frame(width: 38, height: 38)
-                .background(bgColor, in: Circle())
-                .overlay {
-                    if !isMuted {
-                        Circle()
-                            .stroke(Color.red.opacity(0.45), lineWidth: 1.5)
-                            .scaleEffect(pulseScale)
-                            .animation(.easeOut(duration: 0.08), value: voiceController.audioLevel)
-                    }
-                }
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(isMuted ? "Unmute Voice Input" : "Mute Voice Input")
-        .accessibilityHint("Tap to toggle microphone silence")
-    }
-
-    private var pillVoiceTranscriptColumn: some View {
-        let isMuted = voiceController.isMuted
-        return VStack(alignment: .leading, spacing: 3) {
-            Button {
-                expandPillToFloatingChat()
-            } label: {
-                Text(pillPrimaryLabel)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.head)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(agentManager.isIncognito ? "Expand Incognito AI Agent" : "Expand AI Agent Chat")
-
-            Button {
-                togglePillVoiceMute()
-            } label: {
-                LCAgentLiveVoiceWaveformView(
-                    bands: voiceController.frequencyBands,
-                    dominantHz: voiceController.dominantFrequencyHz,
-                    tint: isMuted ? .secondary : .red,
-                    barWidth: 3.0,
-                    barSpacing: 2.5,
-                    maxBarHeight: 15,
-                    minBarHeight: 3.5,
-                    showHzLabel: true,
-                    isMuted: isMuted
-                )
-                .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isMuted ? "Unmute Voice Input" : "Mute Voice Input")
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .layoutPriority(1)
-    }
-
-    private func pillIdleContent(shouldHugWidth: Bool) -> some View {
-        Button {
-            expandPillToFloatingChat()
-        } label: {
-            HStack(spacing: 8) {
-                pillStatusIndicator
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(pillPrimaryLabel)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-
-                    if let subtitle = pillSecondaryLabel {
-                        Text(subtitle)
-                            .font(.caption)
-                            .foregroundStyle(pillSubtitleColor)
-                            .lineLimit(pillSubtitleAllowsTwoLines ? 2 : 1)
-                            .contentTransition(.opacity)
-                    }
-                }
-            }
-            .frame(maxWidth: shouldHugWidth ? nil : .infinity, minHeight: 38, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .layoutPriority(1)
-        .accessibilityLabel(agentManager.isIncognito ? "Expand Incognito AI Agent" : "Expand AI Agent Chat")
-    }
-
-    private var pillTrailingActions: some View {
-        HStack(spacing: 6) {
-            if isPillVoiceActive {
-                Button {
-                    voiceController.stop(ownerID: Self.pillVoiceOwnerID)
-                } label: {
-                    Group {
-                        if isPillVoiceStarting || isPillVoiceFinishing {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.white)
-                        } else {
-                            Image(systemName: "arrow.up")
-                                .font(.subheadline.weight(.bold))
-                                .foregroundStyle(.white)
-                        }
-                    }
-                    .frame(width: 36, height: 36)
-                    .background(Color.blue, in: Circle())
-                    .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isPillVoiceFinishing)
-                .accessibilityLabel("Finish and Send Voice Prompt")
-            } else {
-                Button {
-                    startPillVoiceDictation()
-                } label: {
-                    Image(systemName: "mic.fill")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 36, height: 36)
-                        .background(Color.primary.opacity(0.10), in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Start Voice Command")
-            }
-
-            Button {
-                expandPillToFloatingChat()
-            } label: {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 36, height: 36)
-                    .background(Color.primary.opacity(0.10), in: Circle())
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Expand to Floating Chat")
-
-            if status.isRunning {
-                Button {
-                    agentManager.cancelRun()
-                } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(Color.red.opacity(0.92), in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Stop Agent Run")
-            } else if isPillVoiceActive {
-                Button {
-                    voiceController.cancel(ownerID: Self.pillVoiceOwnerID)
-                    pillVoiceTranscript = ""
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 36)
-                        .background(Color.primary.opacity(0.10), in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Cancel Voice Input")
-            } else if overlayManager.isUserPinnedFloating {
-                Button {
-                    closeFloatingModeCompletely()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 36)
-                        .background(Color.primary.opacity(0.10), in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss Floating Pill")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var pillStatusIndicator: some View {
-        if isPillVoiceActive {
-            if voiceController.isMuted {
-                Image(systemName: "mic.slash.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            } else {
-                Circle()
-                    .fill(Color.red)
-                    .frame(width: 8, height: 8)
-            }
-        } else if status.hasPendingQuestions {
-            Circle()
-                .fill(Color.orange)
-                .frame(width: 8, height: 8)
-                .scaleEffect(questionPulse ? 1.25 : 0.85)
-        } else if status.isRunning {
-            ProgressView()
-                .controlSize(.mini)
-                .tint(agentManager.isIncognito ? Color.indigo : Color.accentColor)
-        } else if agentManager.isIncognito {
-            LCAgentIncognitoHatIcon(size: 17)
-                .foregroundStyle(.indigo)
-        } else {
-            Image(systemName: "sparkles")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.tint)
-        }
-    }
-
-    private var pillPrimaryLabel: String {
-        if isPillVoiceStarting {
-            return "Starting Mic…"
-        }
-        if isPillVoiceFinishing {
-            let live = pillVoiceTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-            return live.isEmpty ? "Finishing…" : live
-        }
-        if isPillVoiceRecording {
-            let live = pillVoiceTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !live.isEmpty {
-                return live
-            }
-            return voiceController.isMuted ? "Muted" : "Listening…"
-        }
-        if status.hasPendingQuestions {
-            return "Agent Needs Input"
-        }
-        if status.isRunning {
-            return status.phaseText.isEmpty ? "Working…" : status.phaseText
-        }
-        if agentManager.isIncognito {
-            return "Incognito"
-        }
-        return pillContextTitle
-    }
-
-    private var pillSecondaryLabel: String? {
-        if isPillVoiceFinishing {
-            return "Sending voice prompt…"
-        }
-        if isPillVoiceStarting {
-            return "Preparing voice input"
-        }
-        if let pillVoiceError, !pillVoiceError.isEmpty {
-            return pillVoiceError
-        }
-        if status.hasPendingQuestions {
-            if let prompt = agentManager.pendingQuestions.first?.prompt
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !prompt.isEmpty {
-                return prompt
-            }
-            return "Tap to answer"
-        }
-        let liveSnippet = status.liveResponseSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !liveSnippet.isEmpty {
-            return liveSnippet
-        }
-        if status.isRunning {
-            let detail = status.detailText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return detail.isEmpty ? pillContextTitle : detail
-        }
-        let lastSnippet = status.lastAssistantSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !lastSnippet.isEmpty {
-            return lastSnippet
-        }
-        if let debugManager = activeDebugManager, debugManager.isConnected {
-            return "Debug Live · Tap to chat"
-        }
-        return "Tap to chat"
-    }
-
-    private var pillSubtitleAllowsTwoLines: Bool {
-        if isPillVoiceActive || pillVoiceError != nil {
-            return false
-        }
-        if status.hasPendingQuestions {
-            return true
-        }
-        if !status.liveResponseSnippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return true
-        }
-        if !status.isRunning && !status.lastAssistantSnippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return true
-        }
-        return false
-    }
-
-    private var pillSubtitleColor: Color {
-        if pillVoiceError != nil {
-            return .red
-        }
-        if status.hasPendingQuestions {
-            return .orange
-        }
-        return .secondary
-    }
-
-    // MARK: - Modes 2 & 3: Scalable Floating Window ↔ True Full Screen
-
-    private func expandedOverlayContainer(
-        in geo: GeometryProxy,
-        safeTop: CGFloat,
-        safeBottom: CGFloat,
-        safeLeading: CGFloat,
-        safeTrailing: CGFloat
-    ) -> some View {
-        let isFullScreen = overlayManager.mode == .fullscreen
-
-        // Safe usable region inside window safe area
-        let safeW = max(300, geo.size.width - safeLeading - safeTrailing)
-        let safeH = max(300, geo.size.height - safeTop - safeBottom)
-        let maxFloatingW = max(300, safeW - 16)
-        let maxFloatingH = max(300, safeH - 16)
-        let minFloatingW = min(300, maxFloatingW)
-        let minFloatingH = min(300, maxFloatingH)
-
-        let defaultW = min(max(safeW - 20, minFloatingW), min(384, maxFloatingW))
-        let defaultH = min(max(safeH * 0.56, 360), min(560, maxFloatingH))
-        let defaultSize = CGSize(
-            width: min(max(defaultW, minFloatingW), maxFloatingW),
-            height: min(max(defaultH, minFloatingH), maxFloatingH)
-        )
-
-        let savedOrDefaultSize = overlayManager.savedFloatingSize ?? defaultSize
-        let baseFloatingSize = CGSize(
-            width: min(max(savedOrDefaultSize.width, minFloatingW), maxFloatingW),
-            height: min(max(savedOrDefaultSize.height, minFloatingH), maxFloatingH)
-        )
-
-        let liveFloatingSize = CGSize(
-            width: min(max(baseFloatingSize.width + floatingResizeDelta.width, minFloatingW), maxFloatingW),
-            height: min(max(baseFloatingSize.height + floatingResizeDelta.height, minFloatingH), maxFloatingH)
-        )
-
-        let actualResizeDW = liveFloatingSize.width - baseFloatingSize.width
-        let actualResizeDH = liveFloatingSize.height - baseFloatingSize.height
-
-        let defaultFloatingCenter = CGPoint(
-            x: safeLeading + safeW * 0.5,
-            y: geo.size.height - safeBottom - 10 - baseFloatingSize.height * 0.5
-        )
-        let baseFloatingCenter = overlayManager.savedFloatingCenter ?? defaultFloatingCenter
-
-        let minCenterX = safeLeading + 10 + liveFloatingSize.width * 0.5
-        let maxCenterX = max(minCenterX, geo.size.width - safeTrailing - 10 - liveFloatingSize.width * 0.5)
-        let minCenterY = safeTop + 10 + liveFloatingSize.height * 0.5
-        let maxCenterY = max(minCenterY, geo.size.height - safeBottom - 10 - liveFloatingSize.height * 0.5)
-
-        let rawCenterX = baseFloatingCenter.x + floatingDragTranslation.width + actualResizeDW * 0.5
-        let rawCenterY = baseFloatingCenter.y + floatingDragTranslation.height + actualResizeDH * 0.5
-        let clampedCenterX = min(max(rawCenterX, minCenterX), maxCenterX)
-        let clampedCenterY = min(max(rawCenterY, minCenterY), maxCenterY)
-
-        let targetWidth = isFullScreen ? geo.size.width : liveFloatingSize.width
-        let targetHeight = isFullScreen ? geo.size.height : liveFloatingSize.height
-        let targetCenterX = isFullScreen ? geo.size.width * 0.5 : clampedCenterX
-        let targetCenterY = isFullScreen ? geo.size.height * 0.5 : clampedCenterY
-        let cornerRadius: CGFloat = isFullScreen ? 0 : 28
-
-        let headerDragGesture = DragGesture(
-            minimumDistance: isFullScreen ? 10_000 : 6,
-            coordinateSpace: .named(Self.overlayCoordinateSpaceName)
-        )
-        .updating($floatingDragTranslation) { value, state, _ in
-            guard !isFullScreen else { return }
-            state = value.translation
-        }
-        .onEnded { value in
-            guard !isFullScreen else { return }
-            let projectedDX = value.translation.width
-                + (value.predictedEndTranslation.width - value.translation.width) * 0.25
-            let projectedDY = value.translation.height
-                + (value.predictedEndTranslation.height - value.translation.height) * 0.25
-            let finalMinX = safeLeading + 10 + baseFloatingSize.width * 0.5
-            let finalMaxX = max(finalMinX, geo.size.width - safeTrailing - 10 - baseFloatingSize.width * 0.5)
-            let finalMinY = safeTop + 10 + baseFloatingSize.height * 0.5
-            let finalMaxY = max(finalMinY, geo.size.height - safeBottom - 10 - baseFloatingSize.height * 0.5)
-            let finalX = min(max(baseFloatingCenter.x + projectedDX, finalMinX), finalMaxX)
-            let finalY = min(max(baseFloatingCenter.y + projectedDY, finalMinY), finalMaxY)
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                overlayManager.savedFloatingSize = baseFloatingSize
-                overlayManager.savedFloatingCenter = CGPoint(x: finalX, y: finalY)
-            }
-        }
-
-        let cornerResizeGesture = DragGesture(
-            minimumDistance: 4,
-            coordinateSpace: .named(Self.overlayCoordinateSpaceName)
-        )
-        .updating($floatingResizeDelta) { value, state, _ in
-            state = value.translation
-        }
-        .onEnded { value in
-            let finalSize = CGSize(
-                width: min(max(baseFloatingSize.width + value.translation.width, minFloatingW), maxFloatingW),
-                height: min(max(baseFloatingSize.height + value.translation.height, minFloatingH), maxFloatingH)
-            )
-            let finalDW = finalSize.width - baseFloatingSize.width
-            let finalDH = finalSize.height - baseFloatingSize.height
-            let finalMinX = safeLeading + 10 + finalSize.width * 0.5
-            let finalMaxX = max(finalMinX, geo.size.width - safeTrailing - 10 - finalSize.width * 0.5)
-            let finalMinY = safeTop + 10 + finalSize.height * 0.5
-            let finalMaxY = max(finalMinY, geo.size.height - safeBottom - 10 - finalSize.height * 0.5)
-            let finalCenterX = min(max(baseFloatingCenter.x + finalDW * 0.5, finalMinX), finalMaxX)
-            let finalCenterY = min(max(baseFloatingCenter.y + finalDH * 0.5, finalMinY), finalMaxY)
-            overlayManager.savedFloatingSize = finalSize
-            overlayManager.savedFloatingCenter = CGPoint(x: finalCenterX, y: finalCenterY)
-        }
-
-        return VStack(spacing: 0) {
-            // Top Header (Draggable grabber + title in Floating mode; clean safe-area header in Full Screen)
-            VStack(spacing: 4) {
-                if !isFullScreen {
-                    Capsule()
-                        .fill(Color.secondary.opacity(0.45))
-                        .frame(width: 38, height: 4.5)
-                        .padding(.top, 8)
-                        .padding(.bottom, 2)
-                }
-
-                expandedCardHeader
-                    .padding(.horizontal, 12)
-                    .padding(.top, isFullScreen ? 6 : 0)
-                    .padding(.bottom, 6)
-            }
-            .contentShape(Rectangle())
-            .gesture(headerDragGesture)
-
-            Divider()
-                .opacity(0.22)
-
-            // Embedded Live Agent Chat (preserved identity across Floating ↔ Full Screen)
-            LCAgentChatView(
-                onOpenFileInIDE: { filePath in
-                    overlayManager.setMode(.minimized)
-                    sharedModel.openBuilder(
-                        tab: .editor,
-                        projectId: agentManager.activeProjectId,
-                        filePath: filePath
-                    )
-                },
-                onOpenDump: { _ in
-                    overlayManager.setMode(.minimized)
-                    sharedModel.openStudio(section: .dumps)
-                },
-                presentationMode: .floatingOverlay
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .padding(.top, isFullScreen ? safeTop : 0)
-        .padding(.bottom, isFullScreen ? safeBottom : 0)
-        .padding(.leading, isFullScreen ? safeLeading : 0)
-        .padding(.trailing, isFullScreen ? safeTrailing : 0)
-        .frame(width: targetWidth, height: targetHeight)
-        .background {
-            if isFullScreen {
-                Color(uiColor: .systemBackground)
-            } else {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.clear)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay {
-            if !isFullScreen {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        status.hasPendingQuestions
-                            ? Color.orange.opacity(0.65)
-                            : (agentManager.isIncognito ? Color.indigo.opacity(0.55) : Color.white.opacity(0.18)),
-                        lineWidth: (status.hasPendingQuestions || agentManager.isIncognito) ? 1.5 : 0.75
-                    )
-                    .opacity(appearsActive ? 1.0 : 0.5)
-                    .allowsHitTesting(false)
-            }
-        }
-        .overlay(alignment: .bottomTrailing) {
-            if !isFullScreen {
-                FloatingResizeCornerHandle(isActive: isResizingFloating)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-                    .gesture(cornerResizeGesture)
-                    .accessibilityLabel("Resize Floating Agent Window")
-                    .accessibilityHint("Drag to scale window width and height")
-            }
-        }
-        .shadow(
-            color: isFullScreen ? .clear : Color.black.opacity(appearsActive ? 0.28 : 0.12),
-            radius: isFullScreen ? 0 : (appearsActive ? 22 : 12),
-            y: isFullScreen ? 0 : (appearsActive ? 8 : 4)
-        )
-        .animation(.easeInOut(duration: 0.2), value: appearsActive)
-        .onGeometryChange(for: CGRect.self) { proxy in
-            proxy.frame(in: .global)
-        } action: { frame in
-            if overlayManager.mode == .fullscreen {
-                overlayManager.updateInteractiveFrame(frame, for: .fullscreen)
-            } else if overlayManager.mode == .floating {
-                overlayManager.updateInteractiveFrame(frame, for: .floating)
-            }
-        }
-        .position(x: targetCenterX, y: targetCenterY)
-    }
-
-    private var expandedCardHeader: some View {
-        let isFullScreen = overlayManager.mode == .fullscreen
-
-        return GlassEffectContainer(spacing: 6) {
-            HStack(spacing: 8) {
-                HStack(spacing: 7) {
-                    if agentManager.isIncognito {
-                        LCAgentIncognitoHatIcon(size: 16)
-                            .foregroundStyle(.indigo)
-                    } else {
-                        Circle()
-                            .fill(headerStatusColor)
-                            .frame(width: 8, height: 8)
-                    }
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(agentManager.isIncognito ? "AI Agent · Incognito" : "AI Agent")
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                        Text(compactHeaderSubtitle)
-                            .font(.caption2)
-                            .foregroundStyle(
-                                status.hasPendingQuestions
-                                    ? Color.orange
-                                    : (agentManager.isIncognito ? Color.indigo : Color.secondary)
-                            )
-                            .lineLimit(1)
-                    }
-                }
-                .layoutPriority(0)
-
-                Spacer(minLength: 4)
-
-                // 4 Official Controls: Menu, Full Screen ↔ Floating, Minimize to Pill, Close
-                HStack(spacing: 0) {
-                    Menu {
-                        Button("Agent Settings", systemImage: "gearshape") {
-                            overlayManager.acquireKeyWindowForInput()
-                            showSettingsSheet = true
-                        }
-                        if activeDebugManager != nil {
-                            Button("Debug Inspector", systemImage: "waveform.path.ecg") {
-                                overlayManager.acquireKeyWindowForInput()
-                                showInspectorSheet = true
-                            }
-                        }
-                        Button("Open Studio Hub", systemImage: "square.stack") {
-                            overlayManager.openFullStudio()
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.body.weight(.medium))
-                            .frame(minWidth: 40, minHeight: 40)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Agent Options")
-
-                    Button {
-                        overlayManager.toggleFullScreen()
-                    } label: {
-                        Image(systemName: isFullScreen
-                              ? "arrow.down.right.and.arrow.up.left"
-                              : "arrow.up.left.and.arrow.down.right")
-                            .font(.callout.weight(.medium))
-                            .frame(minWidth: 40, minHeight: 40)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(isFullScreen ? "Floating Window" : "Full Screen")
-
-                    Button {
-                        overlayManager.setMode(.minimized)
-                    } label: {
-                        Image(systemName: "minus")
-                            .font(.body.weight(.semibold))
-                            .frame(minWidth: 40, minHeight: 40)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Minimize to Pill")
-
-                    Button {
-                        closeFloatingModeCompletely()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.body.weight(.semibold))
-                            .frame(minWidth: 40, minHeight: 40)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Close Agent")
-                }
-                .foregroundStyle(.primary)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .fixedSize()
-            }
-        }
-    }
-
     // MARK: - Actions & Voice Helpers
 
-    private func handoffPillVoiceDraftIfNeeded() {
+    func handoffPillVoiceDraftIfNeeded() {
         if isPillVoiceSessionActive || isPillVoiceOwned {
             let partial = pillVoiceTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
             voiceController.cancel(ownerID: Self.pillVoiceOwnerID)
@@ -989,7 +221,7 @@ struct LCAgentFloatingOverlayView: View {
         pillVoiceError = nil
     }
 
-    private func expandPillToFloatingChat() {
+    func expandPillToFloatingChat() {
         guard !isDraggingPill && Date().timeIntervalSince(lastPillDragEndedAt) > 0.18 else {
             return
         }
@@ -997,13 +229,13 @@ struct LCAgentFloatingOverlayView: View {
         overlayManager.setMode(.floating)
     }
 
-    private func togglePillVoiceMute() {
+    func togglePillVoiceMute() {
         let generator = UIImpactFeedbackGenerator(style: .light)
         generator.impactOccurred()
         voiceController.toggleMute(ownerID: Self.pillVoiceOwnerID)
     }
 
-    private func startPillVoiceDictation() {
+    func startPillVoiceDictation() {
         pillVoiceTranscript = ""
         pillVoiceError = nil
         isPillVoiceSessionActive = true
@@ -1029,7 +261,7 @@ struct LCAgentFloatingOverlayView: View {
         agentManager.sendPrompt(transcript)
     }
 
-    private func closeFloatingModeCompletely() {
+    func closeFloatingModeCompletely() {
         if isPillVoiceSessionActive || isPillVoiceOwned {
             voiceController.cancel(ownerID: Self.pillVoiceOwnerID)
             isPillVoiceSessionActive = false
@@ -1053,7 +285,7 @@ struct LCAgentFloatingOverlayView: View {
         return agentManager.projects.first?.name
     }
 
-    private var pillContextTitle: String {
+    var pillContextTitle: String {
         if let name = overlayManager.appName, !name.isEmpty {
             return name
         }
@@ -1073,46 +305,18 @@ struct LCAgentFloatingOverlayView: View {
         pillContextTitle
     }
 
-    private var headerStatusColor: Color {
+    var headerStatusColor: Color {
         if status.hasPendingQuestions { return .orange }
         if status.isRunning { return .cyan }
         if activeDebugManager?.isConnected == true { return .green }
         return .secondary
     }
 
-    private var compactHeaderSubtitle: String {
+    var compactHeaderSubtitle: String {
         if activeDebugManager != nil {
             return "Debug Live"
         }
         return overlayManager.mode == .fullscreen ? "Full Screen" : "Floating"
-    }
-}
-
-// MARK: - Floating Window Bottom-Trailing Resize Grip
-
-private struct FloatingResizeCornerHandle: View {
-    let isActive: Bool
-
-    var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            Color.clear
-            Canvas { context, size in
-                let color = isActive ? Color.accentColor : Color.secondary.opacity(0.55)
-                let style = StrokeStyle(lineWidth: 2, lineCap: .round)
-
-                var outer = Path()
-                outer.move(to: CGPoint(x: size.width - 14, y: size.height - 6))
-                outer.addLine(to: CGPoint(x: size.width - 6, y: size.height - 14))
-                context.stroke(outer, with: .color(color), style: style)
-
-                var inner = Path()
-                inner.move(to: CGPoint(x: size.width - 9, y: size.height - 6))
-                inner.addLine(to: CGPoint(x: size.width - 6, y: size.height - 9))
-                context.stroke(inner, with: .color(color), style: style)
-            }
-            .frame(width: 24, height: 24)
-            .padding(6)
-        }
     }
 }
 
