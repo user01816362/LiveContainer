@@ -491,6 +491,7 @@ jobs:
           #include "clang/Frontend/CompilerInstance.h"
           #include "clang/Frontend/CompilerInvocation.h"
           #include "clang/Frontend/TextDiagnosticPrinter.h"
+          #include "clang/FrontendTool/Utils.h"
           #include "clang/Lex/PreprocessorOptions.h"
           #include "lld/Common/CommonLinkerContext.h"
           #include "lld/Common/Driver.h"
@@ -611,23 +612,6 @@ jobs:
             return h;
           }
 
-          template <typename CI>
-          auto initCompilerDiagnosticsImpl(CI &inst, int)
-              -> decltype(inst.createDiagnostics(*llvm::vfs::getRealFileSystem(),
-                                                 static_cast<clang::DiagnosticConsumer *>(nullptr),
-                                                 true),
-                          void()) {
-            inst.createDiagnostics(*llvm::vfs::getRealFileSystem(), nullptr, true);
-          }
-
-          template <typename CI>
-          auto initCompilerDiagnosticsImpl(CI &inst, long)
-              -> decltype(inst.createDiagnostics(static_cast<clang::DiagnosticConsumer *>(nullptr),
-                                                 true),
-                          void()) {
-            inst.createDiagnostics(nullptr, true);
-          }
-
           int runCC1Job(llvm::ArrayRef<const char *> cc1Args) {
             auto diags = makeDriverDiagnostics();
             auto ci = std::make_shared<clang::CompilerInvocation>();
@@ -648,15 +632,14 @@ jobs:
               }
             }
 
-            clang::CompilerInstance clangInst;
-            clangInst.setInvocation(std::move(ci));
-            initCompilerDiagnosticsImpl(clangInst, 0);
+            clang::CompilerInstance clangInst(std::move(ci));
+            clangInst.createVirtualFileSystem(llvm::vfs::getRealFileSystem());
+            clangInst.createDiagnostics();
             if (!clangInst.hasDiagnostics()) {
               return 1;
             }
 
-            clang::EmitObjAction act;
-            bool ok = clangInst.ExecuteAction(act);
+            bool ok = clang::ExecuteCompilerInvocation(&clangInst);
             return (ok && !clangInst.getDiagnostics().hasErrorOccurred()) ? 0 : 1;
           }
 
@@ -967,29 +950,15 @@ jobs:
           swift_inputs, swift_flags = parse_link_cmd(swift_dir, "swift-frontend")
           lld_inputs, lld_flags = parse_link_cmd(llvm_dir, "lld")
 
-          # Add Clang driver/frontend/codegen static libs for otc_clang
-          extra_clang_libs = [
-              "libclangDriver.a",
-              "libclangFrontend.a",
-              "libclangCodeGen.a",
-              "libclangBasic.a",
-              "libclangLex.a",
-              "libclangParse.a",
-              "libclangSema.a",
-              "libclangAST.a",
-              "libclangAnalysis.a",
-              "libclangEdit.a",
-              "libclangSerialization.a",
-              "libclangSupport.a",
-              "libclangOptions.a",
-              "libclangAPINotes.a",
-              "libLLVMOption.a",
-          ]
+          # Add all non-test Clang & LLVM static libs built for iOS arm64 so
+          # otc_clang (Driver + FrontendTool + CodeGen + Rewrite + ExtractAPI)
+          # resolves every transitive symbol; -Wl,-dead_strip discards unused code.
           clang_inputs = []
-          for name in extra_clang_libs:
-              p = llvm_dir / "lib" / name
-              if p.is_file():
-                  clang_inputs.append(str(p.resolve()))
+          llvm_lib_dir = llvm_dir / "lib"
+          for pattern in ("libclang*.a", "libLLVM*.a"):
+              for p in sorted(llvm_lib_dir.glob(pattern)):
+                  if p.is_file() and "Test" not in p.name and "gtest" not in p.name and "gmock" not in p.name:
+                      clang_inputs.append(str(p.resolve()))
 
           seen_inputs = set()
           ordered_inputs = []
