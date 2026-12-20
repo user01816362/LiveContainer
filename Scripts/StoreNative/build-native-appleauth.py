@@ -177,6 +177,16 @@ def build(work: Path) -> None:
             source / "include/lc_store_native_download.h",
             headers / "lc_store_native_download.h",
         )
+        public_headers = (
+            "apple_auth/c_api.h",
+            "apple_auth/client_c_api.h",
+            "apple_auth/client_export.h",
+            "apple_auth/export.h",
+            "lc_store_native_download.h",
+        )
+        missing_headers = [name for name in public_headers if not (headers / name).is_file()]
+        if missing_headers:
+            raise RuntimeError(f"Missing AppleAuth framework headers: {', '.join(missing_headers)}")
         framework = folder / "apple_auth.framework"
         (framework / "Headers").mkdir(parents=True)
         (framework / "Modules").mkdir(parents=True)
@@ -184,7 +194,10 @@ def build(work: Path) -> None:
         shutil.copytree(headers, framework / "Headers", dirs_exist_ok=True)
         (framework / "Modules/module.modulemap").write_text(
             'framework module apple_auth {\n'
+            '  header "apple_auth/c_api.h"\n'
             '  header "apple_auth/client_c_api.h"\n'
+            '  header "apple_auth/client_export.h"\n'
+            '  header "apple_auth/export.h"\n'
             '  header "lc_store_native_download.h"\n'
             '  export *\n'
             '}\n',
