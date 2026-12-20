@@ -536,7 +536,10 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
                 }
             }
         )
-        let controller = UIHostingController(rootView: rootView)
+        let controller = UIHostingController(
+            rootView: rootView
+                .scrollEdgeEffectStyle(.soft, for: .top)
+        )
         controller.modalPresentationStyle = .formSheet
         presenter.present(controller, animated: true)
     }
@@ -549,6 +552,7 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
         let rootView = NavigationStack {
             LCDumpLibraryView(showsDoneButton: true)
         }
+        .scrollEdgeEffectStyle(.soft, for: .top)
         let controller = UIHostingController(rootView: rootView)
         controller.modalPresentationStyle = .formSheet
         presenter.present(controller, animated: true)
@@ -598,6 +602,7 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
         }
         let target = LCVersionHistoryTarget(app: configuration.model)
         let rootView = LCAppVersionsView(target: target, isPresentedAsSheet: true)
+            .scrollEdgeEffectStyle(.soft, for: .top)
             .environmentObject(DataManager.shared.model)
             .environmentObject(LCDownloadManager.shared)
         let controller = UIHostingController(rootView: rootView)

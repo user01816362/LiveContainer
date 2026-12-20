@@ -220,6 +220,7 @@ final class LCAgentOverlayManager {
 
         let rootView = AnyView(
             LCAgentFloatingOverlayView()
+                .scrollEdgeEffectStyle(.soft, for: .top)
                 .environmentObject(DataManager.shared.model)
         )
         let host = UIHostingController(rootView: rootView)

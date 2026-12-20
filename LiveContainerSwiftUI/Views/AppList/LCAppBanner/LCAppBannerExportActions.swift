@@ -199,7 +199,10 @@ extension LCAppBannerViewController {
                         }
                     }
                 )
-                let controller = UIHostingController(rootView: editorView)
+                let controller = UIHostingController(
+                    rootView: editorView
+                        .scrollEdgeEffectStyle(.soft, for: .top)
+                )
                 controller.modalPresentationStyle = .formSheet
                 present(controller, animated: true)
             }
@@ -270,6 +273,7 @@ extension LCAppBannerViewController {
                     }
                 }
             )
+            .scrollEdgeEffectStyle(.soft, for: .top)
         )
         controller.modalPresentationStyle = .formSheet
         present(controller, animated: true)
@@ -309,6 +313,7 @@ extension LCAppBannerViewController {
                     }
                 }
             )
+            .scrollEdgeEffectStyle(.soft, for: .top)
             .environmentObject(DataManager.shared.model)
         )
         controller.modalPresentationStyle = .formSheet

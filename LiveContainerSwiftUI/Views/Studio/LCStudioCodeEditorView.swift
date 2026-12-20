@@ -1592,6 +1592,7 @@ private struct LCCodeTextViewRepresentable: UIViewRepresentable {
 
     func makeUIView(context: Context) -> LCCodeTextView {
         let textView = LCCodeTextView()
+        textView.topEdgeEffect.style = .soft
         textView.delegate = context.coordinator
         textView.language = LCCodeSyntaxLanguage.detect(from: filePath)
         textView.isEditable = isEditable
