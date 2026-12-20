@@ -162,7 +162,7 @@ struct LCStoreDecryptView: View {
                 }
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
-                .keyboardType(.ASCIICapable)
+                .keyboardType(.asciiCapable)
                 Button("lc.store.decrypt.saveCredential".loc) { controller.saveCredentialFromText() }
                     .disabled(controller.credentialText.isEmpty)
                 Button("lc.store.decrypt.importCredentialFile".loc, systemImage: "square.and.arrow.down") {
