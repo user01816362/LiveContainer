@@ -1,0 +1,381 @@
+//
+//  LCSelfSignerDeviceBridge+InAppPairing.swift
+//  LiveContainerSwiftUI
+//
+//  In-app RemotePairing host advertising, dual-stack TCP listener,
+//  and pair-setup handshake orchestration for iOS 27+.
+//
+
+import Darwin
+import Foundation
+import IDevice
+
+extension LCSelfSignerDeviceBridge {
+
+    // MARK: - In-App RemotePairing Host (iOS 27+)
+
+    func startInAppPairing(
+        hostName: String = "LiveContainer",
+        onPIN: @escaping @Sendable (String) -> Void
+    ) async throws -> (rpPairingData: Data, udid: String?, deviceName: String?, deviceModel: String?) {
+        cancelInAppPairing()
+
+        let cancelState = LCPairingCancellationState()
+        activePairingCancellation = cancelState
+
+        let advertiser = await MainActor.run { LCPairableHostAdvertiser() }
+        let keepAlive = await MainActor.run { LCSelfSignerAudioKeepAlive() }
+        await MainActor.run { keepAlive.start() }
+
+        defer {
+            if activePairingCancellation === cancelState {
+                activePairingCancellation = nil
+            }
+            Task { @MainActor in
+                advertiser.stop()
+                keepAlive.stop()
+            }
+        }
+
+        // 1. Prepare host identity & Bonjour TXT payload.
+        struct PreparedHost: Sendable {
+            let hostBox: LCPairableHostBox
+            let serviceID: String
+            let txtRecords: [String: Data]
+            let hostAltIRK: Data
+        }
+
+        let prepared: PreparedHost = try await runBlockingFFI(on: pairingQueue) {
+            var hostPtr: OpaquePointer?
+            var serviceIDPtr: UnsafeMutablePointer<CChar>?
+            var txtDataPtr: UnsafeMutablePointer<UInt8>?
+            var txtLen: UInt = 0
+            var altIRK = [UInt8](repeating: 0, count: 16)
+
+            let model = Self.deviceHardwareModel()
+            let err = hostName.withCString { namePtr in
+                model.withCString { modelPtr in
+                    altIRK.withUnsafeMutableBufferPointer { irkBuf in
+                        pairable_host_prepare(
+                            namePtr,
+                            modelPtr,
+                            false,
+                            &hostPtr,
+                            &serviceIDPtr,
+                            &txtDataPtr,
+                            &txtLen,
+                            irkBuf.baseAddress
+                        )
+                    }
+                }
+            }
+            try Self.checkFFI(err, context: "pairable_host_prepare", mapAsPairingError: true)
+
+            guard let rawHost = hostPtr, let rawServiceID = serviceIDPtr else {
+                if let serviceIDPtr { idevice_string_free(serviceIDPtr) }
+                if let txtDataPtr { idevice_data_free(txtDataPtr, txtLen) }
+                throw LCSelfSignerError.pairingFailed("pairable_host_prepare returned an empty host handle.")
+            }
+
+            let hostBox = LCPairableHostBox(rawHost)
+            let serviceID = String(cString: rawServiceID)
+            idevice_string_free(rawServiceID)
+
+            var txtDict: [String: Data] = [:]
+            if let txtDataPtr, txtLen > 0 {
+                let xmlData = Data(bytes: txtDataPtr, count: Int(txtLen))
+                idevice_data_free(txtDataPtr, txtLen)
+                txtDict = Self.decodeTXTPlistData(xmlData)
+            }
+
+            return PreparedHost(
+                hostBox: hostBox,
+                serviceID: serviceID,
+                txtRecords: txtDict,
+                hostAltIRK: Data(altIRK)
+            )
+        }
+
+        if cancelState.isCancelled {
+            throw LCSelfSignerError.pairingFailed("Pairing was cancelled.")
+        }
+
+        // 2. Bind dual-stack TCP listener and advertise via Bonjour.
+        let (listenFD, listenPort) = try Self.createDualStackTCPListener()
+        cancelState.setListenFD(listenFD)
+
+        await MainActor.run {
+            advertiser.publish(
+                serviceID: prepared.serviceID,
+                port: Int32(listenPort),
+                txtRecords: prepared.txtRecords
+            )
+        }
+
+        // 3. Accept incoming pairing connections from iOS Settings and run pair-setup.
+        // Loop until a real pairing handshake completes, cancellation occurs, or the 180s deadline expires,
+        // closing transient probe client sockets cleanly rather than aborting on the first probe.
+        let result: (Data, String?, String?, String?) = try await withTaskCancellationHandler {
+            try await runBlockingFFI(on: pairingQueue) {
+                defer {
+                    cancelState.clearListenFD()
+                    Darwin.close(listenFD)
+                }
+
+                let overallDeadline = ProcessInfo.processInfo.systemUptime + 180.0
+                let pinBox = LCPairingPINBox(onPIN)
+
+                return try withExtendedLifetime(pinBox) {
+                    let ctx = Unmanaged.passUnretained(pinBox).toOpaque()
+
+                    while true {
+                        if cancelState.isCancelled {
+                            throw LCSelfSignerError.pairingFailed("Pairing was cancelled.")
+                        }
+
+                        let remaining = overallDeadline - ProcessInfo.processInfo.systemUptime
+                        guard remaining > 0 else {
+                            throw LCSelfSignerError.pairingFailed(
+                                "Timed out waiting for iOS Settings to connect. Open Settings › Privacy & Security › Developer Mode and select Pair."
+                            )
+                        }
+
+                        let clientFD = try Self.acceptConnectionWithCancellation(
+                            listenFD: listenFD,
+                            cancelState: cancelState,
+                            timeout: remaining
+                        )
+                        cancelState.setActiveClientFD(clientFD)
+
+                        let attemptResult: (Data, String?, String?, String?)? = {
+                            defer {
+                                cancelState.clearActiveClientFD()
+                                Darwin.close(clientFD)
+                            }
+
+                            var peerDevicePtr: UnsafeMutablePointer<RpPairingPeerDeviceC>?
+                            var pairingFilePtr: OpaquePointer?
+
+                            let err = pairable_host_accept_fd(
+                                prepared.hostBox.handle,
+                                clientFD,
+                                lcPairingPINTrampoline,
+                                ctx,
+                                &peerDevicePtr,
+                                &pairingFilePtr
+                            )
+                            if let err {
+                                idevice_error_free(err)
+                                if let peerDevicePtr { rppairing_peer_device_free(peerDevicePtr) }
+                                if let pairingFilePtr { rp_pairing_file_free(pairingFilePtr) }
+                                return nil
+                            }
+
+                            guard let rawPairingFile = pairingFilePtr else {
+                                if let peerDevicePtr { rppairing_peer_device_free(peerDevicePtr) }
+                                return nil
+                            }
+                            let pairingFileBox = LCRpPairingFileBox(rawPairingFile)
+
+                            var udid: String?
+                            var deviceName: String?
+                            var deviceModel: String?
+                            if let peerDevicePtr {
+                                defer { rppairing_peer_device_free(peerDevicePtr) }
+                                let peer = peerDevicePtr.pointee
+                                udid = peer.udid.map { String(cString: $0) }
+                                deviceName = peer.name.map { String(cString: $0) }
+                                deviceModel = peer.model.map { String(cString: $0) }
+                            }
+
+                            var outBytes: UnsafeMutablePointer<UInt8>?
+                            var outLen: UInt = 0
+                            if let serializeErr = rp_pairing_file_to_bytes(pairingFileBox.handle, &outBytes, &outLen) {
+                                idevice_error_free(serializeErr)
+                                return nil
+                            }
+                            guard let outBytes, outLen > 0 else {
+                                return nil
+                            }
+                            defer { idevice_data_free(outBytes, outLen) }
+
+                            let data = Data(bytes: outBytes, count: Int(outLen))
+                            _ = LCSelfSignerKeychain.savePairingHostIdentity(prepared.hostAltIRK)
+                            return (data, udid, deviceName, deviceModel)
+                        }()
+
+                        if let completed = attemptResult {
+                            return completed
+                        }
+
+                        if cancelState.isCancelled {
+                            throw LCSelfSignerError.pairingFailed("Pairing was cancelled.")
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            cancelState.cancel()
+        }
+
+        return result
+    }
+
+    func cancelInAppPairing() {
+        activePairingCancellation?.cancel()
+        activePairingCancellation = nil
+    }
+
+    // MARK: - Dual-Stack TCP Listener for In-App Pairing
+
+    private static func createDualStackTCPListener() throws -> (fd: Int32, port: UInt16) {
+        // Prefer dual-stack AF_INET6 with IPV6_V6ONLY = 0 so both IPv4 & IPv6 connections work.
+        let fd6 = Darwin.socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
+        if fd6 >= 0 {
+            var reuse: Int32 = 1
+            var v6Only: Int32 = 0
+            _ = Darwin.setsockopt(fd6, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            _ = Darwin.setsockopt(fd6, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr6 = sockaddr_in6()
+            addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_addr = in6addr_any
+            addr6.sin6_port = 0
+
+            let bound = withUnsafePointer(to: &addr6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd6, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            if bound == 0 && Darwin.listen(fd6, 8) == 0 {
+                var actual = sockaddr_in6()
+                var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+                let named = withUnsafeMutablePointer(to: &actual) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.getsockname(fd6, $0, &len)
+                    }
+                }
+                if named == 0 {
+                    let port = UInt16(bigEndian: actual.sin6_port)
+                    if port != 0 {
+                        return (fd6, port)
+                    }
+                }
+            }
+            Darwin.close(fd6)
+        }
+
+        // Fallback to IPv4 listener.
+        let fd4 = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd4 >= 0 else {
+            throw LCSelfSignerError.pairingFailed("Failed to create pairing listener socket (errno \(errno)).")
+        }
+        var reuse: Int32 = 1
+        _ = Darwin.setsockopt(fd4, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr4 = sockaddr_in()
+        addr4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr4.sin_family = sa_family_t(AF_INET)
+        addr4.sin_addr.s_addr = INADDR_ANY.bigEndian
+        addr4.sin_port = 0
+
+        let bound = withUnsafePointer(to: &addr4) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd4, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd4, 8) == 0 else {
+            let err = errno
+            Darwin.close(fd4)
+            throw LCSelfSignerError.pairingFailed("Failed to bind pairing listener (errno \(err)).")
+        }
+
+        var actual4 = sockaddr_in()
+        var len4 = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named4 = withUnsafeMutablePointer(to: &actual4) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd4, $0, &len4)
+            }
+        }
+        guard named4 == 0 else {
+            Darwin.close(fd4)
+            throw LCSelfSignerError.pairingFailed("Unable to determine pairing listener port.")
+        }
+        return (fd4, UInt16(bigEndian: actual4.sin_port))
+    }
+
+    private static func acceptConnectionWithCancellation(
+        listenFD: Int32,
+        cancelState: LCPairingCancellationState,
+        timeout: TimeInterval
+    ) throws -> Int32 {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if cancelState.isCancelled {
+                throw LCSelfSignerError.pairingFailed("Pairing was cancelled.")
+            }
+            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+            let rc = Darwin.poll(&pfd, 1, 200)
+            if rc < 0 {
+                if errno == EINTR { continue }
+                if cancelState.isCancelled {
+                    throw LCSelfSignerError.pairingFailed("Pairing was cancelled.")
+                }
+                throw LCSelfSignerError.pairingFailed("Pairing listener poll error (errno \(errno)).")
+            }
+            if rc == 0 { continue }
+
+            if (pfd.revents & Int16(POLLIN)) != 0 {
+                var peer = sockaddr_storage()
+                var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let clientFD = withUnsafeMutablePointer(to: &peer) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.accept(listenFD, $0, &peerLen)
+                    }
+                }
+                if clientFD >= 0 {
+                    return clientFD
+                }
+            }
+        }
+        throw LCSelfSignerError.pairingFailed(
+            "Timed out waiting for iOS Settings to connect. Open Settings › Privacy & Security › Developer Mode and select Pair."
+        )
+    }
+
+    // MARK: - Pairing TXT & Hardware Model Helpers
+
+    private static func decodeTXTPlistData(_ data: Data) -> [String: Data] {
+        guard let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let dict = obj as? [String: Any] else {
+            return [:]
+        }
+        var out: [String: Data] = [:]
+        for (key, value) in dict {
+            if let str = value as? String {
+                out[key] = Data(str.utf8)
+            } else if let raw = value as? Data {
+                out[key] = raw
+            } else if let num = value as? NSNumber {
+                out[key] = Data(num.stringValue.utf8)
+            }
+        }
+        return out
+    }
+
+    private static func deviceHardwareModel() -> String {
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        let bytes = withUnsafeBytes(of: &sysinfo.machine) { raw -> [UInt8] in
+            var out: [UInt8] = []
+            for byte in raw {
+                if byte == 0 { break }
+                out.append(byte)
+            }
+            return out
+        }
+        let model = String(decoding: bytes, as: UTF8.self)
+        return model.isEmpty ? "iPhone" : model
+    }
+}
