@@ -10,14 +10,15 @@ import UniformTypeIdentifiers
 /// Live pairing & loopback diagnostics, iOS 27 zero-computer self-pairing,
 /// WireGuard Loopback export, pairing file import, and Shortcuts automation guide.
 struct LCSelfSignerPairingVPNView: View {
-    @Environment(\.openURL) private var openURL
     private let signerManager = LCSelfSignerManager.shared
+    private let pipController = LCSelfSignerPairingPiPController.shared
 
     @State private var isImportingPairingFile = false
     @State private var isConfirmingRemovePairing = false
     @State private var exportedConfig: ExportedLoopbackFile?
     @State private var statusMessage: String?
     @State private var errorMessage: String?
+    @State private var didCopyPIN = false
 
     private struct ExportedLoopbackFile: Identifiable {
         let id = UUID()
@@ -29,16 +30,24 @@ struct LCSelfSignerPairingVPNView: View {
         List {
             if let statusMessage {
                 Section {
-                    Label(statusMessage, systemImage: "checkmark.circle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.green)
+                    dismissibleBanner(
+                        icon: "checkmark.circle.fill",
+                        color: .green,
+                        message: statusMessage
+                    ) {
+                        self.statusMessage = nil
+                    }
                 }
             }
             if let errorMessage {
                 Section {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
+                    dismissibleBanner(
+                        icon: "exclamationmark.triangle.fill",
+                        color: .red,
+                        message: errorMessage
+                    ) {
+                        self.errorMessage = nil
+                    }
                 }
             }
 
@@ -129,102 +138,176 @@ struct LCSelfSignerPairingVPNView: View {
     private var inAppPairingSection: some View {
         Section {
             if signerManager.isPairingInProgress {
-                VStack(spacing: 12) {
-                    Text("Enter this 6-digit PIN in Settings")
-                        .font(.subheadline.weight(.semibold))
-
-                    HStack(spacing: 12) {
-                        Text(formattedPIN(signerManager.livePairingPIN))
-                            .font(.system(size: 32, weight: .bold, design: .monospaced))
-                            .tracking(4)
-                            .textSelection(.enabled)
-
-                        if let pin = signerManager.livePairingPIN, !pin.isEmpty {
-                            Button {
-                                UIPasteboard.general.string = pin
-                                statusMessage = "Copied pairing PIN."
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                                    .frame(width: 44, height: 44)
-                            }
-                            .buttonStyle(.bordered)
-                            .accessibilityLabel("Copy pairing PIN")
-                        }
-                    }
-                    .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-                    Text("Go to **Settings › Privacy & Security › Developer Mode › Pair with LiveContainer** and enter this PIN.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) {
-                            Button {
-                                if let url = URL(string: UIApplication.openSettingsURLString) {
-                                    openURL(url)
-                                }
-                            } label: {
-                                Label("Open Settings", systemImage: "gear")
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                            }
-                            .buttonStyle(.borderedProminent)
-
-                            Button(role: .destructive) {
-                                Task { await signerManager.cancelInAppPairing() }
-                            } label: {
-                                Text("Cancel")
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .frame(minHeight: 44)
-                            }
-                            .buttonStyle(.bordered)
-                        }
-
-                        VStack(spacing: 8) {
-                            Button {
-                                if let url = URL(string: UIApplication.openSettingsURLString) {
-                                    openURL(url)
-                                }
-                            } label: {
-                                Label("Open Settings", systemImage: "gear")
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                            }
-                            .buttonStyle(.borderedProminent)
-
-                            Button(role: .destructive) {
-                                Task { await signerManager.cancelInAppPairing() }
-                            } label: {
-                                Text("Cancel")
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
+                activePairingCard
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             } else {
                 Button {
                     Task { await startPairing() }
                 } label: {
                     Label("Pair This Device (iOS 27+)", systemImage: "iphone.gen3.radiowaves.left.and.right")
                         .font(.headline)
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
+                .tint(.blue)
+                .controlSize(.large)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
             }
         } header: {
             Text("In-App Zero-Computer Self-Pairing")
         } footer: {
             Text("On iOS 27+, LiveContainer pairs directly on-device over the loopback tunnel without a computer.")
+        }
+    }
+
+    private var activePairingCard: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: "iphone.gen3.radiowaves.left.and.right")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.blue)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Device Pairing PIN")
+                        .font(.headline)
+                    Text(pipController.isPiPActive ? "Floating PIN active over other apps" : "Enter this 6-digit PIN in Settings")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 4)
+
+                if let pin = signerManager.livePairingPIN, !pin.isEmpty {
+                    Button {
+                        copyPIN(pin)
+                    } label: {
+                        Image(systemName: didCopyPIN ? "checkmark" : "doc.on.doc")
+                            .font(.subheadline.weight(.semibold))
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.small)
+                    .accessibilityLabel(didCopyPIN ? "Copied pairing PIN" : "Copy pairing PIN")
+                }
+            }
+
+            pinTilesView(signerManager.livePairingPIN)
+                .frame(maxWidth: .infinity)
+                .background {
+                    // Inline sample buffer host keeps AVPictureInPictureController ready on demand.
+                    LCSelfSignerPairingPiPHostView()
+                        .frame(width: 180, height: 72)
+                        .opacity(0.01)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+
+            VStack(alignment: .leading, spacing: 8) {
+                pairingStepRow(number: 1, text: "Tap below to float the PIN")
+                pairingStepRow(number: 2, text: "Open Settings › Privacy & Security › Developer Mode")
+                pairingStepRow(number: 3, text: "Tap Pair with LiveContainer & enter the floating PIN")
+            }
+
+            GlassEffectContainer(spacing: 10) {
+                VStack(spacing: 10) {
+                    Button {
+                        toggleFloatingPIN()
+                    } label: {
+                        Label(
+                            pipController.isPiPActive ? "Hide Floating PIN" : "Float PIN Over Settings",
+                            systemImage: pipController.isPiPActive ? "pip.exit" : "pip.enter"
+                        )
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .tint(.blue)
+                    .controlSize(.large)
+
+                    Button(role: .destructive) {
+                        pipController.stopPiP()
+                        Task { await signerManager.cancelInAppPairing() }
+                    } label: {
+                        Text("Cancel Pairing")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.glass)
+                    .tint(.red)
+                    .controlSize(.large)
+                }
+            }
+        }
+        .padding(16)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func pinTilesView(_ pin: String?) -> some View {
+        if let pin, !pin.isEmpty {
+            let digits = Array(pin)
+            if digits.count == 6 {
+                HStack(spacing: 14) {
+                    HStack(spacing: 6) {
+                        ForEach(0..<3, id: \.self) { index in
+                            pinDigitTile(String(digits[index]))
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        ForEach(3..<6, id: \.self) { index in
+                            pinDigitTile(String(digits[index]))
+                        }
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Pairing PIN \(pin)")
+            } else {
+                Text(pin)
+                    .font(.system(.largeTitle, design: .monospaced).weight(.bold))
+                    .tracking(4)
+                    .textSelection(.enabled)
+                    .padding(.vertical, 8)
+            }
+        } else {
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Waiting for Settings…")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 14)
+        }
+    }
+
+    private func pinDigitTile(_ digit: String) -> some View {
+        Text(digit)
+            .font(.system(size: 26, weight: .bold, design: .monospaced))
+            .foregroundStyle(.primary)
+            .frame(width: 40, height: 50)
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+    }
+
+    private func pairingStepRow(number: Int, text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text("\(number)")
+                .font(.caption2.monospacedDigit().weight(.bold))
+                .foregroundStyle(.blue)
+                .frame(width: 20, height: 20)
+                .background(Color.blue.opacity(0.14), in: Circle())
+                .accessibilityHidden(true)
+
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -236,14 +319,22 @@ struct LCSelfSignerPairingVPNView: View {
                 exportLoopbackConfig()
             } label: {
                 Label("Export Loopback.conf", systemImage: "square.and.arrow.up")
-                    .frame(minHeight: 44)
             }
 
             Button {
                 isImportingPairingFile = true
             } label: {
-                Label("Import Pairing File (.rppairing / .mobiledevicepairing)", systemImage: "doc.badge.plus")
-                    .frame(minHeight: 44)
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Import Pairing File")
+                            .foregroundStyle(.primary)
+                        Text(".rppairing / .mobiledevicepairing")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "doc.badge.plus")
+                }
             }
 
             if status.isPaired {
@@ -251,7 +342,6 @@ struct LCSelfSignerPairingVPNView: View {
                     isConfirmingRemovePairing = true
                 } label: {
                     Label("Remove Pairing Files", systemImage: "trash")
-                        .frame(minHeight: 44)
                 }
             }
         } header: {
@@ -264,40 +354,82 @@ struct LCSelfSignerPairingVPNView: View {
     // MARK: - Zero-Computer & Shortcuts Guide
 
     private var automationGuideSection: some View {
-        Section("Zero-Computer Setup & Shortcuts") {
-            VStack(alignment: .leading, spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Bootstrap Options", systemImage: "sparkles")
-                        .font(.subheadline.weight(.semibold))
-                    Text("• iOS 27+: Zero-computer bootstrap via siboot in a-Shell mini + WireGuard Loopback, then Pair This Device above.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("• iOS 26.4–26.x: Import a one-time .rppairing file once, then refresh fully on-device.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Divider()
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("3-Step Daily Shortcuts Automation", systemImage: "bolt.horizontal.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("1. Set VPN → Connect Loopback")
-                        Text("2. Wait → 2 seconds")
-                        Text("3. Refresh LiveContainer (App Intent)")
-                    }
-                    .font(.caption.monospaced())
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
+        Group {
+            Section("Zero-Computer Bootstrap") {
+                guideOptionRow(
+                    icon: "sparkles",
+                    color: .blue,
+                    title: "iOS 27+ On-Device Pairing",
+                    detail: "Bootstrap with siboot in a-Shell mini + WireGuard Loopback, then tap Pair This Device above."
+                )
+                guideOptionRow(
+                    icon: "doc.badge.gearshape",
+                    color: .indigo,
+                    title: "iOS 26.4–26.x Pairing File",
+                    detail: "Import a one-time .rppairing file once, then refresh apps fully on-device."
+                )
             }
-            .padding(.vertical, 4)
+
+            Section("Daily Shortcuts Automation") {
+                shortcutStepRow(number: 1, title: "Set VPN → Connect Loopback")
+                shortcutStepRow(number: 2, title: "Wait → 2 seconds")
+                shortcutStepRow(number: 3, title: "Refresh LiveContainer (App Intent)")
+            }
+        }
+    }
+
+    private func guideOptionRow(icon: String, color: Color, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(color)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func shortcutStepRow(number: Int, title: String) -> some View {
+        HStack(spacing: 12) {
+            Text("\(number)")
+                .font(.caption.monospacedDigit().weight(.bold))
+                .foregroundStyle(.blue)
+                .frame(width: 24, height: 24)
+                .background(Color.blue.opacity(0.14), in: Circle())
+                .accessibilityHidden(true)
+
+            Text(title)
+                .font(.subheadline.monospaced())
         }
     }
 
     // MARK: - Helpers & Actions
+
+    private func dismissibleBanner(icon: String, color: Color, message: String, onDismiss: @escaping () -> Void) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(color)
+            Spacer(minLength: 6)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Dismiss message")
+        }
+    }
 
     private func warningRow(icon: String, color: Color, title: String, detail: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
@@ -337,9 +469,29 @@ struct LCSelfSignerPairingVPNView: View {
         }
     }
 
-    private func formattedPIN(_ pin: String?) -> String {
-        guard let pin, !pin.isEmpty else { return "••••••" }
-        return pin.count == 6 ? "\(pin.prefix(3)) \(pin.suffix(3))" : pin
+    private func copyPIN(_ pin: String) {
+        UIPasteboard.general.string = pin
+        didCopyPIN = true
+        statusMessage = "Copied pairing PIN."
+        Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            didCopyPIN = false
+        }
+    }
+
+    private func toggleFloatingPIN() {
+        errorMessage = nil
+        if pipController.isPiPSupported {
+            if pipController.isPiPActive {
+                pipController.stopPiP()
+                statusMessage = "Stopped floating PIN."
+            } else {
+                pipController.startPiP()
+                statusMessage = "Floating PIN active. Switch to Settings › Privacy & Security › Developer Mode › Pair with LiveContainer."
+            }
+        } else {
+            statusMessage = "Switch to Settings › Privacy & Security › Developer Mode › Pair with LiveContainer and enter the 6-digit PIN."
+        }
     }
 
     private func startPairing() async {

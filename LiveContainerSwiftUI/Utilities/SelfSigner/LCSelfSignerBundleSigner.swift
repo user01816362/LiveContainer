@@ -34,7 +34,8 @@ struct LCSelfSignerBundleSigner: Sendable {
         originalBundleID: String,
         version: String,
         extensionBundleIDs: [(relativePath: String, bundleID: String)],
-        isLiveContainer: Bool
+        isLiveContainer: Bool,
+        existingAppGroups: [String]
     ) {
         let fm = FileManager.default
         let workDir = fm.temporaryDirectory.appendingPathComponent("lc-inspect-\(UUID().uuidString)", isDirectory: true)
@@ -74,12 +75,20 @@ struct LCSelfSignerBundleSigner: Sendable {
             extensions: extensionTuples
         )
 
+        let existingAppGroups: [String]
+        if let mainExecName = mainInfo["CFBundleExecutable"] as? String, !mainExecName.isEmpty {
+            existingAppGroups = extractAppGroups(fromExecutableAt: appURL.appendingPathComponent(mainExecName))
+        } else {
+            existingAppGroups = []
+        }
+
         return (
             displayName: displayName,
             originalBundleID: originalBundleID,
             version: version,
             extensionBundleIDs: extensionTuples,
-            isLiveContainer: isLiveContainer
+            isLiveContainer: isLiveContainer,
+            existingAppGroups: existingAppGroups
         )
     }
 
@@ -91,6 +100,53 @@ struct LCSelfSignerBundleSigner: Sendable {
             return nil
         }
         return DERCodec.extractLeafCertificateSerial(fromCMS: cmsData)
+    }
+
+    /// Extracts concrete `com.apple.security.application-groups` entries from a Mach-O
+    /// executable's embedded XML entitlements blob.
+    nonisolated static func extractAppGroups(fromExecutableAt url: URL) -> [String] {
+        guard let existing = extractExistingEntitlements(fromMachOAt: url),
+              let groups = existing["com.apple.security.application-groups"] as? [String] else {
+            return []
+        }
+        var result: [String] = []
+        var seen = Set<String>()
+        for group in groups {
+            let trimmed = group.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.contains("*") else { continue }
+            if seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    /// Re-suffixes known LiveContainer / SideStore / AltStore App Group identifiers
+    /// to `teamID` so host shared data survives self-reinstall and cross-team signing.
+    nonisolated static func resuffixKnownAppGroup(_ raw: String, teamID: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !teamID.isEmpty else { return trimmed }
+        let knownBases = [
+            "group.com.SideStore.SideStore",
+            "group.com.rileytestut.AltStore",
+            "group.com.kdt.livecontainer"
+        ]
+        for base in knownBases {
+            if trimmed.caseInsensitiveCompare(base) == .orderedSame {
+                return "\(base).\(teamID)"
+            }
+            if trimmed.count > base.count + 1 {
+                let splitIdx = trimmed.index(trimmed.startIndex, offsetBy: base.count)
+                if String(trimmed[..<splitIdx]).caseInsensitiveCompare(base) == .orderedSame,
+                   trimmed[splitIdx] == "." {
+                    let tail = String(trimmed[trimmed.index(after: splitIdx)...])
+                    if !tail.contains(".") {
+                        return "\(base).\(teamID)"
+                    }
+                }
+            }
+        }
+        return trimmed
     }
 
     static func signIPA(
@@ -823,26 +879,34 @@ struct LCSelfSignerBundleSigner: Sendable {
                 }
             }
 
-            if !appGroups.isEmpty {
-                for group in appGroups {
+            // First add explicitly requested app groups (re-suffixed for known prefixes).
+            for group in appGroups {
+                let resuffixed = resuffixKnownAppGroup(group, teamID: teamID)
+                addConcreteAppGroupIfAuthorized(resuffixed)
+                if resuffixed != group {
                     addConcreteAppGroupIfAuthorized(group)
                 }
-            } else {
-                if let existingGroups = existingBinaryEntitlements?["com.apple.security.application-groups"] as? [String] {
-                    for group in existingGroups {
-                        let trimmed = group.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty, !trimmed.contains("*") else { continue }
-                        if profileAppGroupPatterns.contains(where: { string(trimmed, matchesProfilePattern: $0) }) {
-                            addConcreteAppGroupIfAuthorized(trimmed)
-                        } else {
-                            addConcreteAppGroupIfAuthorized("\(trimmed).\(teamID)")
-                        }
+            }
+
+            // Always union concrete existing binary app groups so host App Group data is preserved.
+            if let existingGroups = existingBinaryEntitlements?["com.apple.security.application-groups"] as? [String] {
+                for group in existingGroups {
+                    let trimmed = group.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, !trimmed.contains("*") else { continue }
+                    let resuffixed = resuffixKnownAppGroup(trimmed, teamID: teamID)
+                    if resuffixed != trimmed {
+                        addConcreteAppGroupIfAuthorized(resuffixed)
+                    } else if profileAppGroupPatterns.contains(where: { string(trimmed, matchesProfilePattern: $0) }) {
+                        addConcreteAppGroupIfAuthorized(trimmed)
+                    } else {
+                        addConcreteAppGroupIfAuthorized("\(trimmed).\(teamID)")
                     }
                 }
-                if isLiveContainerMain || isLiveProcessExtension {
-                    for pattern in profileAppGroupPatterns where !pattern.contains("*") {
-                        addConcreteAppGroupIfAuthorized(pattern)
-                    }
+            }
+
+            if isLiveContainerMain || isLiveProcessExtension {
+                for pattern in profileAppGroupPatterns where !pattern.contains("*") {
+                    addConcreteAppGroupIfAuthorized(pattern)
                 }
             }
 

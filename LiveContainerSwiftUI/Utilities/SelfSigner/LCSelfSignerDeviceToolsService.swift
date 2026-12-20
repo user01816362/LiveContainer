@@ -100,8 +100,10 @@ actor LCSelfSignerDeviceToolsService {
         longitude: Double,
         label: String?,
         rpPairingData: Data,
-        cachedPort: UInt16?
+        cachedPort: UInt16?,
+        progress: (@Sendable (String) -> Void)? = nil
     ) async throws -> (status: LCDeviceToolsStatus, resolvedPort: UInt16) {
+        progress?("Checking local loopback tunnel…")
         try await LCSelfSignerWireGuardServer.ensureLoopbackReady()
 
         var portToUse = cachedPort
@@ -110,11 +112,12 @@ actor LCSelfSignerDeviceToolsService {
             let mounted = try await ensureAndMountDDI(
                 rpPairingData: rpPairingData,
                 cachedPort: cachedPort,
-                progress: nil
+                progress: progress
             )
             portToUse = mounted.resolvedPort
         }
 
+        progress?("Applying simulated location…")
         let resolvedPort = try await LCSelfSignerDeviceBridge.shared.setSimulatedLocation(
             latitude: latitude,
             longitude: longitude,
@@ -130,6 +133,24 @@ actor LCSelfSignerDeviceToolsService {
         return (currentStatus, resolvedPort)
     }
 
+    /// Lightweight location update over an already-mounted DDI and active LocationSimulation handle.
+    func streamLocation(
+        latitude: Double,
+        longitude: Double,
+        rpPairingData: Data,
+        cachedPort: UInt16? = nil
+    ) async throws {
+        _ = try await LCSelfSignerDeviceBridge.shared.setSimulatedLocation(
+            latitude: latitude,
+            longitude: longitude,
+            rpPairingData: rpPairingData,
+            cachedPort: cachedPort
+        )
+        currentStatus.isSimulatingLocation = true
+        currentStatus.simulatedLatitude = latitude
+        currentStatus.simulatedLongitude = longitude
+    }
+
     func clearLocation() async throws -> LCDeviceToolsStatus {
         try await LCSelfSignerDeviceBridge.shared.clearSimulatedLocation()
         currentStatus.isSimulatingLocation = false
@@ -137,6 +158,37 @@ actor LCSelfSignerDeviceToolsService {
         currentStatus.simulatedLongitude = nil
         currentStatus.simulatedLabel = nil
         return currentStatus
+    }
+
+    func ddiCacheSizeBytes() -> Int64 {
+        let restoreDir = Self.restoreDirectoryURL()
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: restoreDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let size = values.fileSize else {
+                continue
+            }
+            total += Int64(size)
+        }
+        return total
+    }
+
+    func clearLocalDDICache() throws {
+        let restoreDir = Self.restoreDirectoryURL()
+        if FileManager.default.fileExists(atPath: restoreDir.path) {
+            try FileManager.default.removeItem(at: restoreDir)
+        }
+        currentStatus.ddiCachedLocally = false
     }
 
     // MARK: - Cryptex1 Asset Caching & Downloads

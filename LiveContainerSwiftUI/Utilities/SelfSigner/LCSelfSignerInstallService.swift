@@ -8,6 +8,10 @@
 
 import Foundation
 import SideSign
+import UserNotifications
+#if canImport(UIKit)
+import UIKit
+#endif
 
 actor LCSelfSignerInstallService {
     static let shared = LCSelfSignerInstallService()
@@ -217,12 +221,19 @@ actor LCSelfSignerInstallService {
             var nonSelfResignJobs: [(Int, URL, LCSignedBundleResult)] = []
             var selfResignJobs: [(Int, URL, LCSignedBundleResult)] = []
 
+            let runningBundleID = Bundle.main.bundleIdentifier
             for job in preparedJobs {
                 switch job {
                 case .profileOnly(let idx, let blobs, let mainProfile, let exts):
                     profileOnlyJobs.append((idx, blobs, mainProfile, exts))
                 case .fullResign(let idx, let url, let result):
-                    if workingApps[idx].isSelfLiveContainer {
+                    let isSelfApp: Bool
+                    if let runningBundleID, !runningBundleID.isEmpty {
+                        isSelfApp = runningBundleID.caseInsensitiveCompare(workingApps[idx].signedBundleID) == .orderedSame
+                    } else {
+                        isSelfApp = workingApps[idx].isSelfLiveContainer
+                    }
+                    if isSelfApp {
                         selfResignJobs.append((idx, url, result))
                     } else {
                         nonSelfResignJobs.append((idx, url, result))
@@ -323,6 +334,11 @@ actor LCSelfSignerInstallService {
                         progress: { installProgress, message in
                             let scaled = 0.94 + (0.05 * installProgress)
                             onProgress?(min(0.99, scaled), "\(app.displayName): \(message)")
+                        },
+                        onBeforeInstallProxyUpgrade: {
+                            Task { @MainActor in
+                                Self.beginGracefulSelfSuspendForUpgrade()
+                            }
                         }
                     )
                     currentPort = resolvedPort
@@ -427,7 +443,11 @@ actor LCSelfSignerInstallService {
             isLiveContainer: inspection.isLiveContainer,
             reuseMainAppIDWhenPossible: settings.reuseMainAppIDWhenPossible
         )
-        let appGroups = Self.appGroupsForApp(isLiveContainer: inspection.isLiveContainer, teamID: team.identifier)
+        let appGroups = Self.appGroupsForApp(
+            isLiveContainer: inspection.isLiveContainer,
+            teamID: team.identifier,
+            sourceExistingGroups: inspection.existingAppGroups
+        )
 
         progress?(0.28, "Provisioning main App ID (\(targetMainBundleID))…")
         let mainProfile = try await LCSelfSignerPortalService.shared.ensureProvisioningProfile(
@@ -492,6 +512,10 @@ actor LCSelfSignerInstallService {
         progress?(0.68, "Activating local loopback tunnel…")
         try await ensureLoopbackReady()
 
+        let isSelfUpgrade = Bundle.main.bundleIdentifier.map {
+            $0.caseInsensitiveCompare(targetMainBundleID) == .orderedSame
+        } ?? false
+
         let now = Date()
         let record = LCSideloadedAppRecord(
             displayName: signedResult.displayName,
@@ -503,7 +527,7 @@ actor LCSelfSignerInstallService {
             certificateSerial: identity.serial,
             profileUUID: signedResult.profileUUID,
             extensions: signedResult.extensions,
-            isSelfLiveContainer: inspection.isLiveContainer,
+            isSelfLiveContainer: isSelfUpgrade,
             installedAt: now,
             lastRefreshedAt: now,
             expirationDate: signedResult.expirationDate,
@@ -513,9 +537,9 @@ actor LCSelfSignerInstallService {
         let isTrackedExisting = existingBundleIDs.contains {
             $0.caseInsensitiveCompare(targetMainBundleID) == .orderedSame
         }
-        let isUpgrade = inspection.isLiveContainer || isTrackedExisting
+        let isUpgrade = isSelfUpgrade || isTrackedExisting
 
-        if isUpgrade && inspection.isLiveContainer, let onBeforeSelfReinstall {
+        if isSelfUpgrade, let onBeforeSelfReinstall {
             progress?(0.69, "Saving state before reinstalling \(signedResult.displayName)…")
             await onBeforeSelfReinstall(record)
         }
@@ -529,7 +553,12 @@ actor LCSelfSignerInstallService {
             progress: { installFraction, statusText in
                 let scaled = 0.70 + (0.29 * installFraction)
                 progress?(min(0.99, scaled), statusText)
-            }
+            },
+            onBeforeInstallProxyUpgrade: isSelfUpgrade ? {
+                Task { @MainActor in
+                    Self.beginGracefulSelfSuspendForUpgrade()
+                }
+            } : nil
         )
 
         progress?(1.0, "Installed \(signedResult.displayName).")
@@ -614,13 +643,74 @@ actor LCSelfSignerInstallService {
         )
     }
 
+    @MainActor
+    private static func beginGracefulSelfSuspendForUpgrade() {
+        #if canImport(UIKit)
+        final class BackgroundTaskBox: @unchecked Sendable {
+            var identifier: UIBackgroundTaskIdentifier = .invalid
+        }
+        let taskBox = BackgroundTaskBox()
+        taskBox.identifier = UIApplication.shared.beginBackgroundTask(withName: "LCSelfReinstall") {
+            Task { @MainActor in
+                if taskBox.identifier != .invalid {
+                    UIApplication.shared.endBackgroundTask(taskBox.identifier)
+                    taskBox.identifier = .invalid
+                }
+            }
+        }
+
+        let content = UNMutableNotificationContent()
+        content.title = "LiveContainer Update Installing"
+        content.body = "iOS is finishing the update. Reopen LiveContainer in a few seconds."
+        content.sound = .default
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1.5, repeats: false)
+        let request = UNNotificationRequest(
+            identifier: "lc.selfsigner.selfreinstall",
+            content: content,
+            trigger: trigger
+        )
+        UNUserNotificationCenter.current().add(request)
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            if UIApplication.shared.applicationState == .active {
+                let suspendSelector = NSSelectorFromString("suspend")
+                if UIApplication.shared.responds(to: suspendSelector) {
+                    _ = UIApplication.shared.perform(suspendSelector)
+                }
+            }
+            try? await Task.sleep(for: .seconds(25))
+            if taskBox.identifier != .invalid {
+                UIApplication.shared.endBackgroundTask(taskBox.identifier)
+                taskBox.identifier = .invalid
+            }
+        }
+        #endif
+    }
+
+    private static func isSecondaryLiveContainerBundleID(_ bundleID: String, teamID: String) -> Bool {
+        var base = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let teamSuffix = ".\(teamID.lowercased())"
+        if !teamID.isEmpty && base.hasSuffix(teamSuffix) {
+            base = String(base.dropLast(teamSuffix.count))
+        }
+        if let range = base.range(of: "livecontainer", options: .backwards) {
+            let after = base[range.upperBound...]
+            if let first = after.first, first.isNumber {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func resolveTargetMainBundleID(
         originalBundleID: String,
         teamID: String,
         isLiveContainer: Bool,
         reuseMainAppIDWhenPossible: Bool
     ) -> String {
-        if isLiveContainer && reuseMainAppIDWhenPossible,
+        let isSecondaryInstance = isSecondaryLiveContainerBundleID(originalBundleID, teamID: teamID)
+        if isLiveContainer && !isSecondaryInstance && reuseMainAppIDWhenPossible,
            let runningBundleID = Bundle.main.bundleIdentifier,
            !runningBundleID.isEmpty {
             return runningBundleID
@@ -649,9 +739,56 @@ actor LCSelfSignerInstallService {
         return "\(targetMainID).\(safeTail.isEmpty ? "extension" : safeTail)"
     }
 
-    private static func appGroupsForApp(isLiveContainer: Bool, teamID: String) -> [String] {
+    private static func appGroupsForApp(
+        isLiveContainer: Bool,
+        teamID: String,
+        sourceExistingGroups: [String] = []
+    ) -> [String] {
         guard isLiveContainer else { return [] }
-        return ["group.com.kdt.livecontainer.\(teamID)"]
+
+        var resolved: [String] = []
+        var seen = Set<String>()
+
+        func appendGroup(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed.caseInsensitiveCompare("Unknown") != .orderedSame,
+                  !trimmed.contains("*") else {
+                return
+            }
+            let normalized = LCSelfSignerBundleSigner.resuffixKnownAppGroup(trimmed, teamID: teamID)
+            guard !normalized.isEmpty, !normalized.contains("*") else { return }
+            if seen.insert(normalized).inserted {
+                resolved.append(normalized)
+            }
+        }
+
+        // 1. Running host's active App Group ID and executable entitlements FIRST so installed apps/data are preserved.
+        if let activeHostGroup = LCSharedUtils.appGroupID() {
+            appendGroup(activeHostGroup)
+        }
+        if let hostExecutableURL = Bundle.main.executableURL {
+            for hostGroup in LCSelfSignerBundleSigner.extractAppGroups(fromExecutableAt: hostExecutableURL) {
+                appendGroup(hostGroup)
+            }
+        }
+
+        // 2. Any known groups from the source IPA re-suffixed to teamID.
+        for sourceGroup in sourceExistingGroups {
+            let trimmed = sourceGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.contains("*") else { continue }
+            let resuffixed = LCSelfSignerBundleSigner.resuffixKnownAppGroup(trimmed, teamID: teamID)
+            if resuffixed != trimmed || trimmed.hasSuffix(".\(teamID)") {
+                appendGroup(resuffixed)
+            }
+        }
+
+        // 3. Default LiveContainer App Group as fallback/additional group.
+        if !teamID.isEmpty {
+            appendGroup("group.com.kdt.livecontainer.\(teamID)")
+        }
+
+        return resolved
     }
 
     private static var cachedIPAsDirectory: URL {

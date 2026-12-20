@@ -352,7 +352,7 @@ private final class LCPairingCancellationState: @unchecked Sendable {
 // MARK: - Silent AVAudioEngine Background Keep-Alive (iOS 27+)
 
 @MainActor
-private final class LCSelfSignerAudioKeepAlive {
+internal final class LCSelfSignerAudioKeepAlive {
     private var engine = AVAudioEngine()
     private var player = AVAudioPlayerNode()
     private var isActive = false
@@ -880,7 +880,8 @@ actor LCSelfSignerDeviceBridge {
         isUpgrade: Bool,
         rpPairingData: Data,
         cachedPort: UInt16?,
-        progress: (@Sendable (Double, String) -> Void)?
+        progress: (@Sendable (Double, String) -> Void)?,
+        onBeforeInstallProxyUpgrade: (@Sendable () -> Void)? = nil
     ) async throws -> UInt16 {
         let attrs = try FileManager.default.attributesOfItem(atPath: ipaURL.path)
         let totalBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
@@ -979,6 +980,10 @@ actor LCSelfSignerDeviceBridge {
                 let clamped = min(100, Int(pct))
                 let normalized = 0.56 + (Double(clamped) / 100.0) * 0.42
                 progress?(normalized, isUpgrade ? "Upgrading (\(clamped)%)…" : "Installing (\(clamped)%)…")
+            }
+
+            if isUpgrade {
+                onBeforeInstallProxyUpgrade?()
             }
 
             try withExtendedLifetime(progressBox) {

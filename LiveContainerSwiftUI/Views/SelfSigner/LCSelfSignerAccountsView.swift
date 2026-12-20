@@ -15,9 +15,23 @@ struct LCSelfSignerAccountsView: View {
         List {
             if let localError {
                 Section {
-                    Label(localError, systemImage: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .accessibilityHidden(true)
+                        Text(localError)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                        Spacer(minLength: 6)
+                        Button {
+                            self.localError = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss error")
+                    }
                 }
             }
 
@@ -31,7 +45,9 @@ struct LCSelfSignerAccountsView: View {
                         Button("Add Apple Account") {
                             signerManager.isSignInSheetPresented = true
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.glassProminent)
+                        .tint(.blue)
+                        .controlSize(.large)
                     }
                     .listRowBackground(Color.clear)
                 }
@@ -61,14 +77,13 @@ struct LCSelfSignerAccountsView: View {
                 } footer: {
                     Text("Tap an account to make it active for signing and certificate sync. Multi-team accounts can switch teams inline.")
                 }
-            }
 
-            Section {
-                Button {
-                    signerManager.isSignInSheetPresented = true
-                } label: {
-                    Label("Add Apple Account", systemImage: "plus.circle.fill")
-                        .frame(minHeight: 44)
+                Section {
+                    Button {
+                        signerManager.isSignInSheetPresented = true
+                    } label: {
+                        Label("Add Apple Account", systemImage: "plus.circle.fill")
+                    }
                 }
             }
         }
@@ -136,7 +151,10 @@ private struct AccountRow: View {
                         }
 
                         HStack(spacing: 6) {
-                            teamBadge
+                            LCStatusPill(
+                                text: account.isPaidTeam ? "Paid (1 yr)" : "Free (7 days)",
+                                tint: account.isPaidTeam ? .blue : .orange
+                            )
                             if let expiry = account.activeCertificateExpiry {
                                 Text("Cert exp \(expiry.formatted(date: .abbreviated, time: .omitted))")
                                     .font(.caption2)
@@ -147,10 +165,9 @@ private struct AccountRow: View {
 
                     Spacer(minLength: 4)
                 }
-                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .foregroundStyle(.primary)
             .accessibilityAddTraits(isActive ? .isSelected : [])
 
             if account.teams.count > 1 {
@@ -183,18 +200,5 @@ private struct AccountRow: View {
             get: { account.selectedTeamID },
             set: { onSelectTeam($0) }
         )
-    }
-
-    private var teamBadge: some View {
-        let isPaid = account.isPaidTeam
-        let label = isPaid ? "Paid (1 yr)" : "Free (7 days)"
-        let color: Color = isPaid ? .blue : .orange
-
-        return Text(label)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.14), in: Capsule())
     }
 }

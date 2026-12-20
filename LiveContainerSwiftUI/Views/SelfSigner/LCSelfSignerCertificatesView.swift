@@ -20,17 +20,45 @@ struct LCSelfSignerCertificatesView: View {
         List {
             if let statusMessage {
                 Section {
-                    Label(statusMessage, systemImage: "checkmark.circle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.green)
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .accessibilityHidden(true)
+                        Text(statusMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.green)
+                        Spacer(minLength: 6)
+                        Button {
+                            self.statusMessage = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss status")
+                    }
                 }
             }
 
             if let errorMessage {
                 Section {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .accessibilityHidden(true)
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                        Spacer(minLength: 6)
+                        Button {
+                            self.errorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss error")
+                    }
                 }
             }
 
@@ -103,7 +131,10 @@ struct LCSelfSignerCertificatesView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
+            }
+            .padding(.vertical, 4)
 
+            GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
                     Button {
                         Task { await syncCertificate(forceRegenerate: false) }
@@ -116,9 +147,11 @@ struct LCSelfSignerCertificatesView: View {
                             Text("Sync Cert")
                                 .font(.subheadline.weight(.semibold))
                         }
-                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
+                    .tint(.blue)
+                    .controlSize(.regular)
                     .disabled(isSyncingCert || signerManager.activeAccount == nil)
 
                     Button {
@@ -126,13 +159,17 @@ struct LCSelfSignerCertificatesView: View {
                     } label: {
                         Text("Regenerate")
                             .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.glass)
+                    .tint(.blue)
+                    .controlSize(.regular)
                     .disabled(isSyncingCert || signerManager.activeAccount == nil)
                 }
             }
-            .padding(.vertical, 6)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+            .listRowSeparator(.hidden)
         } header: {
             Text("LiveContainer Host Keychain")
         }
@@ -150,7 +187,7 @@ struct LCSelfSignerCertificatesView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(signerManager.certificates) { cert in
-                    CertificateRow(cert: cert) {
+                    CertificateRow(cert: cert, isRevoking: isRevokingCert) {
                         certificateToRevoke = cert
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -166,7 +203,7 @@ struct LCSelfSignerCertificatesView: View {
         } header: {
             Text("Apple Developer Portal Certificates")
         } footer: {
-            Text("Xcode-managed certificates are protected and never automatically revoked. Swipe or tap Revoke only when you intentionally want to free a slot.")
+            Text("Xcode-managed certificates are protected and never automatically revoked. Swipe or use the actions menu only when you intentionally want to free a slot.")
         }
     }
 
@@ -179,10 +216,6 @@ struct LCSelfSignerCertificatesView: View {
                     Text(strategy.displayName).tag(strategy)
                 }
             }
-
-            Text(signerManager.settings.anisetteStrategy.summary)
-                .font(.caption)
-                .foregroundStyle(.secondary)
 
             TextField("Custom Anisette URL (optional)", text: customAnisetteURLBinding)
                 .keyboardType(.URL)
@@ -202,7 +235,7 @@ struct LCSelfSignerCertificatesView: View {
         } header: {
             Text("Smart Anisette")
         } footer: {
-            Text("Smart Hybrid uses 0 MB idle RAM by querying fast remote Mac/Windows Anisette v3 servers first, and automatically falls back to On-Device Anisette (ODA) if remote servers are unreachable.")
+            Text("\(signerManager.settings.anisetteStrategy.summary) Smart Hybrid uses 0 MB idle RAM by querying fast remote Mac/Windows Anisette v3 servers first, and automatically falls back to On-Device Anisette (ODA) if remote servers are unreachable.")
         }
     }
 
@@ -311,6 +344,7 @@ struct LCSelfSignerCertificatesView: View {
 
 private struct CertificateRow: View {
     let cert: LCSignerCertificateRecord
+    let isRevoking: Bool
     let onRevokeTap: () -> Void
 
     var body: some View {
@@ -326,10 +360,15 @@ private struct CertificateRow: View {
                     }
                 }
                 Spacer(minLength: 8)
-                Button("Revoke", role: .destructive, action: onRevokeTap)
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                Menu {
+                    Button("Revoke Certificate", systemImage: "trash", role: .destructive, action: onRevokeTap)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .disabled(isRevoking)
+                .accessibilityLabel("More options for \(cert.name)")
             }
 
             HStack(spacing: 6) {

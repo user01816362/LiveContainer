@@ -61,6 +61,7 @@ struct LCSelfSignerSignInSheet: View {
                 signerManager.prefilledSignInAppleID = nil
             }
         }
+        .tint(.blue)
         .interactiveDismissDisabled(isSubmitting || signerManager.pendingTwoFactorPrompt != nil)
     }
 
@@ -83,12 +84,14 @@ struct LCSelfSignerSignInSheet: View {
                     .multilineTextAlignment(.center)
 
                 if let team = signerManager.activeAccount?.selectedTeam {
-                    Label("Active: \(team.name) (\(team.kind.displayName))", systemImage: "person.2.badge.key")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .glassEffect(.regular, in: .capsule)
+                    LCStatusPill(
+                        text: "Active: \(team.name) (\(team.kind.displayName))",
+                        systemImage: "person.2.badge.key",
+                        tint: .secondary,
+                        font: .caption.weight(.medium),
+                        horizontalPadding: 10,
+                        verticalPadding: 4
+                    )
                 }
             }
             .padding(.top, 6)
@@ -129,27 +132,24 @@ struct LCSelfSignerSignInSheet: View {
                     Text(isSubmitting ? "Signing In…" : "Sign In")
                         .font(.headline)
                 }
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
+            .tint(.blue)
+            .controlSize(.large)
             .disabled(!canSubmitCredentials)
 
-            HStack(alignment: .top, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "lock.shield.fill")
-                    .font(.title3)
+                    .font(.subheadline)
                     .foregroundStyle(.green)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Private & Direct Authentication")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Your password is sent only to Apple's servers over TLS and is never saved to disk, Keychain, or logs.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Text("Private & Direct Authentication. Your password is sent only to Apple's servers over TLS and is never saved to disk, Keychain, or logs.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .padding(14)
+            .padding(.horizontal, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
     }
 
@@ -199,34 +199,39 @@ struct LCSelfSignerSignInSheet: View {
             Text("Choose Verification Method")
                 .font(.title3.weight(.semibold))
 
-            Button {
-                signerManager.submitTwoFactorReply(.useTrustedDevice)
-            } label: {
-                Label("Trusted Apple Device", systemImage: "iphone.radiowaves.left.and.right")
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
-            .buttonStyle(.borderedProminent)
+            GlassEffectContainer(spacing: 10) {
+                VStack(spacing: 10) {
+                    Button {
+                        signerManager.submitTwoFactorReply(.useTrustedDevice)
+                    } label: {
+                        Label("Trusted Apple Device", systemImage: "iphone.radiowaves.left.and.right")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .tint(.blue)
+                    .controlSize(.large)
 
-            ForEach(phones) { phone in
-                Button {
-                    signerManager.submitTwoFactorReply(.useSMS(phoneID: phone.id))
-                } label: {
-                    Label("SMS — \(phone.number)", systemImage: "message.fill")
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                    ForEach(phones) { phone in
+                        Button {
+                            signerManager.submitTwoFactorReply(.useSMS(phoneID: phone.id))
+                        } label: {
+                            Label("SMS — \(phone.number)", systemImage: "message.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.large)
+
+                        Button {
+                            signerManager.submitTwoFactorReply(.useVoice(phoneID: phone.id))
+                        } label: {
+                            Label("Voice Call — \(phone.number)", systemImage: "phone.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.large)
+                    }
                 }
-                .buttonStyle(.bordered)
-
-                Button {
-                    signerManager.submitTwoFactorReply(.useVoice(phoneID: phone.id))
-                } label: {
-                    Label("Voice Call — \(phone.number)", systemImage: "phone.fill")
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .buttonStyle(.bordered)
             }
-
-            Button("Cancel Sign-In", role: .cancel) { cancelAndDismiss() }
-                .frame(minHeight: 44)
         }
     }
 
@@ -254,6 +259,7 @@ struct LCSelfSignerSignInSheet: View {
                 .textContentType(.oneTimeCode)
                 .multilineTextAlignment(.center)
                 .font(.system(.title, design: .monospaced).weight(.bold))
+                .tracking(6)
                 .focused($focusedField, equals: .twoFactorCode)
                 .onChange(of: twoFactorCode) { _, newValue in
                     let digits = String(newValue.filter(\.isNumber).prefix(6))
@@ -270,39 +276,42 @@ struct LCSelfSignerSignInSheet: View {
             } label: {
                 Text("Verify Code")
                     .font(.headline)
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
+            .tint(.blue)
+            .controlSize(.large)
             .disabled(twoFactorCode.count != 6)
 
-            HStack(spacing: 16) {
-                Button("Resend Code") {
-                    twoFactorCode = ""
-                    resendAction()
-                }
-                .frame(minHeight: 44)
-
-                if !phones.isEmpty {
-                    Menu("Switch Method") {
-                        Button("Trusted Apple Device") {
-                            signerManager.submitTwoFactorReply(.useTrustedDevice)
-                        }
-                        ForEach(phones) { phone in
-                            Button("SMS to \(phone.number)") {
-                                signerManager.submitTwoFactorReply(.useSMS(phoneID: phone.id))
-                            }
-                            Button("Voice Call to \(phone.number)") {
-                                signerManager.submitTwoFactorReply(.useVoice(phoneID: phone.id))
-                            }
-                        }
+            GlassEffectContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    Button("Resend Code") {
+                        twoFactorCode = ""
+                        resendAction()
                     }
-                    .frame(minHeight: 44)
+                    .buttonStyle(.glass)
+                    .controlSize(.regular)
+
+                    if !phones.isEmpty {
+                        Menu("Switch Method") {
+                            Button("Trusted Apple Device") {
+                                signerManager.submitTwoFactorReply(.useTrustedDevice)
+                            }
+                            ForEach(phones) { phone in
+                                Button("SMS to \(phone.number)") {
+                                    signerManager.submitTwoFactorReply(.useSMS(phoneID: phone.id))
+                                }
+                                Button("Voice Call to \(phone.number)") {
+                                    signerManager.submitTwoFactorReply(.useVoice(phoneID: phone.id))
+                                }
+                            }
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.regular)
+                    }
                 }
             }
             .font(.subheadline)
-
-            Button("Cancel", role: .destructive) { cancelAndDismiss() }
-                .frame(minHeight: 44)
         }
     }
 

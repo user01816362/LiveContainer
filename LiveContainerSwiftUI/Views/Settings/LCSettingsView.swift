@@ -76,6 +76,7 @@ struct LCSettingsView: View {
 
     @State private var isViewAppeared = false
     @State private var helpPresent = false
+    @State private var isSyncingCertFromSelfSigner = false
 
     let storeName = LCUtils.getStoreName()
 
@@ -129,6 +130,23 @@ struct LCSettingsView: View {
                     )
 
                     Section{
+                        if signerManager.activeAccount != nil {
+                            Button {
+                                Task { await syncCertificateFromSelfSigner() }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if isSyncingCertFromSelfSigner || signerManager.isBusy {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    }
+                                    Text(certificateDataFound
+                                         ? "Refresh Certificate (Self-Signer)"
+                                         : "Sync Certificate (Self-Signer)")
+                                }
+                            }
+                            .disabled(isSyncingCertFromSelfSigner || signerManager.isBusy)
+                        }
+
                         if !certificateDataFound {
                             Button {
                                 Task{ await importCertificate() }
@@ -142,7 +160,7 @@ struct LCSettingsView: View {
                                 Text("lc.settings.removeCertificate".loc)
                             }
                         }
-                        if store == .AltStore || store == .SideStore {
+                        if signerManager.activeAccount == nil && (store == .AltStore || store == .SideStore) {
                             Button {
                                 Task{ await importCertificateFromSideStore() }
                             } label: {
@@ -662,6 +680,23 @@ struct LCSettingsView: View {
         }
     }
 
+    func syncCertificateFromSelfSigner() async {
+        guard !isSyncingCertFromSelfSigner else { return }
+        isSyncingCertFromSelfSigner = true
+        defer { isSyncingCertFromSelfSigner = false }
+
+        do {
+            let message = try await signerManager.syncJITLessCertificateNow(forceRegenerate: false)
+            refreshCertificateDataFound()
+            successInfo = message
+            successShow = true
+        } catch {
+            refreshCertificateDataFound()
+            errorInfo = error.localizedDescription
+            errorShow = true
+        }
+    }
+
     func importCertificate() async {
         guard let doImport = await certificateImportAlert.open(), doImport else {
             return
@@ -871,10 +906,9 @@ private struct LCSelfSignerSettingsSection: View {
                         .foregroundStyle(.tertiary)
                         .accessibilityHidden(true)
                 }
-                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .foregroundStyle(.primary)
 
             Button {
                 Task { await performRefreshSelf() }
@@ -908,8 +942,6 @@ private struct LCSelfSignerSettingsSection: View {
         }
         .sheet(isPresented: $isHubSheetPresented) {
             LCSelfSignerHubView()
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
         }
     }
 

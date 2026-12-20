@@ -26,7 +26,8 @@ struct LCSelfSignerExpiryBanner: View {
     }
 
     private func urgentBanner(soonestApp: LCSideloadedAppRecord, totalCount: Int) -> some View {
-        let accentColor: Color = soonestApp.isExpired ? .red : .orange
+        let iconColor: Color = soonestApp.isExpired ? .red : .orange
+        let ctaTint: Color = soonestApp.isExpired ? .red : .blue
         return HStack(spacing: 12) {
             Button {
                 openSelfSignerHub()
@@ -34,7 +35,7 @@ struct LCSelfSignerExpiryBanner: View {
                 HStack(spacing: 12) {
                     Image(systemName: soonestApp.isExpired ? "exclamationmark.triangle.fill" : "clock.badge.exclamationmark.fill")
                         .font(.title3)
-                        .foregroundStyle(accentColor)
+                        .foregroundStyle(iconColor)
                         .frame(width: 28, height: 28)
                         .accessibilityHidden(true)
 
@@ -51,7 +52,6 @@ struct LCSelfSignerExpiryBanner: View {
 
                     Spacer(minLength: 4)
                 }
-                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -63,26 +63,21 @@ struct LCSelfSignerExpiryBanner: View {
                 if isRefreshing || signerManager.isBusy {
                     ProgressView()
                         .controlSize(.small)
-                        .frame(minWidth: 72, minHeight: 28)
+                        .frame(minWidth: 68)
                 } else {
                     Text("Refresh Now")
                         .font(.subheadline.weight(.semibold))
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(accentColor)
+            .buttonStyle(.glassProminent)
+            .tint(ctaTint)
             .controlSize(.small)
             .disabled(isRefreshing || signerManager.isBusy)
-            .frame(minHeight: 44)
             .fixedSize()
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 6)
+        .padding(.vertical, 10)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(accentColor.opacity(0.35), lineWidth: 0.75)
-        }
         .padding(.horizontal)
         .padding(.top, 8)
     }
@@ -109,7 +104,6 @@ struct LCSelfSignerExpiryBanner: View {
 
                     Spacer(minLength: 4)
                 }
-                .frame(minHeight: 36)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -118,36 +112,24 @@ struct LCSelfSignerExpiryBanner: View {
             Button {
                 Task { await performQuickRefresh() }
             } label: {
-                Group {
-                    if isRefreshing || signerManager.isBusy {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.primary)
-                    }
+                if isRefreshing || signerManager.isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.footnote.weight(.semibold))
                 }
-                .frame(width: 36, height: 36)
-                .background(Color(uiColor: .quaternarySystemFill), in: Circle())
-                .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .controlSize(.small)
             .disabled(isRefreshing || signerManager.isBusy)
             .accessibilityLabel("Refresh signed apps")
         }
         .padding(.leading, 14)
-        .padding(.trailing, 4)
-        .padding(.vertical, 4)
-        .frame(minHeight: 44)
+        .padding(.trailing, 6)
+        .padding(.vertical, 6)
         .glassEffect(.regular, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(
-                    isPaired ? Color(uiColor: .separator).opacity(0.28) : Color.orange.opacity(0.35),
-                    lineWidth: 0.75
-                )
-        }
         .padding(.horizontal)
         .padding(.top, 8)
     }

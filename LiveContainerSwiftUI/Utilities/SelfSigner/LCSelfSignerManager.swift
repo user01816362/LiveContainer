@@ -27,7 +27,8 @@ final class LCSelfSignerManager {
         case certificates
         case appIDs
         case pairing
-        case deviceTools
+        case locationSimulation
+        case developerDiskImage
 
         var id: String { rawValue }
     }
@@ -115,6 +116,7 @@ final class LCSelfSignerManager {
 
     private init() {
         bootstrapStateIfNeeded()
+        autoSyncHostCertificateFromLocalKeychainIfNeeded()
         registerLifecycleObservers()
         configureAnisetteCallback()
     }
@@ -177,7 +179,12 @@ final class LCSelfSignerManager {
 
     func handleAppDidBecomeActive() async {
         bootstrapStateIfNeeded()
+        autoSyncHostCertificateFromLocalKeychainIfNeeded()
         reloadPairingStatusFromKeychain()
+        if !isPairingInProgress {
+            clearPairingPINNotifications()
+            LCSelfSignerPairingPiPController.shared.stopPiP()
+        }
         if pairingStatus.isPaired {
             _ = LCSelfSignerWireGuardServer.shared.start()
         }
@@ -248,7 +255,7 @@ final class LCSelfSignerManager {
             }
 
         case "set-location":
-            activeHubSection = .deviceTools
+            activeHubSection = .locationSimulation
             isHubPresented = true
             let latStr = queryItems.first(where: {
                 let name = $0.name.lowercased()
@@ -295,7 +302,7 @@ final class LCSelfSignerManager {
             }
 
         case "clear-location":
-            activeHubSection = .deviceTools
+            activeHubSection = .locationSimulation
             isHubPresented = true
             guard !isBusy else { return }
             activeOperationTask?.cancel()
@@ -676,6 +683,8 @@ final class LCSelfSignerManager {
         livePairingPIN = nil
         lastError = nil
 
+        LCSelfSignerPairingPiPController.shared.prepareForPairing()
+
         defer {
             isPairingInProgress = false
             livePairingPIN = nil
@@ -690,6 +699,7 @@ final class LCSelfSignerManager {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.livePairingPIN = pin
+                    LCSelfSignerPairingPiPController.shared.showPIN(pin)
                     self.postPairingPINNotification(pin: pin)
                 }
             }
@@ -712,11 +722,16 @@ final class LCSelfSignerManager {
             updated.lastVerifiedAt = Date()
             pairingStatus = updated
 
+            LCSelfSignerPairingPiPController.shared.showPairedSuccess()
+            postPairingCompleteNotificationIfBackgrounded()
+
             _ = LCSelfSignerWireGuardServer.shared.start()
             persistSnapshot()
             await refreshDiagnostics()
             lastNotice = "Device paired successfully\(updated.deviceName.map { " (\($0))" } ?? "")."
         } catch {
+            LCSelfSignerPairingPiPController.shared.stopPiP()
+            clearPairingPINNotifications()
             handleOperationError(error)
             throw error
         }
@@ -724,6 +739,8 @@ final class LCSelfSignerManager {
 
     func cancelInAppPairing() async {
         await LCSelfSignerDeviceBridge.shared.cancelInAppPairing()
+        LCSelfSignerPairingPiPController.shared.stopPiP()
+        clearPairingPINNotifications()
         isPairingInProgress = false
         livePairingPIN = nil
     }
@@ -872,6 +889,7 @@ final class LCSelfSignerManager {
                         if let idx = self.accounts.firstIndex(where: { $0.id == accountID }) {
                             self.accounts[idx].lastRefreshedAt = Date()
                         }
+                        self.sanitizeLaunchDefaultsBeforeSelfReinstall()
                         self.persistSnapshot()
                         self.scheduleExpiryReminders()
                     }
@@ -982,6 +1000,7 @@ final class LCSelfSignerManager {
                         self.accounts[idx].activeCertificateSerial = record.certificateSerial
                         self.accounts[idx].lastRefreshedAt = Date()
                     }
+                    self.sanitizeLaunchDefaultsBeforeSelfReinstall()
                     self.persistSnapshot()
                     self.scheduleExpiryReminders()
                 }
@@ -1109,7 +1128,21 @@ final class LCSelfSignerManager {
         }
     }
 
-    func setSimulatedLocation(latitude: Double, longitude: Double, label: String?) async throws {
+    func resolveRPPairingContextForLocation() async throws -> (rpData: Data, cachedPort: UInt16?) {
+        bootstrapStateIfNeeded()
+        reloadPairingStatusFromKeychain()
+        guard let rpData = LCSelfSignerKeychain.loadRPPairingData(), !rpData.isEmpty else {
+            throw LCSelfSignerError.missingPairingFile
+        }
+        return (rpData, pairingStatus.cachedRPPairingPort)
+    }
+
+    func setSimulatedLocation(
+        latitude: Double,
+        longitude: Double,
+        label: String?,
+        progress: (@Sendable (String) -> Void)? = nil
+    ) async throws {
         guard latitude.isFinite, longitude.isFinite,
               (-90.0...90.0).contains(latitude),
               (-180.0...180.0).contains(longitude) else {
@@ -1131,7 +1164,13 @@ final class LCSelfSignerManager {
                 longitude: longitude,
                 label: label,
                 rpPairingData: rpData,
-                cachedPort: pairingStatus.cachedRPPairingPort
+                cachedPort: pairingStatus.cachedRPPairingPort,
+                progress: { [weak self] message in
+                    progress?(message)
+                    Task { @MainActor [weak self] in
+                        self?.updateBusy(message, progress: nil)
+                    }
+                }
             )
             deviceToolsStatus = result.status
             if result.resolvedPort > 0 {
@@ -1478,6 +1517,44 @@ final class LCSelfSignerManager {
         busyProgress = 0
     }
 
+    // MARK: - Self-Reinstall Defaults Sanitization & Offline Host Cert Auto-Sync
+
+    private func sanitizeLaunchDefaultsBeforeSelfReinstall() {
+        let defaults = UserDefaults.standard
+        let keysToClear = [
+            "selected",
+            "selectedContainer",
+            "launchAppUrlScheme",
+            "LCOpenSideStore",
+            "SigningInProgress",
+            "error"
+        ]
+        for key in keysToClear {
+            defaults.removeObject(forKey: key)
+        }
+        defaults.synchronize()
+    }
+
+    private func autoSyncHostCertificateFromLocalKeychainIfNeeded() {
+        guard let account = activeAccount,
+              settings.autoSyncJITLessCertificate,
+              LCUtils.certificateData() == nil else {
+            return
+        }
+        let candidateTeamIDs = [account.selectedTeamID] + account.teams.map(\.teamID)
+        var seen = Set<String>()
+        for teamID in candidateTeamIDs where !teamID.isEmpty && seen.insert(teamID).inserted {
+            if let stored = LCSelfSignerKeychain.loadP12(accountID: account.id, teamID: teamID),
+               !stored.data.isEmpty {
+                _ = LCSelfSignerCertificateBridge.syncToLiveContainerHostKeychain(
+                    p12Data: stored.data,
+                    password: stored.password
+                )
+                return
+            }
+        }
+    }
+
     // MARK: - Local Notifications (Expiry Reminders & Pairing PIN)
 
     private func requestNotificationPermissionBestEffort() async {
@@ -1488,10 +1565,20 @@ final class LCSelfSignerManager {
         }
     }
 
+    private static func formatPairingPIN(_ pin: String) -> String {
+        let digits = pin.filter(\.isNumber)
+        if digits.count == 6 {
+            return "\(digits.prefix(3)) \(digits.suffix(3))"
+        }
+        return pin.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func postPairingPINNotification(pin: String) {
+        let formattedPIN = Self.formatPairingPIN(pin)
         let content = UNMutableNotificationContent()
-        content.title = "LiveContainer Pairing PIN"
-        content.body = "Enter PIN \(pin) in Settings › Privacy & Security › Developer Mode."
+        content.title = "Pairing Code"
+        content.subtitle = formattedPIN
+        content.body = "Enter this code in Settings › Privacy & Security › Developer Mode."
         content.sound = .default
         content.interruptionLevel = .timeSensitive
 
@@ -1501,6 +1588,38 @@ final class LCSelfSignerManager {
             trigger: nil
         )
         UNUserNotificationCenter.current().add(request)
+    }
+
+    private func postPairingCompleteNotificationIfBackgrounded() {
+        #if canImport(UIKit)
+        let isForeground = UIApplication.shared.applicationState == .active
+        #else
+        let isForeground = true
+        #endif
+
+        if isForeground {
+            clearPairingPINNotifications()
+            return
+        }
+
+        let content = UNMutableNotificationContent()
+        content.title = "Device Paired"
+        content.body = "Tap to return to LiveContainer."
+        content.sound = .default
+        content.interruptionLevel = .timeSensitive
+
+        let request = UNNotificationRequest(
+            identifier: Self.pairingPINNotificationID,
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request)
+    }
+
+    private func clearPairingPINNotifications() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [Self.pairingPINNotificationID])
+        center.removeDeliveredNotifications(withIdentifiers: [Self.pairingPINNotificationID])
     }
 
     private func scheduleExpiryReminders() {

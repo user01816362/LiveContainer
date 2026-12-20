@@ -40,8 +40,8 @@ struct LCStatusPill: View {
     }
 }
 
-/// Unified top-bar toolbar icon button with optional busy spinner, consistent
-/// status dot cutout ring, and Large Content Viewer accessibility support.
+/// Unified top-bar toolbar icon button with optional busy spinner, status dot,
+/// and Large Content Viewer accessibility support.
 struct LCTopBarStatusButton: View {
     let systemImage: String
     var isBusy: Bool = false
@@ -63,10 +63,7 @@ struct LCTopBarStatusButton: View {
                             Circle()
                                 .fill(badgeColor)
                                 .frame(width: 6, height: 6)
-                                .overlay {
-                                    Circle()
-                                        .strokeBorder(Color(uiColor: .systemBackground), lineWidth: 1)
-                                }
+                                .shadow(color: .black.opacity(0.22), radius: 1, y: 0.5)
                                 .offset(x: 2, y: -2)
                                 .accessibilityHidden(true)
                         }

@@ -238,22 +238,6 @@ struct LCDeviceToolsStatus: Equatable, Sendable {
     var simulatedLabel: String?
 }
 
-struct LCSimulatedLocationPreset: Identifiable, Hashable, Sendable {
-    let id: String
-    let name: String
-    let subtitle: String
-    let latitude: Double
-    let longitude: Double
-
-    static let builtIn: [LCSimulatedLocationPreset] = [
-        LCSimulatedLocationPreset(id: "cupertino", name: "Apple Park", subtitle: "Cupertino, CA", latitude: 37.3346, longitude: -122.0090),
-        LCSimulatedLocationPreset(id: "tokyo", name: "Shibuya", subtitle: "Tokyo, Japan", latitude: 35.6595, longitude: 139.7004),
-        LCSimulatedLocationPreset(id: "london", name: "Central London", subtitle: "United Kingdom", latitude: 51.5074, longitude: -0.1278),
-        LCSimulatedLocationPreset(id: "riyadh", name: "Riyadh", subtitle: "Saudi Arabia", latitude: 24.7136, longitude: 46.6753),
-        LCSimulatedLocationPreset(id: "nyc", name: "Times Square", subtitle: "New York, NY", latitude: 40.7580, longitude: -73.9855)
-    ]
-}
-
 // MARK: - Settings Configuration
 
 struct LCSelfSignerSettings: Codable, Equatable, Sendable {

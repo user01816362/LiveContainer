@@ -42,9 +42,23 @@ struct LCSelfSignerAppIDsView: View {
         List {
             if let errorMessage {
                 Section {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .accessibilityHidden(true)
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                        Spacer(minLength: 6)
+                        Button {
+                            self.errorMessage = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Dismiss error")
+                    }
                 }
             }
 
@@ -120,11 +134,17 @@ struct LCSelfSignerAppIDsView: View {
     private var registeredAppIDsSection: some View {
         Section {
             if filteredAppIDs.isEmpty {
-                Text(searchText.isEmpty
-                     ? "No registered App IDs cached. Pull down to refresh from Apple Developer Portal."
-                     : "No App IDs match \"\(searchText)\".")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ContentUnavailableView(
+                        "No App IDs",
+                        systemImage: "app.badge",
+                        description: Text("No registered App IDs cached. Pull down to refresh from Apple Developer Portal.")
+                    )
+                    .listRowBackground(Color.clear)
+                } else {
+                    ContentUnavailableView.search(text: searchText)
+                        .listRowBackground(Color.clear)
+                }
             } else {
                 ForEach(filteredAppIDs) { appID in
                     VStack(alignment: .leading, spacing: 4) {

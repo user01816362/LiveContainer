@@ -15,6 +15,8 @@ struct LCSelfSignerHubView: View {
     @State private var isChoosingIPA = false
     @State private var appToUninstall: LCSideloadedAppRecord?
     @State private var refreshingAppID: String?
+    @State private var pendingSelfUpgradeIPAURL: URL?
+    @State private var isSelfReplaceInProgress = false
 
     var body: some View {
         NavigationStack(path: $navigationPath) {
@@ -57,11 +59,28 @@ struct LCSelfSignerHubView: View {
                 }
             }
         }
+        .tint(.blue)
         .sheet(isPresented: $signerManager.isSignInSheetPresented) {
             LCSelfSignerSignInSheet()
         }
         .fileImporter(isPresented: $isChoosingIPA, allowedContentTypes: [.ipa, .tipa], allowsMultipleSelection: false) {
             handleIPAImport($0)
+        }
+        .alert("Upgrade LiveContainer?", isPresented: Binding(
+            get: { pendingSelfUpgradeIPAURL != nil },
+            set: { if !$0 { pendingSelfUpgradeIPAURL = nil } }
+        )) {
+            Button("Upgrade") {
+                if let url = pendingSelfUpgradeIPAURL {
+                    pendingSelfUpgradeIPAURL = nil
+                    Task { await performSideload(from: url, isSelfUpgrade: true) }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingSelfUpgradeIPAURL = nil
+            }
+        } message: {
+            Text("LiveContainer will minimize to the Home Screen while iOS finishes replacing the app. Reopen LiveContainer once the icon finishes updating.")
         }
         .confirmationDialog("Uninstall Sideloaded App?", item: $appToUninstall, titleVisibility: .visible) { app in
             Button("Uninstall \(app.displayName)", role: .destructive) {
@@ -114,30 +133,28 @@ struct LCSelfSignerHubView: View {
 
                     if signerManager.activeAccount == nil {
                         Button("Sign In") { signerManager.isSignInSheetPresented = true }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.glassProminent)
+                            .tint(.blue)
                             .controlSize(.small)
                     }
                 }
 
-                ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        LCStatusPill(
-                            text: certSummary.present ? "Cert Synced" : "Cert Missing",
-                            systemImage: certSummary.present ? "checkmark.seal.fill" : "exclamationmark.shield",
-                            tint: certSummary.present ? .green : .orange,
-                            horizontalPadding: 8,
-                            verticalPadding: 4
-                        )
-                        LCStatusPill(
-                            text: pairing.loopbackActive ? "Loopback Active" : (pairing.isPaired ? "Paired" : "Not Paired"),
-                            systemImage: pairing.isPaired ? "link.circle.fill" : "link.badge.plus",
-                            tint: pairing.loopbackActive ? .green : (pairing.isPaired ? .blue : .orange),
-                            horizontalPadding: 8,
-                            verticalPadding: 4
-                        )
-                    }
+                HStack(spacing: 8) {
+                    LCStatusPill(
+                        text: certSummary.present ? "Cert Synced" : "Cert Missing",
+                        systemImage: certSummary.present ? "checkmark.seal.fill" : "exclamationmark.shield",
+                        tint: certSummary.present ? .green : .orange,
+                        horizontalPadding: 8,
+                        verticalPadding: 4
+                    )
+                    LCStatusPill(
+                        text: pairing.loopbackActive ? "Loopback Active" : (pairing.isPaired ? "Paired" : "Not Paired"),
+                        systemImage: pairing.isPaired ? "link.circle.fill" : "link.badge.plus",
+                        tint: pairing.loopbackActive ? .green : (pairing.isPaired ? .blue : .orange),
+                        horizontalPadding: 8,
+                        verticalPadding: 4
+                    )
                 }
-                .scrollIndicators(.hidden)
 
                 if signerManager.isBusy {
                     VStack(alignment: .leading, spacing: 6) {
@@ -150,35 +167,46 @@ struct LCSelfSignerHubView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
+                        if isSelfReplaceInProgress || signerManager.busyMessage.localizedCaseInsensitiveContains("LiveContainer") {
+                            Text("LiveContainer will minimize to Home Screen while iOS finishes replacing the app…")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(10)
                     .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
 
-                HStack(spacing: 10) {
-                    Button {
-                        Task { await performRefreshAll() }
-                    } label: {
-                        Label("Refresh All", systemImage: "arrow.triangle.2.circlepath")
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(signerManager.isBusy || signerManager.activeAccount == nil)
+                GlassEffectContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await performRefreshAll() }
+                        } label: {
+                            Label("Refresh All", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(.blue)
+                        .controlSize(.large)
+                        .disabled(signerManager.isBusy || signerManager.activeAccount == nil)
 
-                    Button {
-                        isChoosingIPA = true
-                    } label: {
-                        Label("Sideload IPA", systemImage: "plus.app")
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                        Button {
+                            isChoosingIPA = true
+                        } label: {
+                            Label("Sideload IPA", systemImage: "plus.app")
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glass)
+                        .tint(.blue)
+                        .controlSize(.large)
+                        .disabled(signerManager.isBusy || signerManager.activeAccount == nil)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(signerManager.isBusy || signerManager.activeAccount == nil)
                 }
             }
             .padding(14)
@@ -218,7 +246,8 @@ struct LCSelfSignerHubView: View {
     }
 
     private var managementLinksSection: some View {
-        Section("Configuration & Tools") {
+        let tools = signerManager.deviceToolsStatus
+        return Section("Configuration & Tools") {
             NavigationLink(value: LCSelfSignerManager.HubSection.accounts) {
                 hubLinkRow("person.2.fill", .blue, "Accounts & Teams", signerManager.accounts.isEmpty ? "Sign in" : "\(signerManager.accounts.count)")
             }
@@ -231,8 +260,23 @@ struct LCSelfSignerHubView: View {
             NavigationLink(value: LCSelfSignerManager.HubSection.pairing) {
                 hubLinkRow("network.badge.shield.half.filled", .orange, "Pairing, WireGuard & Shortcuts", signerManager.pairingStatus.isPaired ? "Paired" : "Setup")
             }
-            NavigationLink(value: LCSelfSignerManager.HubSection.deviceTools) {
-                hubLinkRow("wrench.and.screwdriver.fill", .purple, "Device Tools (DDI & Location)", signerManager.deviceToolsStatus.ddiMounted ? "DDI Ready" : nil)
+            NavigationLink(value: LCSelfSignerManager.HubSection.locationSimulation) {
+                hubLinkRow(
+                    "location.fill",
+                    .teal,
+                    "Location Simulation",
+                    tools.isSimulatingLocation ? "Simulating" : nil,
+                    detailColor: tools.isSimulatingLocation ? .green : .secondary
+                )
+            }
+            NavigationLink(value: LCSelfSignerManager.HubSection.developerDiskImage) {
+                hubLinkRow(
+                    "externaldrive.badge.checkmark",
+                    .purple,
+                    "Developer Disk Image (DDI)",
+                    tools.ddiMounted ? "Mounted" : "Not Mounted",
+                    detailColor: tools.ddiMounted ? .green : .secondary
+                )
             }
         }
     }
@@ -247,25 +291,34 @@ struct LCSelfSignerHubView: View {
         case .certificates: LCSelfSignerCertificatesView()
         case .appIDs: LCSelfSignerAppIDsView()
         case .pairing: LCSelfSignerPairingVPNView()
-        case .deviceTools: LCSelfSignerDeviceToolsView()
+        case .locationSimulation: LCLocationSimulationView()
+        case .developerDiskImage: LCSelfSignerDDIView()
         }
     }
 
-    private func hubLinkRow(_ icon: String, _ color: Color, _ title: String, _ detail: String?) -> some View {
+    private func hubLinkRow(
+        _ icon: String,
+        _ color: Color,
+        _ title: String,
+        _ detail: String?,
+        detailColor: Color = .secondary
+    ) -> some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
-                .font(.body)
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 28, height: 28)
+                .frame(width: 29, height: 29)
                 .background(color, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .accessibilityHidden(true)
-            Text(title).font(.subheadline.weight(.medium))
+            Text(title)
+                .font(.body)
             Spacer(minLength: 8)
             if let detail, !detail.isEmpty {
-                Text(detail).font(.caption).foregroundStyle(.secondary)
+                Text(detail)
+                    .font(.subheadline)
+                    .foregroundStyle(detailColor)
             }
         }
-        .frame(minHeight: 36)
     }
 
     private func dismissibleBanner(icon: String, color: Color, message: String, onDismiss: @escaping () -> Void) -> some View {
@@ -276,7 +329,7 @@ struct LCSelfSignerHubView: View {
             Button(action: onDismiss) {
                 Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .accessibilityLabel("Dismiss message")
         }
     }
@@ -309,13 +362,19 @@ struct LCSelfSignerHubView: View {
     }
 
     private func performRefreshAll() async {
+        isSelfReplaceInProgress = signerManager.sideloadedApps.contains(where: \.isSelfLiveContainer)
+        defer { isSelfReplaceInProgress = false }
         do { _ = try await signerManager.refreshAll() }
         catch { signerManager.lastError = error.localizedDescription }
     }
 
     private func performRefresh(app: LCSideloadedAppRecord) async {
         refreshingAppID = app.signedBundleID
-        defer { refreshingAppID = nil }
+        isSelfReplaceInProgress = app.isSelfLiveContainer
+        defer {
+            refreshingAppID = nil
+            isSelfReplaceInProgress = false
+        }
         do { _ = try await signerManager.refreshApp(bundleID: app.signedBundleID) }
         catch { signerManager.lastError = error.localizedDescription }
     }
@@ -329,15 +388,23 @@ struct LCSelfSignerHubView: View {
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
-            Task {
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                do { _ = try await signerManager.sideloadIPA(from: url) }
-                catch { signerManager.lastError = error.localizedDescription }
+            if url.lastPathComponent.localizedCaseInsensitiveContains("livecontainer") {
+                pendingSelfUpgradeIPAURL = url
+            } else {
+                Task { await performSideload(from: url, isSelfUpgrade: false) }
             }
         case .failure(let error):
             signerManager.lastError = error.localizedDescription
         }
+    }
+
+    private func performSideload(from url: URL, isSelfUpgrade: Bool) async {
+        isSelfReplaceInProgress = isSelfUpgrade
+        defer { isSelfReplaceInProgress = false }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        do { _ = try await signerManager.sideloadIPA(from: url) }
+        catch { signerManager.lastError = error.localizedDescription }
     }
 }
 
@@ -372,17 +439,14 @@ private struct SideloadedAppRow: View {
                 verticalPadding: 3
             )
             Button(action: onRefresh) {
-                Group {
-                    if isRefreshing {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold))
-                    }
+                if isRefreshing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold))
                 }
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
             .controlSize(.small)
             .disabled(isGlobalBusy || isRefreshing)
             .accessibilityLabel("Refresh \(app.displayName)")

@@ -1254,6 +1254,11 @@ int LiveContainerMain(int argc, char *argv[]) {
             isSideStore = true;
         } else {
             [lcUserDefaults setBool:NO forKey:@"LCOpenSideStore"];
+            if([selectedApp isEqualToString:@"builtinSideStore"]) {
+                selectedApp = nil;
+                [lcUserDefaults removeObjectForKey:@"selected"];
+                [lcUserDefaults removeObjectForKey:@"selectedContainer"];
+            }
         }
     }
     

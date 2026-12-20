@@ -75,7 +75,7 @@ enum LCAgentSignerTools {
                 "force_regenerate": prop("boolean", "Force generating a fresh LiveContainer signing certificate (for 'sync_jitless_cert'; never revokes Xcode certificates)."),
                 "refresh_remote": prop("boolean", "If true on 'list_certificates' or 'list_app_ids', fetches fresh metadata from Apple Developer Portal first."),
                 "section": enumProp(
-                    ["overview", "accounts", "certificates", "app_ids", "pairing", "device_tools"],
+                    ["overview", "accounts", "certificates", "app_ids", "pairing", "location", "ddi", "device_tools"],
                     "Optional SelfSigner Hub tab to open (for 'open_hub')."
                 ),
                 "auto_sync_jitless_certificate": prop("boolean", "Auto-sync signing certificate to LiveContainer host Keychain ('update_config')."),
@@ -124,10 +124,8 @@ enum LCAgentSignerTools {
                 "latitude": prop("number", "GPS latitude in degrees -90...90 (for 'set_location')."),
                 "longitude": prop("number", "GPS longitude in degrees -180...180 (for 'set_location')."),
                 "label": prop("string", "Optional display label for the simulated location (for 'set_location')."),
-                "preset": enumProp(
-                    ["cupertino", "tokyo", "london", "riyadh", "nyc"],
-                    "Optional built-in location preset shortcut (for 'set_location' instead of explicit latitude/longitude)."
-                ),
+                "saved_location": prop("string", "Optional saved location name or UUID from LCLocationStore (for 'set_location' instead of explicit latitude/longitude)."),
+                "preset": prop("string", "Backward-compatible alias for 'saved_location' (matches a saved location name or UUID from LCLocationStore)."),
                 "confirm": prop("boolean", "Must be explicitly true for destructive 'uninstall_sideloaded'.")
             ],
             required: ["action"]
@@ -622,9 +620,12 @@ enum LCAgentSignerTools {
         case "certificates": resolvedSection = .certificates
         case "app_ids", "appids": resolvedSection = .appIDs
         case "pairing": resolvedSection = .pairing
-        case "device_tools", "devicetools": resolvedSection = .deviceTools
+        case "location", "location_simulation", "locationsimulation", "device_tools", "devicetools":
+            resolvedSection = .locationSimulation
+        case "ddi", "developer_disk_image", "developerdiskimage":
+            resolvedSection = .developerDiskImage
         default:
-            return errorOutcome("Unknown hub section '\(rawSection)'. Allowed: overview, accounts, certificates, app_ids, pairing, device_tools.")
+            return errorOutcome("Unknown hub section '\(rawSection)'. Allowed: overview, accounts, certificates, app_ids, pairing, location, ddi, device_tools.")
         }
 
         await MainActor.run {
@@ -787,8 +788,21 @@ enum LCAgentSignerTools {
 
     private static func handleDeviceToolsStatus() async -> LCAgentToolExecutionOutcome {
         await LCSelfSignerManager.shared.refreshDeviceToolsStatus()
-        let status = await MainActor.run { LCSelfSignerManager.shared.deviceToolsStatus }
-        return jsonOutcome(serializeDeviceToolsStatus(status))
+        let (status, savedLocations) = await MainActor.run {
+            (LCSelfSignerManager.shared.deviceToolsStatus, LCLocationStore.shared.savedLocations)
+        }
+        var payload = serializeDeviceToolsStatus(status)
+        payload["saved_locations"] = savedLocations.map { location -> [String: Any] in
+            [
+                "id": location.id.uuidString,
+                "name": location.name,
+                "subtitle": location.subtitle,
+                "latitude": location.latitude,
+                "longitude": location.longitude,
+                "is_favorite": location.isFavorite
+            ]
+        }
+        return jsonOutcome(payload)
     }
 
     private static func handleRefreshSelf(
@@ -902,24 +916,38 @@ enum LCAgentSignerTools {
     }
 
     private static func handleSetLocation(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
-        let presetID = trimmedArg(args, "preset").lowercased()
+        let savedLocationQuery = trimmedArg(args, "saved_location")
+        let presetQuery = trimmedArg(args, "preset")
+        let lookupQuery = savedLocationQuery.isEmpty ? presetQuery : savedLocationQuery
         let latitude: Double
         let longitude: Double
         var label: String? = trimmedArg(args, "label").isEmpty ? nil : trimmedArg(args, "label")
 
-        if !presetID.isEmpty {
-            guard let preset = LCSimulatedLocationPreset.builtIn.first(where: { $0.id == presetID }) else {
-                let valid = LCSimulatedLocationPreset.builtIn.map(\.id).joined(separator: ", ")
-                return errorOutcome("Unknown location preset '\(presetID)'. Allowed: \(valid).")
+        if !lookupQuery.isEmpty {
+            let savedLocations = await MainActor.run { LCLocationStore.shared.savedLocations }
+            let matched = savedLocations.first {
+                $0.id.uuidString.caseInsensitiveCompare(lookupQuery) == .orderedSame
+            } ?? savedLocations.first {
+                $0.name.caseInsensitiveCompare(lookupQuery) == .orderedSame
+            } ?? savedLocations.first {
+                $0.name.localizedCaseInsensitiveContains(lookupQuery)
             }
-            latitude = preset.latitude
-            longitude = preset.longitude
+
+            guard let saved = matched else {
+                if savedLocations.isEmpty {
+                    return errorOutcome("No saved locations are stored yet for '\(lookupQuery)'. Provide numeric 'latitude' and 'longitude'.")
+                }
+                let available = savedLocations.prefix(10).map(\.name).joined(separator: ", ")
+                return errorOutcome("Unknown saved location '\(lookupQuery)'. Saved locations: \(available). Or provide numeric 'latitude' and 'longitude'.")
+            }
+            latitude = saved.latitude
+            longitude = saved.longitude
             if label == nil {
-                label = preset.name
+                label = saved.name
             }
         } else {
             guard let lat = numberArg(args, "latitude"), let lon = numberArg(args, "longitude") else {
-                return errorOutcome("Provide numeric 'latitude' and 'longitude', or a 'preset' (cupertino, tokyo, london, riyadh, nyc).")
+                return errorOutcome("Provide numeric 'latitude' and 'longitude', or a saved location name/ID via 'saved_location'.")
             }
             latitude = lat
             longitude = lon
