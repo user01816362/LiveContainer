@@ -257,7 +257,7 @@ private struct LCManagedModuleFolderView: View {
                 }
             }
 
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .topBarPinnedTrailing) {
                 if !isDestinationMode {
                     if !(isModuleSigning || isImportingModules) {
                         Menu {

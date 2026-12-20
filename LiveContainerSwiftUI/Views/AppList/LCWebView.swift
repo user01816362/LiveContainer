@@ -92,6 +92,7 @@ private final class WebViewControllerModel: ObservableObject {
 }
 
 struct LCWebView: View {
+    @Environment(\.openURL) private var openURL
     @StateObject private var webController = WebViewControllerModel()
     @State private var didAppear = false
     
@@ -144,7 +145,7 @@ struct LCWebView: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
-        .background { Color(.systemBackground) }
+        .background { Color(uiColor: .systemBackground) }
         .onAppear {
             if !didAppear {
                 onViewAppear()
@@ -200,6 +201,7 @@ struct LCWebView: View {
                         .frame(width: 44, height: 44)
                         .modifier(LCWebViewGlassBackground(shape: Circle(), isInteractive: true))
                 }
+                .accessibilityLabel("Close")
 
                 VStack(spacing: 3) {
                     Text(webController.pageTitle.isEmpty ? (currentURL.host ?? currentURL.absoluteString) : webController.pageTitle)
@@ -238,6 +240,7 @@ struct LCWebView: View {
                 .font(.system(size: 20, weight: .medium))
                 .frame(width: 44, height: 44)
                 .modifier(LCWebViewGlassBackground(shape: Circle(), isInteractive: true))
+                .accessibilityLabel(webController.isLoading ? "Stop Loading" : "Reload")
                 
             }
             .padding(.horizontal, 16)
@@ -270,6 +273,7 @@ struct LCWebView: View {
                         .frame(width: 44, height: 44)
                 }
                 .disabled(!webController.canGoBack)
+                .accessibilityLabel("Back")
 
                 Spacer(minLength: 0)
                 Button(action: webController.goForward) {
@@ -277,6 +281,7 @@ struct LCWebView: View {
                         .frame(width: 44, height: 44)
                 }
                 .disabled(!webController.canGoForward)
+                .accessibilityLabel("Forward")
 
                 Spacer(minLength: 0)
                 Button {
@@ -285,15 +290,17 @@ struct LCWebView: View {
                     Image(systemName: "square.and.arrow.up")
                         .frame(width: 44, height: 44)
                 }
+                .accessibilityLabel("Share")
 
                 Spacer(minLength: 0)
                 Button {
-                    UIApplication.shared.open(currentURL)
+                    openURL(currentURL)
                 } label: {
                     Image(systemName: "safari")
                         .frame(width: 44, height: 44)
                 }
                 .disabled(!["http", "https"].contains((currentURL.scheme ?? "").lowercased()))
+                .accessibilityLabel("Open in Safari")
             }
             .font(.system(size: 20))
             .frame(maxWidth: 420)
@@ -322,11 +329,17 @@ struct LCWebView: View {
         let bundleId = app.appInfo.relativeBundlePath!
         if let runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: app.uiDefaultDataFolder){
             let encodedUrl = Data(url.absoluteString.utf8).base64EncodedString()
-            if let urlToOpen = URL(string: "\(runningLC)://livecontainer-launch?bundle-name=\(bundleId)&open-url=\(encodedUrl)"),
-               await UIApplication.shared.open(urlToOpen) {
-                NSLog("[LC] urlToOpen = \(urlToOpen.absoluteString)")
-                isPresent = false
-                return
+            if let urlToOpen = URL(string: "\(runningLC)://livecontainer-launch?bundle-name=\(bundleId)&open-url=\(encodedUrl)") {
+                let opened = await withCheckedContinuation { continuation in
+                    openURL(urlToOpen) { accepted in
+                        continuation.resume(returning: accepted)
+                    }
+                }
+                if opened {
+                    NSLog("[LC] urlToOpen = \(urlToOpen.absoluteString)")
+                    isPresent = false
+                    return
+                }
             }
 
         }

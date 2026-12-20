@@ -111,7 +111,8 @@ struct LCLinuxFindDockView: View {
                     } label: {
                         Image(systemName: "chevron.up")
                             .font(.subheadline.weight(.semibold))
-                            .frame(width: 32, height: 32)
+                            .frame(minWidth: 40, minHeight: 40)
+                            .contentShape(Rectangle())
                     }
                     .disabled(query.isEmpty)
                     .accessibilityLabel("Previous match")
@@ -122,7 +123,8 @@ struct LCLinuxFindDockView: View {
                     } label: {
                         Image(systemName: "chevron.down")
                             .font(.subheadline.weight(.semibold))
-                            .frame(width: 32, height: 32)
+                            .frame(minWidth: 40, minHeight: 40)
+                            .contentShape(Rectangle())
                     }
                     .disabled(query.isEmpty)
                     .accessibilityLabel("Next match")
@@ -136,7 +138,8 @@ struct LCLinuxFindDockView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.subheadline.weight(.semibold))
-                        .frame(width: 34, height: 34)
+                        .frame(minWidth: 40, minHeight: 40)
+                        .contentShape(Circle())
                 }
                 .glassEffect(.regular, in: .circle)
                 .accessibilityLabel("Close Find")

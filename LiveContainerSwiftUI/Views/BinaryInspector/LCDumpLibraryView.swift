@@ -596,7 +596,51 @@ struct LCDumpLibraryView: View {
                 }
             }
 
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            if isRunningMaintenance {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ProgressView()
+                        .accessibilityLabel("Running storage maintenance")
+                }
+            }
+
+            ToolbarOverflowMenu {
+                Button(
+                    summaryMetrics.prunableCacheBytes > 0
+                        ? "Prune Caches (\(LCDumpDisplayHelpers.formatBytes(summaryMetrics.prunableCacheBytes)))"
+                        : "Prune FTS & Raw String Caches",
+                    systemImage: "sparkles"
+                ) {
+                    Task { await runPruneCaches() }
+                }
+                .disabled(isRunningMaintenance || summaryMetrics.prunableCacheBytes <= 0)
+
+                Button("Keep Only Latest Per App", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90") {
+                    pendingMaintenance = .keepLatestPerApp
+                }
+                .disabled(isRunningMaintenance || store.entries.count < 2)
+
+                Button("Delete Older Than 30 Days", systemImage: "calendar.badge.minus", role: .destructive) {
+                    pendingMaintenance = .deleteOlderThan30Days
+                }
+                .disabled(isRunningMaintenance || store.entries.isEmpty)
+
+                Divider()
+
+                Button("Compare Two Dumps…", systemImage: "arrow.left.arrow.right") {
+                    diffRequest = LCDumpDiffRequest(initialOldDumpId: nil, initialNewDumpId: nil)
+                }
+                .disabled(isRunningMaintenance || store.entries.count < 2)
+
+                Button("Reload Index", systemImage: "arrow.clockwise") {
+                    Task {
+                        await store.reloadIndex()
+                        rebuildSections()
+                    }
+                }
+                .disabled(isRunningMaintenance)
+            }
+
+            ToolbarItem(placement: .topBarPinnedTrailing) {
                 Button {
                     showNewDumpSheet = true
                 } label: {
@@ -605,50 +649,6 @@ struct LCDumpLibraryView: View {
                 .disabled(store.isDumping)
                 .accessibilityLabel("New Organized Dump")
                 .accessibilityHint("Select an installed app and dump profile")
-
-                if isRunningMaintenance {
-                    ProgressView()
-                        .accessibilityLabel("Running storage maintenance")
-                } else {
-                    Menu {
-                        Button(
-                            summaryMetrics.prunableCacheBytes > 0
-                                ? "Prune Caches (\(LCDumpDisplayHelpers.formatBytes(summaryMetrics.prunableCacheBytes)))"
-                                : "Prune FTS & Raw String Caches",
-                            systemImage: "sparkles"
-                        ) {
-                            Task { await runPruneCaches() }
-                        }
-                        .disabled(isRunningMaintenance || summaryMetrics.prunableCacheBytes <= 0)
-
-                        Button("Keep Only Latest Per App", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90") {
-                            pendingMaintenance = .keepLatestPerApp
-                        }
-                        .disabled(isRunningMaintenance || store.entries.count < 2)
-
-                        Button("Delete Older Than 30 Days", systemImage: "calendar.badge.minus", role: .destructive) {
-                            pendingMaintenance = .deleteOlderThan30Days
-                        }
-                        .disabled(isRunningMaintenance || store.entries.isEmpty)
-
-                        Divider()
-
-                        Button("Compare Two Dumps…", systemImage: "arrow.left.arrow.right") {
-                            diffRequest = LCDumpDiffRequest(initialOldDumpId: nil, initialNewDumpId: nil)
-                        }
-                        .disabled(store.entries.count < 2)
-
-                        Button("Reload Index", systemImage: "arrow.clockwise") {
-                            Task {
-                                await store.reloadIndex()
-                                rebuildSections()
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-                    .accessibilityLabel("Manage Storage and Tools")
-                }
             }
         }
         .navigationDestination(item: $selectedDumpForNavigation) { target in

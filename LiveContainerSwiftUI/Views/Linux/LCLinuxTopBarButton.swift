@@ -35,30 +35,15 @@ struct LCLinuxTopBarButton: View {
     }
 
     var body: some View {
-        Button(action: action) {
-            Group {
-                if isProvisioningOrBusy {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Image(systemName: "terminal")
-                        .overlay(alignment: .topTrailing) {
-                            if let dotColor = statusDotColor {
-                                Circle()
-                                    .fill(dotColor)
-                                    .frame(width: 6, height: 6)
-                                    .offset(x: 3, y: -3)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                }
-            }
-        }
-        .accessibilityLabel(accessibilityTitle)
-        .accessibilityHint("Opens LiveContainer Linux Workspace for terminal sessions, guest files, and Linux systems.")
-        .accessibilityShowsLargeContentViewer {
-            Label("Linux", systemImage: "terminal")
-        }
+        LCTopBarStatusButton(
+            systemImage: "terminal",
+            isBusy: isProvisioningOrBusy,
+            badgeColor: statusDotColor,
+            accessibilityLabelText: accessibilityTitle,
+            accessibilityHintText: "Opens LiveContainer Linux Workspace for terminal sessions, guest files, and Linux systems.",
+            largeContentTitle: "Linux",
+            action: action
+        )
     }
 
     private var accessibilityTitle: String {

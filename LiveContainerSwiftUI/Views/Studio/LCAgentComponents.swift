@@ -18,20 +18,6 @@ import UIKit
 
 // MARK: - Formatting & Parsing Helpers
 
-struct LCAgentDiffLine: Identifiable, Equatable, Sendable {
-    enum Kind: Equatable, Sendable {
-        case header
-        case hunk
-        case addition
-        case deletion
-        case context
-    }
-
-    let id: Int
-    let kind: Kind
-    let text: String
-}
-
 enum LCAgentDisplayHelpers {
     nonisolated static func nonEmpty(_ value: String) -> String? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -109,30 +95,6 @@ enum LCAgentDisplayHelpers {
             return content
         }
         return lines.suffix(maxLines).joined(separator: "\n")
-    }
-
-    nonisolated static func parseDiffLines(_ diff: String) -> [LCAgentDiffLine] {
-        let rawLines = diff.split(separator: "\n", omittingEmptySubsequences: false)
-        var parsed: [LCAgentDiffLine] = []
-        parsed.reserveCapacity(rawLines.count)
-
-        for (index, raw) in rawLines.enumerated() {
-            let line = String(raw)
-            let kind: LCAgentDiffLine.Kind
-            if line.hasPrefix("@@") {
-                kind = .hunk
-            } else if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("diff ") || line.hasPrefix("index ") {
-                kind = .header
-            } else if line.hasPrefix("+") {
-                kind = .addition
-            } else if line.hasPrefix("-") {
-                kind = .deletion
-            } else {
-                kind = .context
-            }
-            parsed.append(LCAgentDiffLine(id: index, kind: kind, text: line))
-        }
-        return parsed
     }
 
     static func severityTint(for rawSeverity: String) -> Color {
@@ -269,7 +231,11 @@ enum LCAgentImageActions {
     }
 
     static func writeTempPNG(_ image: UIImage, suggestedName: String? = nil) async -> URL? {
-        let baseName = sanitizeFilename(suggestedName ?? "studio-image")
+        let baseName = LCAgentPNGExportHelper.sanitizeFilename(
+            suggestedName ?? "studio-image",
+            fallback: "studio-image",
+            maxLength: 48
+        )
         return await Task.detached(priority: .userInitiated) {
             let encodedData: Data?
             let ext: String
@@ -287,22 +253,7 @@ enum LCAgentImageActions {
             let directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("LCAgentImageShares", isDirectory: true)
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-
-            // Prune stale temp exports older than 1 hour
-            if let existing = try? FileManager.default.contentsOfDirectory(
-                at: directory,
-                includingPropertiesForKeys: [.contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-            ) {
-                let cutoff = Date().addingTimeInterval(-3600)
-                for fileURL in existing {
-                    if let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]),
-                       let modified = values.contentModificationDate,
-                       modified < cutoff {
-                        try? FileManager.default.removeItem(at: fileURL)
-                    }
-                }
-            }
+            LCAgentPNGExportHelper.pruneStaleExports(in: directory, olderThan: 3600)
 
             let prefix = String(UUID().uuidString.prefix(8))
             let finalURL = directory.appendingPathComponent("\(prefix)-\(baseName).\(ext)")
@@ -316,21 +267,7 @@ enum LCAgentImageActions {
     }
 
     static func removeTempFile(at url: URL?) {
-        guard let url else { return }
-        try? FileManager.default.removeItem(at: url)
-    }
-
-    private nonisolated static func sanitizeFilename(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "studio-image" }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-        let mapped = trimmed.unicodeScalars.map { scalar -> String in
-            allowed.contains(scalar) ? String(scalar) : "-"
-        }.joined()
-        let collapsed = mapped
-            .replacingOccurrences(of: "--+", with: "-", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        return collapsed.isEmpty ? "studio-image" : String(collapsed.prefix(48))
+        LCAgentPNGExportHelper.removeTempFile(at: url)
     }
 }
 
@@ -466,11 +403,11 @@ struct LCAgentCachedBase64ImageView: View {
                 .padding(.vertical, 10)
                 .background {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(Color(.secondarySystemGroupedBackground))
+                        .fill(Color(uiColor: .secondarySystemGroupedBackground))
                 }
             } else {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color(.secondarySystemGroupedBackground))
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
                     .frame(width: min(maxHeight, 120), height: min(maxHeight, 90))
                     .overlay {
                         ProgressView()
@@ -928,8 +865,9 @@ enum LCAgentMarkdownParser {
 
             // 1. Fenced code block (handles unclosed trailing fence safely during streaming)
             if trimmed.hasPrefix("```") {
-                let rawLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                let language = rawLang.isEmpty ? nil : rawLang
+                let rawInfo = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                let firstToken = rawInfo.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
+                let language = firstToken.isEmpty ? nil : firstToken
                 index += 1
                 var codeLines: [String] = []
                 var isClosed = false
@@ -1538,7 +1476,7 @@ struct LCAgentCodeBlockView: View {
 
             Divider()
 
-            ScrollView(.horizontal, showsIndicators: true) {
+            ScrollView(.horizontal) {
                 HStack(alignment: .top, spacing: 0) {
                     if showLineNumbers && totalLines > 0 {
                         let gutterText = (1...totalLines).map(String.init).joined(separator: "\n")
@@ -1569,11 +1507,12 @@ struct LCAgentCodeBlockView: View {
                     .padding(12)
                 }
             }
+            .scrollIndicators(.visible)
         }
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .background {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(.tertiarySystemGroupedBackground))
+                .fill(Color(uiColor: .tertiarySystemGroupedBackground))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1611,7 +1550,7 @@ private struct LCAgentMarkdownTableView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: true) {
+        ScrollView(.horizontal) {
             Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
                     ForEach(Array(headers.enumerated()), id: \.offset) { colIndex, header in
@@ -1665,10 +1604,11 @@ private struct LCAgentMarkdownTableView: View {
                 }
             }
         }
+        .scrollIndicators(.visible)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .background {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(.tertiarySystemGroupedBackground))
+                .fill(Color(uiColor: .tertiarySystemGroupedBackground))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1960,8 +1900,25 @@ struct LCAgentMarkdownView: View {
             LCAgentGenerativeUIBlockView(rawJSON: code, isClosed: isClosed)
         case "svg":
             LCAgentSVGBlockView(svgSource: code, isClosed: isClosed)
+        case "html", "htm", "xhtml":
+            LCAgentHTMLBlockView(source: code, language: normalized, isClosed: isClosed, defaultToPreview: true)
+        case "js", "javascript":
+            LCAgentHTMLBlockView(
+                source: code,
+                language: normalized,
+                isClosed: isClosed,
+                defaultToPreview: LCAgentHTMLBlockView.shouldDefaultJSPreview(code)
+            )
         case "diff", "patch":
             LCAgentRichDiffView(unifiedDiff: code, isClosed: isClosed)
+        case "json", "jsonc", "":
+            if isClosed && LCAgentChartSpec.canAutoPromoteJSON(code) {
+                LCAgentChartBlockView(rawJSON: code, isClosed: isClosed)
+            } else if isClosed && LCAgentGenerativeUISpec.canAutoPromoteJSON(code) {
+                LCAgentGenerativeUIBlockView(rawJSON: code, isClosed: isClosed)
+            } else {
+                LCAgentCodeBlockView(language: language, code: code, isClosed: isClosed)
+            }
         default:
             LCAgentCodeBlockView(language: language, code: code, isClosed: isClosed)
         }
@@ -2100,7 +2057,7 @@ struct LCAgentModelModalityFilterBar: View {
     let models: [LCAgentModelOption]
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             HStack(spacing: 6) {
                 ForEach(LCAgentModelModalityFilter.allCases) { filter in
                     let isSelected = filter == selectedFilter
@@ -2142,7 +2099,7 @@ struct LCAgentModelModalityFilterBar: View {
                                 .fill(
                                     isSelected
                                         ? activeTint.opacity(colorScheme == .light ? 0.16 : 0.24)
-                                        : Color(.secondarySystemGroupedBackground)
+                                        : Color(uiColor: .secondarySystemGroupedBackground)
                                 )
                         }
                         .overlay {
@@ -2162,6 +2119,7 @@ struct LCAgentModelModalityFilterBar: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
         }
+        .scrollIndicators(.hidden)
     }
 }
 
@@ -2464,26 +2422,18 @@ struct LCAgentModelPickerRow: View {
 struct LCAgentTopBarButton: View {
     let action: () -> Void
     private let manager = LCAgentSessionManager.shared
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let status = manager.statusSummary
-        Button(action: action) {
-            Group {
-                if status.hasPendingQuestions {
-                    Image(systemName: "questionmark.bubble.fill")
-                        .foregroundStyle(.orange)
-                        .symbolEffect(.pulse, isActive: !reduceMotion)
-                } else if status.isRunning {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Image(systemName: "sparkles")
-                }
-            }
-        }
-        .accessibilityLabel(accessibilityTitle(for: status))
-        .accessibilityHint("Opens LiveContainer Studio with AI Agent, IDE, and Binary Dumps.")
+        LCTopBarStatusButton(
+            systemImage: status.hasPendingQuestions ? "questionmark.bubble.fill" : "sparkles",
+            isBusy: status.isRunning && !status.hasPendingQuestions,
+            badgeColor: status.hasPendingQuestions ? .orange : nil,
+            accessibilityLabelText: accessibilityTitle(for: status),
+            accessibilityHintText: "Opens LiveContainer Studio with AI Agent, IDE, and Binary Dumps.",
+            largeContentTitle: "Studio",
+            action: action
+        )
     }
 
     private func accessibilityTitle(for status: LCAgentStatusSummary) -> String {
@@ -2659,23 +2609,24 @@ struct LCAgentLiveWriteCard: View {
             }
 
             if !preview.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal) {
                     Text(preview)
                         .font(.caption2.monospaced())
                         .foregroundStyle(.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(10)
                 }
+                .scrollIndicators(.hidden)
                 .background {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color(.tertiarySystemGroupedBackground))
+                        .fill(Color(uiColor: .tertiarySystemGroupedBackground))
                 }
             }
         }
         .padding(12)
         .background {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -2884,7 +2835,7 @@ struct LCAgentDiffCard: View {
         .padding(.vertical, 6)
         .background {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -3236,7 +3187,7 @@ struct LCAgentToolCallCard: View {
         .padding(.vertical, 2)
         .background {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(isError ? Color.red.opacity(0.08) : Color(.secondarySystemGroupedBackground))
+                .fill(isError ? Color.red.opacity(0.08) : Color(uiColor: .secondarySystemGroupedBackground))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -3305,7 +3256,7 @@ private struct LCAgentToolPayloadBlock: View {
             .padding(8)
             .background {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(.tertiarySystemGroupedBackground))
+                    .fill(Color(uiColor: .tertiarySystemGroupedBackground))
             }
         }
         .task(id: copyTick) {
@@ -3378,7 +3329,7 @@ struct LCAgentThinkingCard: View {
         .padding(.vertical, 2)
         .background {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -3402,7 +3353,7 @@ struct LCAgentEncryptedReasoningCapsule: View {
         .padding(.vertical, 6)
         .background {
             Capsule()
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
         }
         .overlay {
             Capsule()
@@ -3487,7 +3438,7 @@ struct LCAgentQuestionCard: View {
         .padding(14)
         .background {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -3578,7 +3529,7 @@ private struct LCAgentSingleQuestionBlock: View {
                             .frame(minHeight: 44)
                             .background {
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color(.tertiarySystemGroupedBackground))
+                                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color(uiColor: .tertiarySystemGroupedBackground))
                             }
                             .contentShape(Rectangle())
                         }
@@ -3597,7 +3548,7 @@ private struct LCAgentSingleQuestionBlock: View {
                     .frame(minHeight: 44)
                     .background {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color(.tertiarySystemGroupedBackground))
+                            .fill(Color(uiColor: .tertiarySystemGroupedBackground))
                     }
             }
         }
@@ -3753,7 +3704,7 @@ struct LCAgentInterruptedBanner: View {
         .padding(12)
         .background {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -3774,6 +3725,8 @@ struct LCAgentInterruptedBanner: View {
             Button(action: onResume) {
                 Label("Resume", systemImage: "play.fill")
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.regular)
@@ -3782,6 +3735,8 @@ struct LCAgentInterruptedBanner: View {
             Button(action: onRetry) {
                 Label("Retry", systemImage: "arrow.clockwise")
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
             }
             .buttonStyle(.bordered)
             .controlSize(.regular)
@@ -3792,6 +3747,8 @@ struct LCAgentInterruptedBanner: View {
                 Button(action: onOpenSettings) {
                     Label("Open Settings", systemImage: "key.fill")
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
@@ -3800,6 +3757,8 @@ struct LCAgentInterruptedBanner: View {
                 Button(action: onRetry) {
                     Label("Retry", systemImage: "arrow.clockwise")
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
@@ -3809,6 +3768,8 @@ struct LCAgentInterruptedBanner: View {
                 Button(action: onSwitchModel) {
                     Label("Switch Model", systemImage: "sparkles")
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
@@ -3817,6 +3778,8 @@ struct LCAgentInterruptedBanner: View {
                 Button(action: onOpenSettings) {
                     Label("Open Settings", systemImage: "slider.horizontal.3")
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
@@ -3826,6 +3789,8 @@ struct LCAgentInterruptedBanner: View {
                 Button(action: onNewSession) {
                     Label("New Session", systemImage: "square.and.pencil")
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
@@ -3835,6 +3800,8 @@ struct LCAgentInterruptedBanner: View {
                 Button(action: onRetry) {
                     Label("Retry", systemImage: "arrow.clockwise")
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)

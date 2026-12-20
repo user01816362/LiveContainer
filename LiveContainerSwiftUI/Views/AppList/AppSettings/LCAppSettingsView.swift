@@ -74,7 +74,7 @@ struct LCAppSettingsView: View {
                     Text("App Name")
                     Spacer()
                     Text(model.displayName)
-                        .foregroundColor(.gray)
+                        .foregroundStyle(.gray)
                         .multilineTextAlignment(.trailing)
                         .textSelection(.enabled)
                 }
@@ -83,7 +83,7 @@ struct LCAppSettingsView: View {
                     Spacer()
                     Text(model.bundleIdentifier)
                         .font(.system(.callout, design: .monospaced))
-                        .foregroundColor(.gray)
+                        .foregroundStyle(.gray)
                         .multilineTextAlignment(.trailing)
                         .textSelection(.enabled)
                 }
@@ -91,7 +91,7 @@ struct LCAppSettingsView: View {
                     Text("Bundle Folder")
                     Spacer()
                     Text(appInfo.relativeBundlePath)
-                        .foregroundColor(.gray)
+                        .foregroundStyle(.gray)
                         .multilineTextAlignment(.trailing)
                         .textSelection(.enabled)
                 }
@@ -121,12 +121,12 @@ struct LCAppSettingsView: View {
                     Text("lc.appSettings.remark".loc)
                     Spacer()
                     TextField("lc.appSettings.remarkPlaceholder".loc, text: $model.uiRemark)
-                        .foregroundColor(.gray)
+                        .foregroundStyle(.gray)
                         .multilineTextAlignment(.trailing)
                 }
                 if !model.uiIsShared {
                     Menu {
-                        Picker(selection: $model.uiModuleFolder , label: Text("")) {
+                        Picker("lc.appSettings.moduleFolder".loc, selection: $model.uiModuleFolder) {
                             Label("lc.common.none".loc, systemImage: "nosign").tag(Optional<String>(nil))
                             ForEach(sharedModel.moduleFolderNames, id:\.self) { folderName in
                                 Text(folderName).tag(Optional(folderName))
@@ -135,7 +135,7 @@ struct LCAppSettingsView: View {
                     } label: {
                         HStack {
                             Text("lc.appSettings.moduleFolder".loc)
-                                .foregroundColor(.primary)
+                                .foregroundStyle(.primary)
                             Spacer()
                             Text(model.uiModuleFolder == nil ? "lc.common.none".loc : model.uiModuleFolder!)
                                 .multilineTextAlignment(.trailing)
@@ -146,10 +146,10 @@ struct LCAppSettingsView: View {
                 } else {
                     HStack {
                         Text("lc.appSettings.moduleFolder".loc)
-                            .foregroundColor(.primary)
+                            .foregroundStyle(.primary)
                         Spacer()
                         Text(model.uiModuleFolder == nil ? "lc.common.none".loc : model.uiModuleFolder!)
-                            .foregroundColor(.gray)
+                            .foregroundStyle(.gray)
                             .multilineTextAlignment(.trailing)
                     }
                 }
@@ -245,18 +245,18 @@ struct LCAppSettingsView: View {
                             Text("lc.appSettings.jit26.scriptLoaded".loc)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                                .foregroundColor(.primary)
+                                .foregroundStyle(.primary)
 
                             Button(action: {
                                 model.jitLaunchScriptJs = nil
                             }) {
                                 Image(systemName: "xmark.circle.fill")
-                                    .foregroundColor(.gray)
+                                    .foregroundStyle(.gray)
                             }
                             .buttonStyle(BorderlessButtonStyle())
                         } else {
                             Text("No file selected")
-                                .foregroundColor(.gray)
+                                .foregroundStyle(.gray)
                         }
                         Button(action: {
                             // This will trigger the file picker

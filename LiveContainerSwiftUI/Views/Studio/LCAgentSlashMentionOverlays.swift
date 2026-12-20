@@ -125,33 +125,58 @@ struct LCAgentLiveVoiceWaveformView: View {
     var maxBarHeight: CGFloat = 20
     var minBarHeight: CGFloat = 4
     var showHzLabel: Bool = true
+    var isMuted: Bool = false
 
     var body: some View {
         HStack(spacing: 6) {
             HStack(alignment: .center, spacing: barSpacing) {
                 ForEach(Array(normalizedBands.enumerated()), id: \.offset) { index, level in
-                    let height = minBarHeight + CGFloat(level) * max(0, maxBarHeight - minBarHeight)
+                    let height = isMuted
+                        ? minBarHeight
+                        : (minBarHeight + CGFloat(level) * max(0, maxBarHeight - minBarHeight))
                     Capsule(style: .continuous)
-                        .fill(barColor(for: index, level: level))
+                        .fill(isMuted ? Color.secondary.opacity(0.45) : barColor(for: index, level: level))
                         .frame(width: barWidth, height: height)
                 }
             }
             .frame(height: maxBarHeight)
             .animation(.interpolatingSpring(stiffness: 340, damping: 24), value: normalizedBands)
+            .animation(.snappy(duration: 0.2), value: isMuted)
 
             if showHzLabel {
-                Text(dominantHz > 0 ? "\(dominantHz) Hz" : "Live")
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(dominantHz > 0 ? tint : .secondary)
+                if isMuted {
+                    HStack(spacing: 3) {
+                        Image(systemName: "mic.slash.fill")
+                            .font(.caption2.weight(.semibold))
+                            .accessibilityHidden(true)
+                        Text("Muted")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .frame(minWidth: 42, alignment: .leading)
+                    .fixedSize()
+                } else {
+                    Text(dominantHz > 0 ? "\(dominantHz) Hz" : "Live")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(dominantHz > 0 ? tint : .secondary)
+                        .lineLimit(1)
+                        .frame(minWidth: 42, alignment: .leading)
+                }
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(dominantHz > 0 ? "Voice level active, \(dominantHz) hertz" : "Listening for voice")
+        .accessibilityLabel(
+            isMuted
+                ? "Voice muted"
+                : (dominantHz > 0 ? "Voice level active, \(dominantHz) hertz" : "Listening for voice")
+        )
+        .accessibilityValue(isMuted ? "Tap to unmute" : "")
     }
 
     private var normalizedBands: [Float] {
+        if isMuted {
+            return Array(repeating: Float(0), count: 7)
+        }
         let source = bands.isEmpty ? Array(repeating: Float(0), count: 7) : bands
         return source.map { value in
             guard value.isFinite else { return 0 }
@@ -508,7 +533,7 @@ struct LCAgentMentionChipsStrip: View {
 
     var body: some View {
         if activeSkill != nil || !mentions.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal) {
                 HStack(spacing: 6) {
                     if let activeSkill {
                         let skillTint: Color = activeSkill.scope == .project ? .purple : .indigo
@@ -591,6 +616,7 @@ struct LCAgentMentionChipsStrip: View {
                 }
                 .padding(.horizontal, 14)
             }
+            .scrollIndicators(.hidden)
         }
     }
 }
@@ -901,16 +927,17 @@ struct LCAgentSkillsAndMemorySheet: View {
                 DisclosureGroup(isExpanded: $showMemoryMarkdownPreview) {
                     VStack(alignment: .leading, spacing: 8) {
                         let markdownText = memoryManager.readMemoryMarkdown()
-                        ScrollView(.horizontal, showsIndicators: true) {
+                        ScrollView(.horizontal) {
                             Text(markdownText)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.primary)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .scrollIndicators(.visible)
                         .frame(maxHeight: 220)
                         .padding(10)
-                        .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                         Button {
                             UIPasteboard.general.string = markdownText

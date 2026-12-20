@@ -344,6 +344,8 @@ struct LCBuilderToolchainSection: View {
                         systemImage: toolchainManager.isDownloadPaused ? "play.fill" : "pause.fill"
                     )
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -353,6 +355,8 @@ struct LCBuilderToolchainSection: View {
                 } label: {
                     Label("Cancel", systemImage: "xmark")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -382,7 +386,7 @@ struct LCBuilderToolchainSection: View {
                             .foregroundStyle(.secondary)
                     }
                     if asset.sha256URL != nil {
-                        LCAgentBadgePill("SHA-256", systemImage: "checkmark.seal", tint: .blue)
+                        LCStatusPill(text: "SHA-256", systemImage: "checkmark.seal", tint: .blue)
                     }
                 }
             }
@@ -392,6 +396,8 @@ struct LCBuilderToolchainSection: View {
             } label: {
                 Label("Install", systemImage: "arrow.down.circle.fill")
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(.glassProminent)
             .controlSize(.small)

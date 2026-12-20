@@ -14,25 +14,15 @@ struct LCSelfSignerTopBarButton: View {
 
     var body: some View {
         let health = signerManager.health
-        Button(action: action) {
-            Image(systemName: "person.crop.circle")
-                .overlay(alignment: .topTrailing) {
-                    Circle()
-                        .fill(dotColor(for: health))
-                        .frame(width: 6, height: 6)
-                        .overlay {
-                            Circle()
-                                .strokeBorder(Color(.systemBackground), lineWidth: 1)
-                        }
-                        .offset(x: 2, y: -1)
-                        .accessibilityHidden(true)
-                }
-        }
-        .accessibilityLabel(accessibilityTitle(for: health))
-        .accessibilityHint("Opens Account & Self-Signer Hub to refresh LiveContainer, manage certificates, and sideload apps.")
-        .accessibilityShowsLargeContentViewer {
-            Label(accessibilityTitle(for: health), systemImage: "person.crop.circle")
-        }
+        let title = accessibilityTitle(for: health)
+        LCTopBarStatusButton(
+            systemImage: "person.crop.circle",
+            badgeColor: dotColor(for: health),
+            accessibilityLabelText: title,
+            accessibilityHintText: "Opens Account & Self-Signer Hub to refresh LiveContainer, manage certificates, and sideload apps.",
+            largeContentTitle: title,
+            action: action
+        )
     }
 
     private func dotColor(for health: LCSelfSignerHealth) -> Color {

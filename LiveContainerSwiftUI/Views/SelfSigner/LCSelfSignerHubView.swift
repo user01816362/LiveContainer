@@ -113,18 +113,25 @@ struct LCSelfSignerHubView: View {
                     }
                 }
 
-                HStack(spacing: 8) {
-                    statusChip(
-                        icon: certSummary.present ? "checkmark.seal.fill" : "exclamationmark.shield",
-                        label: certSummary.present ? "Cert Synced" : "Cert Missing",
-                        color: certSummary.present ? .green : .orange
-                    )
-                    statusChip(
-                        icon: pairing.isPaired ? "link.circle.fill" : "link.badge.plus",
-                        label: pairing.loopbackActive ? "Loopback Active" : (pairing.isPaired ? "Paired" : "Not Paired"),
-                        color: pairing.loopbackActive ? .green : (pairing.isPaired ? .blue : .orange)
-                    )
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        LCStatusPill(
+                            text: certSummary.present ? "Cert Synced" : "Cert Missing",
+                            systemImage: certSummary.present ? "checkmark.seal.fill" : "exclamationmark.shield",
+                            tint: certSummary.present ? .green : .orange,
+                            horizontalPadding: 8,
+                            verticalPadding: 4
+                        )
+                        LCStatusPill(
+                            text: pairing.loopbackActive ? "Loopback Active" : (pairing.isPaired ? "Paired" : "Not Paired"),
+                            systemImage: pairing.isPaired ? "link.circle.fill" : "link.badge.plus",
+                            tint: pairing.loopbackActive ? .green : (pairing.isPaired ? .blue : .orange),
+                            horizontalPadding: 8,
+                            verticalPadding: 4
+                        )
+                    }
                 }
+                .scrollIndicators(.hidden)
 
                 if signerManager.isBusy {
                     VStack(alignment: .leading, spacing: 6) {
@@ -139,7 +146,7 @@ struct LCSelfSignerHubView: View {
                             .lineLimit(2)
                     }
                     .padding(10)
-                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
 
                 HStack(spacing: 10) {
@@ -148,6 +155,8 @@ struct LCSelfSignerHubView: View {
                     } label: {
                         Label("Refresh All", systemImage: "arrow.triangle.2.circlepath")
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
@@ -158,6 +167,8 @@ struct LCSelfSignerHubView: View {
                     } label: {
                         Label("Sideload IPA", systemImage: "plus.app")
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
@@ -251,15 +262,6 @@ struct LCSelfSignerHubView: View {
         .frame(minHeight: 36)
     }
 
-    private func statusChip(icon: String, label: String, color: Color) -> some View {
-        Label(label, systemImage: icon)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(color.opacity(0.14), in: Capsule())
-    }
-
     private func dismissibleBanner(icon: String, color: Color, message: String, onDismiss: @escaping () -> Void) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: icon).foregroundStyle(color).accessibilityHidden(true)
@@ -346,12 +348,7 @@ private struct SideloadedAppRow: View {
                 HStack(spacing: 6) {
                     Text(app.displayName).font(.subheadline.weight(.semibold)).lineLimit(1)
                     if app.isSelfLiveContainer {
-                        Text("Host")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.blue)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.blue.opacity(0.14), in: Capsule())
+                        LCStatusPill(text: "Host", tint: .blue, horizontalPadding: 6, verticalPadding: 2)
                     }
                 }
                 Text("v\(app.version) • \(app.signedBundleID)")
@@ -361,18 +358,23 @@ private struct SideloadedAppRow: View {
                     .truncationMode(.middle)
             }
             Spacer(minLength: 6)
-            Text(app.isExpired ? "Expired" : "\(app.daysRemaining)d")
-                .font(.caption2.monospacedDigit().weight(.semibold))
-                .foregroundStyle(color)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(color.opacity(0.14), in: Capsule())
+            LCStatusPill(
+                text: app.isExpired ? "Expired" : "\(app.daysRemaining)d",
+                tint: color,
+                font: .caption2.monospacedDigit().weight(.semibold),
+                horizontalPadding: 8,
+                verticalPadding: 3
+            )
             Button(action: onRefresh) {
-                if isRefreshing {
-                    ProgressView().controlSize(.small).frame(width: 28, height: 28)
-                } else {
-                    Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold)).frame(width: 28, height: 28)
+                Group {
+                    if isRefreshing {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold))
+                    }
                 }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.bordered)
             .controlSize(.small)

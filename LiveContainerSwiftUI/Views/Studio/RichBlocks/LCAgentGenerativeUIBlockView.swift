@@ -194,6 +194,58 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
     static let maxTableRows = 80
     static let maxTableColumns = 12
 
+    private static let explicitComponentTypes: Set<String> = [
+        "stats", "kpi_grid", "kpi", "metrics", "stat_grid", "stat",
+        "progress", "progress_ring", "progress_bar", "progress_bars", "progress_rings", "meter",
+        "checklist", "steps", "tasks", "todo",
+        "key_value", "spec", "specs", "kv", "inspector", "properties", "metadata",
+        "table", "comparison", "grid", "matrix",
+        "callout", "alert", "banner", "notice", "note",
+        "timeline", "history", "events", "log",
+        "badges", "tags", "chips", "pills"
+    ]
+
+    private static let shorthandComponentKeys: Set<String> = [
+        "stats", "metrics", "kpis",
+        "progress", "progress_bars", "progress_rings",
+        "checklist", "steps", "tasks",
+        "key_value", "specs", "properties",
+        "table", "callout",
+        "timeline", "events",
+        "badges", "tags"
+    ]
+
+    nonisolated static func canAutoPromoteJSON(_ source: String) -> Bool {
+        guard source.utf8.count <= maxRawJSONUTF8Bytes else { return false }
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+              let data = trimmed.data(using: .utf8),
+              let rootValue = try? JSONDecoder().decode(LCJSONValue.self, from: data),
+              case .object(let obj) = rootValue else {
+            return false
+        }
+
+        let hasExplicitComponents = LCAgentRichJSONHelpers.arrayValue(obj["components"]).map { !$0.isEmpty } ?? false
+        let hasShorthandKey = shorthandComponentKeys.contains { obj[$0] != nil }
+        let hasTopLevelTable = LCAgentRichJSONHelpers.arrayValue(obj["headers"]) != nil
+            && LCAgentRichJSONHelpers.arrayValue(obj["rows"]) != nil
+        let hasExplicitUIType: Bool = {
+            guard let rawType = LCAgentRichJSONHelpers.nonEmptyString(obj["type"] ?? obj["kind"] ?? obj["component"]) else {
+                return false
+            }
+            let normalized = rawType
+                .lowercased()
+                .replacingOccurrences(of: "-", with: "_")
+                .replacingOccurrences(of: " ", with: "_")
+            return explicitComponentTypes.contains(normalized)
+        }()
+
+        guard hasExplicitComponents || hasShorthandKey || hasTopLevelTable || hasExplicitUIType else {
+            return false
+        }
+        return parse(from: source) != nil
+    }
+
     nonisolated static func parse(from rawJSON: String) -> LCAgentGenerativeUISpec? {
         guard rawJSON.utf8.count <= maxRawJSONUTF8Bytes else { return nil }
         let trimmed = rawJSON.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -217,11 +269,11 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
             return LCAgentGenerativeUISpec(title: nil, subtitle: nil, badge: nil, components: parsed)
 
         case .object(let obj):
-            let title = nonEmptyString(obj["title"])
-            let subtitle = nonEmptyString(obj["subtitle"] ?? obj["description"])
-            let badge = nonEmptyString(obj["badge"] ?? obj["tag"])
+            let title = LCAgentRichJSONHelpers.nonEmptyString(obj["title"])
+            let subtitle = LCAgentRichJSONHelpers.nonEmptyString(obj["subtitle"] ?? obj["description"])
+            let badge = LCAgentRichJSONHelpers.nonEmptyString(obj["badge"] ?? obj["tag"])
 
-            if case .array(let rawComponents) = obj["components"] ?? obj["items"] ?? obj["blocks"] ?? obj["elements"] ?? obj["children"],
+            if let rawComponents = LCAgentRichJSONHelpers.arrayValue(obj["components"] ?? obj["items"] ?? obj["blocks"] ?? obj["elements"] ?? obj["children"]),
                obj["type"] == nil {
                 var parsed: [Component] = []
                 parsed.reserveCapacity(min(rawComponents.count, maxComponents))
@@ -231,14 +283,23 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
                         parsed.append(component)
                     }
                 }
-                guard !parsed.isEmpty else { return nil }
-                return LCAgentGenerativeUISpec(title: title, subtitle: subtitle, badge: badge, components: parsed)
+                if !parsed.isEmpty {
+                    return LCAgentGenerativeUISpec(title: title, subtitle: subtitle, badge: badge, components: parsed)
+                }
             }
 
-            // Single component object at top level
-            if let single = parseComponent(rootValue, index: 0) {
+            // Single explicit component object at top level
+            if obj["type"] != nil || obj["kind"] != nil || obj["component"] != nil,
+               let single = parseComponent(rootValue, index: 0) {
                 return LCAgentGenerativeUISpec(title: nil, subtitle: nil, badge: badge, components: [single])
             }
+
+            // Top-level shorthand schema (e.g. {"title": "...", "stats": [...], "progress": [...]})
+            let shorthandComponents = parseShorthandComponents(from: obj)
+            if !shorthandComponents.isEmpty {
+                return LCAgentGenerativeUISpec(title: title, subtitle: subtitle, badge: badge, components: shorthandComponents)
+            }
+
             return nil
 
         default:
@@ -246,20 +307,74 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
         }
     }
 
+    private nonisolated static func parseShorthandComponents(from obj: [String: LCJSONValue]) -> [Component] {
+        var components: [Component] = []
+
+        func appendWrapped(type: String, value: LCJSONValue?, arrayKey: String) {
+            guard components.count < maxComponents, let value else { return }
+            let synthetic: LCJSONValue
+            switch value {
+            case .array:
+                synthetic = .object(["type": .string(type), arrayKey: value])
+            case .object(var dict):
+                if dict["type"] == nil {
+                    dict["type"] = .string(type)
+                }
+                if type == "key_value" && dict["rows"] == nil && dict["items"] == nil && dict["pairs"] == nil && dict["entries"] == nil && dict["data"] == nil && dict["values"] == nil {
+                    var payload = dict
+                    payload.removeValue(forKey: "type")
+                    synthetic = .object(["type": .string("key_value"), "data": .object(payload)])
+                } else {
+                    synthetic = .object(dict)
+                }
+            case .string where type == "callout":
+                synthetic = .object(["type": .string("callout"), "message": value])
+            default:
+                return
+            }
+            if let component = parseComponent(synthetic, index: components.count) {
+                components.append(component)
+            }
+        }
+
+        appendWrapped(type: "stats", value: obj["stats"] ?? obj["metrics"] ?? obj["kpis"], arrayKey: "items")
+        appendWrapped(type: "progress_rings", value: obj["progress_rings"], arrayKey: "items")
+        appendWrapped(type: "progress_bars", value: obj["progress_bars"], arrayKey: "items")
+        appendWrapped(type: "progress", value: obj["progress"], arrayKey: "items")
+        appendWrapped(type: "checklist", value: obj["checklist"] ?? obj["steps"] ?? obj["tasks"], arrayKey: "items")
+        appendWrapped(type: "key_value", value: obj["key_value"] ?? obj["specs"] ?? obj["properties"], arrayKey: "rows")
+
+        if let tableVal = obj["table"] {
+            appendWrapped(type: "table", value: tableVal, arrayKey: "rows")
+        } else if let headers = obj["headers"], let rows = obj["rows"] {
+            appendWrapped(
+                type: "table",
+                value: .object(["headers": headers, "rows": rows]),
+                arrayKey: "rows"
+            )
+        }
+
+        appendWrapped(type: "callout", value: obj["callout"], arrayKey: "message")
+        appendWrapped(type: "timeline", value: obj["timeline"] ?? obj["events"], arrayKey: "events")
+        appendWrapped(type: "badges", value: obj["badges"] ?? obj["tags"], arrayKey: "items")
+
+        return components
+    }
+
     private nonisolated static func parseComponent(_ value: LCJSONValue, index: Int) -> Component? {
         guard case .object(let obj) = value else { return nil }
-        let rawType = (stringValue(obj["type"] ?? obj["kind"] ?? obj["component"]) ?? "")
+        let rawType = (LCAgentRichJSONHelpers.stringValue(obj["type"] ?? obj["kind"] ?? obj["component"]) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .replacingOccurrences(of: "-", with: "_")
             .replacingOccurrences(of: " ", with: "_")
 
-        let sectionTitle = nonEmptyString(obj["title"] ?? obj["heading"])
+        let sectionTitle = LCAgentRichJSONHelpers.nonEmptyString(obj["title"] ?? obj["heading"])
 
         switch rawType {
         case "stats", "kpi_grid", "kpi", "metrics", "stat_grid", "stat":
             let rawItems: [LCJSONValue]
-            if case .array(let arr) = obj["items"] ?? obj["stats"] ?? obj["metrics"] ?? obj["cards"] {
+            if let arr = LCAgentRichJSONHelpers.arrayValue(obj["items"] ?? obj["stats"] ?? obj["metrics"] ?? obj["cards"]) {
                 rawItems = arr
             } else if obj["label"] != nil && obj["value"] != nil {
                 rawItems = [value]
@@ -270,30 +385,31 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
             stats.reserveCapacity(min(rawItems.count, maxItemsPerComponent))
             for (idx, item) in rawItems.enumerated() {
                 guard stats.count < maxItemsPerComponent else { break }
-                guard case .object(let m) = item,
-                      let label = nonEmptyString(m["label"] ?? m["title"] ?? m["name"]),
-                      let val = nonEmptyString(m["value"] ?? m["metric"]) else {
+                guard let m = LCAgentRichJSONHelpers.dictValue(item),
+                      let label = LCAgentRichJSONHelpers.nonEmptyString(m["label"] ?? m["title"] ?? m["name"]),
+                      let val = LCAgentRichJSONHelpers.nonEmptyString(m["value"] ?? m["metric"]) else {
                     continue
                 }
-                let delta = nonEmptyString(m["delta"] ?? m["change"] ?? m["subtitle"])
-                let trend = Trend.parse(stringValue(m["trend"]) ?? inferredTrend(from: delta))
+                let delta = LCAgentRichJSONHelpers.nonEmptyString(m["delta"] ?? m["change"] ?? m["subtitle"])
+                let trend = Trend.parse(LCAgentRichJSONHelpers.stringValue(m["trend"]) ?? inferredTrend(from: delta))
                 stats.append(StatItem(
                     id: "c\(index)-stat-\(idx)",
                     label: label,
                     value: val,
                     delta: delta,
                     trend: trend,
-                    icon: nonEmptyString(m["icon"] ?? m["systemImage"]),
-                    color: nonEmptyString(m["color"] ?? m["tint"])
+                    icon: LCAgentRichJSONHelpers.nonEmptyString(m["icon"] ?? m["systemImage"]),
+                    color: LCAgentRichJSONHelpers.nonEmptyString(m["color"] ?? m["tint"])
                 ))
             }
             guard !stats.isEmpty else { return nil }
             return Component(id: "c-\(index)-stats", kind: .stats(title: sectionTitle, items: stats))
 
         case "progress", "progress_ring", "progress_bar", "progress_bars", "progress_rings", "meter":
-            let defaultRing = rawType.contains("ring") || (stringValue(obj["style"] ?? obj["variant"])?.lowercased().contains("ring") == true) || (stringValue(obj["style"] ?? obj["variant"])?.lowercased().contains("circ") == true)
+            let styleStr = LCAgentRichJSONHelpers.stringValue(obj["style"] ?? obj["variant"])?.lowercased()
+            let defaultRing = rawType.contains("ring") || (styleStr?.contains("ring") == true) || (styleStr?.contains("circ") == true)
             let rawItems: [LCJSONValue]
-            if case .array(let arr) = obj["items"] ?? obj["bars"] ?? obj["rings"] {
+            if let arr = LCAgentRichJSONHelpers.arrayValue(obj["items"] ?? obj["bars"] ?? obj["rings"]) {
                 rawItems = arr
             } else {
                 rawItems = [value]
@@ -302,28 +418,28 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
             items.reserveCapacity(min(rawItems.count, maxItemsPerComponent))
             for (idx, item) in rawItems.enumerated() {
                 guard items.count < maxItemsPerComponent else { break }
-                guard case .object(let p) = item,
-                      let rawVal = doubleValue(p["value"] ?? p["current"] ?? p["progress"]),
+                guard let p = LCAgentRichJSONHelpers.dictValue(item),
+                      let rawVal = LCAgentRichJSONHelpers.doubleValue(p["value"] ?? p["current"] ?? p["progress"]),
                       rawVal.isFinite else {
                     continue
                 }
-                let label = nonEmptyString(p["label"] ?? p["title"] ?? p["name"]) ?? "Progress"
-                let explicitMax = doubleValue(p["max"] ?? p["total"] ?? p["target"])
+                let label = LCAgentRichJSONHelpers.nonEmptyString(p["label"] ?? p["title"] ?? p["name"]) ?? "Progress"
+                let explicitMax = LCAgentRichJSONHelpers.doubleValue(p["max"] ?? p["total"] ?? p["target"])
                 let maxVal: Double
                 if let explicitMax, explicitMax.isFinite, explicitMax > 0 {
                     maxVal = explicitMax
                 } else {
                     maxVal = rawVal <= 1.0 && rawVal >= 0.0 ? 1.0 : 100.0
                 }
-                let itemStyle = stringValue(p["style"] ?? p["variant"])?.lowercased()
+                let itemStyle = LCAgentRichJSONHelpers.stringValue(p["style"] ?? p["variant"])?.lowercased()
                 let isRing = itemStyle.map { $0.contains("ring") || $0.contains("circ") } ?? defaultRing
                 items.append(ProgressItem(
                     id: "c\(index)-prog-\(idx)",
                     label: label,
                     value: rawVal,
                     maxValue: maxVal,
-                    detail: nonEmptyString(p["detail"] ?? p["subtitle"] ?? p["caption"]),
-                    color: nonEmptyString(p["color"] ?? p["tint"]),
+                    detail: LCAgentRichJSONHelpers.nonEmptyString(p["detail"] ?? p["subtitle"] ?? p["caption"]),
+                    color: LCAgentRichJSONHelpers.nonEmptyString(p["color"] ?? p["tint"]),
                     isRing: isRing
                 ))
             }
@@ -331,7 +447,7 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
             return Component(id: "c-\(index)-progress", kind: .progress(title: rawItems.count > 1 ? sectionTitle : nil, items: items))
 
         case "checklist", "steps", "tasks", "todo":
-            guard case .array(let arr) = obj["items"] ?? obj["steps"] ?? obj["tasks"] ?? obj["rows"] else {
+            guard let arr = LCAgentRichJSONHelpers.arrayValue(obj["items"] ?? obj["steps"] ?? obj["tasks"] ?? obj["rows"]) else {
                 return nil
             }
             var steps: [StepItem] = []
@@ -343,13 +459,13 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
                     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
                     steps.append(StepItem(id: "c\(index)-step-\(idx)", title: text, detail: nil, status: .pending))
                 case .object(let s):
-                    guard let title = nonEmptyString(s["title"] ?? s["label"] ?? s["text"] ?? s["name"]) else {
+                    guard let title = LCAgentRichJSONHelpers.nonEmptyString(s["title"] ?? s["label"] ?? s["text"] ?? s["name"]) else {
                         continue
                     }
                     let statusRaw: String?
-                    if let sStr = stringValue(s["status"] ?? s["state"]) {
+                    if let sStr = LCAgentRichJSONHelpers.stringValue(s["status"] ?? s["state"]) {
                         statusRaw = sStr
-                    } else if let doneBool = boolValue(s["done"] ?? s["checked"] ?? s["completed"]) {
+                    } else if let doneBool = LCAgentRichJSONHelpers.boolValue(s["done"] ?? s["checked"] ?? s["completed"]) {
                         statusRaw = doneBool ? "done" : "pending"
                     } else {
                         statusRaw = "pending"
@@ -357,7 +473,7 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
                     steps.append(StepItem(
                         id: "c\(index)-step-\(idx)",
                         title: title,
-                        detail: nonEmptyString(s["detail"] ?? s["subtitle"] ?? s["description"]),
+                        detail: LCAgentRichJSONHelpers.nonEmptyString(s["detail"] ?? s["subtitle"] ?? s["description"]),
                         status: StepStatus.parse(statusRaw)
                     ))
                 default:
@@ -369,24 +485,24 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
 
         case "key_value", "spec", "specs", "kv", "inspector", "properties", "metadata":
             var rows: [KeyValueRow] = []
-            if case .array(let arr) = obj["rows"] ?? obj["items"] ?? obj["pairs"] ?? obj["entries"] {
+            if let arr = LCAgentRichJSONHelpers.arrayValue(obj["rows"] ?? obj["items"] ?? obj["pairs"] ?? obj["entries"]) {
                 for (idx, item) in arr.enumerated() {
                     guard rows.count < maxItemsPerComponent else { break }
-                    guard case .object(let r) = item,
-                          let key = nonEmptyString(r["key"] ?? r["label"] ?? r["name"]),
-                          let val = nonEmptyString(r["value"]) else { continue }
+                    guard let r = LCAgentRichJSONHelpers.dictValue(item),
+                          let key = LCAgentRichJSONHelpers.nonEmptyString(r["key"] ?? r["label"] ?? r["name"]),
+                          let val = LCAgentRichJSONHelpers.nonEmptyString(r["value"]) else { continue }
                     rows.append(KeyValueRow(
                         id: "c\(index)-kv-\(idx)",
                         key: key,
                         value: val,
-                        badge: nonEmptyString(r["badge"] ?? r["tag"]),
-                        monospaced: boolValue(r["monospaced"] ?? r["mono"] ?? r["code"]) ?? false
+                        badge: LCAgentRichJSONHelpers.nonEmptyString(r["badge"] ?? r["tag"]),
+                        monospaced: LCAgentRichJSONHelpers.boolValue(r["monospaced"] ?? r["mono"] ?? r["code"]) ?? false
                     ))
                 }
-            } else if case .object(let dict) = obj["data"] ?? obj["values"] {
+            } else if let dict = LCAgentRichJSONHelpers.dictValue(obj["data"] ?? obj["values"]) {
                 for (idx, pair) in dict.sorted(by: { $0.key < $1.key }).enumerated() {
                     guard rows.count < maxItemsPerComponent else { break }
-                    if let val = nonEmptyString(pair.value) {
+                    if let val = LCAgentRichJSONHelpers.nonEmptyString(pair.value) {
                         rows.append(KeyValueRow(id: "c\(index)-kv-\(idx)", key: pair.key, value: val, badge: nil, monospaced: false))
                     }
                 }
@@ -396,39 +512,39 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
 
         case "table", "comparison", "grid", "matrix":
             let headers: [String]
-            if case .array(let rawHeaders) = obj["headers"] ?? obj["columns"] {
-                headers = Array(rawHeaders.compactMap { nonEmptyString($0) }.prefix(maxTableColumns))
+            if let rawHeaders = LCAgentRichJSONHelpers.arrayValue(obj["headers"] ?? obj["columns"]) {
+                headers = Array(rawHeaders.compactMap { LCAgentRichJSONHelpers.nonEmptyString($0) }.prefix(maxTableColumns))
             } else {
                 headers = []
             }
             var rows: [TableRow] = []
-            if case .array(let rawRows) = obj["rows"] ?? obj["data"] {
+            if let rawRows = LCAgentRichJSONHelpers.arrayValue(obj["rows"] ?? obj["data"]) {
                 for (idx, item) in rawRows.enumerated() {
                     guard rows.count < maxTableRows else { break }
                     switch item {
                     case .array(let cells):
-                        let strCells = cells.prefix(maxTableColumns).map { stringValue($0) ?? "" }
+                        let strCells = cells.prefix(maxTableColumns).map { LCAgentRichJSONHelpers.stringValue($0) ?? "" }
                         if !strCells.isEmpty {
                             rows.append(TableRow(id: "c\(index)-row-\(idx)", cells: strCells, highlight: false))
                         }
                     case .object(let rObj):
-                        if case .array(let cells) = rObj["cells"] ?? rObj["values"] {
-                            let strCells = cells.prefix(maxTableColumns).map { stringValue($0) ?? "" }
+                        if let cells = LCAgentRichJSONHelpers.arrayValue(rObj["cells"] ?? rObj["values"]) {
+                            let strCells = cells.prefix(maxTableColumns).map { LCAgentRichJSONHelpers.stringValue($0) ?? "" }
                             if !strCells.isEmpty {
                                 rows.append(TableRow(
                                     id: "c\(index)-row-\(idx)",
                                     cells: strCells,
-                                    highlight: boolValue(rObj["highlight"] ?? rObj["featured"]) ?? false
+                                    highlight: LCAgentRichJSONHelpers.boolValue(rObj["highlight"] ?? rObj["featured"]) ?? false
                                 ))
                             }
                         } else if !headers.isEmpty {
                             let strCells = headers.map { header in
-                                stringValue(rObj[header] ?? rObj[header.lowercased()]) ?? ""
+                                LCAgentRichJSONHelpers.stringValue(rObj[header] ?? rObj[header.lowercased()]) ?? ""
                             }
                             rows.append(TableRow(
                                 id: "c\(index)-row-\(idx)",
                                 cells: strCells,
-                                highlight: boolValue(rObj["highlight"] ?? rObj["featured"]) ?? false
+                                highlight: LCAgentRichJSONHelpers.boolValue(rObj["highlight"] ?? rObj["featured"]) ?? false
                             ))
                         }
                     default:
@@ -440,37 +556,37 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
             return Component(id: "c-\(index)-table", kind: .table(title: sectionTitle, headers: headers, rows: rows))
 
         case "callout", "alert", "banner", "notice", "note":
-            guard let message = nonEmptyString(obj["message"] ?? obj["text"] ?? obj["body"] ?? obj["detail"] ?? obj["content"]) else {
+            guard let message = LCAgentRichJSONHelpers.nonEmptyString(obj["message"] ?? obj["text"] ?? obj["body"] ?? obj["detail"] ?? obj["content"]) else {
                 return nil
             }
-            let style = CalloutStyle.parse(stringValue(obj["style"] ?? obj["variant"] ?? obj["severity"] ?? obj["level"]))
+            let style = CalloutStyle.parse(LCAgentRichJSONHelpers.stringValue(obj["style"] ?? obj["variant"] ?? obj["severity"] ?? obj["level"]))
             return Component(id: "c-\(index)-callout", kind: .callout(style: style, title: sectionTitle, message: message))
 
         case "timeline", "history", "events", "log":
-            guard case .array(let rawEvents) = obj["events"] ?? obj["items"] ?? obj["entries"] else {
+            guard let rawEvents = LCAgentRichJSONHelpers.arrayValue(obj["events"] ?? obj["items"] ?? obj["entries"]) else {
                 return nil
             }
             var events: [TimelineEvent] = []
             events.reserveCapacity(min(rawEvents.count, maxItemsPerComponent))
             for (idx, item) in rawEvents.enumerated() {
                 guard events.count < maxItemsPerComponent else { break }
-                guard case .object(let e) = item,
-                      let title = nonEmptyString(e["title"] ?? e["label"] ?? e["event"]) else {
+                guard let e = LCAgentRichJSONHelpers.dictValue(item),
+                      let title = LCAgentRichJSONHelpers.nonEmptyString(e["title"] ?? e["label"] ?? e["event"]) else {
                     continue
                 }
                 events.append(TimelineEvent(
                     id: "c\(index)-ev-\(idx)",
-                    time: nonEmptyString(e["time"] ?? e["timestamp"] ?? e["date"]),
+                    time: LCAgentRichJSONHelpers.nonEmptyString(e["time"] ?? e["timestamp"] ?? e["date"]),
                     title: title,
-                    detail: nonEmptyString(e["detail"] ?? e["subtitle"] ?? e["description"]),
-                    status: StepStatus.parse(stringValue(e["status"] ?? e["state"]))
+                    detail: LCAgentRichJSONHelpers.nonEmptyString(e["detail"] ?? e["subtitle"] ?? e["description"]),
+                    status: StepStatus.parse(LCAgentRichJSONHelpers.stringValue(e["status"] ?? e["state"]))
                 ))
             }
             guard !events.isEmpty else { return nil }
             return Component(id: "c-\(index)-timeline", kind: .timeline(title: sectionTitle, events: events))
 
         case "badges", "tags", "chips", "pills":
-            guard case .array(let rawItems) = obj["items"] ?? obj["badges"] ?? obj["tags"] ?? obj["values"] else {
+            guard let rawItems = LCAgentRichJSONHelpers.arrayValue(obj["items"] ?? obj["badges"] ?? obj["tags"] ?? obj["values"]) else {
                 return nil
             }
             var badges: [BadgeItem] = []
@@ -483,14 +599,14 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
                     guard !trimmed.isEmpty else { continue }
                     badges.append(BadgeItem(id: "c\(index)-b-\(idx)", label: trimmed, icon: nil, color: nil))
                 case .object(let b):
-                    guard let label = nonEmptyString(b["label"] ?? b["text"] ?? b["title"] ?? b["name"]) else {
+                    guard let label = LCAgentRichJSONHelpers.nonEmptyString(b["label"] ?? b["text"] ?? b["title"] ?? b["name"]) else {
                         continue
                     }
                     badges.append(BadgeItem(
                         id: "c\(index)-b-\(idx)",
                         label: label,
-                        icon: nonEmptyString(b["icon"] ?? b["systemImage"]),
-                        color: nonEmptyString(b["color"] ?? b["tint"])
+                        icon: LCAgentRichJSONHelpers.nonEmptyString(b["icon"] ?? b["systemImage"]),
+                        color: LCAgentRichJSONHelpers.nonEmptyString(b["color"] ?? b["tint"])
                     ))
                 default:
                     continue
@@ -500,13 +616,13 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
             return Component(id: "c-\(index)-badges", kind: .badges(title: sectionTitle, items: badges))
 
         case "divider", "separator", "hr":
-            return Component(id: "c-\(index)-divider", kind: .divider(label: nonEmptyString(obj["label"] ?? obj["title"])))
+            return Component(id: "c-\(index)-divider", kind: .divider(label: LCAgentRichJSONHelpers.nonEmptyString(obj["label"] ?? obj["title"])))
 
         case "text", "markdown", "paragraph", "heading", "caption":
-            guard let content = nonEmptyString(obj["content"] ?? obj["text"] ?? obj["markdown"] ?? obj["body"] ?? obj["value"] ?? obj["title"]) else {
+            guard let content = LCAgentRichJSONHelpers.nonEmptyString(obj["content"] ?? obj["text"] ?? obj["markdown"] ?? obj["body"] ?? obj["value"] ?? obj["title"]) else {
                 return nil
             }
-            let style = nonEmptyString(obj["style"] ?? obj["variant"]) ?? (rawType == "heading" ? "headline" : (rawType == "caption" ? "caption" : nil))
+            let style = LCAgentRichJSONHelpers.nonEmptyString(obj["style"] ?? obj["variant"]) ?? (rawType == "heading" ? "headline" : (rawType == "caption" ? "caption" : nil))
             return Component(id: "c-\(index)-text", kind: .text(content: content, isMarkdown: rawType == "markdown", style: style))
 
         default:
@@ -525,63 +641,6 @@ nonisolated struct LCAgentGenerativeUISpec: Equatable, Sendable {
         }
         return "neutral"
     }
-
-    private nonisolated static func safeInt(_ value: Double) -> Int? {
-        guard value.isFinite, value >= Double(Int.min), value < Double(Int.max) else {
-            return nil
-        }
-        return Int(value)
-    }
-
-    private nonisolated static func stringValue(_ value: LCJSONValue?) -> String? {
-        guard let value else { return nil }
-        switch value {
-        case .string(let s): return s
-        case .int(let i): return String(i)
-        case .double(let d):
-            guard d.isFinite else { return nil }
-            if d.rounded() == d, let intVal = safeInt(d) {
-                return String(intVal)
-            }
-            return String(d)
-        case .bool(let b): return b ? "true" : "false"
-        default: return nil
-        }
-    }
-
-    private nonisolated static func nonEmptyString(_ value: LCJSONValue?) -> String? {
-        guard let str = stringValue(value) else { return nil }
-        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private nonisolated static func doubleValue(_ value: LCJSONValue?) -> Double? {
-        guard let value else { return nil }
-        switch value {
-        case .double(let d): return d.isFinite ? d : nil
-        case .int(let i): return Double(i)
-        case .string(let s):
-            let cleaned = s.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "%", with: "")
-            guard let d = Double(cleaned), d.isFinite else { return nil }
-            return d
-        default: return nil
-        }
-    }
-
-    private nonisolated static func boolValue(_ value: LCJSONValue?) -> Bool? {
-        guard let value else { return nil }
-        switch value {
-        case .bool(let b): return b
-        case .int(let i): return i != 0
-        case .string(let s):
-            switch s.lowercased() {
-            case "true", "1", "yes": return true
-            case "false", "0", "no": return false
-            default: return nil
-            }
-        default: return nil
-        }
-    }
 }
 
 // MARK: - Generative UI Block View
@@ -592,150 +651,51 @@ struct LCAgentGenerativeUIBlockView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var showRawJSON = false
     @State private var toggledStepStates: [String: LCAgentGenerativeUISpec.StepStatus] = [:]
-    @State private var copyTick = 0
-    @State private var copiedPNG = false
-    @State private var shareItem: LCAgentPNGShareItem? = nil
 
     var body: some View {
         let parsed = LCAgentGenerativeUISpec.parse(from: rawJSON)
 
         if let spec = parsed {
-            if showRawJSON {
-                VStack(alignment: .leading, spacing: 6) {
-                    headerBar(spec: spec)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 10)
-                    LCAgentCodeBlockView(language: "json", code: rawJSON, isClosed: isClosed)
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 8)
+            LCAgentRichBlockCard(
+                badge: spec.badge ?? "UI CARD",
+                badgeIcon: "rectangle.3.group.fill",
+                badgeTint: .indigo,
+                title: spec.title,
+                subtitle: spec.subtitle,
+                rawLanguage: "json",
+                rawSource: rawJSON,
+                isClosed: isClosed,
+                exportFilename: spec.title ?? "ui-card",
+                syncImageProvider: {
+                    LCAgentPNGExportHelper.renderPNG(
+                        makeExportSnapshot(spec: spec),
+                        width: 390,
+                        colorScheme: colorScheme
+                    )
+                },
+                previewContent: {
+                    LCAgentGenerativeUIComponentsStack(
+                        components: spec.components,
+                        toggledStepStates: toggledStepStates,
+                        isInteractive: true,
+                        useSingleColumnStats: dynamicTypeSize.isAccessibilitySize,
+                        onToggleStep: { step in
+                            let current = toggledStepStates[step.id] ?? step.status
+                            toggledStepStates[step.id] = (current == .done) ? .pending : .done
+                        }
+                    )
                 }
-                .background {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color(.tertiarySystemGroupedBackground))
-                }
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                }
-            } else {
-                renderedCard(spec: spec)
-            }
+            )
         } else if !isClosed {
             LCAgentRichStreamingCard(
                 badge: "UI CARD",
                 systemImage: "rectangle.3.group.fill",
-                statusText: "Composing interactive card…"
+                statusText: "Composing interactive card…",
+                tint: .indigo
             )
         } else {
             LCAgentCodeBlockView(language: "ui", code: rawJSON, isClosed: isClosed)
-        }
-    }
-
-    private func renderedCard(spec: LCAgentGenerativeUISpec) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            headerBar(spec: spec)
-
-            LCAgentGenerativeUIComponentsStack(
-                components: spec.components,
-                toggledStepStates: toggledStepStates,
-                isInteractive: true,
-                useSingleColumnStats: dynamicTypeSize.isAccessibilitySize,
-                onToggleStep: { step in
-                    let current = toggledStepStates[step.id] ?? step.status
-                    toggledStepStates[step.id] = (current == .done) ? .pending : .done
-                }
-            )
-        }
-        .padding(14)
-        .background {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(.tertiarySystemGroupedBackground))
-        }
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-        }
-        .sheet(item: $shareItem) { item in
-            ActivityViewController(activityItems: [item.url])
-                .presentationDetents([.medium, .large])
-        }
-        .task(id: copyTick) {
-            guard copyTick > 0 else { return }
-            try? await Task.sleep(for: .seconds(1.8))
-            copiedPNG = false
-        }
-    }
-
-    private func headerBar(spec: LCAgentGenerativeUISpec) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    LCAgentBadgePill(
-                        spec.badge ?? "UI CARD",
-                        systemImage: "rectangle.3.group.fill",
-                        tint: .indigo
-                    )
-                    if !isClosed {
-                        ProgressView()
-                            .controlSize(.mini)
-                    }
-                }
-
-                if let title = spec.title {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                }
-                if let subtitle = spec.subtitle {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-            }
-
-            Spacer(minLength: 6)
-
-            HStack(spacing: 2) {
-                LCAgentRichIconButton(
-                    systemImage: copiedPNG ? "checkmark" : "photo.on.rectangle",
-                    accessibilityLabel: copiedPNG ? "Card PNG copied" : "Copy UI card as 3x PNG",
-                    tint: copiedPNG ? .green : .secondary
-                ) {
-                    let snapshot = makeExportSnapshot(spec: spec)
-                    if LCAgentPNGExportHelper.copyPNG(snapshot, width: 390, colorScheme: colorScheme) {
-                        copiedPNG = true
-                        copyTick += 1
-                    }
-                }
-                .sensoryFeedback(.success, trigger: copyTick)
-
-                LCAgentRichIconButton(
-                    systemImage: "square.and.arrow.up",
-                    accessibilityLabel: "Share UI card as 3x PNG"
-                ) {
-                    let snapshot = makeExportSnapshot(spec: spec)
-                    let filename = spec.title ?? "ui-card"
-                    if let url = LCAgentPNGExportHelper.writeTempPNG(snapshot, filename: filename, width: 390, colorScheme: colorScheme) {
-                        shareItem = LCAgentPNGShareItem(url: url)
-                    }
-                }
-
-                LCAgentRichIconButton(
-                    systemImage: "chevron.left.forwardslash.chevron.right",
-                    accessibilityLabel: showRawJSON ? "Show rendered UI card" : "Show raw JSON spec",
-                    isActive: showRawJSON
-                ) {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        showRawJSON.toggle()
-                    }
-                }
-            }
         }
     }
 
@@ -744,7 +704,8 @@ struct LCAgentGenerativeUIBlockView: View {
             title: spec.title,
             subtitle: spec.subtitle,
             badge: spec.badge ?? "UI CARD",
-            badgeIcon: "rectangle.3.group.fill"
+            badgeIcon: "rectangle.3.group.fill",
+            badgeTint: .indigo
         ) {
             LCAgentGenerativeUIComponentsStack(
                 components: spec.components,
@@ -864,7 +825,7 @@ private struct LCAgentGenerativeUIComponentsStack: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color(.secondarySystemGroupedBackground))
+                            .fill(Color(uiColor: .secondarySystemGroupedBackground))
                     }
                     .overlay {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -929,7 +890,7 @@ private struct LCAgentGenerativeUIComponentsStack: View {
                         .frame(maxWidth: .infinity)
                         .background {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(Color(.secondarySystemGroupedBackground))
+                                .fill(Color(uiColor: .secondarySystemGroupedBackground))
                         }
                         .overlay {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -978,7 +939,7 @@ private struct LCAgentGenerativeUIComponentsStack: View {
                         .padding(10)
                         .background {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(Color(.secondarySystemGroupedBackground))
+                                .fill(Color(uiColor: .secondarySystemGroupedBackground))
                         }
                         .overlay {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1032,7 +993,7 @@ private struct LCAgentGenerativeUIComponentsStack: View {
                     .padding(.vertical, 8)
                     .background {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color(.secondarySystemGroupedBackground))
+                            .fill(Color(uiColor: .secondarySystemGroupedBackground))
                     }
                     .overlay {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1117,7 +1078,7 @@ private struct LCAgentGenerativeUIComponentsStack: View {
             }
             .background {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(.secondarySystemGroupedBackground))
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1138,7 +1099,7 @@ private struct LCAgentGenerativeUIComponentsStack: View {
                 sectionHeading(title)
             }
 
-            ScrollView(.horizontal, showsIndicators: true) {
+            ScrollView(.horizontal) {
                 Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                     if !headers.isEmpty {
                         GridRow {
@@ -1148,7 +1109,7 @@ private struct LCAgentGenerativeUIComponentsStack: View {
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 7)
-                                    .frame(maxWidth: .infinity, alignment: colIdx == 0 ? .leading : .trailing)
+                                    .frame(minWidth: 72, maxWidth: .infinity, alignment: colIdx == 0 ? .leading : .trailing)
                             }
                         }
                         .background(Color.primary.opacity(colorScheme == .light ? 0.05 : 0.09))
@@ -1156,12 +1117,13 @@ private struct LCAgentGenerativeUIComponentsStack: View {
 
                     ForEach(Array(rows.enumerated()), id: \.element.id) { rowIdx, row in
                         Divider()
+                            .gridCellUnsizedAxes(.horizontal)
                         GridRow {
                             ForEach(Array(row.cells.enumerated()), id: \.offset) { colIdx, cell in
                                 tableCellContent(cell, isFirstCol: colIdx == 0, isHighlightedRow: row.highlight)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 7)
-                                    .frame(maxWidth: .infinity, alignment: colIdx == 0 ? .leading : .trailing)
+                                    .frame(minWidth: 72, maxWidth: .infinity, alignment: colIdx == 0 ? .leading : .trailing)
                             }
                         }
                         .background {
@@ -1176,10 +1138,11 @@ private struct LCAgentGenerativeUIComponentsStack: View {
                     }
                 }
             }
+            .scrollIndicators(.visible)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .background {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(.secondarySystemGroupedBackground))
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1305,7 +1268,7 @@ private struct LCAgentGenerativeUIComponentsStack: View {
             .padding(10)
             .background {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(.secondarySystemGroupedBackground))
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)

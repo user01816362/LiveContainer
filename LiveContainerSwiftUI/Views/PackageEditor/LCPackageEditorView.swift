@@ -285,15 +285,10 @@ struct LCPackageEditorView: View {
                     processingOverlay
                 }
             }
-            .alert("lc.common.error".loc, isPresented: Binding(
-                get: { store.actionError != nil },
-                set: { if !$0 { store.actionError = nil } }
-            )) {
-                Button("lc.common.ok".loc, role: .cancel) {
-                    store.actionError = nil
-                }
-            } message: {
-                Text(store.actionError ?? "")
+            .alert("lc.common.error".loc, item: $store.actionError) { _ in
+                Button("lc.common.ok".loc, role: .cancel) {}
+            } message: { message in
+                Text(message)
             }
             .betterFileImporter(
                 isPresented: $showModuleFileImporter,
@@ -450,12 +445,12 @@ struct LCPackageEditorView: View {
                     Text(store.metadata?.displayName ?? snapshot.executableName)
                         .font(.headline)
                         .lineLimit(1)
-                    Text(store.session.mode.badgeTitle)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.tint.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.tint)
+                    LCStatusPill(
+                        text: store.session.mode.badgeTitle,
+                        tint: .accentColor,
+                        horizontalPadding: 6,
+                        verticalPadding: 2
+                    )
                 }
 
                 Text(store.metadata?.bundleIdentifier ?? "")

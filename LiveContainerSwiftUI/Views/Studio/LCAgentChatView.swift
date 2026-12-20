@@ -2,13 +2,13 @@
 //  LCAgentChatView.swift
 //  LiveContainerSwiftUI
 //
-//  Liquid Glass AI Agent chat workspace: tappable quick model/provider switcher
-//  and context usage header chrome, isolated zero-jank live streaming section
-//  with elapsed timer, smart auto-follow scroll with floating Liquid Glass
-//  Jump-to-Latest pill, structured Markdown & syntax-highlighted responses,
-//  off-main cached multimodal image attachments & debug screenshot capture,
-//  interactive ask_user cards, contextual recovery banners, message actions,
-//  and a floating Liquid Glass composer hosted via safeAreaInset.
+//  Liquid Glass AI Agent chat workspace: native iOS 27 NavigationStack toolbar
+//  chrome, isolated zero-jank live streaming section with elapsed timer, smart
+//  auto-follow scroll with floating Liquid Glass Jump-to-Latest pill, structured
+//  Markdown & syntax-highlighted responses, off-main cached multimodal image
+//  attachments & debug screenshot capture, interactive ask_user cards,
+//  contextual recovery banners, message actions, and a floating Liquid Glass
+//  composer hosted via safeAreaInset.
 //
 
 import ImageIO
@@ -119,10 +119,11 @@ struct LCAgentChatView: View {
         let activeModelName = manager.activeModelOption?.displayName ?? manager.config.selectedModelID
         let supportsVision = manager.activeModelOption?.supportsVision ?? true
 
-        LCAgentTranscriptScrollView(
+        let transcriptView = LCAgentTranscriptScrollView(
             messages: thread?.messages ?? [],
             fileChanges: thread?.fileChanges ?? [],
             isRunning: manager.isRunning,
+            isIncognito: manager.isIncognito,
             pendingQuestions: manager.pendingQuestions,
             wasInterrupted: thread?.wasInterrupted ?? false,
             lastError: thread?.lastError,
@@ -131,6 +132,9 @@ struct LCAgentChatView: View {
             activeProject: activeProject,
             activeDebugAppName: sharedModel.activeDebugApp?.displayName,
             latestDumpName: dumpStore.entries.first?.displayName,
+            onExitIncognito: {
+                manager.exitIncognitoMode(restorePrevious: true)
+            },
             onSelectStarterPrompt: { prompt in
                 composerText = prompt
                 isComposerFocused = true
@@ -170,44 +174,6 @@ struct LCAgentChatView: View {
                 manager.dismissLastError()
             }
         ) {
-            VStack(spacing: 6) {
-                if presentationMode == .fullSheet {
-                    LCAgentChatHeaderBar(
-                        sessionTitle: sessionTitle,
-                        activeProjectName: activeProject?.name,
-                        reviewFindingsCount: manager.reviewFindings.count,
-                        isIncognito: manager.isIncognito,
-                        onToggleIncognito: {
-                            manager.toggleIncognitoMode()
-                        },
-                        onOpenSessions: { showSessionsSheet = true },
-                        onOpenSkillsAndMemory: { skillsMemorySheetTab = .skills },
-                        onOpenCheckpoints: { showCheckpointsSheet = true },
-                        onOpenReview: { showReviewSheet = true },
-                        onOpenSettings: { showSettingsSheet = true },
-                        onNewSession: {
-                            manager.createNewSession(projectId: manager.activeProjectId)
-                        },
-                        onCompactSession: {
-                            Task { await runCompactCommand() }
-                        },
-                        onEnterFloatingMode: {
-                            isTransitioningToFloating = true
-                            DataManager.shared.model.isStudioPresented = false
-                            LCAgentOverlayManager.shared.enterUniversalFloatingMode(startExpanded: false)
-                        }
-                    )
-                }
-
-                if manager.isIncognito {
-                    LCAgentIncognitoBannerView {
-                        manager.exitIncognitoMode(restorePrevious: true)
-                    }
-                    .padding(.top, presentationMode == .floatingOverlay ? 6 : 0)
-                    .padding(.bottom, 2)
-                }
-            }
-        } composerContent: {
             let showSlashPalette = !slashSuggestions.isEmpty && dismissedPaletteInput != composerText
             let showMentionPalette = !showSlashPalette && !mentionSuggestions.isEmpty && dismissedPaletteInput != composerText
 
@@ -333,6 +299,12 @@ struct LCAgentChatView: View {
             .animation(.snappy(duration: 0.2), value: showSlashPalette)
             .animation(.snappy(duration: 0.2), value: showMentionPalette)
         }
+
+        applyFullSheetToolbar(
+            to: transcriptView,
+            sessionTitle: sessionTitle,
+            activeProjectName: activeProject?.name
+        )
         .environment(\.lcAgentOpenFileInBuilder, onOpenFileInIDE)
         .photosPicker(
             isPresented: $showPhotosPicker,
@@ -456,6 +428,118 @@ struct LCAgentChatView: View {
         }
         .onChange(of: overlayManager.pendingComposerDraft) { _, _ in
             consumePendingOverlayDraftIfNeeded()
+        }
+    }
+
+    @ViewBuilder
+    private func applyFullSheetToolbar<Content: View>(
+        to content: Content,
+        sessionTitle: String,
+        activeProjectName: String?
+    ) -> some View {
+        if presentationMode == .fullSheet {
+            let trimmedProjectName = LCAgentDisplayHelpers.nonEmpty(activeProjectName)
+            let sessionSectionTitle: String = {
+                let title = manager.isIncognito ? "Incognito Chat" : sessionTitle
+                if let trimmedProjectName {
+                    return "\(title) · \(trimmedProjectName)"
+                }
+                return title
+            }()
+            let reviewFindingsCount = manager.reviewFindings.count
+            let indicatorColor: Color? = reviewFindingsCount > 0
+                ? .orange
+                : (manager.isIncognito ? .indigo : nil)
+
+            content.toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        manager.createNewSession(projectId: manager.activeProjectId)
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                    }
+                    .accessibilityLabel("New Chat")
+
+                    Menu {
+                        Section(sessionSectionTitle) {
+                            Button("Session History", systemImage: "clock") {
+                                showSessionsSheet = true
+                            }
+
+                            Toggle(
+                                "Incognito Mode",
+                                systemImage: "eye.slash",
+                                isOn: Binding(
+                                    get: { manager.isIncognito },
+                                    set: { _ in manager.toggleIncognitoMode() }
+                                )
+                            )
+                        }
+
+                        Section {
+                            Button("Float Overlay", systemImage: "pip.enter") {
+                                isTransitioningToFloating = true
+                                DataManager.shared.model.isStudioPresented = false
+                                LCAgentOverlayManager.shared.enterUniversalFloatingMode(startExpanded: false)
+                            }
+
+                            Button("Open Builder", systemImage: "hammer") {
+                                sharedModel.openBuilder(
+                                    tab: sharedModel.activeBuilderTab,
+                                    projectId: manager.activeProjectId
+                                )
+                            }
+                        }
+
+                        Section {
+                            Button("Skills & Memory", systemImage: "wand.and.stars") {
+                                skillsMemorySheetTab = .skills
+                            }
+
+                            Button("Workspace Checkpoints", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90") {
+                                showCheckpointsSheet = true
+                            }
+
+                            Button(
+                                reviewFindingsCount > 0
+                                    ? "Fresh-Eyes Review (\(reviewFindingsCount))"
+                                    : "Fresh-Eyes Review",
+                                systemImage: "checkmark.shield"
+                            ) {
+                                showReviewSheet = true
+                            }
+
+                            Button("Compact Context", systemImage: "arrow.down.right.and.arrow.up.left") {
+                                Task { await runCompactCommand() }
+                            }
+                        }
+
+                        Section {
+                            Button("Agent Settings", systemImage: "gearshape") {
+                                showSettingsSheet = true
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .overlay(alignment: .topTrailing) {
+                                if let indicatorColor {
+                                    Circle()
+                                        .fill(indicatorColor)
+                                        .frame(width: 7, height: 7)
+                                        .offset(x: 4, y: -4)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                    }
+                    .accessibilityLabel(
+                        reviewFindingsCount > 0
+                            ? "More Agent Actions, \(reviewFindingsCount) review findings"
+                            : (manager.isIncognito ? "More Agent Actions, Incognito Mode active" : "More Agent Actions")
+                    )
+                }
+            }
+        } else {
+            content
         }
     }
 
@@ -1046,242 +1130,7 @@ private enum LCAgentImageProcessor {
     }
 }
 
-// MARK: - Chat Header Bar (Official iOS 27 HIG Liquid Glass Toolbar Chrome)
-
-private struct LCAgentChatHeaderBar: View {
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-
-    let sessionTitle: String
-    let activeProjectName: String?
-    let reviewFindingsCount: Int
-    let isIncognito: Bool
-    let onToggleIncognito: () -> Void
-    let onOpenSessions: () -> Void
-    let onOpenSkillsAndMemory: () -> Void
-    let onOpenCheckpoints: () -> Void
-    let onOpenReview: () -> Void
-    let onOpenSettings: () -> Void
-    let onNewSession: () -> Void
-    let onCompactSession: () -> Void
-    let onEnterFloatingMode: () -> Void
-
-    var body: some View {
-        let trimmedProjectName = LCAgentDisplayHelpers.nonEmpty(activeProjectName)
-
-        GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                // Spacious Session Title Pill (44pt HIG minimum height)
-                Button(action: onOpenSessions) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "bubble.left.and.bubble.right.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(isIncognito ? Color.indigo : Color.accentColor)
-                            .accessibilityHidden(true)
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(isIncognito ? "Incognito Chat" : sessionTitle)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-
-                            if let trimmedProjectName {
-                                Text("Project: \(trimmedProjectName)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                            }
-                        }
-
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 44)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .layoutPriority(0)
-                .accessibilityLabel(trimmedProjectName.map { "\(sessionTitle), Project \($0)" } ?? sessionTitle)
-                .accessibilityHint("Opens agent session history.")
-                .accessibilityShowsLargeContentViewer {
-                    Label(sessionTitle, systemImage: "bubble.left.and.bubble.right.fill")
-                }
-
-                Spacer(minLength: 4)
-
-                // Dedicated Incognito Hat Toggle (44x44pt Apple HIG touch target)
-                Button(action: onToggleIncognito) {
-                    LCAgentIncognitoHatIcon(size: 19)
-                        .foregroundStyle(isIncognito ? Color.white : Color.primary)
-                        .frame(width: 44, height: 44)
-                        .glassEffect(
-                            isIncognito
-                                ? .regular.tint(.indigo).interactive()
-                                : .regular.interactive(),
-                            in: .circle
-                        )
-                        .overlay {
-                            if isIncognito {
-                                Circle()
-                                    .strokeBorder(Color.indigo.opacity(0.65), lineWidth: 1)
-                                    .allowsHitTesting(false)
-                            }
-                        }
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Incognito Mode")
-                .accessibilityValue(isIncognito ? "On" : "Off")
-                .accessibilityHint("Toggles an ephemeral chat that disappears when you exit.")
-                .accessibilityShowsLargeContentViewer {
-                    Label(isIncognito ? "Incognito On" : "Incognito Mode", systemImage: "eye.slash")
-                }
-
-                // Primary Liquid Glass Action Group (official 44x44pt touch targets, 17pt .body icons)
-                HStack(spacing: 0) {
-                    Button(action: onEnterFloatingMode) {
-                        Image(systemName: "pip.enter")
-                            .font(.body.weight(.medium))
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Minimize to Floating Mode")
-                    .accessibilityShowsLargeContentViewer {
-                        Label("Floating Mode", systemImage: "pip.enter")
-                    }
-
-                    if horizontalSizeClass == .regular {
-                        Button(action: onOpenSkillsAndMemory) {
-                            Image(systemName: "wand.and.stars")
-                                .font(.body.weight(.medium))
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("Skills and Memory")
-                        .accessibilityShowsLargeContentViewer {
-                            Label("Skills & Memory", systemImage: "wand.and.stars")
-                        }
-
-                        Button(action: onOpenSessions) {
-                            Image(systemName: "clock")
-                                .font(.body.weight(.medium))
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("Session History")
-                        .accessibilityShowsLargeContentViewer {
-                            Label("Session History", systemImage: "clock")
-                        }
-
-                        Button(action: onOpenCheckpoints) {
-                            Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
-                                .font(.body.weight(.medium))
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("Workspace Checkpoints")
-                        .accessibilityShowsLargeContentViewer {
-                            Label("Checkpoints", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
-                        }
-
-                        Button(action: onOpenReview) {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: "checkmark.shield")
-                                    .font(.body.weight(.medium))
-                                    .frame(minWidth: 44, minHeight: 44)
-                                if reviewFindingsCount > 0 {
-                                    Circle()
-                                        .fill(Color.orange)
-                                        .frame(width: 8, height: 8)
-                                        .offset(x: -9, y: 10)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel(reviewFindingsCount > 0 ? "Fresh-Eyes Review, \(reviewFindingsCount) findings" : "Fresh-Eyes Review")
-                        .accessibilityShowsLargeContentViewer {
-                            Label("Fresh-Eyes Review", systemImage: "checkmark.shield")
-                        }
-
-                        Button(action: onOpenSettings) {
-                            Image(systemName: "gearshape")
-                                .font(.body.weight(.medium))
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("Agent Settings")
-                        .accessibilityShowsLargeContentViewer {
-                            Label("Settings", systemImage: "gearshape")
-                        }
-
-                        Button(action: onNewSession) {
-                            Image(systemName: "square.and.pencil")
-                                .font(.body.weight(.medium))
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("New Agent Session")
-                        .accessibilityShowsLargeContentViewer {
-                            Label("New Session", systemImage: "square.and.pencil")
-                        }
-                    } else {
-                        Button(action: onOpenSettings) {
-                            Image(systemName: "gearshape")
-                                .font(.body.weight(.medium))
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("Agent Settings")
-                        .accessibilityShowsLargeContentViewer {
-                            Label("Settings", systemImage: "gearshape")
-                        }
-
-                        Menu {
-                            Button("New Chat", systemImage: "square.and.pencil", action: onNewSession)
-                            Button("Session History", systemImage: "clock", action: onOpenSessions)
-                            Button("Skills & Memory", systemImage: "wand.and.stars", action: onOpenSkillsAndMemory)
-                            Divider()
-                            Button("Compact Context", systemImage: "arrow.down.right.and.arrow.up.left", action: onCompactSession)
-                            Button("Workspace Checkpoints", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90", action: onOpenCheckpoints)
-                            Button(
-                                reviewFindingsCount > 0 ? "Fresh-Eyes Review (\(reviewFindingsCount))" : "Fresh-Eyes Review",
-                                systemImage: "checkmark.shield",
-                                action: onOpenReview
-                            )
-                        } label: {
-                            ZStack(alignment: .topTrailing) {
-                                Image(systemName: "ellipsis")
-                                    .font(.body.weight(.semibold))
-                                    .frame(minWidth: 44, minHeight: 44)
-                                if reviewFindingsCount > 0 {
-                                    Circle()
-                                        .fill(Color.orange)
-                                        .frame(width: 8, height: 8)
-                                        .offset(x: -9, y: 10)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel(reviewFindingsCount > 0 ? "More agent actions, \(reviewFindingsCount) review findings" : "More agent actions")
-                        .accessibilityShowsLargeContentViewer {
-                            Label("More Actions", systemImage: "ellipsis")
-                        }
-                    }
-                }
-                .foregroundStyle(.primary)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .fixedSize()
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-    }
-}
+// MARK: - Context Usage Popover
 
 private struct LCAgentContextUsagePopover: View {
     let modelDisplayName: String
@@ -1508,7 +1357,7 @@ private struct LCAgentQuickModelSwitcherSheet: View {
             VStack(spacing: 0) {
                 // Horizontal provider chips with cached credential status dots
                 ScrollViewReader { providerProxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    ScrollView(.horizontal) {
                         HStack(spacing: 8) {
                             ForEach(LCAgentProviderKind.allCases) { provider in
                                 let isChosen = provider == selectedProvider
@@ -1534,7 +1383,7 @@ private struct LCAgentQuickModelSwitcherSheet: View {
                                     .frame(minHeight: 44)
                                     .background {
                                         Capsule()
-                                            .fill(isChosen ? Color.accentColor.opacity(0.16) : Color(.secondarySystemGroupedBackground))
+                                            .fill(isChosen ? Color.accentColor.opacity(0.16) : Color(uiColor: .secondarySystemGroupedBackground))
                                     }
                                     .overlay {
                                         Capsule()
@@ -1554,6 +1403,7 @@ private struct LCAgentQuickModelSwitcherSheet: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
                     }
+                    .scrollIndicators(.hidden)
                     .onAppear {
                         providerProxy.scrollTo(selectedProvider, anchor: .center)
                     }
@@ -1850,10 +1700,11 @@ private struct LCAgentQuickModelSwitcherSheet: View {
 
 // MARK: - Smart Auto-Follow Transcript Scroll Area
 
-private struct LCAgentTranscriptScrollView<HeaderContent: View, ComposerContent: View>: View {
+private struct LCAgentTranscriptScrollView<ComposerContent: View>: View {
     let messages: [LCAgentMessage]
     let fileChanges: [LCAgentFileChangeSummary]
     let isRunning: Bool
+    let isIncognito: Bool
     let pendingQuestions: [LCAgentQuestion]
     let wasInterrupted: Bool
     let lastError: String?
@@ -1863,6 +1714,7 @@ private struct LCAgentTranscriptScrollView<HeaderContent: View, ComposerContent:
     let activeDebugAppName: String?
     let latestDumpName: String?
 
+    let onExitIncognito: () -> Void
     let onSelectStarterPrompt: (String) -> Void
     let onOpenSettings: () -> Void
     let onOpenModelSwitcher: () -> Void
@@ -1878,7 +1730,6 @@ private struct LCAgentTranscriptScrollView<HeaderContent: View, ComposerContent:
     let onResumeInterrupted: () -> Void
     let onRetryLastTurn: () -> Void
     let onDismissError: () -> Void
-    @ViewBuilder let headerContent: () -> HeaderContent
     @ViewBuilder let composerContent: () -> ComposerContent
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1955,7 +1806,7 @@ private struct LCAgentTranscriptScrollView<HeaderContent: View, ComposerContent:
                 .padding(.top, 6)
             }
             .defaultScrollAnchor(.bottom)
-            .scrollEdgeEffectStyle(.soft, for: .top)
+            .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
             .scrollDismissesKeyboard(.interactively)
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 let distanceFromBottom = geometry.contentSize.height - (geometry.contentOffset.y + geometry.containerSize.height)
@@ -2010,9 +1861,18 @@ private struct LCAgentTranscriptScrollView<HeaderContent: View, ComposerContent:
             }
             .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: isFollowingBottom)
             .safeAreaInset(edge: .top, spacing: 0) {
-                headerContent()
+                if isIncognito {
+                    LCAgentIncognitoBannerView(onExit: onExitIncognito)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity)
+                        .background(.bar)
+                        .overlay(alignment: .bottom) {
+                            Divider()
+                                .opacity(0.35)
+                        }
+                }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .safeAreaBar(edge: .bottom, spacing: 0) {
                 composerContent()
             }
             .onChange(of: messages.count) { _, _ in
@@ -2101,7 +1961,7 @@ private struct LCAgentLiveStreamingSection: View {
                 .padding(.vertical, 10)
                 .background {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color(.secondarySystemGroupedBackground))
+                        .fill(Color(uiColor: .secondarySystemGroupedBackground))
                 }
                 .overlay {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -2289,7 +2149,7 @@ private struct LCAgentWelcomeEmptyState: View {
                 .padding(14)
                 .background {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(Color(.secondarySystemGroupedBackground))
+                        .fill(Color(uiColor: .secondarySystemGroupedBackground))
                 }
                 .overlay {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -2332,7 +2192,7 @@ private struct LCAgentWelcomeEmptyState: View {
                         .frame(minHeight: 56)
                         .background {
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(Color(.secondarySystemGroupedBackground))
+                                .fill(Color(uiColor: .secondarySystemGroupedBackground))
                         }
                         .overlay {
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -2569,17 +2429,18 @@ private struct LCAgentUserBubble: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: 6) {
             if !attachedContextLabels.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         ForEach(attachedContextLabels, id: \.self) { label in
                             LCAgentBadgePill(label, systemImage: "paperclip", tint: .accentColor)
                         }
                     }
                 }
+                .scrollIndicators(.hidden)
             }
 
             if !imageBlocks.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal) {
                     HStack(spacing: 8) {
                         ForEach(imageBlocks) { imageItem in
                             LCAgentCachedBase64ImageView(
@@ -2596,6 +2457,7 @@ private struct LCAgentUserBubble: View {
                         }
                     }
                 }
+                .scrollIndicators(.hidden)
             }
 
             if !displayText.isEmpty {
@@ -2870,7 +2732,7 @@ private struct LCAgentAssistantTextCard: View {
             .padding(.vertical, 12)
             .background {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color(.secondarySystemGroupedBackground))
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -2908,7 +2770,7 @@ private struct LCAgentEditMessageSheet: View {
                     .scrollContentBackground(.hidden)
                     .background {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(Color(.secondarySystemGroupedBackground))
+                            .fill(Color(uiColor: .secondarySystemGroupedBackground))
                     }
                     .overlay {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -3108,7 +2970,7 @@ private struct LCAgentComposerBar: View {
                 }
 
                 if !queuedSteers.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    ScrollView(.horizontal) {
                         HStack(spacing: 6) {
                             ForEach(queuedSteers) { steer in
                                 LCAgentQueuedSteerChip(
@@ -3120,11 +2982,12 @@ private struct LCAgentComposerBar: View {
                         }
                         .padding(.horizontal, 14)
                     }
+                    .scrollIndicators(.hidden)
                 }
 
                 if !imageAttachments.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
-                        ScrollView(.horizontal, showsIndicators: false) {
+                        ScrollView(.horizontal) {
                             HStack(spacing: 8) {
                                 ForEach(imageAttachments, id: \.id) { attachment in
                                     ZStack(alignment: .topTrailing) {
@@ -3161,6 +3024,7 @@ private struct LCAgentComposerBar: View {
                             }
                             .padding(.horizontal, 14)
                         }
+                        .scrollIndicators(.hidden)
 
                         if !supportsVision {
                             Label(
@@ -3175,7 +3039,7 @@ private struct LCAgentComposerBar: View {
                 }
 
                 let dumpAttachments = attachments.filter { $0.id.hasPrefix("context.dump.") }
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         // 1. Model Picker Pill
                         Button(action: onOpenModelSwitcher) {
@@ -3189,6 +3053,7 @@ private struct LCAgentComposerBar: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
 
                                 Image(systemName: "chevron.up.chevron.down")
                                     .font(.caption2.weight(.semibold))
@@ -3200,7 +3065,7 @@ private struct LCAgentComposerBar: View {
                             .background {
                                 ZStack {
                                     Capsule()
-                                        .fill(Color(.secondarySystemGroupedBackground))
+                                        .fill(Color(uiColor: .secondarySystemGroupedBackground))
                                     Capsule()
                                         .fill(needsConfiguration ? Color.orange.opacity(0.12) : Color.accentColor.opacity(0.06))
                                 }
@@ -3213,6 +3078,7 @@ private struct LCAgentComposerBar: View {
                                     )
                             }
                             .frame(minHeight: 44)
+                            .fixedSize(horizontal: true, vertical: false)
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
@@ -3265,6 +3131,7 @@ private struct LCAgentComposerBar: View {
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(isDisabled ? Color.secondary : Color.primary)
                                     .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
 
                                 Image(systemName: "chevron.up.chevron.down")
                                     .font(.caption2.weight(.semibold))
@@ -3276,7 +3143,7 @@ private struct LCAgentComposerBar: View {
                             .background {
                                 ZStack {
                                     Capsule()
-                                        .fill(Color(.secondarySystemGroupedBackground))
+                                        .fill(Color(uiColor: .secondarySystemGroupedBackground))
                                     if !isDisabled {
                                         Capsule()
                                             .fill(Color.purple.opacity(isAuto ? 0.11 : 0.08))
@@ -3293,6 +3160,7 @@ private struct LCAgentComposerBar: View {
                                     )
                             }
                             .frame(minHeight: 44)
+                            .fixedSize(horizontal: true, vertical: false)
                             .contentShape(Capsule())
                         }
                         .fixedSize(horizontal: true, vertical: false)
@@ -3323,12 +3191,14 @@ private struct LCAgentComposerBar: View {
                                     .font(.caption.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(usageRatio >= 0.75 ? usageTint : Color.primary)
                                     .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
 
                                 if lastTurnCacheHitPercent > 0 {
                                     Text("· \(lastTurnCacheHitPercent)%")
                                         .font(.caption2.weight(.semibold).monospacedDigit())
                                         .foregroundStyle(.green)
                                         .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .accessibilityHidden(true)
                                 }
                             }
@@ -3337,7 +3207,7 @@ private struct LCAgentComposerBar: View {
                             .background {
                                 ZStack {
                                     Capsule()
-                                        .fill(Color(.secondarySystemGroupedBackground))
+                                        .fill(Color(uiColor: .secondarySystemGroupedBackground))
                                     if usageRatio >= 0.75 {
                                         Capsule()
                                             .fill(usageTint.opacity(0.12))
@@ -3352,6 +3222,7 @@ private struct LCAgentComposerBar: View {
                                     )
                             }
                             .frame(minHeight: 44)
+                            .fixedSize(horizontal: true, vertical: false)
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
@@ -3451,6 +3322,7 @@ private struct LCAgentComposerBar: View {
                     }
                     .padding(.horizontal, 14)
                 }
+                .scrollIndicators(.hidden)
 
                 // Real-time Hz Voice Waveform strip while dictating
                 if isRecordingVoice && !isStartingVoice {
@@ -3678,7 +3550,7 @@ private struct LCAgentQuickContextPill: View {
             .padding(.vertical, 7)
             .background {
                 Capsule()
-                    .fill(isSelected ? Color.accentColor.opacity(0.16) : Color(.secondarySystemGroupedBackground))
+                    .fill(isSelected ? Color.accentColor.opacity(0.16) : Color(uiColor: .secondarySystemGroupedBackground))
             }
             .overlay {
                 Capsule()

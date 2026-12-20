@@ -23,7 +23,7 @@ struct LCBuilderFileTabStrip: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal) {
                 HStack(spacing: 6) {
                     ForEach(openFiles, id: \.self) { path in
                         tabChip(for: path)
@@ -36,6 +36,7 @@ struct LCBuilderFileTabStrip: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
             }
+            .scrollIndicators(.hidden)
 
             Divider().frame(height: 20)
 
@@ -49,7 +50,7 @@ struct LCBuilderFileTabStrip: View {
             .foregroundStyle(.secondary)
             .accessibilityLabel("New File")
         }
-        .background(Color(.secondarySystemBackground))
+        .background(Color(uiColor: .secondarySystemBackground))
     }
 
     private func tabChip(for path: String) -> some View {
@@ -83,22 +84,24 @@ struct LCBuilderFileTabStrip: View {
             if isActive && openFiles.count > 1 {
                 Button { onCloseFile(path) } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 16, height: 16)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .padding(6)
+                        .frame(minWidth: 28, minHeight: 28)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close \(displayName)")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.leading, 10)
+        .padding(.trailing, (isActive && openFiles.count > 1) ? 4 : 10)
+        .padding(.vertical, (isActive && openFiles.count > 1) ? 2 : 6)
         .background {
-            Capsule().fill(isActive ? Color(.systemBackground) : Color(.tertiarySystemFill).opacity(0.65))
+            Capsule().fill(isActive ? Color(uiColor: .systemBackground) : Color(uiColor: .tertiarySystemFill).opacity(0.65))
         }
         .overlay {
-            if isActive { Capsule().strokeBorder(Color(.separator).opacity(0.45), lineWidth: 0.5) }
+            if isActive { Capsule().strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5) }
         }
         .contextMenu {
             if isDirty {
@@ -265,7 +268,7 @@ struct LCBuilderMiniIssuesBar: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8))
+                                .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8))
                             }
                             .buttonStyle(.plain)
                         }
@@ -275,6 +278,6 @@ struct LCBuilderMiniIssuesBar: View {
                 .frame(maxHeight: 150)
             }
         }
-        .background(Color(.secondarySystemBackground))
+        .background(Color(uiColor: .secondarySystemBackground))
     }
 }

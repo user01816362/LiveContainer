@@ -63,12 +63,14 @@ struct LCPackageModulesSectionView: View {
                     HStack(spacing: 6) {
                         Text(item.displayName)
                             .font(.subheadline.weight(.semibold))
-                        Text(item.kind.badgeText)
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.tint.opacity(0.14), in: Capsule())
-                            .foregroundStyle(.tint)
+                            .lineLimit(1)
+                        LCStatusPill(
+                            text: item.kind.badgeText,
+                            tint: .accentColor,
+                            font: .caption2.weight(.bold),
+                            horizontalPadding: 6,
+                            verticalPadding: 2
+                        )
                     }
                     Text("\(item.sourceLabel) · \(item.payloadCount) binary · \(item.formattedSize)")
                         .font(.caption)
@@ -172,14 +174,15 @@ struct LCLiveContainerModulePickerSheet: View {
                                             .foregroundStyle(isAlreadyQueued ? AnyShapeStyle(.secondary) : (isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.tertiary)))
                                         Text(cleanName)
                                             .foregroundStyle(isAlreadyQueued ? .secondary : .primary)
+                                            .lineLimit(1)
                                         Spacer()
                                         if isDisabledInLC {
-                                            Text("Disabled")
-                                                .font(.caption2.weight(.semibold))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Color.orange.opacity(0.14), in: Capsule())
-                                                .foregroundStyle(.orange)
+                                            LCStatusPill(
+                                                text: "Disabled",
+                                                tint: .orange,
+                                                horizontalPadding: 6,
+                                                verticalPadding: 2
+                                            )
                                         }
                                         if isAlreadyQueued {
                                             Text("Added")

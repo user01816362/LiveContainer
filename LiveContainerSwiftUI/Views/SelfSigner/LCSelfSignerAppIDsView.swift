@@ -129,12 +129,7 @@ struct LCSelfSignerAppIDsView: View {
                                 .lineLimit(1)
                             Spacer(minLength: 4)
                             if appID.isWildcard {
-                                Text("Wildcard")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.blue)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(Color.blue.opacity(0.14), in: Capsule())
+                                LCStatusPill(text: "Wildcard", tint: .blue)
                             }
                         }
 

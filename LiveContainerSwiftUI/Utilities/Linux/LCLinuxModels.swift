@@ -215,6 +215,17 @@ enum LCLinuxSoftwarePreset: String, CaseIterable, Identifiable, Codable, Hashabl
         }
     }
 
+    var shortDisplayName: String {
+        switch self {
+        case .minimal:
+            return "Minimal"
+        case .devGitHub:
+            return "Dev + GH"
+        case .fullPolyglot:
+            return "Full Stack"
+        }
+    }
+
     var subtitle: String {
         switch self {
         case .minimal:

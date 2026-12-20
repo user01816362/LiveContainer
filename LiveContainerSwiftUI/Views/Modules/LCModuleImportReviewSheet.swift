@@ -87,7 +87,7 @@ struct LCModuleImportReviewSheet: View {
                         Section("Existing File Conflicts") {
                             Picker("When a file exists", selection: $conflictPolicy) {
                                 ForEach(LCModuleConflictPolicy.allCases) { policy in
-                                    Text(policy.title).tag(policy)
+                                    Text(conflictSegmentTitle(for: policy)).tag(policy)
                                 }
                             }
                             .pickerStyle(.segmented)
@@ -108,6 +108,7 @@ struct LCModuleImportReviewSheet: View {
                     }
                 }
             }
+            .scrollBounceBehavior(.basedOnSize)
             .overlay {
                 if isSearching && filteredPayloads.isEmpty {
                     ContentUnavailableView.search(text: searchText)
@@ -175,15 +176,10 @@ struct LCModuleImportReviewSheet: View {
                     }
                 }
             }
-            .alert("lc.common.error".loc, isPresented: Binding(
-                get: { installError != nil },
-                set: { if !$0 { installError = nil } }
-            )) {
-                Button("lc.common.ok".loc) {
-                    installError = nil
-                }
-            } message: {
-                Text(installError ?? "")
+            .alert("lc.common.error".loc, item: $installError) { _ in
+                Button("lc.common.ok".loc, role: .cancel) {}
+            } message: { message in
+                Text(message)
             }
         }
     }
@@ -309,13 +305,25 @@ struct LCModuleImportReviewSheet: View {
         }
     }
 
+    private func conflictSegmentTitle(for policy: LCModuleConflictPolicy) -> String {
+        switch policy {
+        case .overwrite:
+            return "Overwrite"
+        case .keepBoth:
+            return "Keep Both"
+        case .skip:
+            return "Skip"
+        }
+    }
+
     private func badgePill(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption2.weight(.medium))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.14), in: Capsule())
-            .foregroundStyle(color)
+        LCStatusPill(
+            text: text,
+            tint: color,
+            font: .caption2.weight(.medium),
+            horizontalPadding: 6,
+            verticalPadding: 2
+        )
     }
 
     @MainActor

@@ -91,10 +91,10 @@ struct LCMultitaskSettingView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         Text("lc.settings.dockWidth".loc)
-                            .foregroundColor(.primary)
+                            .foregroundStyle(.primary)
                         Spacer()
                         Text("\(Int(dockWidth))px")
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                             .font(.caption)
                     }
                     Slider(value: $dockWidth, in: 20...120) {
@@ -118,10 +118,10 @@ struct LCMultitaskSettingView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             Text("lc.settings.autoHideDockDelay".loc)
-                                .foregroundColor(.primary)
+                                .foregroundStyle(.primary)
                             Spacer()
                             Text("\(Int(autoHideDockDelay))s")
-                                .foregroundColor(.secondary)
+                                .foregroundStyle(.secondary)
                                 .font(.caption)
                         }
                         Slider(value: $autoHideDockDelay, in: 1...10, step: 1) {

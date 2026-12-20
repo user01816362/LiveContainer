@@ -138,23 +138,7 @@ struct LCLinuxSystemsTab: View {
                     .accessibilityLabel("Add Linux System")
                 }
             }
-            .overlay(alignment: .bottom) {
-                if let statusToast {
-                    Text(statusToast)
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .glassEffect(.regular, in: .capsule)
-                        .padding(.bottom, 12)
-                        .transition(.opacity)
-                }
-            }
-            .task(id: statusToast) {
-                guard statusToast != nil else { return }
-                try? await Task.sleep(for: .seconds(2.4))
-                guard !Task.isCancelled else { return }
-                statusToast = nil
-            }
+            .lcToast(message: $statusToast, duration: .seconds(2.4))
             .sheet(item: $installingDistro) { distro in
                 LCLinuxInstallDistroSheet(
                     distro: distro,
@@ -264,15 +248,11 @@ struct LCLinuxSystemsTab: View {
                     HStack(spacing: 6) {
                         Text(container.name)
                             .font(.headline)
-                        Text(isThisRunning ? "Running" : "Stopped")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .foregroundStyle(isThisRunning ? Color.green : Color.secondary)
-                            .background(
-                                (isThisRunning ? Color.green : Color.secondary).opacity(0.14),
-                                in: Capsule()
-                            )
+                            .lineLimit(1)
+                        LCStatusPill(
+                            text: isThisRunning ? "Running" : "Stopped",
+                            tint: isThisRunning ? .green : .secondary
+                        )
                     }
 
                     Text("\(container.distro.displayName) · \(container.softwarePreset.displayName)")
@@ -288,49 +268,61 @@ struct LCLinuxSystemsTab: View {
             }
 
             HStack(spacing: 8) {
-                if isThisRunning {
-                    Button {
-                        onOpenTerminal()
-                    } label: {
-                        Label("Terminal", systemImage: "terminal")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        if isThisRunning {
+                            Button {
+                                onOpenTerminal()
+                            } label: {
+                                Label("Terminal", systemImage: "terminal")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
 
-                    Button {
-                        restartContainer()
-                    } label: {
-                        Label("Restart", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isRuntimeBusy)
+                            Button {
+                                restartContainer()
+                            } label: {
+                                Label("Restart", systemImage: "arrow.clockwise")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isRuntimeBusy)
 
-                    Button(role: .destructive) {
-                        guard !isRuntimeBusy else { return }
-                        Task { await linuxManager.stopOS() }
-                    } label: {
-                        Label("Stop", systemImage: "stop.fill")
-                            .font(.caption.weight(.semibold))
+                            Button(role: .destructive) {
+                                guard !isRuntimeBusy else { return }
+                                Task { await linuxManager.stopOS() }
+                            } label: {
+                                Label("Stop", systemImage: "stop.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isRuntimeBusy)
+                        } else {
+                            Button {
+                                startContainer(container)
+                            } label: {
+                                Label("Start", systemImage: "play.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(isRuntimeBusy)
+                        }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isRuntimeBusy)
-                } else {
-                    Button {
-                        startContainer(container)
-                    } label: {
-                        Label("Start", systemImage: "play.fill")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(isRuntimeBusy)
+                    .padding(.vertical, 1)
                 }
-
-                Spacer()
+                .scrollIndicators(.hidden)
 
                 Menu {
                     Button("Configure…", systemImage: "slider.horizontal.3") {
@@ -348,6 +340,8 @@ struct LCLinuxSystemsTab: View {
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .font(.title3)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .disabled(isRuntimeBusy)
                 .accessibilityLabel("Options for \(container.name)")
@@ -362,15 +356,19 @@ struct LCLinuxSystemsTab: View {
         Section {
             Picker("Software Preset", selection: $selectedPreset) {
                 ForEach(LCLinuxSoftwarePreset.allCases) { preset in
-                    Text(preset.displayName).tag(preset)
+                    Text(preset.shortDisplayName).tag(preset)
                 }
             }
             .pickerStyle(.segmented)
             .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
 
-            Text(selectedPreset.subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(selectedPreset.displayName)
+                    .font(.subheadline.weight(.semibold))
+                Text(selectedPreset.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             ForEach(catalogDistros) { distro in
                 catalogRow(distro)
@@ -390,20 +388,23 @@ struct LCLinuxSystemsTab: View {
                 .frame(width: 28)
 
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(distro.displayName)
-                        .font(.body.weight(.semibold))
-                    if let badge = distro.recommendedBadge, !badge.isEmpty {
-                        Text(badge)
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .foregroundStyle(distro == .alpine ? Color.green : Color.blue)
-                            .background(
-                                (distro == .alpine ? Color.green : Color.blue).opacity(0.14),
-                                in: Capsule()
-                            )
-                            .lineLimit(1)
+                Text(distro.displayName)
+                    .font(.body.weight(.semibold))
+                    .lineLimit(1)
+
+                if let badge = distro.recommendedBadge, !badge.isEmpty {
+                    let tint: Color = distro == .alpine ? .green : .blue
+                    let parts = badge.components(separatedBy: " · ")
+                    if parts.count >= 2 {
+                        HStack(spacing: 6) {
+                            LCStatusPill(text: parts[0], tint: tint)
+                            Text(parts.dropFirst().joined(separator: " · "))
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(tint)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        LCStatusPill(text: badge, tint: tint)
                     }
                 }
 
@@ -425,6 +426,8 @@ struct LCLinuxSystemsTab: View {
             } label: {
                 Text("Get")
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize()
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -750,11 +753,13 @@ private struct LCLinuxContainerConfigSheet: View {
                                     HStack(spacing: 6) {
                                         Text(mount.label)
                                             .font(.subheadline.weight(.medium))
-                                        Text(mount.readOnly ? "RO" : "RW")
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(Color.secondary.opacity(0.16), in: Capsule())
+                                            .lineLimit(1)
+                                        LCStatusPill(
+                                            text: mount.readOnly ? "RO" : "RW",
+                                            tint: .secondary,
+                                            horizontalPadding: 5,
+                                            verticalPadding: 1.5
+                                        )
                                     }
                                     Text(mount.guestPath)
                                         .font(.system(.caption2, design: .monospaced))
@@ -780,8 +785,12 @@ private struct LCLinuxContainerConfigSheet: View {
                         .pickerStyle(.segmented)
                         .frame(width: 110)
 
-                        Button("Forward") {
+                        Button {
                             addPortForward()
+                        } label: {
+                            Text("Forward")
+                                .lineLimit(1)
+                                .fixedSize()
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
@@ -841,6 +850,7 @@ private struct LCLinuxContainerConfigSheet: View {
                     Text("Forwarded TCP/UDP ports are reachable on localhost from iOS apps and Safari while this Linux OS is running.")
                 }
             }
+            .scrollBounceBehavior(.basedOnSize)
             .navigationTitle("Configure \(draft.name)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -448,6 +448,7 @@ struct LCAgentRichDiffView: View {
     @State private var copiedDiff = false
     @State private var highlightedLines: [Int: AttributedString] = [:]
     @State private var highlightedKey: String = ""
+    @State private var scrollViewportWidth: CGFloat = 0
 
     private static func stableContentFingerprint(_ text: String) -> UInt64 {
         var hash: UInt64 = 14_695_981_039_346_656_037
@@ -504,13 +505,20 @@ struct LCAgentRichDiffView: View {
                 Divider()
             }
 
-            ScrollView(.horizontal, showsIndicators: true) {
-                LazyVStack(alignment: .leading, spacing: 0) {
+            ScrollView(.horizontal) {
+                VStack(alignment: .leading, spacing: 0) {
                     ForEach(visibleRows) { row in
                         diffRowView(row: row, gutterWidth: gutterWidth)
                     }
                 }
+                .frame(minWidth: scrollViewportWidth, alignment: .leading)
                 .padding(.vertical, 4)
+            }
+            .scrollIndicators(.visible)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { newWidth in
+                scrollViewportWidth = newWidth
             }
             .textSelection(.enabled)
 
@@ -569,7 +577,7 @@ struct LCAgentRichDiffView: View {
         .clipShape(RoundedRectangle(cornerRadius: showsHeader ? 14 : 10, style: .continuous))
         .background {
             RoundedRectangle(cornerRadius: showsHeader ? 14 : 10, style: .continuous)
-                .fill(Color(.tertiarySystemGroupedBackground))
+                .fill(Color(uiColor: .tertiarySystemGroupedBackground))
         }
         .overlay {
             RoundedRectangle(cornerRadius: showsHeader ? 14 : 10, style: .continuous)
@@ -741,6 +749,8 @@ struct LCAgentRichDiffView: View {
             Text(row.content)
                 .font(.caption2.monospaced().weight(.semibold))
                 .foregroundStyle(.tint)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 3.5)
@@ -750,6 +760,8 @@ struct LCAgentRichDiffView: View {
             Text(row.content)
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 2)
@@ -812,6 +824,8 @@ struct LCAgentRichDiffView: View {
                 }
                 .font(.caption2.monospaced())
                 .foregroundStyle(.primary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.trailing, 12)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

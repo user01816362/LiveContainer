@@ -4,7 +4,7 @@
 //
 //  Unified Liquid Glass Agent & Organized Binary Dumps Hub.
 //  Standalone project building & IDE workflows live in LCBuilderHubView
-//  and are reachable via the Builder toolbar button or edited-file links.
+//  and are reachable via the Agent overflow menu or edited-file links.
 //
 
 import SwiftUI
@@ -69,17 +69,8 @@ struct LCStudioHubView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(maxWidth: 200)
+                    .frame(maxWidth: 164)
                     .accessibilityLabel("Studio Section")
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        sharedModel.openBuilder(tab: sharedModel.activeBuilderTab)
-                    } label: {
-                        Label("Builder", systemImage: "hammer")
-                    }
-                    .accessibilityLabel("Open Builder")
                 }
             }
         }

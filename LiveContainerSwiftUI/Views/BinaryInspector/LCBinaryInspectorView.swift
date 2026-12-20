@@ -647,6 +647,8 @@ private struct LCBinaryDumpSavedBanner: View {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.semibold))
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
@@ -664,6 +666,8 @@ private struct LCBinaryDumpSavedBanner: View {
                     Button(action: onDismiss) {
                         Image(systemName: "xmark")
                             .font(.caption2.weight(.semibold))
+                            .frame(minWidth: 36, minHeight: 36)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
@@ -752,23 +756,54 @@ private struct LCBinaryInspectorControlBar: View {
                             HStack(spacing: 4) {
                                 Text(selectedSlice?.architectureName ?? "Slice")
                                     .font(.caption.monospaced().weight(.semibold))
+                                    .lineLimit(1)
                                 Image(systemName: "chevron.up.chevron.down")
                                     .font(.caption2)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                         }
                         .buttonStyle(.glass)
+                        .layoutPriority(1)
                     }
                 }
             }
 
-            Picker("Section", selection: $activeTab) {
-                ForEach(LCBinaryInspectorTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
+            ScrollView(.horizontal) {
+                GlassEffectContainer(spacing: 6) {
+                    HStack(spacing: 6) {
+                        ForEach(LCBinaryInspectorTab.allCases) { tab in
+                            let isSelected = activeTab == tab
+                            Button {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                    activeTab = tab
+                                }
+                            } label: {
+                                Text(tab.rawValue)
+                                    .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .frame(minHeight: 36)
+                                    .contentShape(Capsule())
+                                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                                    .glassEffect(
+                                        isSelected
+                                            ? .regular.tint(.accentColor.opacity(0.22)).interactive()
+                                            : .regular.interactive(),
+                                        in: .capsule
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
+                    }
+                    .padding(.vertical, 2)
                 }
             }
-            .pickerStyle(.segmented)
+            .scrollIndicators(.hidden)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)

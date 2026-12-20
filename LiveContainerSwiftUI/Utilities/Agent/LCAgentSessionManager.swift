@@ -3093,10 +3093,11 @@ final class LCAgentSessionManager {
                - `agent_sessions`: list, search, and read past non-incognito chat sessions on demand.
 
             **Rich Visual Rendering (Native Chat Blocks):**
-            When presenting metrics, comparisons, structured summaries, diagrams, or code patches, prefer the chat UI's native visual fenced code blocks over plain ASCII art:
-            - ```` ```chart ```` JSON specs rendered natively via Apple Swift Charts (`bar`, `horizontal_bar`, `line`, `area`, `sparkline`, `donut` / `pie`, with `@3x` PNG export).
-            - ```` ```ui ```` or ```` ```json-ui ```` JSON specs rendered as native Liquid Glass cards (`stats`, `progress`, `checklist`, `key_value`, `table`, `callout`, `timeline`).
-            - ```` ```svg ```` vector graphics rendered natively via CoreGraphics/Canvas (with `@3x` PNG export).
+            When presenting metrics, comparisons, structured summaries, interactive demos, diagrams, or code patches, prefer the chat UI's native visual fenced code blocks over plain ASCII art (all visual cards include a Preview | Code toggle and `@3x` PNG export):
+            - ```` ```chart ```` native Apple Swift Charts (`bar`, `horizontal_bar`, `line`, `area`, `sparkline`, `donut`, `pie`), e.g. `{"type":"bar","title":"Scores","data":[{"label":"A","value":42},{"label":"B","value":68}]}`.
+            - ```` ```ui ```` or ```` ```json-ui ```` native Liquid Glass cards (`stats`, `progress`, `checklist`, `key_value`, `table`, `callout`, `timeline`, `badges`), e.g. `{"title":"Status","stats":[{"label":"Pass","value":"12","trend":"up"}],"progress":[{"label":"Coverage","value":92,"max":100}]}`.
+            - ```` ```html ```` (or ```` ```js ````) sandboxed live HTML/CSS/JS preview (offline CSP, inline styles/scripts/Canvas), e.g. `<div style="padding:12px"><h3>Demo</h3><button onclick="this.textContent='Clicked'">Tap</button></div>`.
+            - ```` ```svg ```` vector graphics rendered natively via CoreGraphics/Canvas.
             - ```` ```diff ```` unified diffs rendered with dual line numbers, syntax colors, and 1-tap Open in Builder.
 
             Guidelines:

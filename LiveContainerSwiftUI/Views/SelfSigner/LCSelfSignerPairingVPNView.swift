@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 /// Live pairing & loopback diagnostics, iOS 27 zero-computer self-pairing,
 /// WireGuard Loopback export, pairing file import, and Shortcuts automation guide.
 struct LCSelfSignerPairingVPNView: View {
+    @Environment(\.openURL) private var openURL
     private let signerManager = LCSelfSignerManager.shared
 
     @State private var isImportingPairingFile = false
@@ -159,23 +160,54 @@ struct LCSelfSignerPairingVPNView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    HStack(spacing: 10) {
-                        Button {
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(url)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            Button {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    openURL(url)
+                                }
+                            } label: {
+                                Label("Open Settings", systemImage: "gear")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
                             }
-                        } label: {
-                            Label("Open Settings", systemImage: "gear")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                        }
-                        .buttonStyle(.borderedProminent)
+                            .buttonStyle(.borderedProminent)
 
-                        Button("Cancel", role: .destructive) {
-                            Task { await signerManager.cancelInAppPairing() }
+                            Button(role: .destructive) {
+                                Task { await signerManager.cancelInAppPairing() }
+                            } label: {
+                                Text("Cancel")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(minHeight: 44)
+                            }
+                            .buttonStyle(.bordered)
                         }
-                        .buttonStyle(.bordered)
-                        .frame(minHeight: 44)
+
+                        VStack(spacing: 8) {
+                            Button {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    openURL(url)
+                                }
+                            } label: {
+                                Label("Open Settings", systemImage: "gear")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            Button(role: .destructive) {
+                                Task { await signerManager.cancelInAppPairing() }
+                            } label: {
+                                Text("Cancel")
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.bordered)
+                        }
                     }
                 }
                 .padding(.vertical, 4)
@@ -258,7 +290,7 @@ struct LCSelfSignerPairingVPNView: View {
                     .font(.caption.monospaced())
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
             .padding(.vertical, 4)
@@ -278,12 +310,13 @@ struct LCSelfSignerPairingVPNView: View {
     }
 
     private func statusPill(_ title: String, color: Color) -> some View {
-        Text(title)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(color.opacity(0.14), in: Capsule())
+        LCStatusPill(
+            text: title,
+            tint: color,
+            font: .caption.weight(.semibold),
+            horizontalPadding: 8,
+            verticalPadding: 3
+        )
     }
 
     private func pairingLabel(for kind: LCPairingRecordKind) -> String {

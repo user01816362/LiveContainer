@@ -13,7 +13,7 @@ import SwiftUI
 private enum LCDebugRuntimeSubTab: String, CaseIterable, Identifiable {
     case dylibs = "Dylibs"
     case classes = "ObjC"
-    case attach = "Attach / Info"
+    case attach = "Attach"
 
     var id: String { rawValue }
 }
@@ -83,6 +83,10 @@ struct LCDebugRuntimePanel: View {
 
                 Toggle("App Only", isOn: $hideSystemDylibs)
                     .font(.caption2.bold())
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
                     .toggleStyle(.button)
                     .controlSize(.mini)
             }
@@ -147,8 +151,15 @@ struct LCDebugRuntimePanel: View {
                 .padding(.vertical, 5)
                 .background(Color.white.opacity(0.08), in: .rect(cornerRadius: 10))
 
-                Button("Search") {
+                Button {
                     Task { await manager.searchObjCClasses(query: classSearch) }
+                } label: {
+                    Text("Search")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6)
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.glass)
                 .controlSize(.mini)
@@ -196,8 +207,15 @@ struct LCDebugRuntimePanel: View {
                                 .font(.caption.monospaced())
                                 .textSelection(.enabled)
                             Spacer()
-                            Button("Copy Frida") {
+                            Button {
                                 onCopyWithFeedback(info.fridaAttachCmd, "Copied Frida Command")
+                            } label: {
+                                Text("Copy Frida")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 6)
+                                    .frame(minWidth: 36, minHeight: 36)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.glass)
                             .controlSize(.mini)
@@ -207,8 +225,15 @@ struct LCDebugRuntimePanel: View {
                                 .font(.caption.monospaced())
                                 .textSelection(.enabled)
                             Spacer()
-                            Button("Copy LLDB") {
+                            Button {
                                 onCopyWithFeedback(info.lldbCmd, "Copied LLDB Command")
+                            } label: {
+                                Text("Copy LLDB")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 6)
+                                    .frame(minWidth: 36, minHeight: 36)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.glass)
                             .controlSize(.mini)
@@ -342,6 +367,8 @@ struct LCDebugSandboxPanel: View {
                     Task { await manager.loadSandbox() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.glass)
                 .controlSize(.mini)

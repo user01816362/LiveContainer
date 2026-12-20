@@ -77,23 +77,8 @@ struct LCBuilderSDKsTab: View {
                 SafariView(url: .constant(Self.appleDownloadsURL)).ignoresSafeArea()
             }
             .alert("SDK Manager", item: $alertMessage) { _ in Button("OK", role: .cancel) {} } message: { Text($0) }
-            .overlay(alignment: .bottom) {
-                if let statusToast {
-                    Text(statusToast)
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .glassEffect(.regular, in: .capsule)
-                        .padding(.bottom, 12)
-                        .transition(.opacity)
-                }
-            }
+            .lcToast(message: $statusToast, duration: .seconds(2.2))
             .onAppear { sdkManager.reloadSDKs() }
-            .task(id: statusToast) {
-                guard statusToast != nil else { return }
-                try? await Task.sleep(for: .seconds(2.2))
-                statusToast = nil
-            }
             .task(id: copiedSliceScript) {
                 guard copiedSliceScript else { return }
                 try? await Task.sleep(for: .seconds(2.2))
@@ -185,11 +170,16 @@ struct LCBuilderSDKsTab: View {
                         } label: {
                             Label(sdkManager.isDownloadPaused ? "Resume" : "Pause", systemImage: sdkManager.isDownloadPaused ? "play.fill" : "pause.fill")
                                 .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(.bordered).controlSize(.small)
 
                         Button(role: .destructive) { sdkManager.cancelImport() } label: {
-                            Label("Cancel", systemImage: "xmark").font(.caption.weight(.semibold))
+                            Label("Cancel", systemImage: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .buttonStyle(.bordered).controlSize(.small)
                     }
@@ -523,15 +513,21 @@ private struct LCBuilderOnlineSDKCandidateRow: View {
     @ViewBuilder
     private var downloadButton: some View {
         if isInstalled {
-            Button("Reinstall", action: onDownload)
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.glass)
-                .controlSize(.small)
-                .disabled(isTransferActive)
+            Button(action: onDownload) {
+                Text("Reinstall")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
+            .disabled(isTransferActive)
         } else {
             Button(action: onDownload) {
                 Label("Download", systemImage: "arrow.down.circle.fill")
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(.glassProminent)
             .controlSize(.small)

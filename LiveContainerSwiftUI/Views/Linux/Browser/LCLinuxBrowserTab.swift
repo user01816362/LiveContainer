@@ -56,6 +56,7 @@ private struct LCLinuxWebViewHost: UIViewRepresentable {
 // MARK: - Main Browser Tab View
 
 struct LCLinuxBrowserTab: View {
+    @Environment(\.openURL) private var openURL
     @EnvironmentObject private var sharedModel: SharedModel
     let onDismissHub: () -> Void
 
@@ -134,7 +135,7 @@ struct LCLinuxBrowserTab: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .background(Color(.systemBackground))
+            .background(Color(uiColor: .systemBackground))
         }
         .overlay(alignment: .bottom) {
             if let notice = browserManager.noticeMessage, !notice.isEmpty {
@@ -243,7 +244,8 @@ struct LCLinuxBrowserTab: View {
                     Button(action: onDismissHub) {
                         Image(systemName: "xmark")
                             .font(.system(size: 14, weight: .semibold))
-                            .frame(width: 34, height: 34)
+                            .frame(minWidth: 38, minHeight: 38)
+                            .contentShape(Circle())
                             .glassEffect(.regular.interactive(), in: .circle)
                     }
                     .buttonStyle(.plain)
@@ -256,7 +258,8 @@ struct LCLinuxBrowserTab: View {
                     } label: {
                         Image(systemName: "sparkles")
                             .font(.system(size: 14, weight: .semibold))
-                            .frame(width: 34, height: 34)
+                            .frame(minWidth: 38, minHeight: 38)
+                            .contentShape(Circle())
                             .glassEffect(.regular.interactive(), in: .circle)
                     }
                     .buttonStyle(.plain)
@@ -273,8 +276,9 @@ struct LCLinuxBrowserTab: View {
                         browserManager.goBack()
                     } label: {
                         Image(systemName: "chevron.backward")
-                            .font(.system(size: 13, weight: .semibold))
-                            .frame(width: 32, height: 30)
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(minWidth: 40, minHeight: 38)
+                            .contentShape(Rectangle())
                             .glassEffect(.regular.interactive(), in: .capsule)
                     }
                     .buttonStyle(.plain)
@@ -286,8 +290,9 @@ struct LCLinuxBrowserTab: View {
                         browserManager.goForward()
                     } label: {
                         Image(systemName: "chevron.forward")
-                            .font(.system(size: 13, weight: .semibold))
-                            .frame(width: 32, height: 30)
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(minWidth: 40, minHeight: 38)
+                            .contentShape(Rectangle())
                             .glassEffect(.regular.interactive(), in: .capsule)
                     }
                     .buttonStyle(.plain)
@@ -303,9 +308,11 @@ struct LCLinuxBrowserTab: View {
                                 .font(.system(size: 12, weight: .semibold))
                             Text(activeTab?.userAgentMode.displayName ?? "Mobile")
                                 .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
                         }
-                        .padding(.horizontal, 9)
-                        .frame(height: 30)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 38)
+                        .contentShape(Rectangle())
                         .glassEffect(
                             activeTab?.userAgentMode == .desktop
                                 ? .regular.tint(.accentColor.opacity(0.22)).interactive()
@@ -322,8 +329,9 @@ struct LCLinuxBrowserTab: View {
                         browserManager.newTab(urlString: nil, select: true)
                     } label: {
                         Image(systemName: "plus")
-                            .font(.system(size: 13, weight: .semibold))
-                            .frame(width: 32, height: 30)
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(minWidth: 40, minHeight: 38)
+                            .contentShape(Rectangle())
                             .glassEffect(.regular.interactive(), in: .capsule)
                     }
                     .buttonStyle(.plain)
@@ -364,8 +372,10 @@ struct LCLinuxBrowserTab: View {
                     addressText = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
+                        .font(.system(size: 15))
                         .foregroundStyle(.secondary)
+                        .frame(minWidth: 38, minHeight: 38)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear Address")
@@ -379,16 +389,18 @@ struct LCLinuxBrowserTab: View {
                 }
             } label: {
                 Image(systemName: isLoading ? "xmark" : "arrow.clockwise")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
+                    .frame(minWidth: 38, minHeight: 38)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled((tab?.urlString.isEmpty ?? true) && !isLoading)
             .accessibilityLabel(isLoading ? "Stop Loading" : "Reload")
         }
-        .padding(.horizontal, 10)
-        .frame(height: 36)
+        .padding(.leading, 10)
+        .padding(.trailing, 2)
+        .frame(minHeight: 38)
         .glassEffect(.regular.interactive(), in: .capsule)
         .overlay(alignment: .bottom) {
             if isLoading {
@@ -451,8 +463,9 @@ struct LCLinuxBrowserTab: View {
                         .background(Color.red, in: Capsule())
                 }
             }
-            .padding(.horizontal, 9)
-            .frame(height: 30)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 38)
+            .contentShape(Rectangle())
             .foregroundStyle(showDevTools ? Color.accentColor : Color.primary)
             .glassEffect(
                 showDevTools
@@ -504,7 +517,7 @@ struct LCLinuxBrowserTab: View {
             if let url = currentShareURL {
                 if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
                     Button {
-                        UIApplication.shared.open(url)
+                        openURL(url)
                     } label: {
                         Label("Open in Safari", systemImage: "safari")
                     }
@@ -527,7 +540,8 @@ struct LCLinuxBrowserTab: View {
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 14, weight: .semibold))
-                .frame(width: 34, height: 34)
+                .frame(minWidth: 38, minHeight: 38)
+                .contentShape(Circle())
                 .glassEffect(.regular.interactive(), in: .circle)
         }
         .accessibilityLabel("Browser Menu")
@@ -536,7 +550,7 @@ struct LCLinuxBrowserTab: View {
     // MARK: - Localhost Loopback Pills & Multi-Tab Strip
 
     private var loopbackAndTabsStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             GlassEffectContainer(spacing: 6) {
                 HStack(spacing: 6) {
                     ForEach(forwardedTCPPorts, id: \.self) { port in
@@ -573,8 +587,9 @@ struct LCLinuxBrowserTab: View {
                             browserManager.newTab(urlString: nil, select: true)
                         } label: {
                             Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .bold))
-                                .frame(width: 26, height: 26)
+                                .font(.system(size: 12, weight: .bold))
+                                .frame(minWidth: 36, minHeight: 36)
+                                .contentShape(Circle())
                                 .glassEffect(.regular.interactive(), in: .circle)
                         }
                         .buttonStyle(.plain)
@@ -586,6 +601,7 @@ struct LCLinuxBrowserTab: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
         }
+        .scrollIndicators(.hidden)
         .background(.bar)
     }
 
@@ -616,9 +632,10 @@ struct LCLinuxBrowserTab: View {
                 browserManager.closeTab(id: tab.id)
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(.secondary)
-                    .padding(3)
+                    .frame(minWidth: 28, minHeight: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Close tab \(tab.displayTitle)")
@@ -654,8 +671,11 @@ struct LCLinuxBrowserTab: View {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss Error")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
@@ -796,7 +816,7 @@ struct LCLinuxBrowserTab: View {
             }
             .padding(16)
         }
-        .background(Color(.systemBackground))
+        .background(Color(uiColor: .systemBackground))
     }
 
     // MARK: - Actions & JS Dialog Helpers

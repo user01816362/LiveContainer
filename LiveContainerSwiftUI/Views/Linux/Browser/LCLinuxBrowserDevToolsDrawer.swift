@@ -31,10 +31,10 @@ struct LCLinuxBrowserDevToolsDrawer: View {
         VStack(spacing: 0) {
             Divider()
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Picker("DevTools Panel", selection: $selectedTab) {
                     ForEach(LCBrowserDevToolsTab.allCases) { panel in
-                        Text(segmentTitle(for: panel)).tag(panel)
+                        Text(panel.rawValue).tag(panel)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -44,8 +44,9 @@ struct LCLinuxBrowserDevToolsDrawer: View {
                         copyCurrentPanel()
                     } label: {
                         Image(systemName: copiedFeedback ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 28, height: 28)
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(minWidth: 36, minHeight: 36)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -56,8 +57,9 @@ struct LCLinuxBrowserDevToolsDrawer: View {
                     clearCurrentPanel()
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 28, height: 28)
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -65,8 +67,9 @@ struct LCLinuxBrowserDevToolsDrawer: View {
 
                 Button(action: onClose) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .bold))
-                        .frame(width: 28, height: 28)
+                        .font(.system(size: 13, weight: .bold))
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -89,19 +92,7 @@ struct LCLinuxBrowserDevToolsDrawer: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(.ultraThinMaterial)
         .glassEffect(.regular, in: .rect(cornerRadius: 0))
-    }
-
-    private func segmentTitle(for panel: LCBrowserDevToolsTab) -> String {
-        switch panel {
-        case .console:
-            return tab.consoleLogs.isEmpty ? "Console" : "Console (\(tab.consoleLogs.count))"
-        case .network:
-            return tab.networkLogs.isEmpty ? "Network" : "Network (\(tab.networkLogs.count))"
-        case .repl:
-            return "REPL"
-        }
     }
 
     // MARK: - Console Panel

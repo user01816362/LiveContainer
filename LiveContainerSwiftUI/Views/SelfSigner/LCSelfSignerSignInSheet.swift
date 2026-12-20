@@ -31,6 +31,7 @@ struct LCSelfSignerSignInSheet: View {
                 }
                 .padding()
             }
+            .scrollBounceBehavior(.basedOnSize)
             .background(Color(.systemGroupedBackground))
             .navigationTitle(signerManager.pendingTwoFactorPrompt == nil ? "Apple Account" : "Two-Factor Verification")
             .navigationBarTitleDisplayMode(.inline)

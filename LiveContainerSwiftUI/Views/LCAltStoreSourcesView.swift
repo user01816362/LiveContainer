@@ -1203,27 +1203,22 @@ struct LCSourcesView: View {
 
     var body: some View {
         sourcesNavigationStack
-            .alert("lc.common.error".loc, isPresented: errorAlertBinding) {
-                Button("lc.common.ok".loc, role: .cancel) { errorMessage = nil }
-            } message: {
-                Text(errorMessage ?? "")
+            .alert("lc.common.error".loc, item: $errorMessage) { _ in
+                Button("lc.common.ok".loc, role: .cancel) {}
+            } message: { message in
+                Text(message)
             }
-            .alert("lc.sources.removeConfirmation.title".loc, isPresented: removeSourceAlertBinding) {
+            .confirmationDialog(
+                "lc.sources.removeConfirmation.title".loc,
+                item: $sourcePendingRemoval,
+                titleVisibility: .visible
+            ) { source in
                 Button("lc.common.remove".loc, role: .destructive) {
-                    if let sourcePendingRemoval {
-                        viewModel.removeSource(sourcePendingRemoval)
-                    }
-                    sourcePendingRemoval = nil
+                    viewModel.removeSource(source)
                 }
-                Button("lc.common.cancel".loc, role: .cancel) {
-                    sourcePendingRemoval = nil
-                }
-            } message: {
-                if let name = sourcePendingRemoval?.displayName {
-                    Text("lc.sources.removeConfirmation.message %@".localizeWithFormat(name))
-                } else {
-                    Text("lc.sources.removeConfirmation.message %@".localizeWithFormat(""))
-                }
+                Button("lc.common.cancel".loc, role: .cancel) {}
+            } message: { source in
+                Text("lc.sources.removeConfirmation.message %@".localizeWithFormat(source.displayName))
             }
             .sheet(isPresented: $isManagingSources) {
                 ManageSourcesSheet(
@@ -1404,33 +1399,23 @@ struct LCSourcesView: View {
         }
     }
 
-    private var errorAlertBinding: Binding<Bool> {
-        Binding(
-            get: { errorMessage != nil },
-            set: { if !$0 { errorMessage = nil } }
-        )
-    }
-
-    private var removeSourceAlertBinding: Binding<Bool> {
-        Binding(
-            get: { sourcePendingRemoval != nil },
-            set: { if !$0 { sourcePendingRemoval = nil } }
-        )
-    }
-
     private var updatesSummaryBanner: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label("\(viewModel.availableUpdates.count) Updates Available", systemImage: "arrow.triangle.2.circlepath.circle.fill")
                     .font(.headline)
                 Spacer()
-                Button("Update All") {
+                Button {
                     viewModel.enqueueUpdateAll()
+                } label: {
+                    Text("Update All")
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
             }
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal) {
                 HStack(spacing: 10) {
                     ForEach(viewModel.availableUpdates) { candidate in
                         HStack(spacing: 8) {
@@ -1452,15 +1437,16 @@ struct LCSourcesView: View {
                     }
                 }
             }
+            .scrollIndicators(.hidden)
         }
         .padding()
         .background {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Color(.separator).opacity(0.35), lineWidth: 0.5)
+                .strokeBorder(Color(uiColor: .separator).opacity(0.35), lineWidth: 0.5)
         }
     }
 
@@ -1698,7 +1684,7 @@ private struct AltStoreSourceSectionView: View {
                     } label: {
                         Image(systemName: "ellipsis.circle")
                             .imageScale(.large)
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -1839,23 +1825,25 @@ private struct LCSourceAppBanner: View {
                     HStack(spacing: 6) {
                         Text(app.name)
                             .font(.system(size: 16)).bold()
+                            .lineLimit(1)
                         if app.isBeta {
-                            Text("lc.sources.badge.beta".loc.uppercased())
-                                .font(.system(size: 9, weight: .heavy))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(.orange, in: .capsule)
+                            LCStatusPill(
+                                text: "BETA",
+                                tint: .orange,
+                                font: .system(size: 9, weight: .heavy),
+                                horizontalPadding: 6,
+                                verticalPadding: 3
+                            )
                         }
                     }
                     Text(metadataText)
                         .font(.system(size: 12))
-                        .foregroundColor(textColor)
+                        .foregroundStyle(textColor)
                         .lineLimit(1)
                     if !subtitleText.isEmpty {
                         Text(subtitleText)
                             .font(.system(size: 11))
-                            .foregroundColor(textColor)
+                            .foregroundStyle(textColor)
                             .lineLimit(1)
                     }
                 }
@@ -1875,35 +1863,51 @@ private struct LCSourceAppBanner: View {
                     LCSourceDownloadProgressButton(task: activeTask)
                 }
             } else if updateCandidate != nil {
-                Button("lc.appBanner.update".loc) {
+                Button {
                     installAction(app)
+                } label: {
+                    Text("lc.appBanner.update".loc)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 .buttonStyle(.glassProminent)
                 .controlSize(.small)
             } else if installedApp != nil {
                 if latestIsOlderThanInstalled {
-                    Button("Versions") {
+                    Button {
                         versionsAction(app)
+                    } label: {
+                        Text("Versions")
+                            .lineLimit(1)
+                            .fixedSize()
                     }
                     .buttonStyle(.glass)
                     .controlSize(.small)
                 } else {
-                    Button("Reinstall") {
+                    Button {
                         installAction(app)
+                    } label: {
+                        Text("Reinstall")
+                            .lineLimit(1)
+                            .fixedSize()
                     }
                     .buttonStyle(.glass)
                     .controlSize(.small)
                 }
             } else {
-                Button("lc.common.install".loc) {
+                Button {
                     installAction(app)
+                } label: {
+                    Text("lc.common.install".loc)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
             }
         }
         .padding()
-        .frame(height: 88)
+        .frame(minHeight: 84)
         .background {
             RoundedRectangle(cornerSize: CGSize(width: 22, height: 22))
                 .fill(backgroundColor)

@@ -77,23 +77,7 @@ struct LCLinuxSettingsTab: View {
                     .accessibilityLabel("Close Linux Workspace")
                 }
             }
-            .overlay(alignment: .bottom) {
-                if let statusToast {
-                    Text(statusToast)
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .glassEffect(.regular, in: .capsule)
-                        .padding(.bottom, 12)
-                        .transition(.opacity)
-                }
-            }
-            .task(id: statusToast) {
-                guard statusToast != nil else { return }
-                try? await Task.sleep(for: .seconds(2.2))
-                guard !Task.isCancelled else { return }
-                statusToast = nil
-            }
+            .lcToast(message: $statusToast, duration: .seconds(2.2))
             .sheet(item: $safariSheetURL) { item in
                 SafariView(url: .constant(item.url))
                     .ignoresSafeArea()
@@ -176,7 +160,7 @@ struct LCLinuxSettingsTab: View {
                     .background(Color.green.opacity(0.12), in: Capsule())
 
                     if !github.tokenScopes.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
+                        ScrollView(.horizontal) {
                             HStack(spacing: 6) {
                                 ForEach(github.tokenScopes, id: \.self) { scope in
                                     Text(scope)
@@ -187,6 +171,7 @@ struct LCLinuxSettingsTab: View {
                                 }
                             }
                         }
+                        .scrollIndicators(.hidden)
                     }
 
                     HStack(spacing: 10) {
@@ -264,26 +249,61 @@ struct LCLinuxSettingsTab: View {
                                 .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .textSelection(.enabled)
 
-                            HStack(spacing: 8) {
-                                Button {
-                                    UIPasteboard.general.string = challenge.userCode
-                                    statusToast = "Copied code \(challenge.userCode)"
-                                    if let url = URL(string: challenge.verificationURI) {
-                                        safariSheetURL = LCLinuxSafariSheetURL(url: url)
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        UIPasteboard.general.string = challenge.userCode
+                                        statusToast = "Copied code \(challenge.userCode)"
+                                        if let url = URL(string: challenge.verificationURI) {
+                                            safariSheetURL = LCLinuxSafariSheetURL(url: url)
+                                        }
+                                    } label: {
+                                        Label("Copy & Open GitHub", systemImage: "safari")
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .frame(maxWidth: .infinity)
                                     }
-                                } label: {
-                                    Label("Copy & Open GitHub", systemImage: "safari")
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
 
-                                Button("Cancel", role: .destructive) {
-                                    devicePollTask?.cancel()
-                                    github.cancelDeviceFlow()
+                                    Button(role: .destructive) {
+                                        devicePollTask?.cancel()
+                                        github.cancelDeviceFlow()
+                                    } label: {
+                                        Text("Cancel")
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+
+                                VStack(spacing: 8) {
+                                    Button {
+                                        UIPasteboard.general.string = challenge.userCode
+                                        statusToast = "Copied code \(challenge.userCode)"
+                                        if let url = URL(string: challenge.verificationURI) {
+                                            safariSheetURL = LCLinuxSafariSheetURL(url: url)
+                                        }
+                                    } label: {
+                                        Label("Copy & Open GitHub", systemImage: "safari")
+                                            .lineLimit(1)
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+
+                                    Button(role: .destructive) {
+                                        devicePollTask?.cancel()
+                                        github.cancelDeviceFlow()
+                                    } label: {
+                                        Text("Cancel")
+                                            .lineLimit(1)
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
                             }
 
                             if let status = github.deviceFlowStatus, !status.isEmpty {
@@ -633,11 +653,15 @@ private struct LCLinuxThemeSwatchMini: View {
             Circle()
                 .fill(Color(lcHex: theme.background))
                 .frame(width: 12, height: 12)
-                .overlay(Circle().strokeBorder(Color.secondary.opacity(0.35), lineWidth: 0.75))
+                .overlay {
+                    Circle().strokeBorder(Color.secondary.opacity(0.35), lineWidth: 0.75)
+                }
             Circle()
                 .fill(Color(lcHex: theme.foreground))
                 .frame(width: 12, height: 12)
-                .overlay(Circle().strokeBorder(Color.secondary.opacity(0.35), lineWidth: 0.75))
+                .overlay {
+                    Circle().strokeBorder(Color.secondary.opacity(0.35), lineWidth: 0.75)
+                }
         }
     }
 }
@@ -668,10 +692,10 @@ private struct LCLinuxThemeSwatchPreview: View {
         .padding(.vertical, 6)
         .frame(width: 56, alignment: .leading)
         .background(Color(lcHex: theme.background), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
+        .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color.secondary.opacity(0.3), lineWidth: 0.75)
-        )
+        }
     }
 }
 
@@ -725,7 +749,7 @@ private struct LCLinuxShortcutEditorSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    ScrollView(.horizontal) {
                         HStack(spacing: 8) {
                             ForEach(suggestedSymbols, id: \.self) { symbol in
                                 Button {
@@ -745,6 +769,7 @@ private struct LCLinuxShortcutEditorSheet: View {
                         }
                         .padding(.vertical, 4)
                     }
+                    .scrollIndicators(.hidden)
                 }
             }
             .navigationTitle(isNew ? "New Shortcut" : "Edit Shortcut")

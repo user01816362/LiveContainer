@@ -14,15 +14,20 @@ on:
 jobs:
   build:
     name: Build using xcodebuild command
+    permissions:
+      contents: read
     runs-on: xcode-27
     env:
       scheme: LiveContainer
       archive_path: archive
+      STUDIO_TOOLCHAIN_TAG: studio-toolchain-6.4.2-clang
+      STUDIO_TOOLCHAIN_ASSET: LCToolchain-swift-6.4.2-RELEASE.framework.zip
     outputs:
       scheme: ${{ steps.scheme.outputs.scheme }}
       archive_path: ${{ env.archive_path }}
       artifact: ${{ env.scheme }}.ipa
       artifact2: ${{ env.scheme }}+SideStore.ipa
+      artifact3: ${{ env.scheme }}+Studio.ipa
     steps:
       - uses: maxim-lobanov/setup-xcode@v1
         with:
@@ -79,6 +84,33 @@ jobs:
         run: |
           sh .github/build_github.sh
 
+      - name: Create LiveContainer+Studio.ipa
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rm -rf studio_toolchain studio_repack "${scheme}+Studio.ipa"
+          mkdir -p studio_toolchain studio_repack
+
+          gh release download "$STUDIO_TOOLCHAIN_TAG" \
+            --repo "${{ github.repository }}" \
+            --pattern "${STUDIO_TOOLCHAIN_ASSET}*" \
+            --dir studio_toolchain
+
+          (cd studio_toolchain && shasum -a 256 -c "${STUDIO_TOOLCHAIN_ASSET}.sha256")
+          ditto -x -k "studio_toolchain/${STUDIO_TOOLCHAIN_ASSET}" studio_toolchain/unpacked
+          test -d studio_toolchain/unpacked/LCToolchain.framework
+
+          unzip -q "${scheme}.ipa" -d studio_repack
+          APP_BUNDLE="studio_repack/Payload/LiveContainer.app"
+          test -d "$APP_BUNDLE"
+          rm -rf "$APP_BUNDLE/Frameworks/SideStoreSupport.framework" "$APP_BUNDLE/Frameworks/LCToolchain.framework"
+          mkdir -p "$APP_BUNDLE/Frameworks"
+          cp -R studio_toolchain/unpacked/LCToolchain.framework "$APP_BUNDLE/Frameworks/"
+
+          (cd studio_repack && zip -qr "../${scheme}+Studio.ipa" Payload -x "._*" -x ".DS_Store" -x "__MACOSX")
+          ls -lh "${scheme}+Studio.ipa"
+
       - name: Upload a Build Artifact
         uses: actions/upload-artifact@v7
         with:
@@ -90,6 +122,12 @@ jobs:
         with:
           name: ${{ env.scheme }}+SideStore.ipa
           path: ${{ env.scheme }}+SideStore.ipa
+
+      - name: Upload LiveContainer+Studio
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.scheme }}+Studio.ipa
+          path: ${{ env.scheme }}+Studio.ipa
 
   release__nightly:
     name: Nightly Release
@@ -113,6 +151,10 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: ${{ needs.build.outputs.artifact2 }}
+      - name: Download LiveContainer+Studio
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.artifact3 }}
       - name: Get Commit Info
         id: commit_info
         run: |
@@ -142,5 +184,6 @@ jobs:
           files: |
             ${{ needs.build.outputs.artifact }}
             ${{ needs.build.outputs.artifact2 }}
+            ${{ needs.build.outputs.artifact3 }}
             .github/apps_nightly.json
             .github/apps_ss_lc.json

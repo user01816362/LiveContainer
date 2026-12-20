@@ -601,6 +601,8 @@ struct LCHexPageViewer: View {
                         let end = page.offset + UInt64(page.data.count)
                         Text(String(format: "0x%llX – 0x%llX / 0x%llX", page.offset, end, page.fileSize))
                             .font(.caption2.monospaced())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .buttonStyle(.glass)
                     .controlSize(.small)

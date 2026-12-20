@@ -45,12 +45,14 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
             }
         }
 
-        nonisolated static func parse(_ raw: String?) -> ChartType {
-            let normalized = (raw ?? "bar")
+        nonisolated static func parseExplicit(_ raw: String?) -> ChartType? {
+            guard let raw else { return nil }
+            let normalized = raw
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
                 .replacingOccurrences(of: "-", with: "_")
                 .replacingOccurrences(of: " ", with: "_")
+            guard !normalized.isEmpty else { return nil }
 
             switch normalized {
             case "bar", "bars", "column", "columns", "vertical_bar":
@@ -68,8 +70,12 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
             case "pie":
                 return .pie
             default:
-                return .bar
+                return nil
             }
+        }
+
+        nonisolated static func parse(_ raw: String?) -> ChartType {
+            parseExplicit(raw) ?? .bar
         }
     }
 
@@ -104,7 +110,6 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
     static let maxRawJSONUTF8Bytes = 200_000
     static let maxPoints = 250
     static let maxSeries = 16
-    static let maxNumberMagnitude = 1e15
 
     var totalValue: Double {
         points.reduce(0) { acc, datum in
@@ -114,16 +119,43 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
         }
     }
 
-    nonisolated static func safeInt(_ value: Double) -> Int? {
-        guard value.isFinite, value >= Double(Int.min), value < Double(Int.max) else {
-            return nil
+    nonisolated static func canAutoPromoteJSON(_ source: String) -> Bool {
+        guard source.utf8.count <= maxRawJSONUTF8Bytes else { return false }
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+              let data = trimmed.data(using: .utf8),
+              let rootValue = try? JSONDecoder().decode(LCJSONValue.self, from: data),
+              case .object(let root) = rootValue else {
+            return false
         }
-        return Int(value)
-    }
 
-    private nonisolated static func validatedNumber(_ d: Double) -> Double? {
-        guard d.isFinite, abs(d) <= maxNumberMagnitude else { return nil }
-        return d
+        let hasExplicitType: Bool
+        if let explicitChartType = LCAgentRichJSONHelpers.nonEmptyString(root["chart_type"] ?? root["chartType"]) {
+            hasExplicitType = ChartType.parseExplicit(explicitChartType) != nil || !explicitChartType.isEmpty
+        } else if let rawType = LCAgentRichJSONHelpers.nonEmptyString(root["type"]) {
+            hasExplicitType = ChartType.parseExplicit(rawType) != nil
+        } else {
+            hasExplicitType = false
+        }
+        guard hasExplicitType else { return false }
+
+        let hasSeriesOrData = [root["data"], root["series"], root["values"], root["points"]]
+            .contains { value in
+                if let arr = LCAgentRichJSONHelpers.arrayValue(value) {
+                    return !arr.isEmpty
+                }
+                return false
+            }
+        let hasParallelArrays: Bool = {
+            guard let labels = LCAgentRichJSONHelpers.arrayValue(root["labels"]),
+                  let values = LCAgentRichJSONHelpers.arrayValue(root["values"] ?? root["data"]) else {
+                return false
+            }
+            return !labels.isEmpty && !values.isEmpty
+        }()
+
+        guard hasSeriesOrData || hasParallelArrays else { return false }
+        return parse(from: source) != nil
     }
 
     nonisolated static func parse(from rawJSON: String) -> LCAgentChartSpec? {
@@ -136,34 +168,45 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
             return nil
         }
 
-        let chartType = ChartType.parse(stringValue(root["type"] ?? root["chartType"] ?? root["chart_type"]))
-        let title = nonEmptyString(root["title"])
-        let subtitle = nonEmptyString(root["subtitle"] ?? root["description"])
-        let xLabel = nonEmptyString(root["xLabel"] ?? root["x_label"])
-        let yLabel = nonEmptyString(root["yLabel"] ?? root["y_label"])
-        let unit = nonEmptyString(root["unit"] ?? root["suffix"])
-        let explicitLegend = boolValue(root["showLegend"] ?? root["show_legend"])
-        let showValues = boolValue(root["showValues"] ?? root["show_values"]) ?? false
+        let chartType = ChartType.parse(LCAgentRichJSONHelpers.stringValue(root["type"] ?? root["chartType"] ?? root["chart_type"]))
+        let title = LCAgentRichJSONHelpers.nonEmptyString(root["title"])
+        let subtitle = LCAgentRichJSONHelpers.nonEmptyString(root["subtitle"] ?? root["description"])
+        let xLabel = LCAgentRichJSONHelpers.nonEmptyString(root["xLabel"] ?? root["x_label"])
+        let yLabel = LCAgentRichJSONHelpers.nonEmptyString(root["yLabel"] ?? root["y_label"])
+        let unit = LCAgentRichJSONHelpers.nonEmptyString(root["unit"] ?? root["suffix"])
+        let explicitLegend = LCAgentRichJSONHelpers.boolValue(root["showLegend"] ?? root["show_legend"])
+        let showValues = LCAgentRichJSONHelpers.boolValue(root["showValues"] ?? root["show_values"]) ?? false
+        let sharedLabels = LCAgentRichJSONHelpers.arrayValue(root["labels"])?.map {
+            LCAgentRichJSONHelpers.nonEmptyString($0)
+        } ?? []
 
         var points: [Datum] = []
         var seriesList: [SeriesInfo] = []
         var isMultiSeries = false
 
-        if case .array(let rawSeries) = root["series"], !rawSeries.isEmpty {
+        if let rawSeries = LCAgentRichJSONHelpers.arrayValue(root["series"]), !rawSeries.isEmpty {
             let cappedSeries = rawSeries.prefix(maxSeries)
             isMultiSeries = cappedSeries.count > 1
             for (sIdx, item) in cappedSeries.enumerated() {
                 guard points.count < maxPoints else { break }
-                guard case .object(let sObj) = item else { continue }
-                let name = nonEmptyString(sObj["name"] ?? sObj["label"] ?? sObj["title"]) ?? "Series \(sIdx + 1)"
-                let seriesColor = nonEmptyString(sObj["color"])
+                guard let sObj = LCAgentRichJSONHelpers.dictValue(item) else { continue }
+                let name = LCAgentRichJSONHelpers.nonEmptyString(sObj["name"] ?? sObj["label"] ?? sObj["title"]) ?? "Series \(sIdx + 1)"
+                let seriesColor = LCAgentRichJSONHelpers.nonEmptyString(sObj["color"])
                 let rawPointsValue = sObj["points"] ?? sObj["data"] ?? sObj["values"]
-                guard case .array(let rawPoints) = rawPointsValue else { continue }
+                guard let rawPoints = LCAgentRichJSONHelpers.arrayValue(rawPointsValue) else { continue }
 
                 var addedForSeries = 0
                 for (pIdx, pVal) in rawPoints.enumerated() {
                     guard points.count < maxPoints else { break }
-                    if let parsedPoint = parseSeriesPoint(pVal, index: pIdx, seriesName: name, seriesIndex: sIdx, fallbackColor: seriesColor) {
+                    let fallbackLabel = pIdx < sharedLabels.count ? sharedLabels[pIdx] : nil
+                    if let parsedPoint = parseSeriesPoint(
+                        pVal,
+                        index: pIdx,
+                        seriesName: name,
+                        seriesIndex: sIdx,
+                        fallbackColor: seriesColor,
+                        fallbackLabel: fallbackLabel
+                    ) {
                         points.append(parsedPoint)
                         addedForSeries += 1
                     }
@@ -175,14 +218,36 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
             isMultiSeries = seriesList.count > 1
         }
 
-        if points.isEmpty, case .array(let rawData) = root["data"] ?? root["values"] ?? root["points"] {
+        if points.isEmpty,
+           !sharedLabels.isEmpty,
+           let rawValues = LCAgentRichJSONHelpers.arrayValue(root["values"] ?? root["data"]),
+           !rawValues.isEmpty {
+            let rawColors = LCAgentRichJSONHelpers.arrayValue(root["colors"]) ?? []
+            let count = min(maxPoints, min(sharedLabels.count, rawValues.count))
+            for idx in 0..<count {
+                guard let numeric = LCAgentRichJSONHelpers.doubleValue(rawValues[idx]) else { continue }
+                let label = sharedLabels[idx] ?? "#\(idx + 1)"
+                let colorToken = idx < rawColors.count ? LCAgentRichJSONHelpers.nonEmptyString(rawColors[idx]) : nil
+                points.append(Datum(
+                    id: "d-\(idx)-Value-\(label)",
+                    index: idx,
+                    label: label,
+                    value: numeric,
+                    seriesName: "Value",
+                    colorToken: colorToken
+                ))
+            }
+        }
+
+        if points.isEmpty, let rawData = LCAgentRichJSONHelpers.arrayValue(root["data"] ?? root["values"] ?? root["points"]) {
             var seenGroups: [String: Int] = [:]
             var groupColors: [String: String] = [:]
             var hasExplicitGroups = false
 
             for (idx, item) in rawData.enumerated() {
                 guard points.count < maxPoints else { break }
-                if let parsed = parseSingleDatum(item, index: idx) {
+                let fallbackLabel = idx < sharedLabels.count ? sharedLabels[idx] : nil
+                if let parsed = parseSingleDatum(item, index: idx, fallbackLabel: fallbackLabel) {
                     let groupName = parsed.datum.seriesName
                     if seenGroups[groupName] == nil {
                         guard seenGroups.count < maxSeries else { continue }
@@ -226,15 +291,24 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
         )
     }
 
-    private nonisolated static func parseSingleDatum(_ value: LCJSONValue, index: Int) -> (datum: Datum, hasGroup: Bool)? {
+    private nonisolated static func parseSingleDatum(
+        _ value: LCJSONValue,
+        index: Int,
+        fallbackLabel: String? = nil
+    ) -> (datum: Datum, hasGroup: Bool)? {
         switch value {
         case .object(let obj):
-            guard let numeric = doubleValue(obj["value"] ?? obj["y"] ?? obj["count"] ?? obj["amount"]) else {
+            let rawValue = obj["value"] ?? obj["y"] ?? obj["count"] ?? obj["amount"]
+                ?? obj["percent"] ?? obj["percentage"] ?? obj["share"] ?? obj["total"]
+                ?? obj["score"] ?? obj["size"]
+            guard let numeric = LCAgentRichJSONHelpers.doubleValue(rawValue) else {
                 return nil
             }
-            let label = stringValue(obj["label"] ?? obj["x"] ?? obj["name"] ?? obj["category"] ?? obj["date"]) ?? "#\(index + 1)"
-            let group = nonEmptyString(obj["group"] ?? obj["series"])
-            let color = nonEmptyString(obj["color"])
+            let rawLabel = obj["label"] ?? obj["x"] ?? obj["name"] ?? obj["category"]
+                ?? obj["date"] ?? obj["title"] ?? obj["key"] ?? obj["segment"]
+            let label = LCAgentRichJSONHelpers.nonEmptyString(rawLabel) ?? fallbackLabel ?? "#\(index + 1)"
+            let group = LCAgentRichJSONHelpers.nonEmptyString(obj["group"] ?? obj["series"])
+            let color = LCAgentRichJSONHelpers.nonEmptyString(obj["color"])
             let seriesName = group ?? "Value"
             let datum = Datum(
                 id: "d-\(index)-\(seriesName)-\(label)",
@@ -246,11 +320,11 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
             )
             return (datum, group != nil)
         case .int(let n):
-            guard let numeric = validatedNumber(Double(n)) else { return nil }
-            return (Datum(id: "d-\(index)", index: index, label: "\(index + 1)", value: numeric, seriesName: "Value", colorToken: nil), false)
+            guard let numeric = LCAgentRichJSONHelpers.validatedNumber(Double(n)) else { return nil }
+            return (Datum(id: "d-\(index)", index: index, label: fallbackLabel ?? "\(index + 1)", value: numeric, seriesName: "Value", colorToken: nil), false)
         case .double(let d):
-            guard let numeric = validatedNumber(d) else { return nil }
-            return (Datum(id: "d-\(index)", index: index, label: "\(index + 1)", value: numeric, seriesName: "Value", colorToken: nil), false)
+            guard let numeric = LCAgentRichJSONHelpers.validatedNumber(d) else { return nil }
+            return (Datum(id: "d-\(index)", index: index, label: fallbackLabel ?? "\(index + 1)", value: numeric, seriesName: "Value", colorToken: nil), false)
         default:
             return nil
         }
@@ -261,15 +335,21 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
         index: Int,
         seriesName: String,
         seriesIndex: Int,
-        fallbackColor: String?
+        fallbackColor: String?,
+        fallbackLabel: String? = nil
     ) -> Datum? {
         switch value {
         case .object(let obj):
-            guard let y = doubleValue(obj["y"] ?? obj["value"] ?? obj["count"]) else {
+            let rawY = obj["y"] ?? obj["value"] ?? obj["count"] ?? obj["amount"]
+                ?? obj["percent"] ?? obj["percentage"] ?? obj["share"] ?? obj["total"]
+                ?? obj["score"] ?? obj["size"]
+            guard let y = LCAgentRichJSONHelpers.doubleValue(rawY) else {
                 return nil
             }
-            let x = stringValue(obj["x"] ?? obj["label"] ?? obj["name"] ?? obj["date"]) ?? "\(index + 1)"
-            let color = nonEmptyString(obj["color"]) ?? fallbackColor
+            let rawX = obj["x"] ?? obj["label"] ?? obj["name"] ?? obj["category"]
+                ?? obj["date"] ?? obj["title"] ?? obj["key"] ?? obj["segment"]
+            let x = LCAgentRichJSONHelpers.nonEmptyString(rawX) ?? fallbackLabel ?? "\(index + 1)"
+            let color = LCAgentRichJSONHelpers.nonEmptyString(obj["color"]) ?? fallbackColor
             return Datum(
                 id: "s\(seriesIndex)-p\(index)-\(x)",
                 index: index,
@@ -279,8 +359,8 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
                 colorToken: color
             )
         case .array(let pair) where pair.count >= 2:
-            guard let y = doubleValue(pair[1]) else { return nil }
-            let x = stringValue(pair[0]) ?? "\(index + 1)"
+            guard let y = LCAgentRichJSONHelpers.doubleValue(pair[1]) else { return nil }
+            let x = LCAgentRichJSONHelpers.nonEmptyString(pair[0]) ?? fallbackLabel ?? "\(index + 1)"
             return Datum(
                 id: "s\(seriesIndex)-p\(index)-\(x)",
                 index: index,
@@ -290,74 +370,13 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
                 colorToken: fallbackColor
             )
         case .int(let n):
-            guard let numeric = validatedNumber(Double(n)) else { return nil }
-            return Datum(id: "s\(seriesIndex)-p\(index)", index: index, label: "\(index + 1)", value: numeric, seriesName: seriesName, colorToken: fallbackColor)
+            guard let numeric = LCAgentRichJSONHelpers.validatedNumber(Double(n)) else { return nil }
+            return Datum(id: "s\(seriesIndex)-p\(index)", index: index, label: fallbackLabel ?? "\(index + 1)", value: numeric, seriesName: seriesName, colorToken: fallbackColor)
         case .double(let d):
-            guard let numeric = validatedNumber(d) else { return nil }
-            return Datum(id: "s\(seriesIndex)-p\(index)", index: index, label: "\(index + 1)", value: numeric, seriesName: seriesName, colorToken: fallbackColor)
+            guard let numeric = LCAgentRichJSONHelpers.validatedNumber(d) else { return nil }
+            return Datum(id: "s\(seriesIndex)-p\(index)", index: index, label: fallbackLabel ?? "\(index + 1)", value: numeric, seriesName: seriesName, colorToken: fallbackColor)
         default:
             return nil
-        }
-    }
-
-    private nonisolated static func stringValue(_ value: LCJSONValue?) -> String? {
-        guard let value else { return nil }
-        switch value {
-        case .string(let s):
-            return s
-        case .int(let i):
-            return String(i)
-        case .double(let d):
-            guard d.isFinite else { return nil }
-            if d.rounded() == d, let intVal = safeInt(d) {
-                return String(intVal)
-            }
-            return String(d)
-        case .bool(let b):
-            return b ? "true" : "false"
-        default:
-            return nil
-        }
-    }
-
-    private nonisolated static func nonEmptyString(_ value: LCJSONValue?) -> String? {
-        guard let str = stringValue(value) else { return nil }
-        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    private nonisolated static func doubleValue(_ value: LCJSONValue?) -> Double? {
-        guard let value else { return nil }
-        switch value {
-        case .double(let d):
-            return validatedNumber(d)
-        case .int(let i):
-            return validatedNumber(Double(i))
-        case .string(let s):
-            let cleaned = s
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: ",", with: "")
-                .replacingOccurrences(of: "%", with: "")
-                .replacingOccurrences(of: "$", with: "")
-            guard let parsed = Double(cleaned) else { return nil }
-            return validatedNumber(parsed)
-        default:
-            return nil
-        }
-    }
-
-    private nonisolated static func boolValue(_ value: LCJSONValue?) -> Bool? {
-        guard let value else { return nil }
-        switch value {
-        case .bool(let b): return b
-        case .string(let s):
-            switch s.lowercased() {
-            case "true", "1", "yes": return true
-            case "false", "0", "no": return false
-            default: return nil
-            }
-        case .int(let i): return i != 0
-        default: return nil
         }
     }
 
@@ -369,7 +388,7 @@ nonisolated struct LCAgentChartSpec: Equatable, Sendable {
             numberText = String(format: "%.1fM", value / 1_000_000)
         } else if absVal >= 10_000 {
             numberText = String(format: "%.1fk", value / 1_000)
-        } else if value.rounded() == value, let intVal = Self.safeInt(value) {
+        } else if value.rounded() == value, let intVal = LCAgentRichJSONHelpers.safeInt(value) {
             numberText = intVal.formatted()
         } else if absVal < 10 {
             numberText = String(format: "%.2f", value)
@@ -394,185 +413,92 @@ struct LCAgentChartBlockView: View {
     let isClosed: Bool
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var showRawJSON = false
     @State private var selectedDatumID: String? = nil
     @State private var selectedSeriesName: String? = nil
-    @State private var copyTick = 0
-    @State private var copiedPNG = false
-    @State private var shareItem: LCAgentPNGShareItem? = nil
 
     var body: some View {
         let parsed = LCAgentChartSpec.parse(from: rawJSON)
 
         if let spec = parsed {
-            if showRawJSON {
-                VStack(alignment: .leading, spacing: 6) {
-                    chartHeaderBar(spec: spec)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 10)
-                    LCAgentCodeBlockView(language: "json", code: rawJSON, isClosed: isClosed)
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 8)
+            LCAgentRichBlockCard(
+                badge: spec.type.badgeLabel,
+                badgeIcon: spec.type.systemImage,
+                badgeTint: .blue,
+                title: spec.title,
+                subtitle: spec.subtitle,
+                rawLanguage: "json",
+                rawSource: rawJSON,
+                isClosed: isClosed,
+                exportFilename: spec.title ?? "chart-\(spec.type.rawValue)",
+                syncImageProvider: {
+                    LCAgentPNGExportHelper.renderPNG(
+                        makeExportSnapshot(spec: spec),
+                        width: 390,
+                        colorScheme: colorScheme
+                    )
+                },
+                previewContent: {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let summary = activeSelectionSummary(for: spec) {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(summary.color)
+                                    .frame(width: 8, height: 8)
+                                Text(summary.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text(summary.valueText)
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Button {
+                                    selectedDatumID = nil
+                                    selectedSeriesName = nil
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Clear chart selection")
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.primary.opacity(0.05))
+                            }
+                        }
+
+                        LCAgentChartCanvasBody(
+                            spec: spec,
+                            selectedDatumID: selectedDatumID,
+                            selectedSeriesName: selectedSeriesName
+                        )
+
+                        if spec.showLegend {
+                            interactiveLegend(for: spec)
+                        }
+                    }
                 }
-                .background {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color(.tertiarySystemGroupedBackground))
-                }
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                }
-            } else {
-                chartCard(spec: spec)
-            }
+            )
         } else if !isClosed {
             LCAgentRichStreamingCard(
                 badge: "CHART",
                 systemImage: "chart.bar.xaxis",
-                statusText: "Streaming chart data…"
+                statusText: "Streaming chart data…",
+                tint: .blue
             )
         } else {
             LCAgentCodeBlockView(language: "chart", code: rawJSON, isClosed: isClosed)
         }
     }
 
-    private func chartCard(spec: LCAgentChartSpec) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            chartHeaderBar(spec: spec)
-
-            if let summary = activeSelectionSummary(for: spec) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(summary.color)
-                        .frame(width: 8, height: 8)
-                    Text(summary.title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(summary.valueText)
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Button {
-                        selectedDatumID = nil
-                        selectedSeriesName = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear chart selection")
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.primary.opacity(0.05))
-                }
-            }
-
-            LCAgentChartCanvasBody(
-                spec: spec,
-                selectedDatumID: selectedDatumID,
-                selectedSeriesName: selectedSeriesName
-            )
-
-            if spec.showLegend {
-                interactiveLegend(for: spec)
-            }
-        }
-        .padding(14)
-        .background {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(.tertiarySystemGroupedBackground))
-        }
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-        }
-        .sheet(item: $shareItem) { item in
-            ActivityViewController(activityItems: [item.url])
-                .presentationDetents([.medium, .large])
-        }
-        .task(id: copyTick) {
-            guard copyTick > 0 else { return }
-            try? await Task.sleep(for: .seconds(1.8))
-            copiedPNG = false
-        }
-    }
-
-    private func chartHeaderBar(spec: LCAgentChartSpec) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    LCAgentBadgePill(spec.type.badgeLabel, systemImage: spec.type.systemImage, tint: .blue)
-                    if !isClosed {
-                        ProgressView()
-                            .controlSize(.mini)
-                    }
-                }
-
-                if let title = spec.title {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                }
-                if let subtitle = spec.subtitle {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-            }
-
-            Spacer(minLength: 6)
-
-            HStack(spacing: 2) {
-                LCAgentRichIconButton(
-                    systemImage: copiedPNG ? "checkmark" : "photo.on.rectangle",
-                    accessibilityLabel: copiedPNG ? "Chart PNG copied" : "Copy chart as 3x PNG",
-                    tint: copiedPNG ? .green : .secondary
-                ) {
-                    let exportView = makeExportSnapshot(spec: spec)
-                    if LCAgentPNGExportHelper.copyPNG(exportView, width: 390, colorScheme: colorScheme) {
-                        copiedPNG = true
-                        copyTick += 1
-                    }
-                }
-                .sensoryFeedback(.success, trigger: copyTick)
-
-                LCAgentRichIconButton(
-                    systemImage: "square.and.arrow.up",
-                    accessibilityLabel: "Share chart as 3x PNG"
-                ) {
-                    let exportView = makeExportSnapshot(spec: spec)
-                    let name = spec.title ?? "chart-\(spec.type.rawValue)"
-                    if let url = LCAgentPNGExportHelper.writeTempPNG(exportView, filename: name, width: 390, colorScheme: colorScheme) {
-                        shareItem = LCAgentPNGShareItem(url: url)
-                    }
-                }
-
-                LCAgentRichIconButton(
-                    systemImage: "chevron.left.forwardslash.chevron.right",
-                    accessibilityLabel: showRawJSON ? "Show rendered chart" : "Show raw chart JSON",
-                    isActive: showRawJSON
-                ) {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        showRawJSON.toggle()
-                    }
-                }
-            }
-        }
-    }
-
     @ViewBuilder
     private func interactiveLegend(for spec: LCAgentChartSpec) -> some View {
         if spec.isMultiSeries && !spec.seriesList.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal) {
                 LazyHStack(spacing: 6) {
                     ForEach(spec.seriesList) { series in
                         let isSelected = selectedSeriesName == series.name
@@ -608,8 +534,9 @@ struct LCAgentChartBlockView: View {
                     }
                 }
             }
+            .scrollIndicators(.hidden)
         } else {
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal) {
                 LazyHStack(spacing: 6) {
                     ForEach(spec.points) { point in
                         let isSelected = selectedDatumID == point.id
@@ -648,6 +575,7 @@ struct LCAgentChartBlockView: View {
                     }
                 }
             }
+            .scrollIndicators(.hidden)
         }
     }
 
@@ -662,7 +590,7 @@ struct LCAgentChartBlockView: View {
             if total.isFinite && total > 0 && (spec.type == .donut || spec.type == .pie || !spec.isMultiSeries) {
                 let rawPct = (max(0, datum.value) / total) * 100.0
                 let roundedPct = rawPct.rounded()
-                if rawPct.isFinite, roundedPct.isFinite, let pct = LCAgentChartSpec.safeInt(roundedPct) {
+                if rawPct.isFinite, roundedPct.isFinite, let pct = LCAgentRichJSONHelpers.safeInt(roundedPct) {
                     shareText = "\(spec.formattedValue(datum.value)) (\(pct)%)"
                 } else {
                     shareText = spec.formattedValue(datum.value)
@@ -700,7 +628,8 @@ struct LCAgentChartBlockView: View {
             title: spec.title,
             subtitle: spec.subtitle,
             badge: spec.type.badgeLabel,
-            badgeIcon: spec.type.systemImage
+            badgeIcon: spec.type.systemImage,
+            badgeTint: .blue
         ) {
             VStack(alignment: .leading, spacing: 10) {
                 LCAgentChartCanvasBody(

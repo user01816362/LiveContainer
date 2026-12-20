@@ -20,10 +20,11 @@ private struct UncheckedCaptureSession: @unchecked Sendable {
 }
 
 private final class LCAgentAudioCaptureDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
-    private let request: SFSpeechAudioBufferRecognitionRequest
+    private var request: SFSpeechAudioBufferRecognitionRequest
     private let onAudioMetrics: @Sendable (Float, [Float], Int) -> Void
     private let lock = NSLock()
     private var lastEmitTime: CFAbsoluteTime = 0
+    private var isMuted = false
 
     init(
         request: SFSpeechAudioBufferRecognitionRequest,
@@ -34,20 +35,38 @@ private final class LCAgentAudioCaptureDelegate: NSObject, AVCaptureAudioDataOut
         super.init()
     }
 
+    func setMuted(_ muted: Bool) {
+        lock.lock()
+        isMuted = muted
+        lock.unlock()
+    }
+
+    func updateRequest(_ newRequest: SFSpeechAudioBufferRecognitionRequest) {
+        lock.lock()
+        request = newRequest
+        lock.unlock()
+    }
+
     func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        request.appendAudioSampleBuffer(sampleBuffer)
-
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
+        if isMuted {
+            lock.unlock()
+            return
+        }
+        let currentRequest = request
         let shouldEmit = (now - lastEmitTime) >= (1.0 / 30.0)
         if shouldEmit {
             lastEmitTime = now
         }
         lock.unlock()
+
+        currentRequest.appendAudioSampleBuffer(sampleBuffer)
+
         guard shouldEmit else { return }
 
         let metrics = LCAgentVoiceInputController.computeVoiceSpectrum(from: sampleBuffer)
@@ -70,6 +89,7 @@ final class LCAgentVoiceInputController {
     private(set) var isRecording = false
     private(set) var isStarting = false
     private(set) var isFinishing = false
+    private(set) var isMuted = false
     private(set) var activeOwnerID: String?
     private(set) var errorMessage: String?
     private(set) var usesOnDeviceRecognition = false
@@ -81,7 +101,7 @@ final class LCAgentVoiceInputController {
     private(set) var dominantFrequencyHz: Int = 0
 
     var isActive: Bool {
-        isStarting || isRecording || isFinishing
+        isStarting || isRecording || isFinishing || isMuted
     }
 
     @ObservationIgnored private var captureSession: AVCaptureSession?
@@ -90,11 +110,14 @@ final class LCAgentVoiceInputController {
         label: "com.livecontainer.agent.voice.capture",
         qos: .userInitiated
     )
+    @ObservationIgnored private var activeRecognizer: SFSpeechRecognizer?
     @ObservationIgnored private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     @ObservationIgnored private var recognitionTask: SFSpeechRecognitionTask?
+    @ObservationIgnored private var recognitionGeneration: UInt64 = 0
     @ObservationIgnored private var onTranscript: ((String) -> Void)?
     @ObservationIgnored private var onComplete: ((String) -> Void)?
     @ObservationIgnored private var latestTranscript = ""
+    @ObservationIgnored private var preservedTranscriptPrefix = ""
     @ObservationIgnored private var didActivateAudioSession = false
     @ObservationIgnored private var startTask: Task<Void, Never>?
     @ObservationIgnored private var finishTask: Task<Void, Never>?
@@ -162,6 +185,95 @@ final class LCAgentVoiceInputController {
         )
     }
 
+    /// Toggles microphone mute without tearing down the active voice session or losing prior transcript.
+    func toggleMute(ownerID: String? = nil) {
+        setMuted(!isMuted, ownerID: ownerID)
+    }
+
+    /// Mutes or unmutes microphone capture while keeping the active dictation session alive.
+    func setMuted(_ muted: Bool, ownerID: String? = nil) {
+        if let ownerID, activeOwnerID != ownerID {
+            return
+        }
+        guard (isRecording || isMuted), !isStarting, !isFinishing else {
+            return
+        }
+        guard isMuted != muted else {
+            return
+        }
+
+        if muted {
+            isMuted = true
+            captureDelegate?.setMuted(true)
+            audioLevel = 0
+            frequencyBands = Array(repeating: 0, count: 7)
+            dominantFrequencyHz = 0
+
+            if let session = captureSession {
+                let sessionBox = UncheckedCaptureSession(session: session)
+                captureQueue.async {
+                    if sessionBox.session.isRunning {
+                        sessionBox.session.stopRunning()
+                    }
+                }
+            }
+            return
+        }
+
+        // Unmuting: restore microphone capture and recreate recognition task if iOS timed it out while muted.
+        isMuted = false
+
+        guard let session = captureSession else {
+            return
+        }
+
+        if recognitionTask == nil {
+            guard let recognizer = activeRecognizer ?? resolveRecognizer() else {
+                errorMessage = "Speech recognition is currently unavailable."
+                cancelAll()
+                return
+            }
+            activeRecognizer = recognizer
+
+            let trimmedCurrent = latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedCurrent.isEmpty {
+                preservedTranscriptPrefix = trimmedCurrent
+            }
+
+            let newRequest = makeRecognitionRequest()
+            recognitionRequest = newRequest
+            captureDelegate?.updateRequest(newRequest)
+
+            let currentSessionID = sessionID
+            recognitionGeneration &+= 1
+            let expectedGeneration = recognitionGeneration
+            recognitionTask = Self.startRecognitionTask(
+                recognizer: recognizer,
+                request: newRequest
+            ) { [weak self] text, isFinal, eventError in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.sessionID == currentSessionID,
+                          self.recognitionGeneration == expectedGeneration else { return }
+                    self.handleRecognitionCallback(
+                        text: text,
+                        isFinal: isFinal,
+                        eventError: eventError,
+                        sessionID: currentSessionID
+                    )
+                }
+            }
+        }
+
+        captureDelegate?.setMuted(false)
+        let sessionBox = UncheckedCaptureSession(session: session)
+        captureQueue.async {
+            if !sessionBox.session.isRunning {
+                sessionBox.session.startRunning()
+            }
+        }
+    }
+
     /// Gracefully stops audio capture and waits briefly for the final punctuated
     /// transcription callback before tearing down the speech task and audio session.
     func stop(ownerID: String? = nil) {
@@ -171,16 +283,18 @@ final class LCAgentVoiceInputController {
         if isFinishing {
             return
         }
-        guard isRecording else {
+        guard isRecording || isMuted else {
             cancel(ownerID: ownerID)
             return
         }
 
+        let wasMuted = isMuted
         let stoppingSessionID = sessionID
         startTask?.cancel()
         startTask = nil
         isStarting = false
         isRecording = false
+        isMuted = false
         isFinishing = true
 
         tearDownAudioEngine()
@@ -189,7 +303,7 @@ final class LCAgentVoiceInputController {
         recognitionRequest = nil
         request?.endAudio()
 
-        if let task = recognitionTask {
+        if !wasMuted, let task = recognitionTask {
             task.finish()
             finishTask?.cancel()
             finishTask = Task { @MainActor [weak self] in
@@ -219,6 +333,7 @@ final class LCAgentVoiceInputController {
 
     private func cancelAll() {
         sessionID &+= 1
+        recognitionGeneration &+= 1
         startTask?.cancel()
         startTask = nil
         finishTask?.cancel()
@@ -226,7 +341,9 @@ final class LCAgentVoiceInputController {
         isStarting = false
         isRecording = false
         isFinishing = false
+        isMuted = false
         activeOwnerID = nil
+        activeRecognizer = nil
         usesOnDeviceRecognition = false
         audioLevel = 0
         frequencyBands = Array(repeating: 0, count: 7)
@@ -234,6 +351,7 @@ final class LCAgentVoiceInputController {
         onTranscript = nil
         onComplete = nil
         latestTranscript = ""
+        preservedTranscriptPrefix = ""
 
         tearDownAudioEngine()
 
@@ -246,6 +364,78 @@ final class LCAgentVoiceInputController {
         task?.cancel()
 
         deactivateAudioSessionIfNeeded()
+    }
+
+    private func makeRecognitionRequest() -> SFSpeechAudioBufferRecognitionRequest {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.requiresOnDeviceRecognition = false
+        return request
+    }
+
+    private func combinedTranscript(for segment: String) -> String {
+        let trimmedPrefix = preservedTranscriptPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSegment = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedPrefix.isEmpty {
+            return segment
+        }
+        if trimmedSegment.isEmpty {
+            return trimmedPrefix
+        }
+        return "\(trimmedPrefix) \(trimmedSegment)"
+    }
+
+    private func resolvedFinalTranscript() -> String {
+        let trimmedLatest = latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLatest.isEmpty {
+            return latestTranscript
+        }
+        return preservedTranscriptPrefix
+    }
+
+    private func suspendRecognitionTaskWhileMuted() {
+        let trimmed = latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            preservedTranscriptPrefix = trimmed
+        }
+        recognitionGeneration &+= 1
+
+        let request = recognitionRequest
+        recognitionRequest = nil
+        request?.endAudio()
+
+        let task = recognitionTask
+        recognitionTask = nil
+        task?.cancel()
+    }
+
+    private func handleRecognitionCallback(
+        text: String?,
+        isFinal: Bool,
+        eventError: RecognitionEventError?,
+        sessionID expectedSessionID: UInt64
+    ) {
+        guard sessionID == expectedSessionID else { return }
+
+        if let text, !text.isEmpty {
+            let combined = combinedTranscript(for: text)
+            latestTranscript = combined
+            onTranscript?(combined)
+        }
+
+        if isFinal {
+            if isMuted {
+                suspendRecognitionTaskWhileMuted()
+            } else {
+                finalizeTeardown(deliverCompletion: true)
+            }
+        } else if let eventError {
+            handleRecognitionError(
+                eventError,
+                sessionID: expectedSessionID
+            )
+        }
     }
 
     private func startInternal(
@@ -262,7 +452,7 @@ final class LCAgentVoiceInputController {
             if sessionID == currentSessionID {
                 isStarting = false
                 startTask = nil
-                if !isRecording && !isFinishing {
+                if !isRecording && !isFinishing && !isMuted {
                     activeOwnerID = nil
                     self.onTranscript = nil
                     self.onComplete = nil
@@ -302,11 +492,9 @@ final class LCAgentVoiceInputController {
             return
         }
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
-        request.requiresOnDeviceRecognition = false
+        let request = makeRecognitionRequest()
         usesOnDeviceRecognition = false
+        activeRecognizer = recognizer
 
         do {
             #if os(iOS)
@@ -352,7 +540,7 @@ final class LCAgentVoiceInputController {
 
             let delegate = LCAgentAudioCaptureDelegate(request: request) { [weak self] level, bands, peakHz in
                 Task { @MainActor [weak self] in
-                    guard let self, self.sessionID == currentSessionID, self.isRecording else { return }
+                    guard let self, self.sessionID == currentSessionID, self.isRecording, !self.isMuted else { return }
                     // Smooth attack/release envelope for natural 30Hz real-time visualization.
                     let smoothLevel = level > self.audioLevel
                         ? self.audioLevel * 0.35 + level * 0.65
@@ -384,24 +572,22 @@ final class LCAgentVoiceInputController {
             self.onTranscript = onTranscript
             self.onComplete = onComplete
 
+            recognitionGeneration &+= 1
+            let expectedGeneration = recognitionGeneration
             recognitionTask = Self.startRecognitionTask(
                 recognizer: recognizer,
                 request: request
             ) { [weak self] text, isFinal, eventError in
                 Task { @MainActor [weak self] in
-                    guard let self, self.sessionID == currentSessionID else { return }
-                    if let text, !text.isEmpty {
-                        self.latestTranscript = text
-                        self.onTranscript?(text)
-                    }
-                    if isFinal {
-                        self.finalizeTeardown(deliverCompletion: true)
-                    } else if let eventError {
-                        self.handleRecognitionError(
-                            eventError,
-                            sessionID: currentSessionID
-                        )
-                    }
+                    guard let self,
+                          self.sessionID == currentSessionID,
+                          self.recognitionGeneration == expectedGeneration else { return }
+                    self.handleRecognitionCallback(
+                        text: text,
+                        isFinal: isFinal,
+                        eventError: eventError,
+                        sessionID: currentSessionID
+                    )
                 }
             }
 
@@ -437,13 +623,18 @@ final class LCAgentVoiceInputController {
     ) {
         guard sessionID == expectedSessionID else { return }
 
+        if isMuted && eventError.isBenign {
+            suspendRecognitionTaskWhileMuted()
+            return
+        }
+
         if isFinishing || eventError.isBenign {
-            let shouldDeliver = isFinishing || !latestTranscript.isEmpty
+            let shouldDeliver = isFinishing || !resolvedFinalTranscript().isEmpty
             finalizeTeardown(deliverCompletion: shouldDeliver)
             return
         }
 
-        let wasActive = isRecording || isStarting || isFinishing
+        let wasActive = isRecording || isStarting || isFinishing || isMuted
         cancelAll()
         if wasActive {
             errorMessage = eventError.localizedDescription
@@ -452,9 +643,10 @@ final class LCAgentVoiceInputController {
 
     private func finalizeTeardown(deliverCompletion: Bool) {
         let completion = deliverCompletion ? onComplete : nil
-        let finalTranscript = latestTranscript
+        let finalTranscript = resolvedFinalTranscript()
 
         sessionID &+= 1
+        recognitionGeneration &+= 1
         finishTask?.cancel()
         finishTask = nil
         startTask?.cancel()
@@ -462,7 +654,9 @@ final class LCAgentVoiceInputController {
         isStarting = false
         isRecording = false
         isFinishing = false
+        isMuted = false
         activeOwnerID = nil
+        activeRecognizer = nil
         usesOnDeviceRecognition = false
         audioLevel = 0
         frequencyBands = Array(repeating: 0, count: 7)
@@ -470,6 +664,7 @@ final class LCAgentVoiceInputController {
         onTranscript = nil
         onComplete = nil
         latestTranscript = ""
+        preservedTranscriptPrefix = ""
 
         tearDownAudioEngine()
 

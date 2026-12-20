@@ -25,34 +25,18 @@ struct LCBuilderTopBarButton: View {
     }
 
     var body: some View {
-        Button {
+        LCTopBarStatusButton(
+            systemImage: "hammer",
+            isBusy: buildManager.isBuilding,
+            badgeColor: unreadFinishedResult.map { $0.succeeded ? Color.green : Color.red },
+            accessibilityLabelText: accessibilityTitle,
+            accessibilityHintText: "Opens LiveContainer Builder for on-device projects, code editing, and builds.",
+            largeContentTitle: "Builder"
+        ) {
             if let result = buildManager.buildHistory.first {
                 acknowledgedBuildId = result.id
             }
             action()
-        } label: {
-            Group {
-                if buildManager.isBuilding {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Image(systemName: "hammer")
-                        .overlay(alignment: .topTrailing) {
-                            if let unread = unreadFinishedResult {
-                                Circle()
-                                    .fill(unread.succeeded ? Color.green : Color.red)
-                                    .frame(width: 6, height: 6)
-                                    .offset(x: 3, y: -3)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                }
-            }
-        }
-        .accessibilityLabel(accessibilityTitle)
-        .accessibilityHint("Opens LiveContainer Builder for on-device projects, code editing, and builds.")
-        .accessibilityShowsLargeContentViewer {
-            Label("Builder", systemImage: "hammer")
         }
     }
 

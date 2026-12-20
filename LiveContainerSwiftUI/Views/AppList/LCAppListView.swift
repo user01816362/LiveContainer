@@ -173,11 +173,11 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             .padding(.vertical, 10)
             .background {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color(.secondarySystemGroupedBackground))
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(Color(.separator).opacity(0.35), lineWidth: 0.5)
+                    .strokeBorder(Color(uiColor: .separator).opacity(0.35), lineWidth: 0.5)
             }
             .padding(.horizontal)
             .padding(.top, 8)
@@ -296,7 +296,6 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                     .padding()
             }
         }
-        .coordinateSpace(name: "scroll")
         .onAppear {
             if !didAppear {
                 onAppear()

@@ -180,6 +180,8 @@ struct LCAppMetadataEditorView: View {
                     } label: {
                         Label(copiedToast ? "Copied" : "Copy", systemImage: copiedToast ? "checkmark" : "doc.on.doc")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize()
                     }
                     .buttonStyle(.glass)
                     .controlSize(.small)
@@ -191,16 +193,22 @@ struct LCAppMetadataEditorView: View {
                     } label: {
                         Text("+ .mod")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize()
                     }
                     .buttonStyle(.glass)
                     .controlSize(.small)
                     .disabled(isSecondaryLC || isSaving || trimmedBundleId.isEmpty)
 
                     if let originalBundleId, !originalBundleId.isEmpty, originalBundleId != trimmedBundleId {
-                        Button("Original ID") {
+                        Button {
                             bundleIdentifier = originalBundleId
+                        } label: {
+                            Text("Original ID")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize()
                         }
-                        .font(.caption.weight(.semibold))
                         .buttonStyle(.glass)
                         .controlSize(.small)
                         .disabled(isSecondaryLC || isSaving)

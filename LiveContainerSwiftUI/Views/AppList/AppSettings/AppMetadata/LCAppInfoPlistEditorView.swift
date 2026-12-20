@@ -99,7 +99,7 @@ struct LCAppInfoPlistEditorView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 190)
+                .fixedSize()
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {

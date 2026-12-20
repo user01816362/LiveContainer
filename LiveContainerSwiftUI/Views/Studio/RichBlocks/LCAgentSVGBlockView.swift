@@ -1477,11 +1477,7 @@ struct LCAgentSVGBlockView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var backdrop: LCAgentSVGCanvasBackdrop = .checker
-    @State private var showSource = false
     @State private var showFullscreenSheet = false
-    @State private var copyTick = 0
-    @State private var copiedPNG = false
-    @State private var shareItem: LCAgentPNGShareItem? = nil
 
     var body: some View {
         if svgSource.utf8.count > LCAgentSVGParser.maxSourceUTF8Bytes {
@@ -1490,32 +1486,77 @@ struct LCAgentSVGBlockView: View {
             let document = LCAgentSVGParser.parse(svgSource)
 
             if let document {
-                if showSource {
-                    VStack(alignment: .leading, spacing: 6) {
-                        svgHeaderBar(document: document)
-                            .padding(.horizontal, 12)
-                            .padding(.top, 10)
-                        LCAgentCodeBlockView(language: "svg", code: svgSource, isClosed: isClosed)
-                            .padding(.horizontal, 8)
-                            .padding(.bottom, 8)
+                let aspect = max(0.35, min(3.2, document.intrinsicSize.width / max(1, document.intrinsicSize.height)))
+                let currentColor: Color = backdrop == .dark ? .white : (backdrop == .light ? .black : .primary)
+                let dimensionsLabel = "\(Int(document.intrinsicSize.width.rounded()))×\(Int(document.intrinsicSize.height.rounded()))"
+
+                LCAgentRichBlockCard(
+                    badge: "SVG",
+                    badgeIcon: "scribble.variable",
+                    badgeTint: .purple,
+                    title: document.title,
+                    subtitle: document.title == nil ? dimensionsLabel : nil,
+                    rawLanguage: "svg",
+                    rawSource: svgSource,
+                    isClosed: isClosed,
+                    exportFilename: document.title ?? "vector-graphic",
+                    syncImageProvider: {
+                        LCAgentPNGExportHelper.renderPNG(
+                            makeExportSnapshot(document: document),
+                            width: 390,
+                            colorScheme: colorScheme
+                        )
+                    },
+                    extraControls: {
+                        LCAgentRichIconButton(
+                            systemImage: backdrop.icon,
+                            accessibilityLabel: backdrop.accessibilityLabel
+                        ) {
+                            backdrop = backdrop.next
+                        }
+
+                        LCAgentRichIconButton(
+                            systemImage: "arrow.up.left.and.arrow.down.right",
+                            accessibilityLabel: "Open fullscreen SVG preview"
+                        ) {
+                            showFullscreenSheet = true
+                        }
+                    },
+                    previewContent: {
+                        Button {
+                            showFullscreenSheet = true
+                        } label: {
+                            ZStack {
+                                LCAgentSVGCheckerBackdropView(backdrop: backdrop)
+                                LCAgentSVGCanvasView(document: document, currentColor: currentColor)
+                                    .padding(14)
+                            }
+                            .aspectRatio(aspect, contentMode: .fit)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 140, maxHeight: 280)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(document.title ?? "Rendered SVG graphic")
+                        .accessibilityHint("Opens fullscreen zoomable SVG preview.")
                     }
-                    .background {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(Color(.tertiarySystemGroupedBackground))
-                    }
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                    }
-                } else {
-                    svgCard(document: document)
+                )
+                .sheet(isPresented: $showFullscreenSheet) {
+                    LCAgentSVGFullscreenSheet(
+                        document: document,
+                        initialBackdrop: backdrop
+                    )
                 }
             } else if !isClosed {
                 LCAgentRichStreamingCard(
                     badge: "SVG",
                     systemImage: "scribble.variable",
-                    statusText: "Drawing vector graphic…"
+                    statusText: "Drawing vector graphic…",
+                    tint: .purple
                 )
             } else {
                 LCAgentCodeBlockView(language: "svg", code: svgSource, isClosed: isClosed)
@@ -1527,7 +1568,7 @@ struct LCAgentSVGBlockView: View {
         let sizeKB = max(1, (svgSource.utf8.count + 1_023) / 1_024)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                LCAgentBadgePill("SVG", systemImage: "scribble.variable", tint: .purple)
+                LCStatusPill(text: "SVG", systemImage: "scribble.variable", tint: .purple)
                 Spacer(minLength: 4)
                 Text("\(sizeKB) KB")
                     .font(.caption2.monospacedDigit())
@@ -1544,139 +1585,7 @@ struct LCAgentSVGBlockView: View {
             }
         }
         .padding(14)
-        .background {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(.tertiarySystemGroupedBackground))
-        }
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-        }
-    }
-
-    private func svgCard(document: LCAgentSVGDocument) -> some View {
-        let aspect = max(0.35, min(3.2, document.intrinsicSize.width / max(1, document.intrinsicSize.height)))
-        let currentColor: Color = backdrop == .dark ? .white : (backdrop == .light ? .black : .primary)
-
-        return VStack(alignment: .leading, spacing: 10) {
-            svgHeaderBar(document: document)
-
-            Button {
-                showFullscreenSheet = true
-            } label: {
-                ZStack {
-                    LCAgentSVGCheckerBackdropView(backdrop: backdrop)
-                    LCAgentSVGCanvasView(document: document, currentColor: currentColor)
-                        .padding(14)
-                }
-                .aspectRatio(aspect, contentMode: .fit)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 140, maxHeight: 280)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                }
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(document.title ?? "Rendered SVG graphic")
-            .accessibilityHint("Opens fullscreen zoomable SVG preview.")
-        }
-        .padding(14)
-        .background {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(.tertiarySystemGroupedBackground))
-        }
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-        }
-        .sheet(isPresented: $showFullscreenSheet) {
-            LCAgentSVGFullscreenSheet(
-                document: document,
-                initialBackdrop: backdrop
-            )
-        }
-        .sheet(item: $shareItem) { item in
-            ActivityViewController(activityItems: [item.url])
-                .presentationDetents([.medium, .large])
-        }
-        .task(id: copyTick) {
-            guard copyTick > 0 else { return }
-            try? await Task.sleep(for: .seconds(1.8))
-            copiedPNG = false
-        }
-    }
-
-    private func svgHeaderBar(document: LCAgentSVGDocument) -> some View {
-        HStack(alignment: .center, spacing: 6) {
-            LCAgentBadgePill("SVG", systemImage: "scribble.variable", tint: .purple)
-
-            if let title = document.title {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-            } else {
-                Text("\(Int(document.intrinsicSize.width.rounded()))×\(Int(document.intrinsicSize.height.rounded()))")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 4)
-
-            HStack(spacing: 2) {
-                LCAgentRichIconButton(
-                    systemImage: backdrop.icon,
-                    accessibilityLabel: backdrop.accessibilityLabel
-                ) {
-                    backdrop = backdrop.next
-                }
-
-                LCAgentRichIconButton(
-                    systemImage: "arrow.up.left.and.arrow.down.right",
-                    accessibilityLabel: "Open fullscreen SVG preview"
-                ) {
-                    showFullscreenSheet = true
-                }
-
-                LCAgentRichIconButton(
-                    systemImage: copiedPNG ? "checkmark" : "photo.on.rectangle",
-                    accessibilityLabel: copiedPNG ? "SVG PNG copied" : "Copy SVG as 3x PNG",
-                    tint: copiedPNG ? .green : .secondary
-                ) {
-                    let snapshot = makeExportSnapshot(document: document)
-                    if LCAgentPNGExportHelper.copyPNG(snapshot, width: 390, colorScheme: colorScheme) {
-                        copiedPNG = true
-                        copyTick += 1
-                    }
-                }
-                .sensoryFeedback(.success, trigger: copyTick)
-
-                LCAgentRichIconButton(
-                    systemImage: "square.and.arrow.up",
-                    accessibilityLabel: "Share SVG as 3x PNG"
-                ) {
-                    let snapshot = makeExportSnapshot(document: document)
-                    let name = document.title ?? "vector-graphic"
-                    if let url = LCAgentPNGExportHelper.writeTempPNG(snapshot, filename: name, width: 390, colorScheme: colorScheme) {
-                        shareItem = LCAgentPNGShareItem(url: url)
-                    }
-                }
-
-                LCAgentRichIconButton(
-                    systemImage: "chevron.left.forwardslash.chevron.right",
-                    accessibilityLabel: showSource ? "Show rendered SVG" : "View SVG source",
-                    isActive: showSource
-                ) {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        showSource.toggle()
-                    }
-                }
-            }
-        }
+        .lcRichCardSurface()
     }
 
     private func makeExportSnapshot(document: LCAgentSVGDocument) -> some View {
@@ -1705,6 +1614,7 @@ private struct LCAgentSVGFullscreenSheet: View {
     @State private var copiedPNG = false
     @State private var copyTick = 0
     @State private var shareItem: LCAgentPNGShareItem? = nil
+    @State private var activeShareURL: URL? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -1723,12 +1633,13 @@ private struct LCAgentSVGFullscreenSheet: View {
                 LCAgentSVGCheckerBackdropView(backdrop: backdrop)
                     .ignoresSafeArea()
 
-                ScrollView([.horizontal, .vertical], showsIndicators: false) {
+                ScrollView([.horizontal, .vertical]) {
                     LCAgentSVGCanvasView(document: document, currentColor: currentColor)
                         .aspectRatio(document.intrinsicSize, contentMode: .fit)
                         .frame(width: 340 * effectiveScale, height: 340 * effectiveScale)
                         .padding(32)
                 }
+                .scrollIndicators(.hidden)
                 .gesture(
                     MagnifyGesture()
                         .onChanged { value in
@@ -1771,7 +1682,8 @@ private struct LCAgentSVGFullscreenSheet: View {
                             copyTick += 1
                         }
                     } label: {
-                        Image(systemName: copiedPNG ? "checkmark" : "photo.on.rectangle")
+                        Image(systemName: copiedPNG ? "checkmark" : "doc.on.doc")
+                            .contentTransition(.symbolEffect(.replace))
                     }
                     .sensoryFeedback(.success, trigger: copyTick)
                     .accessibilityLabel(copiedPNG ? "Copied 3x PNG" : "Copy as 3x PNG")
@@ -1784,6 +1696,7 @@ private struct LCAgentSVGFullscreenSheet: View {
                             .padding(24)
                             .background(exportBG)
                         if let url = LCAgentPNGExportHelper.writeTempPNG(snapshot, filename: document.title ?? "vector-graphic", width: 420, colorScheme: colorScheme) {
+                            activeShareURL = url
                             shareItem = LCAgentPNGShareItem(url: url)
                         }
                     } label: {
@@ -1793,7 +1706,10 @@ private struct LCAgentSVGFullscreenSheet: View {
                 }
             }
         }
-        .sheet(item: $shareItem) { item in
+        .sheet(item: $shareItem, onDismiss: {
+            LCAgentPNGExportHelper.removeTempFile(at: activeShareURL)
+            activeShareURL = nil
+        }) { item in
             ActivityViewController(activityItems: [item.url])
                 .presentationDetents([.medium, .large])
         }

@@ -61,6 +61,16 @@ enum LCAgentPNGExportHelper {
         return renderer.uiImage
     }
 
+    /// Copies a `UIImage` as lossless PNG data to `UIPasteboard.general`.
+    @discardableResult
+    static func copyPNGImage(_ image: UIImage) -> Bool {
+        guard let data = image.pngData() else {
+            return false
+        }
+        UIPasteboard.general.setData(data, forPasteboardType: UTType.png.identifier)
+        return true
+    }
+
     /// Renders the view at `@3x` and copies lossless PNG data to `UIPasteboard.general`.
     @discardableResult
     static func copyPNG<V: View>(
@@ -68,23 +78,19 @@ enum LCAgentPNGExportHelper {
         width: CGFloat = 390,
         colorScheme: ColorScheme? = nil
     ) -> Bool {
-        guard let image = renderPNG(view, width: width, scale: 3.0, colorScheme: colorScheme),
-              let data = image.pngData() else {
+        guard let image = renderPNG(view, width: width, scale: 3.0, colorScheme: colorScheme) else {
             return false
         }
-        UIPasteboard.general.setData(data, forPasteboardType: UTType.png.identifier)
-        return true
+        return copyPNGImage(image)
     }
 
-    /// Renders the view at `@3x` and writes a temporary PNG file suitable for `ActivityViewController`.
-    static func writeTempPNG<V: View>(
-        _ view: V,
-        filename: String,
-        width: CGFloat = 390,
-        colorScheme: ColorScheme? = nil
+    /// Writes a `UIImage` as a temporary PNG file suitable for `ActivityViewController`,
+    /// pruning any stale temp exports older than 1 hour.
+    static func writeTempPNGImage(
+        _ image: UIImage,
+        filename: String
     ) -> URL? {
-        guard let image = renderPNG(view, width: width, scale: 3.0, colorScheme: colorScheme),
-              let data = image.pngData() else {
+        guard let data = image.pngData() else {
             return nil
         }
 
@@ -96,6 +102,7 @@ enum LCAgentPNGExportHelper {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("LCAgentRichExports", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        pruneStaleExports(in: directory, olderThan: 3600)
 
         let uniquePrefix = String(UUID().uuidString.prefix(8))
         let fileURL = directory.appendingPathComponent("\(uniquePrefix)-\(finalName)")
@@ -107,20 +114,57 @@ enum LCAgentPNGExportHelper {
         }
     }
 
-    private static func sanitizeFilename(_ raw: String) -> String {
+    /// Renders the view at `@3x` and writes a temporary PNG file suitable for `ActivityViewController`.
+    static func writeTempPNG<V: View>(
+        _ view: V,
+        filename: String,
+        width: CGFloat = 390,
+        colorScheme: ColorScheme? = nil
+    ) -> URL? {
+        guard let image = renderPNG(view, width: width, scale: 3.0, colorScheme: colorScheme) else {
+            return nil
+        }
+        return writeTempPNGImage(image, filename: filename)
+    }
+
+    nonisolated static func pruneStaleExports(in directory: URL, olderThan maxAge: TimeInterval = 3600) {
+        guard let existing = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        for fileURL in existing {
+            if let values = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]),
+               let modified = values.contentModificationDate,
+               modified < cutoff {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+        }
+    }
+
+    nonisolated static func removeTempFile(at url: URL?) {
+        guard let url else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    nonisolated static func sanitizeFilename(
+        _ raw: String,
+        fallback: String = "visualization",
+        maxLength: Int = 64
+    ) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "visualization" }
+        guard !trimmed.isEmpty else { return fallback }
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
         let mapped = trimmed.unicodeScalars.map { scalar -> String in
-            if allowed.contains(scalar) {
-                return String(scalar)
-            }
-            return "-"
+            allowed.contains(scalar) ? String(scalar) : "-"
         }.joined()
         let collapsed = mapped
             .replacingOccurrences(of: "--+", with: "-", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "-."))
-        return collapsed.isEmpty ? "visualization" : String(collapsed.prefix(64))
+        return collapsed.isEmpty ? fallback : String(collapsed.prefix(max(8, maxLength)))
     }
 }
 
@@ -363,13 +407,35 @@ nonisolated enum LCAgentRichColorPalette {
     ]
 }
 
-// MARK: - Shared Rich Card Chrome & Streaming Placeholder
+// MARK: - Shared Rich Card Surface & Chrome
+
+private struct LCRichCardSurfaceModifier: ViewModifier {
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background {
+                shape.fill(Color(uiColor: .secondarySystemGroupedBackground))
+            }
+            .overlay {
+                shape.strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
+            }
+    }
+}
+
+extension View {
+    func lcRichCardSurface(cornerRadius: CGFloat = 16) -> some View {
+        modifier(LCRichCardSurfaceModifier(cornerRadius: cornerRadius))
+    }
+}
 
 struct LCAgentRichIconButton: View {
     let systemImage: String
     let accessibilityLabel: String
     var tint: Color = .secondary
     var isActive: Bool = false
+    var isDisabled: Bool = false
     let action: () -> Void
 
     var body: some View {
@@ -377,7 +443,8 @@ struct LCAgentRichIconButton: View {
             Image(systemName: systemImage)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(isActive ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(tint))
-                .frame(width: 30, height: 30)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 28, height: 28)
                 .background {
                     if isActive {
                         Circle()
@@ -387,6 +454,7 @@ struct LCAgentRichIconButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isDisabled)
         .accessibilityLabel(accessibilityLabel)
     }
 }
@@ -395,11 +463,12 @@ struct LCAgentRichStreamingCard: View {
     let badge: String
     let systemImage: String
     let statusText: String
+    var tint: Color = .accentColor
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                LCAgentBadgePill(badge, systemImage: systemImage, tint: .accentColor)
+                LCStatusPill(text: badge, systemImage: systemImage, tint: tint)
                 Spacer(minLength: 8)
                 ProgressView()
                     .controlSize(.mini)
@@ -414,15 +483,7 @@ struct LCAgentRichStreamingCard: View {
             .padding(.vertical, 6)
         }
         .padding(14)
-        .background {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(.tertiarySystemGroupedBackground))
-        }
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-        }
+        .lcRichCardSurface()
     }
 }
 
@@ -433,6 +494,7 @@ struct LCAgentRichExportCard<Content: View>: View {
     let subtitle: String?
     let badge: String
     let badgeIcon: String
+    var badgeTint: Color = .accentColor
     @ViewBuilder let content: () -> Content
 
     var body: some View {
@@ -451,7 +513,7 @@ struct LCAgentRichExportCard<Content: View>: View {
                     }
                 }
                 Spacer(minLength: 8)
-                LCAgentBadgePill(badge, systemImage: badgeIcon, tint: .accentColor)
+                LCStatusPill(text: badge, systemImage: badgeIcon, tint: badgeTint)
             }
 
             content()
@@ -459,13 +521,13 @@ struct LCAgentRichExportCard<Content: View>: View {
         .padding(16)
         .background {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
         }
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
         }
         .padding(10)
-        .background(Color(.systemGroupedBackground))
+        .background(Color(uiColor: .systemGroupedBackground))
     }
 }

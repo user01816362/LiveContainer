@@ -2,10 +2,11 @@
 //  LCAgentOverlayManager.swift
 //  LiveContainerSwiftUI
 //
-//  Coordinates the floating Liquid Glass AI Agent overlay lifecycle inside
-//  LiveContainer's primary host window (mirroring MultitaskDockManager's
-//  single-window pattern), pass-through hit-testing bounds, and automatic
-//  hiding whenever the full Studio Hub sheet is presented.
+//  Coordinates the three-mode Liquid Glass AI Agent overlay lifecycle
+//  (minimized pill, scalable floating window, true full screen) inside
+//  LiveContainer's primary host window, pass-through hit-testing bounds,
+//  live window safe-area propagation, and automatic hiding whenever the
+//  full Studio Hub sheet is presented.
 //
 
 import Observation
@@ -18,13 +19,23 @@ final class LCAgentOverlayManager {
     static let shared = LCAgentOverlayManager()
 
     private(set) var isPresented: Bool = false
-    private(set) var isExpanded: Bool = false
+    private(set) var mode: LCAgentOverlayMode = .minimized
+    var isExpanded: Bool { mode != .minimized }
     private(set) var isUserPinnedFloating: Bool = false
-    var isFullHeightCard: Bool = false
     private(set) var appName: String? = nil
     private(set) var bundleID: String? = nil
     private(set) var pid: Int32? = nil
     private(set) var isTemporarilyHiddenForStudio: Bool = false
+
+    /// Live host window safe-area insets propagated directly from UIKit so
+    /// SwiftUI views ignoring container safe area still clamp cleanly around
+    /// the Dynamic Island, status bar, and Home Indicator.
+    private(set) var windowSafeAreaInsets: EdgeInsets = .init()
+
+    /// Persistent scalable floating window geometry preserved across
+    /// `.floating` ↔ `.fullscreen` and `.minimized` transitions.
+    var savedFloatingSize: CGSize? = nil
+    var savedFloatingCenter: CGPoint? = nil
 
     /// Partial voice dictation transcript handed off from the collapsed pill
     /// when the user taps to expand into the floating chat composer.
@@ -52,17 +63,18 @@ final class LCAgentOverlayManager {
     func enterUniversalFloatingMode(startExpanded: Bool = false) {
         isUserPinnedFloating = true
         isPresented = true
-        isExpanded = startExpanded
-        if !startExpanded {
-            isFullHeightCard = false
-        }
+        let targetMode: LCAgentOverlayMode = startExpanded ? .floating : .minimized
+        mode = targetMode
         if !DataManager.shared.model.isStudioPresented {
             isTemporarilyHiddenForStudio = false
         }
 
         ensureOverlayAttached()
-        overlayHostView?.isOverlayExpanded = startExpanded
+        overlayHostView?.overlayMode = targetMode
         applyHostViewVisibility()
+        if targetMode != .minimized {
+            acquireKeyWindowForInput()
+        }
         bringToFrontIfNeeded()
 
         Task { @MainActor [weak self] in
@@ -91,9 +103,8 @@ final class LCAgentOverlayManager {
 
     func hideOverlay() {
         isPresented = false
-        isExpanded = false
+        mode = .minimized
         isUserPinnedFloating = false
-        isFullHeightCard = false
         appName = nil
         bundleID = nil
         pid = nil
@@ -103,25 +114,33 @@ final class LCAgentOverlayManager {
         detachOverlayHierarchy()
     }
 
-    func setExpanded(_ expanded: Bool) {
-        if expanded && !isPresented {
+    func setMode(_ newMode: LCAgentOverlayMode) {
+        if newMode != .minimized && !isPresented {
             isPresented = true
             ensureOverlayAttached()
         }
 
-        let wasExpanded = isExpanded
-        isExpanded = expanded
-        if !expanded {
-            isFullHeightCard = false
+        let previousMode = mode
+        mode = newMode
+        overlayHostView?.overlayMode = newMode
+
+        if newMode == .minimized {
+            if previousMode != .minimized {
+                releaseKeyWindowToPrimaryHost()
+            }
+            applyHostViewVisibility()
+        } else {
+            applyHostViewVisibility()
+            acquireKeyWindowForInput()
         }
+    }
 
-        overlayHostView?.isOverlayExpanded = expanded
+    func setExpanded(_ expanded: Bool) {
+        setMode(expanded ? .floating : .minimized)
+    }
 
-        if wasExpanded && !expanded {
-            releaseKeyWindowToPrimaryHost()
-        }
-
-        applyHostViewVisibility()
+    func toggleFullScreen() {
+        setMode(mode == .fullscreen ? .floating : .fullscreen)
     }
 
     func bringToFrontIfNeeded() {
@@ -137,6 +156,10 @@ final class LCAgentOverlayManager {
             if hostView.frame != window.bounds {
                 hostView.frame = window.bounds
             }
+            updateWindowSafeAreaInsets(
+                window.safeAreaInsets,
+                layoutDirection: hostView.effectiveUserInterfaceLayoutDirection
+            )
             bringHostViewToFrontIfSafe(hostView, in: window)
         }
     }
@@ -170,7 +193,8 @@ final class LCAgentOverlayManager {
         }
     }
 
-    func updateInteractiveFrame(_ frame: CGRect) {
+    func updateInteractiveFrame(_ frame: CGRect, for expectedMode: LCAgentOverlayMode) {
+        guard mode == expectedMode else { return }
         overlayHostView?.interactiveFrameInWindow = frame
     }
 
@@ -192,13 +216,36 @@ final class LCAgentOverlayManager {
     }
 
     func openFullStudio() {
-        setExpanded(false)
+        setMode(.minimized)
         releaseKeyWindowToPrimaryHost()
 
         DataManager.shared.model.openStudio(section: .agent)
     }
 
     // MARK: - Single-Window Overlay Plumbing
+
+    private func updateWindowSafeAreaInsets(
+        _ uiInsets: UIEdgeInsets,
+        layoutDirection: UIUserInterfaceLayoutDirection
+    ) {
+        let converted = layoutDirection == .rightToLeft
+            ? EdgeInsets(
+                top: uiInsets.top,
+                leading: uiInsets.right,
+                bottom: uiInsets.bottom,
+                trailing: uiInsets.left
+            )
+            : EdgeInsets(
+                top: uiInsets.top,
+                leading: uiInsets.left,
+                bottom: uiInsets.bottom,
+                trailing: uiInsets.right
+            )
+
+        if windowSafeAreaInsets != converted {
+            windowSafeAreaInsets = converted
+        }
+    }
 
     private func ensureOverlayAttached() {
         guard let primaryWindow = primaryHostWindow() else { return }
@@ -209,14 +256,27 @@ final class LCAgentOverlayManager {
             if existingHostView.frame != primaryWindow.bounds {
                 existingHostView.frame = primaryWindow.bounds
             }
-            existingHostView.isOverlayExpanded = isExpanded
+            existingHostView.overlayMode = mode
+            updateWindowSafeAreaInsets(
+                primaryWindow.safeAreaInsets,
+                layoutDirection: existingHostView.effectiveUserInterfaceLayoutDirection
+            )
             return
         }
 
         detachOverlayHierarchy()
 
         let hostView = LCAgentOverlayHostView(frame: primaryWindow.bounds)
-        hostView.isOverlayExpanded = isExpanded
+        hostView.overlayMode = mode
+        updateWindowSafeAreaInsets(
+            primaryWindow.safeAreaInsets,
+            layoutDirection: primaryWindow.effectiveUserInterfaceLayoutDirection
+        )
+        hostView.onSafeAreaInsetsChanged = { [weak self, weak hostView] insets in
+            guard let self else { return }
+            let direction = hostView?.effectiveUserInterfaceLayoutDirection ?? .leftToRight
+            self.updateWindowSafeAreaInsets(insets, layoutDirection: direction)
+        }
 
         let rootView = AnyView(
             LCAgentFloatingOverlayView()
@@ -260,7 +320,8 @@ final class LCAgentOverlayManager {
             hostingController = nil
         }
         if let hostView = overlayHostView {
-            hostView.isOverlayExpanded = false
+            hostView.onSafeAreaInsetsChanged = nil
+            hostView.overlayMode = .minimized
             hostView.interactiveFrameInWindow = .zero
             hostView.isHidden = true
             hostView.removeFromSuperview()
@@ -274,7 +335,7 @@ final class LCAgentOverlayManager {
         if shouldShow {
             ensureOverlayAttached()
             guard let hostView = overlayHostView else { return }
-            hostView.isOverlayExpanded = isExpanded
+            hostView.overlayMode = mode
             if hostView.isHidden {
                 hostView.isHidden = false
             }
@@ -282,6 +343,10 @@ final class LCAgentOverlayManager {
                 if hostView.frame != window.bounds {
                     hostView.frame = window.bounds
                 }
+                updateWindowSafeAreaInsets(
+                    window.safeAreaInsets,
+                    layoutDirection: hostView.effectiveUserInterfaceLayoutDirection
+                )
                 bringHostViewToFrontIfSafe(hostView, in: window)
             }
         } else if let hostView = overlayHostView {

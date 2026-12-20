@@ -181,21 +181,13 @@ struct LCTabView: View {
         .fullScreenCover(item: tabDebugAppBinding) { debugApp in
             LCDebugStudioView(appModel: debugApp)
         }
-        .alert(downloadManager.alertTitle, isPresented: Binding(
-            get: { downloadManager.alertMessage != nil },
-            set: { if !$0 { downloadManager.alertMessage = nil } }
-        )) {
-            Button("lc.common.ok".loc) {
-                downloadManager.alertMessage = nil
-            }
+        .alert(downloadManager.alertTitle, item: $downloadManager.alertMessage) { message in
+            Button("lc.common.ok".loc, role: .cancel) {}
             Button("lc.common.copy".loc) {
-                if let msg = downloadManager.alertMessage {
-                    UIPasteboard.general.string = msg
-                }
-                downloadManager.alertMessage = nil
+                UIPasteboard.general.string = message
             }
-        } message: {
-            Text(downloadManager.alertMessage ?? "")
+        } message: { message in
+            Text(message)
         }
         .alert("lc.common.error".loc, isPresented: $errorShow) {
             Button("lc.common.ok".loc, action: {})

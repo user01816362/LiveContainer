@@ -124,29 +124,33 @@ struct LCPackageComponentsView: View {
                     HStack(spacing: 6) {
                         Text(val.name)
                             .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
                             .strikethrough(!val.isEnabled)
                             .foregroundStyle(val.isEnabled ? .primary : .secondary)
 
                         if val.loadCommandPath != nil {
-                            Text(val.isWeakLinked ? "Weak" : "Linked")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Color.blue.opacity(0.12), in: Capsule())
-                                .foregroundStyle(.blue)
+                            LCStatusPill(
+                                text: val.isWeakLinked ? "Weak" : "Linked",
+                                tint: .blue,
+                                horizontalPadding: 5,
+                                verticalPadding: 1.5
+                            )
                         } else if val.kind == .framework || val.kind == .linkedDylib {
-                            Text("Unlinked")
-                                .font(.caption2)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Color.secondary.opacity(0.12), in: Capsule())
-                                .foregroundStyle(.secondary)
+                            LCStatusPill(
+                                text: "Unlinked",
+                                tint: .secondary,
+                                font: .caption2,
+                                horizontalPadding: 5,
+                                verticalPadding: 1.5
+                            )
                         }
 
                         if !val.formattedSize.isEmpty {
                             Text(val.formattedSize)
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
 
