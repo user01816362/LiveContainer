@@ -99,6 +99,20 @@ private final class LCMisagentClientBox: @unchecked Sendable {
     }
 }
 
+private final class LCLockdowndClientBox: @unchecked Sendable {
+    var handle: OpaquePointer?
+
+    init(_ handle: OpaquePointer) {
+        self.handle = handle
+    }
+
+    deinit {
+        if let handle {
+            lockdownd_client_free(handle)
+        }
+    }
+}
+
 private final class LCAfcClientBox: @unchecked Sendable {
     var handle: OpaquePointer?
 
@@ -665,6 +679,60 @@ actor LCSelfSignerDeviceBridge {
         return (kind, udid, name, model)
     }
 
+    /// Queries the device's hardware UniqueDeviceID (UDID) over RSD/lockdownd using an RPPairing record.
+    func queryDeviceUDID(
+        rpPairingData: Data,
+        cachedPort: UInt16? = nil
+    ) async throws -> String {
+        guard !rpPairingData.isEmpty else {
+            throw LCSelfSignerError.missingPairingFile
+        }
+        try await LCSelfSignerWireGuardServer.ensureLoopbackReady()
+        let tunnel = try await openTunnel(rpPairingData: rpPairingData, cachedPort: cachedPort)
+
+        return try await runBlockingFFI {
+            defer { tunnel.close() }
+            guard let adapter = tunnel.adapter, let handshake = tunnel.handshake else {
+                throw LCSelfSignerError.tunnelFailed("Tunnel session closed unexpectedly.")
+            }
+
+            var clientPtr: OpaquePointer?
+            try Self.checkFFI(
+                lockdownd_connect_rsd(adapter, handshake, &clientPtr),
+                context: "lockdownd_connect_rsd"
+            )
+            guard let rawClient = clientPtr else {
+                throw LCSelfSignerError.tunnelFailed("Lockdownd client handle was null.")
+            }
+            let client = LCLockdowndClientBox(rawClient)
+
+            var plistPtr: plist_t?
+            try Self.checkFFI(
+                "UniqueDeviceID".withCString { keyPtr in
+                    lockdownd_get_value(client.handle, keyPtr, nil, &plistPtr)
+                },
+                context: "lockdownd_get_value"
+            )
+            guard let rawPlist = plistPtr else {
+                throw LCSelfSignerError.tunnelFailed("Device did not return a UniqueDeviceID value.")
+            }
+            let plistBox = LCPlistBox(rawPlist)
+
+            var rawStr: UnsafeMutablePointer<CChar>?
+            plist_get_string_val(plistBox.handle, &rawStr)
+            guard let rawStr else {
+                throw LCSelfSignerError.tunnelFailed("UniqueDeviceID returned by lockdownd was not a string.")
+            }
+            defer { plist_mem_free(rawStr) }
+
+            let udid = String(cString: rawStr).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !udid.isEmpty else {
+                throw LCSelfSignerError.tunnelFailed("Device returned an empty UniqueDeviceID.")
+            }
+            return udid
+        }
+    }
+
     // MARK: - RemotePairing Port Resolution
 
     func resolveRPPairingPort(
@@ -1152,73 +1220,110 @@ actor LCSelfSignerDeviceBridge {
             )
         }
 
-        // 3. Accept incoming pairing connection from iOS Settings and run pair-setup.
-        let result: (Data, String?, String?, String?) = try await runBlockingFFI(on: pairingQueue) {
-            defer {
-                cancelState.clearListenFD()
-                Darwin.close(listenFD)
+        // 3. Accept incoming pairing connections from iOS Settings and run pair-setup.
+        // Loop until a real pairing handshake completes, cancellation occurs, or the 180s deadline expires,
+        // closing transient probe client sockets cleanly rather than aborting on the first probe.
+        let result: (Data, String?, String?, String?) = try await withTaskCancellationHandler {
+            try await runBlockingFFI(on: pairingQueue) {
+                defer {
+                    cancelState.clearListenFD()
+                    Darwin.close(listenFD)
+                }
+
+                let overallDeadline = ProcessInfo.processInfo.systemUptime + 180.0
+                let pinBox = LCPairingPINBox(onPIN)
+
+                return try withExtendedLifetime(pinBox) {
+                    let ctx = Unmanaged.passUnretained(pinBox).toOpaque()
+
+                    while true {
+                        if cancelState.isCancelled {
+                            throw LCSelfSignerError.pairingFailed("Pairing was cancelled.")
+                        }
+
+                        let remaining = overallDeadline - ProcessInfo.processInfo.systemUptime
+                        guard remaining > 0 else {
+                            throw LCSelfSignerError.pairingFailed(
+                                "Timed out waiting for iOS Settings to connect. Open Settings › Privacy & Security › Developer Mode and select Pair."
+                            )
+                        }
+
+                        let clientFD = try Self.acceptConnectionWithCancellation(
+                            listenFD: listenFD,
+                            cancelState: cancelState,
+                            timeout: remaining
+                        )
+                        cancelState.setActiveClientFD(clientFD)
+
+                        let attemptResult: (Data, String?, String?, String?)? = {
+                            defer {
+                                cancelState.clearActiveClientFD()
+                                Darwin.close(clientFD)
+                            }
+
+                            var peerDevicePtr: UnsafeMutablePointer<RpPairingPeerDeviceC>?
+                            var pairingFilePtr: OpaquePointer?
+
+                            let err = pairable_host_accept_fd(
+                                prepared.hostBox.handle,
+                                clientFD,
+                                lcPairingPINTrampoline,
+                                ctx,
+                                &peerDevicePtr,
+                                &pairingFilePtr
+                            )
+                            if let err {
+                                idevice_error_free(err)
+                                if let peerDevicePtr { rppairing_peer_device_free(peerDevicePtr) }
+                                if let pairingFilePtr { rp_pairing_file_free(pairingFilePtr) }
+                                return nil
+                            }
+
+                            guard let rawPairingFile = pairingFilePtr else {
+                                if let peerDevicePtr { rppairing_peer_device_free(peerDevicePtr) }
+                                return nil
+                            }
+                            let pairingFileBox = LCRpPairingFileBox(rawPairingFile)
+
+                            var udid: String?
+                            var deviceName: String?
+                            var deviceModel: String?
+                            if let peerDevicePtr {
+                                defer { rppairing_peer_device_free(peerDevicePtr) }
+                                let peer = peerDevicePtr.pointee
+                                udid = peer.udid.map { String(cString: $0) }
+                                deviceName = peer.name.map { String(cString: $0) }
+                                deviceModel = peer.model.map { String(cString: $0) }
+                            }
+
+                            var outBytes: UnsafeMutablePointer<UInt8>?
+                            var outLen: UInt = 0
+                            if let serializeErr = rp_pairing_file_to_bytes(pairingFileBox.handle, &outBytes, &outLen) {
+                                idevice_error_free(serializeErr)
+                                return nil
+                            }
+                            guard let outBytes, outLen > 0 else {
+                                return nil
+                            }
+                            defer { idevice_data_free(outBytes, outLen) }
+
+                            let data = Data(bytes: outBytes, count: Int(outLen))
+                            _ = LCSelfSignerKeychain.savePairingHostIdentity(prepared.hostAltIRK)
+                            return (data, udid, deviceName, deviceModel)
+                        }()
+
+                        if let completed = attemptResult {
+                            return completed
+                        }
+
+                        if cancelState.isCancelled {
+                            throw LCSelfSignerError.pairingFailed("Pairing was cancelled.")
+                        }
+                    }
+                }
             }
-
-            let clientFD = try Self.acceptConnectionWithCancellation(
-                listenFD: listenFD,
-                cancelState: cancelState,
-                timeout: 180.0
-            )
-            cancelState.setActiveClientFD(clientFD)
-            defer {
-                cancelState.clearActiveClientFD()
-                Darwin.close(clientFD)
-            }
-
-            var peerDevicePtr: UnsafeMutablePointer<RpPairingPeerDeviceC>?
-            var pairingFilePtr: OpaquePointer?
-            let pinBox = LCPairingPINBox(onPIN)
-
-            try withExtendedLifetime(pinBox) {
-                let ctx = Unmanaged.passUnretained(pinBox).toOpaque()
-                let err = pairable_host_accept_fd(
-                    prepared.hostBox.handle,
-                    clientFD,
-                    lcPairingPINTrampoline,
-                    ctx,
-                    &peerDevicePtr,
-                    &pairingFilePtr
-                )
-                try Self.checkFFI(err, context: "pairable_host_accept_fd", mapAsPairingError: true)
-            }
-
-            guard let rawPairingFile = pairingFilePtr else {
-                if let peerDevicePtr { rppairing_peer_device_free(peerDevicePtr) }
-                throw LCSelfSignerError.pairingFailed("Pairing completed without a pairing record.")
-            }
-            let pairingFileBox = LCRpPairingFileBox(rawPairingFile)
-
-            var udid: String?
-            var deviceName: String?
-            var deviceModel: String?
-            if let peerDevicePtr {
-                defer { rppairing_peer_device_free(peerDevicePtr) }
-                let peer = peerDevicePtr.pointee
-                udid = peer.udid.map { String(cString: $0) }
-                deviceName = peer.name.map { String(cString: $0) }
-                deviceModel = peer.model.map { String(cString: $0) }
-            }
-
-            var outBytes: UnsafeMutablePointer<UInt8>?
-            var outLen: UInt = 0
-            try Self.checkFFI(
-                rp_pairing_file_to_bytes(pairingFileBox.handle, &outBytes, &outLen),
-                context: "rp_pairing_file_to_bytes",
-                mapAsPairingError: true
-            )
-            guard let outBytes, outLen > 0 else {
-                throw LCSelfSignerError.pairingFailed("Serialized pairing record was empty.")
-            }
-            defer { idevice_data_free(outBytes, outLen) }
-
-            let data = Data(bytes: outBytes, count: Int(outLen))
-            _ = LCSelfSignerKeychain.savePairingHostIdentity(prepared.hostAltIRK)
-            return (data, udid, deviceName, deviceModel)
+        } onCancel: {
+            cancelState.cancel()
         }
 
         return result
@@ -1927,6 +2032,29 @@ actor LCSelfSignerDeviceBridge {
         let model: String?
     }
 
+    private static func isValidRPPairingBytes(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        var pairingPtr: OpaquePointer?
+        let err: UnsafeMutablePointer<IdeviceFfiError>? = data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
+                return nil
+            }
+            return rp_pairing_file_from_bytes(base, UInt(data.count), &pairingPtr)
+        }
+        if let err {
+            idevice_error_free(err)
+            if let pairingPtr {
+                rp_pairing_file_free(pairingPtr)
+            }
+            return false
+        }
+        guard let pairingPtr else {
+            return false
+        }
+        rp_pairing_file_free(pairingPtr)
+        return true
+    }
+
     private static func parsePairingPayload(_ data: Data, expectRPPairing: Bool) -> ParsedPairingInfo? {
         guard !data.isEmpty else { return nil }
 
@@ -1937,11 +2065,14 @@ actor LCSelfSignerDeviceBridge {
             dict = json
         }
 
-        guard let root = dict else { return nil }
-
         if expectRPPairing {
-            // Recognize RPPairing records (JSON or plist with host key / identifier / alt_irk / remote_unlock keys).
+            // Validate authoritatively via IDevice FFI so any valid .rppairing accepted by IDevice is recognized.
+            let validatedByFFI = isValidRPPairingBytes(data)
             let rpSignals = [
+                "public_key",
+                "private_key",
+                "service_name",
+                "udid",
                 "remote_unlock_host_key",
                 "client_key",
                 "host_cert",
@@ -1954,15 +2085,27 @@ actor LCSelfSignerDeviceBridge {
                 "peer_info",
                 "peerDeviceInfo"
             ]
-            let matchesRP = rpSignals.contains(where: { root[$0] != nil })
-                || root["DeviceCertificate"] != nil
-                || root["HostPrivateKey"] != nil
-            guard matchesRP else { return nil }
+            let matchesSignals = dict.map { root in
+                rpSignals.contains(where: { root[$0] != nil })
+                    || root["DeviceCertificate"] != nil
+                    || root["HostPrivateKey"] != nil
+            } ?? false
+
+            guard validatedByFFI || matchesSignals else { return nil }
+
+            guard let root = dict else {
+                return ParsedPairingInfo(udid: nil, name: nil, model: nil)
+            }
+            return extractPairingMetadata(from: root)
         } else {
+            guard let root = dict else { return nil }
             let ldSignals = ["HostID", "SystemBUID", "DeviceCertificate", "HostCertificate", "UDID", "UniqueDeviceID"]
             guard ldSignals.contains(where: { root[$0] != nil }) else { return nil }
+            return extractPairingMetadata(from: root)
         }
+    }
 
+    private static func extractPairingMetadata(from root: [String: Any]) -> ParsedPairingInfo {
         let peer = (root["peer_info"] as? [String: Any])
             ?? (root["peerDeviceInfo"] as? [String: Any])
             ?? [:]

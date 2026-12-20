@@ -72,6 +72,7 @@ struct LCSettingsView: View {
 
     @EnvironmentObject private var sharedModel : SharedModel
     @ObservedObject private var presetStore = LCProfilePresetStore.shared
+    private let signerManager = LCSelfSignerManager.shared
 
     @State private var isViewAppeared = false
     @State private var helpPresent = false
@@ -530,6 +531,7 @@ struct LCSettingsView: View {
             }
         }
         .onAppear() {
+            refreshCertificateDataFound()
             if !isViewAppeared {
                 guard sharedModel.selectedTab == .settings, let link = sharedModel.deepLink else { return }
                 sharedModel.deepLink = nil
@@ -537,11 +539,21 @@ struct LCSettingsView: View {
                 isViewAppeared = true
             }
         }
+        .onChange(of: signerManager.activeAccount?.activeCertificateSerial) { _, _ in
+            refreshCertificateDataFound()
+        }
+        .onChange(of: signerManager.hostCertificateSummary.present) { _, _ in
+            refreshCertificateDataFound()
+        }
         .onChange(of: sharedModel.deepLink) { _, link in
             guard sharedModel.selectedTab == .settings, let link else { return }
             sharedModel.deepLink = nil
             handleURL(url: link)
         }
+    }
+
+    private func refreshCertificateDataFound() {
+        certificateDataFound = LCUtils.certificateData() != nil && LCSharedUtils.certificatePassword() != nil
     }
 
     func openGitHub() {
@@ -896,6 +908,8 @@ private struct LCSelfSignerSettingsSection: View {
         }
         .sheet(isPresented: $isHubSheetPresented) {
             LCSelfSignerHubView()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
     }
 

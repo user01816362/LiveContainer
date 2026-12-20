@@ -9,7 +9,11 @@ import LocalAuthentication
 
 extension LCUtils {
     public static var appGroupUserDefault: UserDefaults {
-        UserDefaults(suiteName: LCSharedUtils.appGroupID()) ?? UserDefaults.standard
+        let groupID = LCSharedUtils.appGroupID()
+        guard let groupID, !groupID.isEmpty, groupID != "Unknown" else {
+            return UserDefaults.standard
+        }
+        return UserDefaults(suiteName: groupID) ?? UserDefaults.standard
     }
     
     public static func signModules(moduleFolderUrl: URL, force: Bool = false, progressHandler: (@Sendable (Progress) -> Void)? = nil) async throws {
@@ -148,6 +152,8 @@ extension LCUtils {
             return "SideStore"
         case .ADP:
             return "ADP"
+        case .SelfSigner:
+            return "Self-Signer (Standalone)"
         default:
             return "Unknown Store"
         }

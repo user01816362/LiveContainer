@@ -59,6 +59,9 @@ actor LCSelfSignerDeviceToolsService {
         cachedPort: UInt16?,
         progress: (@Sendable (String) -> Void)?
     ) async throws -> (version: String?, resolvedPort: UInt16) {
+        progress?("Checking local loopback tunnel…")
+        try await LCSelfSignerWireGuardServer.ensureLoopbackReady()
+
         progress?("Checking Developer Disk Image status…")
         let existing = try await LCSelfSignerDeviceBridge.shared.queryMountedDDI(
             rpPairingData: rpPairingData,
@@ -99,6 +102,8 @@ actor LCSelfSignerDeviceToolsService {
         rpPairingData: Data,
         cachedPort: UInt16?
     ) async throws -> (status: LCDeviceToolsStatus, resolvedPort: UInt16) {
+        try await LCSelfSignerWireGuardServer.ensureLoopbackReady()
+
         var portToUse = cachedPort
 
         if !currentStatus.ddiMounted {

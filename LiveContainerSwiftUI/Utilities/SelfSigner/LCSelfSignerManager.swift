@@ -36,6 +36,7 @@ final class LCSelfSignerManager {
 
     var isHubPresented: Bool = false
     var isSignInSheetPresented: Bool = false
+    var prefilledSignInAppleID: String? = nil
     var activeHubSection: HubSection = .overview
 
     var accounts: [LCSignerAccountRecord] = []
@@ -104,6 +105,8 @@ final class LCSelfSignerManager {
     @ObservationIgnored private var isInitialized = false
     @ObservationIgnored private var pendingTwoFactorContinuation: CheckedContinuation<LCTwoFactorUserReply, Never>?
     @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var activeOperationTask: Task<Void, Never>?
+    @ObservationIgnored private var activeOperationID: UUID?
 
     private static let expiryNotificationPrefix = "lc.selfsigner.expiry."
     private static let pairingPINNotificationID = "lc.selfsigner.pairing.pin"
@@ -113,6 +116,20 @@ final class LCSelfSignerManager {
     private init() {
         bootstrapStateIfNeeded()
         registerLifecycleObservers()
+        configureAnisetteCallback()
+    }
+
+    private func configureAnisetteCallback() {
+        LCSelfSignerAuthService.shared.onAnisetteSuccess = { [weak self] sourceLabel, serverURL in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastAnisetteSource = sourceLabel
+                if let serverURL, !serverURL.isEmpty, self.settings.lastWorkingAnisetteURL != serverURL {
+                    self.settings.lastWorkingAnisetteURL = serverURL
+                    self.persistSnapshot()
+                }
+            }
+        }
     }
 
     private func bootstrapStateIfNeeded() {
@@ -170,6 +187,141 @@ final class LCSelfSignerManager {
     func handleAppDidEnterBackground() {
         let hasActiveSession = isBusy || isPairingInProgress || deviceToolsStatus.isSimulatingLocation
         LCSelfSignerWireGuardServer.shared.stopIfIdle(hasActiveSession: hasActiveSession)
+    }
+
+    func cancelActiveRefreshAndStopLoopback() async {
+        activeOperationTask?.cancel()
+        activeOperationTask = nil
+        activeOperationID = nil
+        endBusy()
+        if !isPairingInProgress && !deviceToolsStatus.isSimulatingLocation {
+            LCSelfSignerWireGuardServer.shared.stop()
+        }
+    }
+
+    // MARK: - Deep-Link Dispatch
+
+    func handleDeepLinkURL(_ url: URL) {
+        bootstrapStateIfNeeded()
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            activeHubSection = .overview
+            isHubPresented = true
+            return
+        }
+
+        let queryItems = components.queryItems ?? []
+        let action = queryItems
+            .first(where: { $0.name.lowercased() == "action" })?
+            .value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        switch action {
+        case "refresh-self":
+            activeHubSection = .overview
+            isHubPresented = true
+            guard !isBusy else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    _ = try await self.refreshSelf()
+                } catch is CancellationError {
+                    return
+                } catch {
+                    // Error state and session-expired sign-in prompt are handled in refreshRecords.
+                }
+            }
+
+        case "refresh-all":
+            activeHubSection = .overview
+            isHubPresented = true
+            guard !isBusy else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    _ = try await self.refreshAll()
+                } catch is CancellationError {
+                    return
+                } catch {
+                    // Error state and session-expired sign-in prompt are handled in refreshRecords.
+                }
+            }
+
+        case "set-location":
+            activeHubSection = .deviceTools
+            isHubPresented = true
+            let latStr = queryItems.first(where: {
+                let name = $0.name.lowercased()
+                return name == "lat" || name == "latitude"
+            })?.value
+            let lonStr = queryItems.first(where: {
+                let name = $0.name.lowercased()
+                return name == "lon" || name == "lng" || name == "longitude"
+            })?.value
+            let label = queryItems.first(where: { $0.name.lowercased() == "label" })?.value?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedLabel = (label?.isEmpty == false) ? label : nil
+
+            guard let latStr, let lonStr,
+                  let latitude = Double(latStr),
+                  let longitude = Double(lonStr) else {
+                lastError = LCSelfSignerError.locationFailed("Invalid latitude or longitude in SelfSigner URL.").localizedDescription
+                return
+            }
+
+            guard !isBusy else { return }
+            activeOperationTask?.cancel()
+            let opID = UUID()
+            activeOperationID = opID
+            activeOperationTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.activeOperationID == opID {
+                        self.activeOperationID = nil
+                        self.activeOperationTask = nil
+                    }
+                }
+                do {
+                    try await self.setSimulatedLocation(
+                        latitude: latitude,
+                        longitude: longitude,
+                        label: resolvedLabel
+                    )
+                } catch is CancellationError {
+                    return
+                } catch {
+                    // Error state already recorded by setSimulatedLocation.
+                }
+            }
+
+        case "clear-location":
+            activeHubSection = .deviceTools
+            isHubPresented = true
+            guard !isBusy else { return }
+            activeOperationTask?.cancel()
+            let opID = UUID()
+            activeOperationID = opID
+            activeOperationTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.activeOperationID == opID {
+                        self.activeOperationID = nil
+                        self.activeOperationTask = nil
+                    }
+                }
+                do {
+                    try await self.clearSimulatedLocation()
+                } catch is CancellationError {
+                    return
+                } catch {
+                    // Error state already recorded by clearSimulatedLocation.
+                }
+            }
+
+        default:
+            activeHubSection = .overview
+            isHubPresented = true
+        }
     }
 
     // MARK: - Diagnostics
@@ -271,10 +423,10 @@ final class LCSelfSignerManager {
 
             scheduleExpiryReminders()
             lastNotice = "Signed in as \(signedInAccount.appleID).\(syncNote)"
+            prefilledSignInAppleID = nil
             isSignInSheetPresented = false
         } catch {
-            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
-            lastError = clean
+            handleOperationError(error)
             throw error
         }
     }
@@ -380,7 +532,8 @@ final class LCSelfSignerManager {
         do {
             let session = try await LCSelfSignerAuthService.shared.loadValidSession(
                 accountID: account.id,
-                settings: settings
+                settings: settings,
+                appleID: account.appleID
             )
 
             updateBusy("Fetching certificates…", progress: 0.55)
@@ -409,8 +562,7 @@ final class LCSelfSignerManager {
             persistSnapshot()
             lastNotice = "Loaded \(fetchedCerts.count) certificate(s) and \(fetchedAppIDs.count) App ID(s)."
         } catch {
-            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
-            lastError = clean
+            handleOperationError(error)
             throw error
         }
     }
@@ -431,7 +583,8 @@ final class LCSelfSignerManager {
         do {
             let session = try await LCSelfSignerAuthService.shared.loadValidSession(
                 accountID: account.id,
-                settings: settings
+                settings: settings,
+                appleID: account.appleID
             )
 
             updateBusy("Ensuring local development certificate…", progress: 0.55)
@@ -468,8 +621,7 @@ final class LCSelfSignerManager {
             lastNotice = outcome.message
             return outcome.message
         } catch {
-            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
-            lastError = clean
+            handleOperationError(error)
             throw error
         }
     }
@@ -487,7 +639,8 @@ final class LCSelfSignerManager {
         do {
             let session = try await LCSelfSignerAuthService.shared.loadValidSession(
                 accountID: account.id,
-                settings: settings
+                settings: settings,
+                appleID: account.appleID
             )
 
             try await LCSelfSignerPortalService.shared.revokeCertificate(
@@ -511,8 +664,7 @@ final class LCSelfSignerManager {
             persistSnapshot()
             lastNotice = "Revoked certificate \(serial)."
         } catch {
-            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
-            lastError = clean
+            handleOperationError(error)
             throw error
         }
     }
@@ -565,8 +717,7 @@ final class LCSelfSignerManager {
             await refreshDiagnostics()
             lastNotice = "Device paired successfully\(updated.deviceName.map { " (\($0))" } ?? "")."
         } catch {
-            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
-            lastError = clean
+            handleOperationError(error)
             throw error
         }
     }
@@ -688,25 +839,26 @@ final class LCSelfSignerManager {
         guard var account = activeAccount else {
             throw LCSelfSignerError.notSignedIn
         }
-        let (rpData, udid, deviceName) = try requireRPPairingContext()
+        let (rpData, udid, deviceName, deviceModel) = try await requireRPPairingContext()
 
         beginBusy("Refreshing \(targets.count) app(s)…", progress: 0.02)
         lastError = nil
-        defer { endBusy() }
 
         let accountID = account.id
+        let accountSnapshot = account
         let currentSettings = settings
         let cachedPort = pairingStatus.cachedRPPairingPort
 
-        do {
-            let result = try await LCSelfSignerInstallService.shared.refreshApps(
+        let refreshTask = Task {
+            try await LCSelfSignerInstallService.shared.refreshApps(
                 targets,
-                account: account,
+                account: accountSnapshot,
                 settings: currentSettings,
                 rpPairingData: rpData,
                 cachedPort: cachedPort,
                 deviceUDID: udid,
                 deviceName: deviceName,
+                deviceModel: deviceModel,
                 onProgress: { [weak self] frac, message in
                     progress?(frac, message)
                     Task { @MainActor [weak self] in
@@ -725,6 +877,33 @@ final class LCSelfSignerManager {
                     }
                 }
             )
+        }
+
+        let trackerTask = Task {
+            await withTaskCancellationHandler {
+                _ = await refreshTask.result
+            } onCancel: {
+                refreshTask.cancel()
+            }
+        }
+        let opID = UUID()
+        activeOperationID = opID
+        activeOperationTask = trackerTask
+
+        defer {
+            if activeOperationID == opID {
+                activeOperationID = nil
+                activeOperationTask = nil
+            }
+            endBusy()
+        }
+
+        do {
+            let result = try await withTaskCancellationHandler {
+                try await refreshTask.value
+            } onCancel: {
+                refreshTask.cancel()
+            }
 
             mergeUpdatedApps(result.updatedApps)
             account.activeCertificateSerial = result.updatedCertSerial
@@ -749,8 +928,7 @@ final class LCSelfSignerManager {
             }
             return result.summary
         } catch {
-            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
-            lastError = clean
+            handleOperationError(error)
             throw error
         }
     }
@@ -762,7 +940,7 @@ final class LCSelfSignerManager {
         guard var account = activeAccount else {
             throw LCSelfSignerError.notSignedIn
         }
-        let (rpData, udid, deviceName) = try requireRPPairingContext()
+        let (rpData, udid, deviceName, deviceModel) = try await requireRPPairingContext()
 
         let didAccess = url.startAccessingSecurityScopedResource()
         defer {
@@ -775,8 +953,10 @@ final class LCSelfSignerManager {
         lastError = nil
         defer { endBusy() }
 
+        let accountID = account.id
         let currentSettings = settings
         let cachedPort = pairingStatus.cachedRPPairingPort
+        let existingBundleIDs = Set(sideloadedApps.map(\.signedBundleID))
 
         do {
             let result = try await LCSelfSignerInstallService.shared.sideloadIPA(
@@ -787,11 +967,23 @@ final class LCSelfSignerManager {
                 cachedPort: cachedPort,
                 deviceUDID: udid,
                 deviceName: deviceName,
+                deviceModel: deviceModel,
+                existingBundleIDs: existingBundleIDs,
                 progress: { [weak self] frac, message in
                     progress?(frac, message)
                     Task { @MainActor [weak self] in
                         self?.updateBusy(message, progress: frac)
                     }
+                },
+                onBeforeSelfReinstall: { [weak self] record in
+                    guard let self else { return }
+                    self.upsertSideloadedApp(record)
+                    if let idx = self.accounts.firstIndex(where: { $0.id == accountID }) {
+                        self.accounts[idx].activeCertificateSerial = record.certificateSerial
+                        self.accounts[idx].lastRefreshedAt = Date()
+                    }
+                    self.persistSnapshot()
+                    self.scheduleExpiryReminders()
                 }
             )
 
@@ -811,8 +1003,7 @@ final class LCSelfSignerManager {
             lastNotice = "Installed \(result.record.displayName) (\(result.record.signedBundleID))."
             return result.record
         } catch {
-            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
-            lastError = clean
+            handleOperationError(error)
             throw error
         }
     }
@@ -864,8 +1055,7 @@ final class LCSelfSignerManager {
             persistSnapshot()
             lastNotice = "Uninstalled \(trimmed)."
         } catch {
-            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
-            lastError = clean
+            handleOperationError(error)
             throw error
         }
     }
@@ -914,8 +1104,7 @@ final class LCSelfSignerManager {
             lastNotice = message
             return message
         } catch {
-            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
-            lastError = clean
+            handleOperationError(error)
             throw error
         }
     }
@@ -953,8 +1142,7 @@ final class LCSelfSignerManager {
             let labelSuffix = label.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
             lastNotice = "Simulating location at \(coordText)\(labelSuffix)."
         } catch {
-            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
-            lastError = clean
+            handleOperationError(error)
             throw error
         }
     }
@@ -969,8 +1157,7 @@ final class LCSelfSignerManager {
             deviceToolsStatus = status
             lastNotice = "Cleared simulated location."
         } catch {
-            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
-            lastError = clean
+            handleOperationError(error)
             throw error
         }
     }
@@ -1106,6 +1293,9 @@ final class LCSelfSignerManager {
             ?? (info["CFBundleVersion"] as? String)
             ?? "1.0"
         let embeddedProfile = Self.parseEmbeddedMobileProvision(in: Bundle.main.bundleURL)
+        let embeddedCertSerial = Bundle.main.executableURL.flatMap {
+            LCSelfSignerBundleSigner.extractLeafCertificateSerial(fromExecutableAt: $0)
+        } ?? ""
         let detectedTeamID = LCSharedUtils.teamIdentifier()
             ?? embeddedProfile?.teamID
             ?? activeAccount?.selectedTeamID
@@ -1122,6 +1312,9 @@ final class LCSelfSignerManager {
             }
             if existing.accountID.isEmpty, let accountID = activeAccount?.id {
                 existing.accountID = accountID
+            }
+            if existing.certificateSerial.isEmpty && !embeddedCertSerial.isEmpty {
+                existing.certificateSerial = embeddedCertSerial
             }
             if existing.extensions.isEmpty {
                 existing.extensions = Self.discoverInstalledExtensions(in: Bundle.main.bundleURL, mainBundleID: mainBundleID)
@@ -1146,7 +1339,7 @@ final class LCSelfSignerManager {
             version: version,
             accountID: activeAccount?.id ?? "",
             teamID: detectedTeamID,
-            certificateSerial: activeAccount?.activeCertificateSerial ?? "",
+            certificateSerial: embeddedCertSerial,
             profileUUID: embeddedProfile?.uuid,
             extensions: extensions,
             isSelfLiveContainer: true,
@@ -1166,9 +1359,6 @@ final class LCSelfSignerManager {
         }
         if sideloadedApps[idx].teamID.isEmpty {
             sideloadedApps[idx].teamID = account.selectedTeamID
-        }
-        if sideloadedApps[idx].certificateSerial.isEmpty, let serial = account.activeCertificateSerial {
-            sideloadedApps[idx].certificateSerial = serial
         }
     }
 
@@ -1197,19 +1387,74 @@ final class LCSelfSignerManager {
         }
     }
 
-    private func requireRPPairingContext() throws -> (rpData: Data, udid: String, deviceName: String) {
+    private func requireRPPairingContext() async throws -> (
+        rpData: Data,
+        udid: String,
+        deviceName: String,
+        deviceModel: String?
+    ) {
         guard let rpData = LCSelfSignerKeychain.loadRPPairingData(), !rpData.isEmpty else {
             throw LCSelfSignerError.missingPairingFile
         }
-        let inspected = LCSelfSignerDeviceBridge.shared.inspectPairingRecord(rpData: rpData, lockdownData: nil)
-        let udid = pairingStatus.deviceUDID ?? inspected.udid
-        guard let udid, !udid.isEmpty else {
+        let inspectedRP = LCSelfSignerDeviceBridge.shared.inspectPairingRecord(rpData: rpData, lockdownData: nil)
+        var inspectedLD: (kind: LCPairingRecordKind, udid: String?, name: String?, model: String?)?
+
+        var resolvedUDID = [pairingStatus.deviceUDID, inspectedRP.udid]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+
+        if resolvedUDID == nil,
+           let ldData = LCSelfSignerKeychain.loadLockdownPairingData(),
+           !ldData.isEmpty {
+            let ld = LCSelfSignerDeviceBridge.shared.inspectPairingRecord(rpData: nil, lockdownData: ldData)
+            inspectedLD = ld
+            if let ldUDID = ld.udid?.trimmingCharacters(in: .whitespacesAndNewlines), !ldUDID.isEmpty {
+                resolvedUDID = ldUDID
+            }
+        }
+
+        if resolvedUDID == nil,
+           let defaultsUDID = LCUtils.appGroupUserDefault.string(forKey: "LCDeviceUDID")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !defaultsUDID.isEmpty {
+            resolvedUDID = defaultsUDID
+        }
+
+        if resolvedUDID == nil,
+           let queriedUDID = try? await LCSelfSignerDeviceBridge.shared.queryDeviceUDID(rpPairingData: rpData) {
+            let trimmed = queriedUDID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                resolvedUDID = trimmed
+            }
+        }
+
+        guard let udid = resolvedUDID, !udid.isEmpty else {
             throw LCSelfSignerError.pairingFailed(
                 "Device UDID could not be read from the pairing record. Re-pair this device or import a complete .rppairing file."
             )
         }
-        let deviceName = pairingStatus.deviceName ?? inspected.name ?? "LiveContainer Device"
-        return (rpData, udid, deviceName)
+
+        if pairingStatus.deviceUDID != udid {
+            pairingStatus.deviceUDID = udid
+            persistSnapshot()
+        }
+
+        let deviceName = pairingStatus.deviceName ?? inspectedRP.name ?? inspectedLD?.name ?? "LiveContainer Device"
+        let deviceModel = pairingStatus.deviceModel ?? inspectedRP.model ?? inspectedLD?.model
+        return (rpData, udid, deviceName, deviceModel)
+    }
+
+    private func handleOperationError(_ error: Error) {
+        if error is CancellationError {
+            return
+        }
+        let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+        lastError = clean
+        if case LCSelfSignerError.sessionExpired(let appleID) = error {
+            let trimmed = appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+            prefilledSignInAppleID = trimmed.isEmpty ? activeAccount?.appleID : trimmed
+            isSignInSheetPresented = true
+        }
     }
 
     // MARK: - Busy State Helpers

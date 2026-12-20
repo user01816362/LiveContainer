@@ -83,6 +83,16 @@ struct LCSelfSignerBundleSigner: Sendable {
         )
     }
 
+    /// Extracts the leaf signer certificate serial number (uppercase hex, matching
+    /// `SecCertificateCopySerialNumberData` / `LCSignerCertificateRecord.serialNumber`)
+    /// directly from a Mach-O executable's `LC_CODE_SIGNATURE` CMS SignedData blob.
+    nonisolated static func extractLeafCertificateSerial(fromExecutableAt url: URL) -> String? {
+        guard let cmsData = MachOSigner.extractCMSSignature(at: url) else {
+            return nil
+        }
+        return DERCodec.extractLeafCertificateSerial(fromCMS: cmsData)
+    }
+
     static func signIPA(
         at sourceIPAURL: URL,
         outputIPAURL: URL,
@@ -92,7 +102,8 @@ struct LCSelfSignerBundleSigner: Sendable {
         mainProfile: SideSign.ProvisioningProfile,
         extensionProfiles: [String: SideSign.ProvisioningProfile],
         targetMainBundleID: String,
-        stripWatchApps: Bool
+        stripWatchApps: Bool,
+        appGroups: [String] = []
     ) throws -> LCSignedBundleResult {
         let identity = try SigningIdentity.load(p12Data: p12Data, password: p12Password, teamID: teamID)
 
@@ -150,6 +161,7 @@ struct LCSelfSignerBundleSigner: Sendable {
                     existingBinaryEntitlements: existingEnts,
                     teamID: identity.teamID,
                     bundleID: targetMainBundleID,
+                    appGroups: appGroups,
                     isLiveContainerMain: isLiveContainerApp,
                     isLiveProcessExtension: false
                 )
@@ -195,6 +207,7 @@ struct LCSelfSignerBundleSigner: Sendable {
                     existingBinaryEntitlements: existingEnts,
                     teamID: identity.teamID,
                     bundleID: resolvedExtBundleID,
+                    appGroups: appGroups,
                     isLiveContainerMain: false,
                     isLiveProcessExtension: isLiveProcess
                 )
@@ -247,68 +260,73 @@ struct LCSelfSignerBundleSigner: Sendable {
         let allBundlePaths = allBundles.map { $0.url.standardizedFileURL.path }
 
         for bundle in sortedBundles {
-            let plan = bundleTargets[bundle.relativePath]
+            try autoreleasepool {
+                let plan = bundleTargets[bundle.relativePath]
 
-            // Write embedded.mobileprovision into main app and every extension.
-            if let profile = plan?.profile {
-                let provURL = bundle.url.appendingPathComponent("embedded.mobileprovision")
-                try profile.data.write(to: provURL, options: .atomic)
-            }
+                // Write embedded.mobileprovision into main app and every extension.
+                if let profile = plan?.profile {
+                    let provURL = bundle.url.appendingPathComponent("embedded.mobileprovision")
+                    try profile.data.write(to: provURL, options: .atomic)
+                }
 
-            // Sign all loose Mach-O binaries (dylibs / helpers) directly owned by this bundle.
-            let looseMachOs = findLooseMachOFiles(
-                in: bundle,
-                allBundlePaths: allBundlePaths
-            )
-            for machOURL in looseMachOs {
-                let rawData = try Data(contentsOf: machOURL)
-                let filename = machOURL.lastPathComponent
-                let uuid = MachOSigner.machOUUID(from: rawData)
-                let ident = uuid.map { "\(filename)-\($0)" } ?? filename
-                let target = MachOSignTarget(
-                    identifier: ident,
-                    entitlements: nil,
-                    infoPlistData: nil,
-                    codeResourcesData: nil
+                // Sign all loose Mach-O binaries (dylibs / helpers) directly owned by this bundle.
+                let looseMachOs = findLooseMachOFiles(
+                    in: bundle,
+                    allBundlePaths: allBundlePaths
                 )
-                let signedData = try MachOSigner.signMachO(data: rawData, target: target, identity: identity)
-                try writeSignedBinary(signedData, to: machOURL)
+                for machOURL in looseMachOs {
+                    try autoreleasepool {
+                        fixupARM64eSliceIfNeeded(at: machOURL)
+                        let filename = machOURL.lastPathComponent
+                        let uuid = MachOSigner.machOUUID(at: machOURL)
+                        let ident = uuid.map { "\(filename)-\($0)" } ?? filename
+                        let target = MachOSignTarget(
+                            identifier: ident,
+                            entitlements: nil,
+                            infoPlistData: nil,
+                            codeResourcesData: nil
+                        )
+                        try MachOSigner.signMachO(at: machOURL, target: target, identity: identity)
+                    }
+                }
+
+                // Build and write _CodeSignature/CodeResources for this bundle.
+                let codeResourcesData = try buildCodeResources(
+                    forBundleAt: bundle.url,
+                    mainExecutableRelativePath: bundle.executableName
+                )
+                let codeSigDir = bundle.url.appendingPathComponent("_CodeSignature", isDirectory: true)
+                try fm.createDirectory(at: codeSigDir, withIntermediateDirectories: true)
+                let codeResourcesURL = codeSigDir.appendingPathComponent("CodeResources")
+                try codeResourcesData.write(to: codeResourcesURL, options: .atomic)
+
+                // Sign the bundle's main executable sealing Info.plist, CodeResources, and Entitlements.
+                let execURL = bundle.url.appendingPathComponent(bundle.executableName)
+                guard fm.fileExists(atPath: execURL.path) else {
+                    throw LCSelfSignerError.signingFailed("Executable missing at '\(bundle.relativePath)/\(bundle.executableName)'.")
+                }
+
+                if bundle.kind == .framework {
+                    fixupARM64eSliceIfNeeded(at: execURL)
+                }
+
+                let infoPlistData = try Data(contentsOf: bundle.url.appendingPathComponent("Info.plist"))
+                let execTarget = MachOSignTarget(
+                    identifier: bundle.targetBundleID,
+                    entitlements: plan?.entitlements,
+                    infoPlistData: infoPlistData,
+                    codeResourcesData: codeResourcesData
+                )
+                try MachOSigner.signMachO(at: execURL, target: execTarget, identity: identity)
+
+                // Self-verify Info.plist (Slot 1) and CodeResources (Slot 3) digests from disk.
+                try MachOSigner.verifySealedSlots(
+                    at: execURL,
+                    expectedInfoPlist: infoPlistData,
+                    expectedCodeResources: codeResourcesData,
+                    bundleLabel: bundle.relativePath.isEmpty ? bundle.url.lastPathComponent : bundle.relativePath
+                )
             }
-
-            // Build and write _CodeSignature/CodeResources for this bundle.
-            let codeResourcesData = try buildCodeResources(
-                forBundleAt: bundle.url,
-                mainExecutableRelativePath: bundle.executableName
-            )
-            let codeSigDir = bundle.url.appendingPathComponent("_CodeSignature", isDirectory: true)
-            try fm.createDirectory(at: codeSigDir, withIntermediateDirectories: true)
-            let codeResourcesURL = codeSigDir.appendingPathComponent("CodeResources")
-            try codeResourcesData.write(to: codeResourcesURL, options: .atomic)
-
-            // Sign the bundle's main executable sealing Info.plist, CodeResources, and Entitlements.
-            let execURL = bundle.url.appendingPathComponent(bundle.executableName)
-            guard fm.fileExists(atPath: execURL.path) else {
-                throw LCSelfSignerError.signingFailed("Executable missing at '\(bundle.relativePath)/\(bundle.executableName)'.")
-            }
-
-            let infoPlistData = try Data(contentsOf: bundle.url.appendingPathComponent("Info.plist"))
-            let execRawData = try Data(contentsOf: execURL)
-            let execTarget = MachOSignTarget(
-                identifier: bundle.targetBundleID,
-                entitlements: plan?.entitlements,
-                infoPlistData: infoPlistData,
-                codeResourcesData: codeResourcesData
-            )
-            let signedExecData = try MachOSigner.signMachO(data: execRawData, target: execTarget, identity: identity)
-            try writeSignedBinary(signedExecData, to: execURL)
-
-            // Self-verify Info.plist (Slot 1) and CodeResources (Slot 3) digests in signed executable.
-            try MachOSigner.verifySealedSlots(
-                signedBinary: signedExecData,
-                expectedInfoPlist: infoPlistData,
-                expectedCodeResources: codeResourcesData,
-                bundleLabel: bundle.relativePath.isEmpty ? bundle.url.lastPathComponent : bundle.relativePath
-            )
         }
 
         // 7. Repack signed Payload/<App>.app into outputIPAURL.
@@ -744,28 +762,112 @@ struct LCSelfSignerBundleSigner: Sendable {
         existingBinaryEntitlements: [String: Any]?,
         teamID: String,
         bundleID: String,
+        appGroups: [String],
         isLiveContainerMain: Bool,
         isLiveProcessExtension: Bool
     ) -> [String: Any] {
         var entitlements: [String: Any] = [:]
 
-        // Start from profile-authorized entitlements.
-        for (key, value) in profile.entitlements {
-            entitlements[key] = value
+        // Keys handled explicitly below so we never emit wildcards or stale team-prefixed values.
+        let explicitlyManagedKeys: Set<String> = [
+            "application-identifier",
+            "com.apple.developer.team-identifier",
+            "get-task-allow",
+            "keychain-access-groups",
+            "com.apple.security.application-groups"
+        ]
+
+        // 1. Intersect concrete scalar/boolean/non-wildcard entitlements present in BOTH
+        //    existingBinaryEntitlements and profile.entitlements. Never copy wildcard values
+        //    from profile.entitlements (which causes installd 0xe8008016 on Paid teams).
+        if let existingBinaryEntitlements {
+            for (key, existingValue) in existingBinaryEntitlements {
+                if explicitlyManagedKeys.contains(key) { continue }
+                guard let profileValue = profile.entitlements[key] else { continue }
+                if let intersected = intersectEntitlementValue(existing: existingValue, authorizedBy: profileValue),
+                   !containsWildcard(intersected) {
+                    entitlements[key] = intersected
+                }
+            }
         }
 
-        // Always set concrete application-identifier and team-identifier.
+        // Preserve increased-memory-limit when explicitly authorized by both binary and profile.
+        let increasedMemoryKey = "com.apple.developer.kernel.increased-memory-limit"
+        if isBooleanTrue(existingBinaryEntitlements?[increasedMemoryKey])
+            && isBooleanTrue(profile.entitlements[increasedMemoryKey]) {
+            entitlements[increasedMemoryKey] = true
+        }
+
+        // 2. Always set concrete application-identifier, team-identifier, and get-task-allow.
         entitlements["application-identifier"] = "\(teamID).\(bundleID)"
         entitlements["com.apple.developer.team-identifier"] = teamID
+        if isBooleanTrue(profile.entitlements["get-task-allow"]) {
+            entitlements["get-task-allow"] = true
+        } else if profile.entitlements["get-task-allow"] != nil {
+            entitlements["get-task-allow"] = false
+        }
 
-        // Preserve and re-prefix keychain-access-groups.
+        // 3. Concrete com.apple.security.application-groups (only when authorized by profile).
+        let profileAppGroupPatterns = stringPatterns(from: profile.entitlements["com.apple.security.application-groups"])
+        if !profileAppGroupPatterns.isEmpty {
+            var resolvedAppGroups: [String] = []
+            var seenAppGroups = Set<String>()
+
+            func addConcreteAppGroupIfAuthorized(_ raw: String) {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, !trimmed.contains("*") else { return }
+                if profileAppGroupPatterns.contains(where: { string(trimmed, matchesProfilePattern: $0) }) {
+                    if seenAppGroups.insert(trimmed).inserted {
+                        resolvedAppGroups.append(trimmed)
+                    }
+                }
+            }
+
+            if !appGroups.isEmpty {
+                for group in appGroups {
+                    addConcreteAppGroupIfAuthorized(group)
+                }
+            } else {
+                if let existingGroups = existingBinaryEntitlements?["com.apple.security.application-groups"] as? [String] {
+                    for group in existingGroups {
+                        let trimmed = group.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty, !trimmed.contains("*") else { continue }
+                        if profileAppGroupPatterns.contains(where: { string(trimmed, matchesProfilePattern: $0) }) {
+                            addConcreteAppGroupIfAuthorized(trimmed)
+                        } else {
+                            addConcreteAppGroupIfAuthorized("\(trimmed).\(teamID)")
+                        }
+                    }
+                }
+                if isLiveContainerMain || isLiveProcessExtension {
+                    for pattern in profileAppGroupPatterns where !pattern.contains("*") {
+                        addConcreteAppGroupIfAuthorized(pattern)
+                    }
+                }
+            }
+
+            if !resolvedAppGroups.isEmpty {
+                entitlements["com.apple.security.application-groups"] = resolvedAppGroups
+            }
+        }
+
+        // 4. Concrete keychain-access-groups (never emit wildcards; never grant .host to LiveProcess).
+        let profileKeychainPatterns = stringPatterns(from: profile.entitlements["keychain-access-groups"])
         var keychainGroups: [String] = []
         var seenGroups = Set<String>()
 
-        func addGroup(_ rawGroup: String) {
+        func addKeychainGroup(_ rawGroup: String) {
             let trimmed = rawGroup.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, !trimmed.hasSuffix(".*") else { return }
+            guard !trimmed.isEmpty, !trimmed.contains("*") else { return }
             let reprefixed = reprefixKeychainGroup(trimmed, teamID: teamID)
+            guard !reprefixed.contains("*") else { return }
+            if isLiveProcessExtension && reprefixed.hasSuffix(".com.kdt.livecontainer.host") {
+                return
+            }
+            if !profileKeychainPatterns.isEmpty,
+               !profileKeychainPatterns.contains(where: { string(reprefixed, matchesProfilePattern: $0) }) {
+                return
+            }
             if seenGroups.insert(reprefixed).inserted {
                 keychainGroups.append(reprefixed)
             }
@@ -773,35 +875,157 @@ struct LCSelfSignerBundleSigner: Sendable {
 
         if let existingGroups = existingBinaryEntitlements?["keychain-access-groups"] as? [String] {
             for group in existingGroups {
-                addGroup(group)
+                addKeychainGroup(group)
             }
         }
 
-        if let profileGroups = profile.entitlements["keychain-access-groups"] as? [String] {
-            for group in profileGroups {
-                addGroup(group)
-            }
+        for pattern in profileKeychainPatterns where !pattern.contains("*") {
+            addKeychainGroup(pattern)
         }
 
         // Explicitly inject LiveContainer's 129 (host + 128 shared) or LiveProcess's 128 shared groups.
         if isLiveContainerMain {
-            addGroup("\(teamID).com.kdt.livecontainer.host")
+            addKeychainGroup("\(teamID).com.kdt.livecontainer.host")
         }
         if isLiveContainerMain || isLiveProcessExtension {
-            addGroup("\(teamID).com.kdt.livecontainer.shared")
+            addKeychainGroup("\(teamID).com.kdt.livecontainer.shared")
             for idx in 1...127 {
-                addGroup("\(teamID).com.kdt.livecontainer.shared.\(idx)")
+                addKeychainGroup("\(teamID).com.kdt.livecontainer.shared.\(idx)")
             }
         }
 
         if keychainGroups.isEmpty && (profile.entitlements["keychain-access-groups"] != nil || isLiveContainerMain || isLiveProcessExtension) {
-            addGroup("\(teamID).\(bundleID)")
+            addKeychainGroup("\(teamID).\(bundleID)")
+        }
+        if isLiveProcessExtension {
+            keychainGroups.removeAll { $0.hasSuffix(".com.kdt.livecontainer.host") }
         }
         if !keychainGroups.isEmpty {
             entitlements["keychain-access-groups"] = keychainGroups
         }
 
         return entitlements
+    }
+
+    private static func isBooleanTrue(_ value: Any?) -> Bool {
+        guard let value else { return false }
+        let obj: AnyObject = value as AnyObject
+        guard CFGetTypeID(obj) == CFBooleanGetTypeID() else { return false }
+        return (value as? Bool) ?? false
+    }
+
+    private static func stringPatterns(from value: Any?) -> [String] {
+        if let arr = value as? [String] {
+            return arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        if let str = value as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? [] : [trimmed]
+        }
+        return []
+    }
+
+    private static func containsWildcard(_ value: Any) -> Bool {
+        if let str = value as? String {
+            return str.contains("*")
+        }
+        if let arr = value as? [Any] {
+            return arr.contains { containsWildcard($0) }
+        }
+        if let dict = value as? [String: Any] {
+            return dict.values.contains { containsWildcard($0) }
+        }
+        return false
+    }
+
+    private static func string(_ candidate: String, matchesProfilePattern pattern: String) -> Bool {
+        guard !candidate.isEmpty, !candidate.contains("*") else { return false }
+        if pattern == "*" {
+            return true
+        }
+        if !pattern.contains("*") {
+            return candidate == pattern
+        }
+        if pattern.hasSuffix("*") && !pattern.dropLast().contains("*") {
+            return candidate.hasPrefix(String(pattern.dropLast()))
+        }
+        if pattern.hasPrefix("*") && !pattern.dropFirst().contains("*") {
+            return candidate.hasSuffix(String(pattern.dropFirst()))
+        }
+        let parts = pattern.split(separator: "*", omittingEmptySubsequences: false).map(String.init)
+        var cursor = candidate.startIndex
+        for (idx, part) in parts.enumerated() {
+            if part.isEmpty { continue }
+            if idx == 0 {
+                guard candidate.hasPrefix(part) else { return false }
+                cursor = candidate.index(candidate.startIndex, offsetBy: part.count)
+            } else if idx == parts.count - 1 {
+                guard candidate[cursor...].hasSuffix(part) else { return false }
+            } else {
+                guard let range = candidate.range(of: part, range: cursor..<candidate.endIndex) else {
+                    return false
+                }
+                cursor = range.upperBound
+            }
+        }
+        return true
+    }
+
+    private static func intersectEntitlementValue(existing: Any, authorizedBy profileValue: Any) -> Any? {
+        let existingObj: AnyObject = existing as AnyObject
+        let profileObj: AnyObject = profileValue as AnyObject
+
+        if CFGetTypeID(existingObj) == CFBooleanGetTypeID() {
+            guard CFGetTypeID(profileObj) == CFBooleanGetTypeID() else { return nil }
+            let existingBool = (existing as? Bool) ?? false
+            let profileBool = (profileValue as? Bool) ?? false
+            if existingBool {
+                return profileBool ? true : nil
+            }
+            return false
+        }
+
+        if let existingStr = existing as? String {
+            guard !existingStr.isEmpty, !existingStr.contains("*") else { return nil }
+            let patterns = stringPatterns(from: profileValue)
+            return patterns.contains(where: { string(existingStr, matchesProfilePattern: $0) }) ? existingStr : nil
+        }
+
+        if let existingArr = existing as? [String] {
+            let patterns = stringPatterns(from: profileValue)
+            guard !patterns.isEmpty else { return nil }
+            var kept: [String] = []
+            var seen = Set<String>()
+            for item in existingArr {
+                let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, !trimmed.contains("*") else { continue }
+                if patterns.contains(where: { string(trimmed, matchesProfilePattern: $0) }),
+                   seen.insert(trimmed).inserted {
+                    kept.append(trimmed)
+                }
+            }
+            return kept.isEmpty ? nil : kept
+        }
+
+        if let existingNum = existing as? NSNumber,
+           CFGetTypeID(profileObj) != CFBooleanGetTypeID(),
+           let profileNum = profileValue as? NSNumber {
+            return existingNum == profileNum ? existingNum : nil
+        }
+
+        if let existingDict = existing as? [String: Any],
+           let profileDict = profileValue as? [String: Any] {
+            var merged: [String: Any] = [:]
+            for (k, v) in existingDict {
+                if let pv = profileDict[k],
+                   let intersected = intersectEntitlementValue(existing: v, authorizedBy: pv) {
+                    merged[k] = intersected
+                }
+            }
+            return merged.isEmpty ? nil : merged
+        }
+
+        return nil
     }
 
     private static func reprefixKeychainGroup(_ raw: String, teamID: String) -> String {
@@ -823,9 +1047,16 @@ struct LCSelfSignerBundleSigner: Sendable {
     }
 
     private static func extractExistingEntitlements(fromMachOAt url: URL) -> [String: Any]? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        guard let xmlData = MachOSigner.extractXMLEntitlements(from: data) else { return nil }
+        guard let xmlData = MachOSigner.extractXMLEntitlements(at: url) else { return nil }
         return (try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil)) as? [String: Any]
+    }
+
+    private static func fixupARM64eSliceIfNeeded(at url: URL) {
+        url.withUnsafeFileSystemRepresentation { cPath in
+            if let cPath {
+                _ = LCPatchMachOFixupARM64eSlice(cPath)
+            }
+        }
     }
 
     // MARK: - CodeResources Builder
@@ -926,21 +1157,15 @@ struct LCSelfSignerBundleSigner: Sendable {
         var sha256 = SHA256()
 
         while true {
-            let chunk = try handle.read(upToCount: 1 << 20) ?? Data()
+            let chunk: Data = try autoreleasepool {
+                try handle.read(upToCount: 1 << 20) ?? Data()
+            }
             if chunk.isEmpty { break }
             sha1.update(data: chunk)
             sha256.update(data: chunk)
         }
 
         return (Data(sha1.finalize()), Data(sha256.finalize()))
-    }
-
-    private static func writeSignedBinary(_ data: Data, to url: URL) throws {
-        let fm = FileManager.default
-        let existingPerms = (try? fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
-        try data.write(to: url, options: .atomic)
-        let targetPerms = existingPerms ?? 0o755
-        try? fm.setAttributes([.posixPermissions: targetPerms], ofItemAtPath: url.path)
     }
 }
 
@@ -1182,148 +1407,222 @@ private enum MachOSigner {
         return false
     }
 
-    static func machOUUID(from data: Data) -> String? {
-        if let thin = extractARM64Slice(from: data),
-           let parsed = try? parseThinMachO(thin) {
-            return parsed.uuid
-        }
-        return nil
-    }
-
-    static func extractXMLEntitlements(from data: Data) -> Data? {
-        guard let thin = extractARM64Slice(from: data),
-              let parsed = try? parseThinMachO(thin),
-              let sig = parsed.signature else {
+    static func machOUUID(at url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let slice = locateARM64Slice(in: handle),
+              let headerData = try? readHeaderAndCommands(from: handle, sliceOffset: slice.offset, sliceSize: slice.size),
+              let parsed = try? parseThinMachOHeader(headerData, sliceSize: slice.size) else {
             return nil
         }
-        let start = Int(sig.dataoff)
-        let end = start + Int(sig.datasize)
-        guard start >= 0, end <= thin.count, end - start >= 12 else { return nil }
-
-        let superBlob = thin.subdata(in: start..<end)
-        guard readUInt32BE(superBlob, at: 0) == csMagicEmbeddedSignature else { return nil }
-        let count = Int(readUInt32BE(superBlob, at: 8))
-        guard 12 + count * 8 <= superBlob.count else { return nil }
-
-        for i in 0..<count {
-            let slotType = readUInt32BE(superBlob, at: 12 + i * 8)
-            let offset = Int(readUInt32BE(superBlob, at: 16 + i * 8))
-            if slotType == slotEntitlements, offset + 8 <= superBlob.count {
-                let magic = readUInt32BE(superBlob, at: offset)
-                let length = Int(readUInt32BE(superBlob, at: offset + 4))
-                if magic == csMagicEntitlements, length >= 8, offset + length <= superBlob.count {
-                    return superBlob.subdata(in: (offset + 8)..<(offset + length))
-                }
-            }
-        }
-        return nil
+        return parsed.uuid
     }
 
-    static func signMachO(data: Data, target: MachOSignTarget, identity: SigningIdentity) throws -> Data {
-        guard data.count >= 8 else {
+    static func extractXMLEntitlements(at url: URL) -> Data? {
+        guard let superBlob = readCodeSignatureSuperBlob(at: url) else {
+            return nil
+        }
+        return extractSubBlob(from: superBlob, slotType: slotEntitlements, expectedMagic: csMagicEntitlements)
+    }
+
+    static func extractCMSSignature(at url: URL) -> Data? {
+        guard let superBlob = readCodeSignatureSuperBlob(at: url) else {
+            return nil
+        }
+        guard let cms = extractSubBlob(from: superBlob, slotType: slotSignature, expectedMagic: csMagicBlobWrapper),
+              !cms.isEmpty else {
+            return nil
+        }
+        return cms
+    }
+
+    static func signMachO(at url: URL, target: MachOSignTarget, identity: SigningIdentity) throws {
+        let fm = FileManager.default
+        let sourceHandle = try FileHandle(forReadingFrom: url)
+        var sourceClosed = false
+        defer {
+            if !sourceClosed {
+                try? sourceHandle.close()
+            }
+        }
+
+        let fileSize = try sourceHandle.seekToEnd()
+        guard fileSize >= 8 else {
             throw LCSelfSignerError.signingFailed("Mach-O binary '\(target.identifier)' is empty or truncated.")
         }
 
-        let beMagic = readUInt32BE(data, at: 0)
+        let leading = try readExact(from: sourceHandle, at: 0, count: 8)
+        let beMagic = readUInt32BE(leading, at: 0)
         if beMagic == fatMagic64Big {
             throw LCSelfSignerError.signingFailed("64-bit FAT Mach-O binaries are not supported.")
         }
 
+        let parentDir = url.deletingLastPathComponent()
+        let tempOutputURL = parentDir.appendingPathComponent(".lc-sign-\(UUID().uuidString).tmp")
+        var tempCleanupURLs: [URL] = [tempOutputURL]
+        defer {
+            for tempURL in tempCleanupURLs {
+                if fm.fileExists(atPath: tempURL.path) {
+                    try? fm.removeItem(at: tempURL)
+                }
+            }
+        }
+
         if beMagic == fatMagicBig {
-            let nfat = Int(readUInt32BE(data, at: 4))
-            guard nfat >= 1, nfat <= 32, data.count >= 8 + nfat * 20 else {
+            let nfat = Int(readUInt32BE(leading, at: 4))
+            let fatHeaderSize = 8 + nfat * 20
+            guard nfat >= 1, nfat <= 32, UInt64(fatHeaderSize) <= fileSize else {
                 throw LCSelfSignerError.signingFailed("Invalid FAT Mach-O header in '\(target.identifier)'.")
             }
 
-            struct FatSlice {
+            let fatHeaderData = try readExact(from: sourceHandle, at: 0, count: fatHeaderSize)
+
+            struct FatSlicePlan {
                 let cpuType: UInt32
                 let cpuSubtype: UInt32
                 let align: UInt32
-                let bytes: Data
+                let sourceOffset: UInt64
+                let signedSliceURL: URL?
+                let outputSize: UInt64
             }
 
-            var slices: [FatSlice] = []
+            var plans: [FatSlicePlan] = []
+            plans.reserveCapacity(nfat)
+
             for i in 0..<nfat {
                 let base = 8 + i * 20
-                let cpuType = readUInt32BE(data, at: base)
-                let cpuSub = readUInt32BE(data, at: base + 4)
-                let offset = Int(readUInt32BE(data, at: base + 8))
-                let size = Int(readUInt32BE(data, at: base + 12))
-                let align = max(readUInt32BE(data, at: base + 16), 4)
-                guard offset >= 0, size >= 0, offset + size <= data.count else {
+                let cpuType = readUInt32BE(fatHeaderData, at: base)
+                let cpuSub = readUInt32BE(fatHeaderData, at: base + 4)
+                let offset = UInt64(readUInt32BE(fatHeaderData, at: base + 8))
+                let size = UInt64(readUInt32BE(fatHeaderData, at: base + 12))
+                let align = max(readUInt32BE(fatHeaderData, at: base + 16), 4)
+                guard offset + size <= fileSize else {
                     throw LCSelfSignerError.signingFailed("FAT slice out of bounds in '\(target.identifier)'.")
                 }
-                let sliceData = data.subdata(in: offset..<(offset + size))
-                let outputSlice: Data
+
                 if cpuType == cpuTypeARM64 {
-                    outputSlice = try signThinARM64(data: sliceData, target: target, identity: identity)
+                    let tempSliceURL = parentDir.appendingPathComponent(".lc-slice-\(UUID().uuidString)-\(i).tmp")
+                    tempCleanupURLs.append(tempSliceURL)
+                    let signedSize = try signThinARM64Slice(
+                        sourceHandle: sourceHandle,
+                        sliceOffset: offset,
+                        sliceSize: size,
+                        destinationURL: tempSliceURL,
+                        target: target,
+                        identity: identity
+                    )
+                    plans.append(
+                        FatSlicePlan(
+                            cpuType: cpuType,
+                            cpuSubtype: cpuSub,
+                            align: align,
+                            sourceOffset: offset,
+                            signedSliceURL: tempSliceURL,
+                            outputSize: signedSize
+                        )
+                    )
                 } else {
-                    outputSlice = sliceData
+                    plans.append(
+                        FatSlicePlan(
+                            cpuType: cpuType,
+                            cpuSubtype: cpuSub,
+                            align: align,
+                            sourceOffset: offset,
+                            signedSliceURL: nil,
+                            outputSize: size
+                        )
+                    )
                 }
-                slices.append(FatSlice(cpuType: cpuType, cpuSubtype: cpuSub, align: align, bytes: outputSlice))
             }
 
-            var cursor = 8 + nfat * 20
-            var offsets: [Int] = []
-            for slice in slices {
-                let boundary = 1 << Int(min(slice.align, 16))
+            var cursor = UInt64(fatHeaderSize)
+            var outOffsets: [UInt64] = []
+            outOffsets.reserveCapacity(plans.count)
+            for plan in plans {
+                let boundary = UInt64(1) << UInt64(min(plan.align, 16))
                 cursor = (cursor + boundary - 1) & ~(boundary - 1)
-                offsets.append(cursor)
-                cursor += slice.bytes.count
+                guard cursor <= UInt64(UInt32.max), plan.outputSize <= UInt64(UInt32.max) else {
+                    throw LCSelfSignerError.signingFailed("FAT binary '\(target.identifier)' exceeds 4 GiB limit.")
+                }
+                outOffsets.append(cursor)
+                cursor += plan.outputSize
             }
 
-            var out = Data(capacity: cursor)
-            appendUInt32BE(&out, fatMagicBig)
-            appendUInt32BE(&out, UInt32(slices.count))
-            for (slice, off) in zip(slices, offsets) {
-                appendUInt32BE(&out, slice.cpuType)
-                appendUInt32BE(&out, slice.cpuSubtype)
-                appendUInt32BE(&out, UInt32(off))
-                appendUInt32BE(&out, UInt32(slice.bytes.count))
-                appendUInt32BE(&out, slice.align)
+            guard fm.createFile(atPath: tempOutputURL.path, contents: nil) else {
+                throw LCSelfSignerError.signingFailed("Could not create temporary file while signing '\(target.identifier)'.")
             }
-            for (slice, off) in zip(slices, offsets) {
-                if off > out.count {
-                    out.append(Data(repeating: 0, count: off - out.count))
+            let outHandle = try FileHandle(forWritingTo: tempOutputURL)
+            defer { try? outHandle.close() }
+
+            var outFatHeader = Data(capacity: fatHeaderSize)
+            appendUInt32BE(&outFatHeader, fatMagicBig)
+            appendUInt32BE(&outFatHeader, UInt32(plans.count))
+            for (plan, off) in zip(plans, outOffsets) {
+                appendUInt32BE(&outFatHeader, plan.cpuType)
+                appendUInt32BE(&outFatHeader, plan.cpuSubtype)
+                appendUInt32BE(&outFatHeader, UInt32(off))
+                appendUInt32BE(&outFatHeader, UInt32(plan.outputSize))
+                appendUInt32BE(&outFatHeader, plan.align)
+            }
+            try outHandle.write(contentsOf: outFatHeader)
+
+            var writtenCursor = UInt64(outFatHeader.count)
+            for (plan, off) in zip(plans, outOffsets) {
+                if off > writtenCursor {
+                    try writeZeroPadding(to: outHandle, count: Int(off - writtenCursor))
+                    writtenCursor = off
                 }
-                out.append(slice.bytes)
+                if let signedURL = plan.signedSliceURL {
+                    let sliceHandle = try FileHandle(forReadingFrom: signedURL)
+                    defer { try? sliceHandle.close() }
+                    try copyRange(from: sliceHandle, offset: 0, length: plan.outputSize, to: outHandle)
+                } else {
+                    try copyRange(from: sourceHandle, offset: plan.sourceOffset, length: plan.outputSize, to: outHandle)
+                }
+                writtenCursor += plan.outputSize
             }
-            return out
+            try outHandle.close()
+        } else {
+            _ = try signThinARM64Slice(
+                sourceHandle: sourceHandle,
+                sliceOffset: 0,
+                sliceSize: fileSize,
+                destinationURL: tempOutputURL,
+                target: target,
+                identity: identity
+            )
         }
 
-        return try signThinARM64(data: data, target: target, identity: identity)
+        try sourceHandle.close()
+        sourceClosed = true
+        try replaceSignedBinaryAtomically(tempURL: tempOutputURL, targetURL: url)
     }
 
     static func verifySealedSlots(
-        signedBinary: Data,
+        at executableURL: URL,
         expectedInfoPlist: Data,
         expectedCodeResources: Data,
         bundleLabel: String
     ) throws {
-        guard let thin = extractARM64Slice(from: signedBinary),
-              let parsed = try? parseThinMachO(thin),
-              let sig = parsed.signature else {
+        guard let sb = readCodeSignatureSuperBlob(at: executableURL) else {
             throw LCSelfSignerError.signingFailed("Verification failed for '\(bundleLabel)': missing LC_CODE_SIGNATURE.")
         }
 
-        let start = Int(sig.dataoff)
-        let end = start + Int(sig.datasize)
-        guard start >= 0, end <= thin.count else {
-            throw LCSelfSignerError.signingFailed("Verification failed for '\(bundleLabel)': signature out of bounds.")
-        }
-
-        let sb = thin.subdata(in: start..<end)
         guard sb.count >= 12, readUInt32BE(sb, at: 0) == csMagicEmbeddedSignature else {
             throw LCSelfSignerError.signingFailed("Verification failed for '\(bundleLabel)': bad SuperBlob magic.")
         }
         let count = Int(readUInt32BE(sb, at: 8))
+        guard 12 + count * 8 <= sb.count else {
+            throw LCSelfSignerError.signingFailed("Verification failed for '\(bundleLabel)': truncated SuperBlob index.")
+        }
+
         var cdData: Data?
         for i in 0..<count {
             let slotType = readUInt32BE(sb, at: 12 + i * 8)
             let offset = Int(readUInt32BE(sb, at: 16 + i * 8))
             if slotType == slotCodeDirectory, offset + 8 <= sb.count {
                 let len = Int(readUInt32BE(sb, at: offset + 4))
-                if offset + len <= sb.count {
+                if len >= 8, offset + len <= sb.count {
                     cdData = sb.subdata(in: offset..<(offset + len))
                 }
                 break
@@ -1352,7 +1651,10 @@ private enum MachOSigner {
         }
     }
 
-    // MARK: - Thin ARM64 Mach-O Implementation
+    // MARK: - Thin ARM64 Mach-O Implementation (Streaming / Low-RAM)
+
+    private static let streamChunkSize = 1 << 20 // 1 MiB
+    private static let maxSuperBlobReadBytes = 16 * 1024 * 1024
 
     private struct Segment64 {
         let vmsize: UInt64
@@ -1379,45 +1681,125 @@ private enum MachOSigner {
         let uuid: String?
     }
 
-    private static func extractARM64Slice(from data: Data) -> Data? {
-        guard data.count >= 8 else { return nil }
-        if readUInt32LE(data, at: 0) == mhMagic64 {
-            return readUInt32LE(data, at: 4) == cpuTypeARM64 ? data : nil
+    private static func locateARM64Slice(in handle: FileHandle) -> (offset: UInt64, size: UInt64)? {
+        guard let fileSize = try? handle.seekToEnd(), fileSize >= 8,
+              let head = try? readExact(from: handle, at: 0, count: 8) else {
+            return nil
         }
-        if readUInt32BE(data, at: 0) == fatMagicBig {
-            let nfat = Int(readUInt32BE(data, at: 4))
-            guard nfat >= 1, nfat <= 32, data.count >= 8 + nfat * 20 else { return nil }
+
+        if readUInt32LE(head, at: 0) == mhMagic64 {
+            guard fileSize >= 32, readUInt32LE(head, at: 4) == cpuTypeARM64 else { return nil }
+            return (0, fileSize)
+        }
+
+        if readUInt32BE(head, at: 0) == fatMagicBig {
+            let nfat = Int(readUInt32BE(head, at: 4))
+            let fatHeaderSize = 8 + nfat * 20
+            guard nfat >= 1, nfat <= 32, UInt64(fatHeaderSize) <= fileSize,
+                  let fatHeader = try? readExact(from: handle, at: 0, count: fatHeaderSize) else {
+                return nil
+            }
             for i in 0..<nfat {
                 let base = 8 + i * 20
-                let cpu = readUInt32BE(data, at: base)
-                let off = Int(readUInt32BE(data, at: base + 8))
-                let size = Int(readUInt32BE(data, at: base + 12))
-                if cpu == cpuTypeARM64, off >= 0, size >= 32, off + size <= data.count {
-                    return data.subdata(in: off..<(off + size))
+                let cpu = readUInt32BE(fatHeader, at: base)
+                let off = UInt64(readUInt32BE(fatHeader, at: base + 8))
+                let size = UInt64(readUInt32BE(fatHeader, at: base + 12))
+                if cpu == cpuTypeARM64, size >= 32, off + size <= fileSize {
+                    return (off, size)
                 }
             }
         }
         return nil
     }
 
-    private static func parseThinMachO(_ data: Data) throws -> ParsedThinMachO {
-        guard data.count >= 32 else {
+    private static func readHeaderAndCommands(
+        from handle: FileHandle,
+        sliceOffset: UInt64,
+        sliceSize: UInt64
+    ) throws -> Data {
+        guard sliceSize >= 32 else {
             throw LCSelfSignerError.signingFailed("Truncated Mach-O header.")
         }
-        let magic = readUInt32LE(data, at: 0)
+        let header = try readExact(from: handle, at: sliceOffset, count: 32)
+        let magic = readUInt32LE(header, at: 0)
         guard magic == mhMagic64 else {
             throw LCSelfSignerError.signingFailed("Unsupported Mach-O format (only 64-bit ARM64 binaries are supported).")
         }
-        let cpuType = readUInt32LE(data, at: 4)
+        let cpuType = readUInt32LE(header, at: 4)
+        guard cpuType == cpuTypeARM64 else {
+            throw LCSelfSignerError.signingFailed("Unsupported Mach-O CPU architecture (\(String(format: "0x%x", cpuType))).")
+        }
+        let sizeofcmds = readUInt32LE(header, at: 20)
+        let commandsEnd = 32 + UInt64(sizeofcmds)
+        guard commandsEnd <= sliceSize, commandsEnd <= 32 * 1024 * 1024 else {
+            throw LCSelfSignerError.signingFailed("Mach-O load commands extend past end of file.")
+        }
+        return try readExact(from: handle, at: sliceOffset, count: Int(commandsEnd))
+    }
+
+    private static func readCodeSignatureSuperBlob(at url: URL) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let slice = locateARM64Slice(in: handle),
+              let headerData = try? readHeaderAndCommands(from: handle, sliceOffset: slice.offset, sliceSize: slice.size),
+              let parsed = try? parseThinMachOHeader(headerData, sliceSize: slice.size),
+              let sig = parsed.signature else {
+            return nil
+        }
+        let sigOffset = UInt64(sig.dataoff)
+        let sigSize = UInt64(sig.datasize)
+        guard sigSize >= 12,
+              sigSize <= UInt64(maxSuperBlobReadBytes),
+              sigOffset + sigSize <= slice.size else {
+            return nil
+        }
+        return try? readExact(from: handle, at: slice.offset + sigOffset, count: Int(sigSize))
+    }
+
+    private static func extractSubBlob(
+        from superBlob: Data,
+        slotType targetSlot: UInt32,
+        expectedMagic: UInt32
+    ) -> Data? {
+        guard superBlob.count >= 12,
+              readUInt32BE(superBlob, at: 0) == csMagicEmbeddedSignature else {
+            return nil
+        }
+        let count = Int(readUInt32BE(superBlob, at: 8))
+        guard 12 + count * 8 <= superBlob.count else { return nil }
+
+        for i in 0..<count {
+            let slotType = readUInt32BE(superBlob, at: 12 + i * 8)
+            let offset = Int(readUInt32BE(superBlob, at: 16 + i * 8))
+            if slotType == targetSlot, offset + 8 <= superBlob.count {
+                let magic = readUInt32BE(superBlob, at: offset)
+                let length = Int(readUInt32BE(superBlob, at: offset + 4))
+                if magic == expectedMagic, length >= 8, offset + length <= superBlob.count {
+                    return superBlob.subdata(in: (offset + 8)..<(offset + length))
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseThinMachOHeader(_ headerAndCommands: Data, sliceSize: UInt64) throws -> ParsedThinMachO {
+        guard headerAndCommands.count >= 32 else {
+            throw LCSelfSignerError.signingFailed("Truncated Mach-O header.")
+        }
+        let magic = readUInt32LE(headerAndCommands, at: 0)
+        guard magic == mhMagic64 else {
+            throw LCSelfSignerError.signingFailed("Unsupported Mach-O format (only 64-bit ARM64 binaries are supported).")
+        }
+        let cpuType = readUInt32LE(headerAndCommands, at: 4)
         guard cpuType == cpuTypeARM64 else {
             throw LCSelfSignerError.signingFailed("Unsupported Mach-O CPU architecture (\(String(format: "0x%x", cpuType))).")
         }
 
-        let filetype = readUInt32LE(data, at: 12)
-        let ncmds = readUInt32LE(data, at: 16)
-        let sizeofcmds = readUInt32LE(data, at: 20)
+        let filetype = readUInt32LE(headerAndCommands, at: 12)
+        let ncmds = readUInt32LE(headerAndCommands, at: 16)
+        let sizeofcmds = readUInt32LE(headerAndCommands, at: 20)
         let commandsEnd = 32 + Int(sizeofcmds)
-        guard commandsEnd <= data.count else {
+        guard commandsEnd <= headerAndCommands.count, UInt64(commandsEnd) <= sliceSize else {
             throw LCSelfSignerError.signingFailed("Mach-O load commands extend past end of file.")
         }
 
@@ -1433,19 +1815,19 @@ private enum MachOSigner {
             guard offset + 8 <= commandsEnd else {
                 throw LCSelfSignerError.signingFailed("Truncated Mach-O load command.")
             }
-            let cmd = readUInt32LE(data, at: offset)
-            let cmdsize = Int(readUInt32LE(data, at: offset + 4))
+            let cmd = readUInt32LE(headerAndCommands, at: offset)
+            let cmdsize = Int(readUInt32LE(headerAndCommands, at: offset + 4))
             guard cmdsize >= 8, offset + cmdsize <= commandsEnd else {
                 throw LCSelfSignerError.signingFailed("Invalid Mach-O load command size.")
             }
 
             if cmd == lcSegment64 && cmdsize >= 72 {
-                let segNameData = data.subdata(in: (offset + 8)..<(offset + 24))
+                let segNameData = headerAndCommands.subdata(in: (offset + 8)..<(offset + 24))
                 let segName = String(decoding: segNameData.prefix { $0 != 0 }, as: UTF8.self)
-                let vmsize = readUInt64LE(data, at: offset + 32)
-                let fileoff = readUInt64LE(data, at: offset + 40)
-                let filesize = readUInt64LE(data, at: offset + 48)
-                let nsects = Int(readUInt32LE(data, at: offset + 64))
+                let vmsize = readUInt64LE(headerAndCommands, at: offset + 32)
+                let fileoff = readUInt64LE(headerAndCommands, at: offset + 40)
+                let filesize = readUInt64LE(headerAndCommands, at: offset + 48)
+                let nsects = Int(readUInt32LE(headerAndCommands, at: offset + 64))
 
                 let seg = Segment64(vmsize: vmsize, fileoff: fileoff, filesize: filesize, cmdOffset: offset)
                 if filesize > 0 {
@@ -1455,7 +1837,7 @@ private enum MachOSigner {
                 for sIdx in 0..<nsects {
                     let sOff = offset + 72 + sIdx * 80
                     if sOff + 80 > offset + cmdsize { break }
-                    let sectFileOff = readUInt32LE(data, at: sOff + 48)
+                    let sectFileOff = readUInt32LE(headerAndCommands, at: sOff + 48)
                     if sectFileOff > 0 {
                         firstSection = firstSection.map { min($0, sectFileOff) } ?? sectFileOff
                     }
@@ -1467,11 +1849,11 @@ private enum MachOSigner {
                     linkeditSeg = seg
                 }
             } else if cmd == lcCodeSignature && cmdsize >= 16 {
-                let dataoff = readUInt32LE(data, at: offset + 8)
-                let datasize = readUInt32LE(data, at: offset + 12)
+                let dataoff = readUInt32LE(headerAndCommands, at: offset + 8)
+                let datasize = readUInt32LE(headerAndCommands, at: offset + 12)
                 signatureCmd = SignatureCommand(cmdOffset: offset, dataoff: dataoff, datasize: datasize)
             } else if cmd == lcUUID && cmdsize >= 24 {
-                let rawUUID = data.subdata(in: (offset + 8)..<(offset + 24))
+                let rawUUID = headerAndCommands.subdata(in: (offset + 8)..<(offset + 24))
                 uuidString = rawUUID.map { String(format: "%02X", $0) }.joined()
             }
 
@@ -1498,41 +1880,73 @@ private enum MachOSigner {
         )
     }
 
-    private static func signThinARM64(
-        data: Data,
+    private static func signThinARM64Slice(
+        sourceHandle: FileHandle,
+        sliceOffset: UInt64,
+        sliceSize: UInt64,
+        destinationURL: URL,
         target: MachOSignTarget,
         identity: SigningIdentity
-    ) throws -> Data {
-        let mach = try parseThinMachO(data)
+    ) throws -> UInt64 {
+        var headerAndCommands = try readHeaderAndCommands(
+            from: sourceHandle,
+            sliceOffset: sliceOffset,
+            sliceSize: sliceSize
+        )
+        let mach = try parseThinMachOHeader(headerAndCommands, sliceSize: sliceSize)
 
         guard mach.linkedit.fileoff == mach.lastFileOff else {
             throw LCSelfSignerError.signingFailed("__LINKEDIT is not the final segment in '\(target.identifier)'.")
         }
 
-        let linkeditEnd = Int(mach.linkedit.fileoff + mach.linkedit.filesize)
-        let codeEnd: Int
-        if let sig = mach.signature {
-            let sigStart = Int(sig.dataoff)
-            let sigEnd = sigStart + Int(sig.datasize)
-            if sigEnd == data.count && linkeditEnd == data.count {
-                codeEnd = sigStart
-            } else if sigStart >= Int(mach.linkedit.fileoff) && sigEnd <= data.count {
-                let trailing = data.subdata(in: sigEnd..<data.count)
-                if trailing.allSatisfy({ $0 == 0 }) {
-                    codeEnd = sigStart
-                } else {
-                    throw LCSelfSignerError.signingFailed("Existing code signature is not at the end of '\(target.identifier)'.")
-                }
-            } else {
-                throw LCSelfSignerError.signingFailed("Invalid existing LC_CODE_SIGNATURE bounds in '\(target.identifier)'.")
-            }
-        } else {
-            guard linkeditEnd == data.count else {
-                throw LCSelfSignerError.signingFailed("Binary '\(target.identifier)' has trailing data past __LINKEDIT.")
-            }
-            codeEnd = data.count
+        let linkeditEnd = mach.linkedit.fileoff + mach.linkedit.filesize
+        guard linkeditEnd <= sliceSize else {
+            throw LCSelfSignerError.signingFailed("__LINKEDIT extends past end of '\(target.identifier)'.")
         }
 
+        let codeEndU64: UInt64
+        if let sig = mach.signature {
+            if sig.dataoff == 0 && sig.datasize == 0 {
+                // Empty LC_CODE_SIGNATURE placeholder: treat as fresh signature at __LINKEDIT end,
+                // tolerating harmless trailing zero-padding up to sliceSize.
+                if linkeditEnd < sliceSize {
+                    guard try isAllZeroRange(in: sourceHandle, start: sliceOffset + linkeditEnd, end: sliceOffset + sliceSize) else {
+                        throw LCSelfSignerError.signingFailed("Binary '\(target.identifier)' has trailing data past __LINKEDIT.")
+                    }
+                }
+                codeEndU64 = linkeditEnd
+            } else {
+                let sigStart = UInt64(sig.dataoff)
+                let sigEnd = sigStart + UInt64(sig.datasize)
+                if sigEnd == sliceSize && linkeditEnd == sliceSize {
+                    codeEndU64 = sigStart
+                } else if sigStart >= mach.linkedit.fileoff && sigEnd <= sliceSize {
+                    if sigEnd < sliceSize {
+                        guard try isAllZeroRange(in: sourceHandle, start: sliceOffset + sigEnd, end: sliceOffset + sliceSize) else {
+                            throw LCSelfSignerError.signingFailed("Existing code signature is not at the end of '\(target.identifier)'.")
+                        }
+                    }
+                    codeEndU64 = sigStart
+                } else {
+                    throw LCSelfSignerError.signingFailed("Invalid existing LC_CODE_SIGNATURE bounds in '\(target.identifier)'.")
+                }
+            }
+        } else {
+            if linkeditEnd < sliceSize {
+                guard try isAllZeroRange(in: sourceHandle, start: sliceOffset + linkeditEnd, end: sliceOffset + sliceSize) else {
+                    throw LCSelfSignerError.signingFailed("Binary '\(target.identifier)' has trailing data past __LINKEDIT.")
+                }
+            }
+            codeEndU64 = linkeditEnd
+        }
+
+        guard codeEndU64 >= UInt64(32 + mach.sizeofcmds),
+              codeEndU64 >= mach.linkedit.fileoff,
+              codeEndU64 <= UInt64(UInt32.max) else {
+            throw LCSelfSignerError.signingFailed("Invalid code bounds in '\(target.identifier)'.")
+        }
+
+        let codeEnd = Int(codeEndU64)
         let dataoff = (codeEnd + 15) & ~15
         guard dataoff <= Int(UInt32.max) else {
             throw LCSelfSignerError.signingFailed("Binary '\(target.identifier)' exceeds 4 GiB codeLimit.")
@@ -1593,13 +2007,13 @@ private enum MachOSigner {
         let signingDate = Date()
 
         // Measure exact signature SuperBlob size using a blank CMS structure.
-        let blankPages = Array(repeating: Data(repeating: 0, count: 32), count: pageCount)
         let blankCD = buildCodeDirectory(
             identifier: target.identifier,
             teamID: identity.teamID,
             codeLimit: UInt32(dataoff),
             specialHashes: specialHashes,
-            pageHashes: blankPages,
+            pageCount: pageCount,
+            pageHashesData: Data(repeating: 0, count: pageCount * 32),
             execBase: execBase,
             execLimit: execLimit,
             execFlags: execFlags
@@ -1616,48 +2030,98 @@ private enum MachOSigner {
             + staticBlobs.reduce(0) { $0 + $1.payload.count }
         let alignedSigSize = (rawSuperBlobLen + 15) & ~15
 
-        // Patch Mach-O header and __LINKEDIT load commands in memory.
-        var output = Data(capacity: dataoff + alignedSigSize)
-        output.append(data.subdata(in: 0..<codeEnd))
+        // Stream-copy [0..<codeEnd] + alignment padding to destination file in 1 MiB chunks.
+        guard FileManager.default.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw LCSelfSignerError.signingFailed("Could not create temporary output for '\(target.identifier)'.")
+        }
+        let destHandle = try FileHandle(forUpdating: destinationURL)
+        defer { try? destHandle.close() }
+
+        try copyRange(from: sourceHandle, offset: sliceOffset, length: codeEndU64, to: destHandle)
         if dataoff > codeEnd {
-            output.append(Data(repeating: 0, count: dataoff - codeEnd))
+            try writeZeroPadding(to: destHandle, count: dataoff - codeEnd)
         }
 
+        // Patch Mach-O header and __LINKEDIT load commands in-place on the temp file.
         if let sig = mach.signature {
-            writeUInt32LE(&output, UInt32(dataoff), at: sig.cmdOffset + 8)
-            writeUInt32LE(&output, UInt32(alignedSigSize), at: sig.cmdOffset + 12)
+            writeUInt32LE(&headerAndCommands, UInt32(dataoff), at: sig.cmdOffset + 8)
+            writeUInt32LE(&headerAndCommands, UInt32(alignedSigSize), at: sig.cmdOffset + 12)
         } else {
             let insertAt = 32 + Int(mach.sizeofcmds)
             guard let firstSec = mach.firstSectionOffset,
                   Int(firstSec) >= insertAt + 16,
-                  output.count >= insertAt + 16 else {
+                  dataoff >= insertAt + 16 else {
                 throw LCSelfSignerError.signingFailed("No header padding space for LC_CODE_SIGNATURE in '\(target.identifier)'.")
             }
-            writeUInt32LE(&output, mach.ncmds + 1, at: 16)
-            writeUInt32LE(&output, mach.sizeofcmds + 16, at: 20)
-            writeUInt32LE(&output, lcCodeSignature, at: insertAt)
-            writeUInt32LE(&output, 16, at: insertAt + 4)
-            writeUInt32LE(&output, UInt32(dataoff), at: insertAt + 8)
-            writeUInt32LE(&output, UInt32(alignedSigSize), at: insertAt + 12)
+            headerAndCommands.append(Data(repeating: 0, count: 16))
+            writeUInt32LE(&headerAndCommands, mach.ncmds + 1, at: 16)
+            writeUInt32LE(&headerAndCommands, mach.sizeofcmds + 16, at: 20)
+            writeUInt32LE(&headerAndCommands, lcCodeSignature, at: insertAt)
+            writeUInt32LE(&headerAndCommands, 16, at: insertAt + 4)
+            writeUInt32LE(&headerAndCommands, UInt32(dataoff), at: insertAt + 8)
+            writeUInt32LE(&headerAndCommands, UInt32(alignedSigSize), at: insertAt + 12)
         }
 
         let newLinkeditFileSize = UInt64(dataoff) - mach.linkedit.fileoff + UInt64(alignedSigSize)
         let alignedVMSize = (newLinkeditFileSize + 16383) & ~16383
         let newLinkeditVMSize = max(mach.linkedit.vmsize, alignedVMSize)
-        writeUInt64LE(&output, newLinkeditVMSize, at: mach.linkedit.cmdOffset + 32)
-        writeUInt64LE(&output, newLinkeditFileSize, at: mach.linkedit.cmdOffset + 48)
+        writeUInt64LE(&headerAndCommands, newLinkeditVMSize, at: mach.linkedit.cmdOffset + 32)
+        writeUInt64LE(&headerAndCommands, newLinkeditFileSize, at: mach.linkedit.cmdOffset + 48)
 
-        // Hash every 16 KiB page of the patched binary up to dataoff.
-        var pageHashes: [Data] = []
-        pageHashes.reserveCapacity(pageCount)
-        output.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            for pageIdx in 0..<pageCount {
-                let start = pageIdx * pageSize
-                let end = min(start + pageSize, dataoff)
-                let slice = UnsafeRawBufferPointer(start: base.advanced(by: start), count: end - start)
-                pageHashes.append(Data(SHA256.hash(data: slice)))
+        try destHandle.seek(toOffset: 0)
+        try destHandle.write(contentsOf: headerAndCommands)
+
+        // Stream-hash every 16 KiB page of the patched binary up to dataoff in 1 MiB batches.
+        try destHandle.seek(toOffset: 0)
+        var pageHashesData = Data()
+        pageHashesData.reserveCapacity(pageCount * 32)
+        let hashBatchSize = 64 * pageSize // 1 MiB (exact multiple of 16 KiB)
+        var remaining = dataoff
+        var carry = Data()
+        carry.reserveCapacity(pageSize)
+
+        while remaining > 0 {
+            try autoreleasepool {
+                let toRead = min(hashBatchSize, remaining)
+                guard let chunk = try destHandle.read(upToCount: toRead), !chunk.isEmpty else {
+                    throw LCSelfSignerError.signingFailed("Unexpected EOF while hashing '\(target.identifier)'.")
+                }
+                remaining -= chunk.count
+
+                let buffer: Data
+                if carry.isEmpty {
+                    buffer = chunk
+                } else {
+                    var combined = Data(capacity: carry.count + chunk.count)
+                    combined.append(carry)
+                    combined.append(chunk)
+                    carry.removeAll(keepingCapacity: true)
+                    buffer = combined
+                }
+
+                let fullPages = buffer.count / pageSize
+                let consumed = fullPages * pageSize
+                if fullPages > 0 {
+                    buffer.withUnsafeBytes { rawBuf in
+                        guard let base = rawBuf.baseAddress else { return }
+                        for i in 0..<fullPages {
+                            let slice = UnsafeRawBufferPointer(start: base.advanced(by: i * pageSize), count: pageSize)
+                            let digest = SHA256.hash(data: slice)
+                            digest.withUnsafeBytes { pageHashesData.append(contentsOf: $0) }
+                        }
+                    }
+                }
+                if consumed < buffer.count {
+                    carry.append(buffer[consumed...])
+                }
             }
+        }
+        if !carry.isEmpty {
+            let digest = SHA256.hash(data: carry)
+            digest.withUnsafeBytes { pageHashesData.append(contentsOf: $0) }
+        }
+        guard pageHashesData.count == pageCount * 32 else {
+            throw LCSelfSignerError.signingFailed("Page hash count mismatch while signing '\(target.identifier)'.")
         }
 
         // Build final CodeDirectory, CMS SignedData, and SuperBlob.
@@ -1666,7 +2130,8 @@ private enum MachOSigner {
             teamID: identity.teamID,
             codeLimit: UInt32(dataoff),
             specialHashes: specialHashes,
-            pageHashes: pageHashes,
+            pageCount: pageCount,
+            pageHashesData: pageHashesData,
             execBase: execBase,
             execLimit: execLimit,
             execFlags: execFlags
@@ -1694,8 +2159,84 @@ private enum MachOSigner {
             superBlob.append(Data(repeating: 0, count: paddingNeeded))
         }
 
-        output.append(superBlob)
-        return output
+        try destHandle.seek(toOffset: UInt64(dataoff))
+        try destHandle.write(contentsOf: superBlob)
+        try destHandle.close()
+
+        return UInt64(dataoff + alignedSigSize)
+    }
+
+    // MARK: - Streaming File I/O Helpers
+
+    private static func readExact(from handle: FileHandle, at offset: UInt64, count: Int) throws -> Data {
+        guard count > 0 else { return Data() }
+        try handle.seek(toOffset: offset)
+        var result = Data()
+        result.reserveCapacity(count)
+        while result.count < count {
+            guard let chunk = try handle.read(upToCount: count - result.count), !chunk.isEmpty else {
+                throw LCSelfSignerError.signingFailed("Unexpected EOF reading Mach-O data at offset \(offset).")
+            }
+            result.append(chunk)
+        }
+        return result
+    }
+
+    private static func copyRange(
+        from source: FileHandle,
+        offset: UInt64,
+        length: UInt64,
+        to destination: FileHandle
+    ) throws {
+        try source.seek(toOffset: offset)
+        var remaining = length
+        while remaining > 0 {
+            try autoreleasepool {
+                let toRead = Int(min(UInt64(streamChunkSize), remaining))
+                guard let chunk = try source.read(upToCount: toRead), !chunk.isEmpty else {
+                    throw LCSelfSignerError.signingFailed("Unexpected EOF while streaming Mach-O binary.")
+                }
+                try destination.write(contentsOf: chunk)
+                remaining -= UInt64(chunk.count)
+            }
+        }
+    }
+
+    private static func writeZeroPadding(to handle: FileHandle, count: Int) throws {
+        var remaining = count
+        while remaining > 0 {
+            let chunkLen = min(remaining, 65536)
+            try handle.write(contentsOf: Data(repeating: 0, count: chunkLen))
+            remaining -= chunkLen
+        }
+    }
+
+    private static func isAllZeroRange(in handle: FileHandle, start: UInt64, end: UInt64) throws -> Bool {
+        guard start <= end else { return false }
+        if start == end { return true }
+        try handle.seek(toOffset: start)
+        var remaining = end - start
+        while remaining > 0 {
+            let allZero: Bool = try autoreleasepool {
+                let toRead = Int(min(UInt64(65536), remaining))
+                guard let chunk = try handle.read(upToCount: toRead), !chunk.isEmpty else {
+                    throw LCSelfSignerError.signingFailed("Unexpected EOF while checking trailing padding.")
+                }
+                remaining -= UInt64(chunk.count)
+                return chunk.allSatisfy { $0 == 0 }
+            }
+            if !allZero { return false }
+        }
+        return true
+    }
+
+    private static func replaceSignedBinaryAtomically(tempURL: URL, targetURL: URL) throws {
+        let fm = FileManager.default
+        let existingPerms = (try? fm.attributesOfItem(atPath: targetURL.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0o755
+        let targetPerms = existingPerms | 0o755
+        try? fm.setAttributes([.posixPermissions: targetPerms], ofItemAtPath: tempURL.path)
+        _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL, backupItemName: nil, options: [])
+        try? fm.setAttributes([.posixPermissions: targetPerms], ofItemAtPath: targetURL.path)
     }
 
     // MARK: - Code Signature Blob Builders
@@ -1752,7 +2293,8 @@ private enum MachOSigner {
         teamID: String,
         codeLimit: UInt32,
         specialHashes: [UInt32: Data],
-        pageHashes: [Data],
+        pageCount: Int,
+        pageHashesData: Data,
         execBase: UInt64,
         execLimit: UInt64,
         execFlags: UInt64
@@ -1763,7 +2305,7 @@ private enum MachOSigner {
         let headerSize = 0x58
         let teamOffset = teamID.isEmpty ? 0 : (headerSize + identBytes.count)
         let hashOffset = headerSize + identBytes.count + teamBytes.count + highestSpecial * 32
-        let totalLength = hashOffset + pageHashes.count * 32
+        let totalLength = hashOffset + pageCount * 32
 
         var cd = Data(capacity: totalLength)
         appendUInt32BE(&cd, csMagicCodeDirectory)
@@ -1773,7 +2315,7 @@ private enum MachOSigner {
         appendUInt32BE(&cd, UInt32(hashOffset))
         appendUInt32BE(&cd, UInt32(headerSize)) // identOffset
         appendUInt32BE(&cd, UInt32(highestSpecial))
-        appendUInt32BE(&cd, UInt32(pageHashes.count))
+        appendUInt32BE(&cd, UInt32(pageCount))
         appendUInt32BE(&cd, codeLimit)
         cd.append(contentsOf: [32, 2, 0, pageShift]) // hashSize=32, hashType=SHA256(2), platform=0, pageSize=14
         appendUInt32BE(&cd, 0) // spare2
@@ -1794,9 +2336,7 @@ private enum MachOSigner {
                 cd.append(specialHashes[UInt32(slot)] ?? zeroHash)
             }
         }
-        for pageHash in pageHashes {
-            cd.append(pageHash)
-        }
+        cd.append(pageHashesData)
         return cd
     }
 
@@ -1958,7 +2498,9 @@ private enum DERCodec {
 
     struct CertInfo {
         let serialRaw: Data
+        let serialContent: Data
         let issuerRaw: Data
+        let subjectRaw: Data
         let commonName: String?
     }
 
@@ -2124,7 +2666,7 @@ private enum DERCodec {
         throw LCSelfSignerError.signingFailed("Unsupported entitlement value type '\(type(of: value))' for CoreEntitlements DER.")
     }
 
-    // MARK: - Minimal X.509 DER Reader
+    // MARK: - Minimal X.509 & CMS BER/DER Reader
 
     static func parseCertificateInfo(_ der: Data) throws -> CertInfo {
         let (cert, _) = try readTLV(der, offset: 0)
@@ -2139,10 +2681,141 @@ private enum DERCodec {
         }
 
         let serialRaw = tbs[idxOffset].raw
+        let serialContent = tbs[idxOffset].content
         let issuerRaw = tbs[idxOffset + 2].raw
         let subjectRaw = tbs[idxOffset + 4].raw
         let cn = extractNameAttribute(fromNameDER: subjectRaw, oidString: "2.5.4.3")
-        return CertInfo(serialRaw: serialRaw, issuerRaw: issuerRaw, commonName: cn)
+        return CertInfo(
+            serialRaw: serialRaw,
+            serialContent: serialContent,
+            issuerRaw: issuerRaw,
+            subjectRaw: subjectRaw,
+            commonName: cn
+        )
+    }
+
+    static func extractLeafCertificateSerial(fromCMS cmsData: Data) -> String? {
+        guard !cmsData.isEmpty else { return nil }
+        guard let (contentInfo, _) = try? readBERTLV(cmsData, offset: 0),
+              contentInfo.tag == 0x30,
+              let ciChildren = try? readBERChildren(contentInfo.content),
+              ciChildren.count >= 2,
+              ciChildren[0].raw == oid("1.2.840.113549.1.7.2"),
+              ciChildren[1].tag == 0xA0,
+              let explicitContent = try? readBERChildren(ciChildren[1].content),
+              let signedDataTLV = explicitContent.first,
+              signedDataTLV.tag == 0x30,
+              let sdChildren = try? readBERChildren(signedDataTLV.content),
+              sdChildren.count >= 4 else {
+            return nil
+        }
+
+        // 1. Inspect SignerInfo (last SET 0x31 in SignedData) for IssuerAndSerialNumber.
+        var signerSerialRaw: Data?
+        var signerSerialContent: Data?
+        if let signerInfosTLV = sdChildren.last(where: { $0.tag == 0x31 }),
+           let signerInfos = try? readBERChildren(signerInfosTLV.content),
+           let firstSigner = signerInfos.first,
+           firstSigner.tag == 0x30,
+           let siFields = try? readBERChildren(firstSigner.content),
+           siFields.count >= 2,
+           siFields[1].tag == 0x30,
+           let iasFields = try? readBERChildren(siFields[1].content),
+           iasFields.count >= 2,
+           iasFields[1].tag == 0x02 {
+            signerSerialRaw = iasFields[1].raw
+            signerSerialContent = iasFields[1].content
+        }
+
+        // 2. Parse certificates [0] IMPLICIT CertificateSet (tag 0xA0).
+        struct CandidateCert {
+            let der: Data
+            let info: CertInfo
+        }
+        var candidates: [CandidateCert] = []
+        if let certsTLV = sdChildren.first(where: { $0.tag == 0xA0 }),
+           let certTLVs = try? readBERChildren(certsTLV.content) {
+            for certTLV in certTLVs where certTLV.tag == 0x30 {
+                if let info = try? parseCertificateInfo(certTLV.raw) {
+                    candidates.append(CandidateCert(der: certTLV.raw, info: info))
+                }
+            }
+        }
+
+        func formatSerial(certDER: Data?, fallbackIntegerContent: Data?) -> String? {
+            if let certDER,
+               let secCert = SecCertificateCreateWithData(nil, certDER as CFData) {
+                var cfError: Unmanaged<CFError>?
+                if let serialData = SecCertificateCopySerialNumberData(secCert, &cfError) as Data?,
+                   !serialData.isEmpty {
+                    return serialData.map { String(format: "%02X", $0) }.joined()
+                }
+                _ = cfError?.takeRetainedValue()
+            }
+            guard let raw = fallbackIntegerContent, !raw.isEmpty else { return nil }
+            let trimmed = raw.drop(while: { $0 == 0x00 })
+            let bytes = trimmed.isEmpty ? Data([0x00]) : Data(trimmed)
+            return bytes.map { String(format: "%02X", $0) }.joined()
+        }
+
+        // 2a. Match exact leaf certificate referenced by SignerInfo.
+        if let targetSerialRaw = signerSerialRaw {
+            if let matched = candidates.first(where: { $0.info.serialRaw == targetSerialRaw }) {
+                return formatSerial(certDER: matched.der, fallbackIntegerContent: matched.info.serialContent)
+            }
+            return formatSerial(certDER: nil, fallbackIntegerContent: signerSerialContent)
+        }
+
+        // 2b. Fallback: locate leaf certificate by chain topology (subject is not any cert's issuer).
+        if !candidates.isEmpty {
+            let allIssuers = Set(candidates.map(\.info.issuerRaw))
+            let leaf = candidates.first(where: { !allIssuers.contains($0.info.subjectRaw) })
+                ?? candidates.first
+            if let leaf {
+                return formatSerial(certDER: leaf.der, fallbackIntegerContent: leaf.info.serialContent)
+            }
+        }
+
+        return nil
+    }
+
+    private static func readBERTLV(_ data: Data, offset: Int) throws -> (TLV, Int) {
+        guard offset + 2 <= data.count else {
+            throw LCSelfSignerError.signingFailed("Truncated ASN.1 element.")
+        }
+        let tag = data[offset]
+        let lenByte = data[offset + 1]
+        if lenByte == 0x80 {
+            guard (tag & 0x20) != 0 else {
+                throw LCSelfSignerError.signingFailed("Indefinite length on primitive ASN.1 tag.")
+            }
+            var cursor = offset + 2
+            while cursor + 2 <= data.count {
+                if data[cursor] == 0x00 && data[cursor + 1] == 0x00 {
+                    let content = data.subdata(in: (offset + 2)..<cursor)
+                    let raw = data.subdata(in: offset..<(cursor + 2))
+                    return (TLV(tag: tag, raw: raw, content: content), cursor + 2)
+                }
+                let (_, next) = try readBERTLV(data, offset: cursor)
+                guard next > cursor else {
+                    throw LCSelfSignerError.signingFailed("ASN.1 parser did not advance.")
+                }
+                cursor = next
+            }
+            throw LCSelfSignerError.signingFailed("Unterminated indefinite-length ASN.1 element.")
+        }
+        return try readTLV(data, offset: offset)
+    }
+
+    private static func readBERChildren(_ content: Data) throws -> [TLV] {
+        var result: [TLV] = []
+        var cursor = 0
+        while cursor < content.count {
+            let (tlv, next) = try readBERTLV(content, offset: cursor)
+            result.append(tlv)
+            cursor = next
+        }
+        return result
     }
 
     private static func extractNameAttribute(fromNameDER nameDER: Data, oidString: String) -> String? {

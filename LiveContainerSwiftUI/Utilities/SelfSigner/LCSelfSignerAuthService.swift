@@ -9,12 +9,36 @@ import Foundation
 import AnisetteKit
 import SideSign
 
+private final class LCAnisetteCallbackBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable (String, String?) -> Void)?
+
+    var value: (@Sendable (String, String?) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return handler
+        }
+        set {
+            lock.lock()
+            handler = newValue
+            lock.unlock()
+        }
+    }
+}
+
 actor LCSelfSignerAuthService {
     static let shared = LCSelfSignerAuthService()
 
     private static let defaultXcodeVersion = "26.0"
 
     private let anisetteManager: SideSign.AnisetteDataManager
+    private let anisetteCallbackBox = LCAnisetteCallbackBox()
+
+    nonisolated var onAnisetteSuccess: (@Sendable (String, String?) -> Void)? {
+        get { anisetteCallbackBox.value }
+        set { anisetteCallbackBox.value = newValue }
+    }
 
     private init() {
         let baseDir: URL
@@ -33,21 +57,22 @@ actor LCSelfSignerAuthService {
 
     func fetchAnisetteData(
         settings: LCSelfSignerSettings
-    ) async throws -> (data: SideSign.AnisetteData, sourceLabel: String) {
+    ) async throws -> (data: SideSign.AnisetteData, sourceLabel: String, serverURL: String?) {
         let deviceUUID = LCSelfSignerKeychain.loadOrCreateAnisetteDeviceUUID()
         let overrideHeaders = Self.makeAnisetteOverrideHeaders(deviceUUID: deviceUUID)
 
+        let result: (data: SideSign.AnisetteData, sourceLabel: String, serverURL: String?)
         switch settings.anisetteStrategy {
         case .smartHybrid:
             do {
-                return try await fetchFromRemotePool(
+                result = try await fetchFromRemotePool(
                     settings: settings,
                     deviceUUID: deviceUUID,
                     overrideHeaders: overrideHeaders
                 )
             } catch let remoteError {
                 do {
-                    return try await fetchFromODA(
+                    result = try await fetchFromODA(
                         deviceUUID: deviceUUID,
                         overrideHeaders: overrideHeaders
                     )
@@ -61,7 +86,7 @@ actor LCSelfSignerAuthService {
             }
 
         case .remoteOnly:
-            return try await fetchFromRemotePool(
+            result = try await fetchFromRemotePool(
                 settings: settings,
                 deviceUUID: deviceUUID,
                 overrideHeaders: overrideHeaders
@@ -69,13 +94,13 @@ actor LCSelfSignerAuthService {
 
         case .odaFirst:
             do {
-                return try await fetchFromODA(
+                result = try await fetchFromODA(
                     deviceUUID: deviceUUID,
                     overrideHeaders: overrideHeaders
                 )
             } catch let odaError {
                 do {
-                    return try await fetchFromRemotePool(
+                    result = try await fetchFromRemotePool(
                         settings: settings,
                         deviceUUID: deviceUUID,
                         overrideHeaders: overrideHeaders
@@ -89,6 +114,9 @@ actor LCSelfSignerAuthService {
                 }
             }
         }
+
+        onAnisetteSuccess?(result.sourceLabel, result.serverURL)
+        return result
     }
 
     // MARK: - Apple Account Sign-In
@@ -187,21 +215,25 @@ actor LCSelfSignerAuthService {
 
     func loadValidSession(
         accountID: String,
-        settings: LCSelfSignerSettings
+        settings: LCSelfSignerSettings,
+        appleID: String? = nil
     ) async throws -> SideSign.Session {
+        let trimmedAppleID = appleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedAppleID = trimmedAppleID.isEmpty ? accountID : trimmedAppleID
+
         guard let rawSessionData = LCSelfSignerKeychain.loadSessionData(accountID: accountID) else {
-            throw LCSelfSignerError.notSignedIn
+            throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
 
         var storedSession: SideSign.Session
         do {
             storedSession = try JSONDecoder().decode(SideSign.Session.self, from: rawSessionData)
         } catch {
-            throw LCSelfSignerError.authenticationFailed("Stored Apple Account session could not be decoded. Please sign in again.")
+            throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
 
         guard storedSession.isValid else {
-            throw LCSelfSignerError.authenticationFailed("Apple Account session expired. Please sign in again.")
+            throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
 
         let refreshedAnisette = try await fetchAnisetteData(settings: settings)
@@ -268,7 +300,7 @@ actor LCSelfSignerAuthService {
         settings: LCSelfSignerSettings,
         deviceUUID: UUID,
         overrideHeaders: AnisetteRequestHeaders
-    ) async throws -> (data: SideSign.AnisetteData, sourceLabel: String) {
+    ) async throws -> (data: SideSign.AnisetteData, sourceLabel: String, serverURL: String?) {
         let servers = buildRemoteServerOrder(settings: settings)
         guard !servers.isEmpty else {
             throw LCSelfSignerError.anisetteFailed("No remote Anisette servers are configured.")
@@ -293,7 +325,7 @@ actor LCSelfSignerAuthService {
                     LCSelfSignerKeychain.saveADIBlob(newBlob, family: server.family)
                 }
                 let sanitized = Self.enforceRequiredClientHeaders(result.data)
-                return (sanitized, server.name)
+                return (sanitized, server.name, serverURL.absoluteString)
             } catch {
                 // If an existing ADI blob failed on this family, retry once with a fresh provisioning blob.
                 if existingBlob != nil {
@@ -309,7 +341,7 @@ actor LCSelfSignerAuthService {
                             LCSelfSignerKeychain.saveADIBlob(newBlob, family: server.family)
                         }
                         let sanitized = Self.enforceRequiredClientHeaders(retryResult.data)
-                        return (sanitized, server.name)
+                        return (sanitized, server.name, serverURL.absoluteString)
                     } catch let retryError {
                         lastError = retryError
                         continue
@@ -327,7 +359,7 @@ actor LCSelfSignerAuthService {
     private func fetchFromODA(
         deviceUUID: UUID,
         overrideHeaders: AnisetteRequestHeaders
-    ) async throws -> (data: SideSign.AnisetteData, sourceLabel: String) {
+    ) async throws -> (data: SideSign.AnisetteData, sourceLabel: String, serverURL: String?) {
         let odaMode = SideSign.AnisetteMode.remoteODA(
             sourceURL: LCAnisetteDefaults.defaultODASourceURL,
             fallbackURL: LCAnisetteDefaults.fallbackODASourceURL
@@ -345,20 +377,25 @@ actor LCSelfSignerAuthService {
                 LCSelfSignerKeychain.saveADIBlob(newBlob, family: .oda)
             }
             let sanitized = Self.enforceRequiredClientHeaders(result.data)
-            return (sanitized, "On-Device Anisette (ODA)")
+            return (sanitized, "On-Device Anisette (ODA)", nil)
         } catch {
             if existingBlob != nil {
-                let retryResult = try await anisetteManager.fetchAnisetteData(
-                    mode: odaMode,
-                    identifier: deviceUUID,
-                    existingAdiBlob: nil,
-                    headers: overrideHeaders
-                )
-                if let newBlob = retryResult.newAdiBlob, !newBlob.isEmpty {
-                    LCSelfSignerKeychain.saveADIBlob(newBlob, family: .oda)
+                anisetteManager.clearCache()
+                do {
+                    let retryResult = try await anisetteManager.fetchAnisetteData(
+                        mode: odaMode,
+                        identifier: deviceUUID,
+                        existingAdiBlob: nil,
+                        headers: overrideHeaders
+                    )
+                    if let newBlob = retryResult.newAdiBlob, !newBlob.isEmpty {
+                        LCSelfSignerKeychain.saveADIBlob(newBlob, family: .oda)
+                    }
+                    let sanitized = Self.enforceRequiredClientHeaders(retryResult.data)
+                    return (sanitized, "On-Device Anisette (ODA)", nil)
+                } catch let retryError {
+                    throw Self.mapAnisetteError(retryError)
                 }
-                let sanitized = Self.enforceRequiredClientHeaders(retryResult.data)
-                return (sanitized, "On-Device Anisette (ODA)")
             }
             throw Self.mapAnisetteError(error)
         }

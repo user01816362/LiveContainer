@@ -24,6 +24,7 @@ actor LCSelfSignerInstallService {
         cachedPort: UInt16?,
         deviceUDID: String,
         deviceName: String,
+        deviceModel: String? = nil,
         onProgress: (@Sendable (Double, String) -> Void)?,
         onBeforeSelfReinstall: (@Sendable ([LCSideloadedAppRecord]) async -> Void)?
     ) async throws -> (
@@ -46,7 +47,8 @@ actor LCSelfSignerInstallService {
         onProgress?(0.05, "Authenticating with Apple Developer Portal…")
         let session = try await LCSelfSignerAuthService.shared.loadValidSession(
             accountID: account.id,
-            settings: settings
+            settings: settings,
+            appleID: account.appleID
         )
 
         onProgress?(0.12, "Verifying signing certificate…")
@@ -73,7 +75,8 @@ actor LCSelfSignerInstallService {
             udid: deviceUDID,
             deviceName: deviceName,
             team: team,
-            session: session
+            session: session,
+            deviceModel: deviceModel
         )
 
         enum PreparedRefreshJob {
@@ -114,7 +117,8 @@ actor LCSelfSignerInstallService {
                     appName: app.displayName,
                     appGroupIDs: appGroups,
                     team: team,
-                    session: session
+                    session: session,
+                    deviceModel: deviceModel
                 )
 
                 var extensionProfilesByKey: [String: SideSign.ProvisioningProfile] = [:]
@@ -127,7 +131,8 @@ actor LCSelfSignerInstallService {
                         appName: "\(app.displayName) Extension",
                         appGroupIDs: appGroups,
                         team: team,
-                        session: session
+                        session: session,
+                        deviceModel: deviceModel
                     )
                     extensionProfilesByKey[ext.relativePath] = extProfile
                     extensionProfilesByKey[ext.originalBundleID] = extProfile
@@ -152,7 +157,15 @@ actor LCSelfSignerInstallService {
                         )
                     )
                 } else {
-                    guard let cachedIPAURL = Self.resolveCachedIPAURL(for: app) else {
+                    let sourceIPAURL: URL
+                    if let cachedIPAURL = Self.resolveCachedIPAURL(for: app) {
+                        sourceIPAURL = cachedIPAURL
+                    } else if app.isSelfLiveContainer {
+                        onProgress?(phase1Fraction + 0.01, "Packaging installed \(app.displayName)…")
+                        let tempBundledURL = try Self.packageRunningAppBundleAsTempIPA()
+                        tempFilesToCleanup.append(tempBundledURL)
+                        sourceIPAURL = tempBundledURL
+                    } else {
                         failedItems[app.signedBundleID] = "Signing certificate changed and cached IPA is missing. Re-sideload the IPA to refresh."
                         continue
                     }
@@ -163,7 +176,7 @@ actor LCSelfSignerInstallService {
                     tempFilesToCleanup.append(tempSignedURL)
 
                     let signedResult = try LCSelfSignerBundleSigner.signIPA(
-                        at: cachedIPAURL,
+                        at: sourceIPAURL,
                         outputIPAURL: tempSignedURL,
                         p12Data: identity.p12Data,
                         p12Password: identity.password,
@@ -171,6 +184,7 @@ actor LCSelfSignerInstallService {
                         mainProfile: mainProfile,
                         extensionProfiles: extensionProfilesByKey,
                         targetMainBundleID: app.signedBundleID,
+                        appGroups: appGroups,
                         stripWatchApps: settings.stripWatchAppsOnSign
                     )
                     preparedJobs.append(
@@ -352,7 +366,10 @@ actor LCSelfSignerInstallService {
         cachedPort: UInt16?,
         deviceUDID: String,
         deviceName: String,
-        progress: (@Sendable (Double, String) -> Void)?
+        deviceModel: String? = nil,
+        existingBundleIDs: Set<String> = [],
+        progress: (@Sendable (Double, String) -> Void)?,
+        onBeforeSelfReinstall: (@MainActor @Sendable (LCSideloadedAppRecord) -> Void)? = nil
     ) async throws -> (
         record: LCSideloadedAppRecord,
         updatedCertSerial: String,
@@ -374,7 +391,8 @@ actor LCSelfSignerInstallService {
         progress?(0.10, "Authenticating with Apple Developer Portal…")
         let session = try await LCSelfSignerAuthService.shared.loadValidSession(
             accountID: account.id,
-            settings: settings
+            settings: settings,
+            appleID: account.appleID
         )
 
         progress?(0.16, "Preparing signing certificate…")
@@ -399,7 +417,8 @@ actor LCSelfSignerInstallService {
             udid: deviceUDID,
             deviceName: deviceName,
             team: team,
-            session: session
+            session: session,
+            deviceModel: deviceModel
         )
 
         let targetMainBundleID = Self.resolveTargetMainBundleID(
@@ -416,7 +435,8 @@ actor LCSelfSignerInstallService {
             appName: inspection.displayName,
             appGroupIDs: appGroups,
             team: team,
-            session: session
+            session: session,
+            deviceModel: deviceModel
         )
 
         var extensionProfiles: [String: SideSign.ProvisioningProfile] = [:]
@@ -436,7 +456,8 @@ actor LCSelfSignerInstallService {
                 appName: "\(inspection.displayName) Extension",
                 appGroupIDs: appGroups,
                 team: team,
-                session: session
+                session: session,
+                deviceModel: deviceModel
             )
             extensionProfiles[extInfo.relativePath] = extProfile
             extensionProfiles[extInfo.bundleID] = extProfile
@@ -461,6 +482,7 @@ actor LCSelfSignerInstallService {
             mainProfile: mainProfile,
             extensionProfiles: extensionProfiles,
             targetMainBundleID: targetMainBundleID,
+            appGroups: appGroups,
             stripWatchApps: settings.stripWatchAppsOnSign
         )
 
@@ -469,23 +491,6 @@ actor LCSelfSignerInstallService {
         // ============================================================
         progress?(0.68, "Activating local loopback tunnel…")
         try await ensureLoopbackReady()
-
-        let currentMainID = Bundle.main.bundleIdentifier
-        let isUpgrade = inspection.isLiveContainer && currentMainID == targetMainBundleID
-
-        let resolvedPort = try await LCSelfSignerDeviceBridge.shared.sideloadIPA(
-            at: tempSignedURL,
-            bundleID: signedResult.mainBundleID,
-            isUpgrade: isUpgrade,
-            rpPairingData: rpPairingData,
-            cachedPort: cachedPort,
-            progress: { installFraction, statusText in
-                let scaled = 0.70 + (0.29 * installFraction)
-                progress?(min(0.99, scaled), statusText)
-            }
-        )
-
-        progress?(1.0, "Installed \(signedResult.displayName).")
 
         let now = Date()
         let record = LCSideloadedAppRecord(
@@ -504,6 +509,30 @@ actor LCSelfSignerInstallService {
             expirationDate: signedResult.expirationDate,
             cachedIPAFileName: cachedIPAFileName
         )
+
+        let isTrackedExisting = existingBundleIDs.contains {
+            $0.caseInsensitiveCompare(targetMainBundleID) == .orderedSame
+        }
+        let isUpgrade = inspection.isLiveContainer || isTrackedExisting
+
+        if isUpgrade && inspection.isLiveContainer, let onBeforeSelfReinstall {
+            progress?(0.69, "Saving state before reinstalling \(signedResult.displayName)…")
+            await onBeforeSelfReinstall(record)
+        }
+
+        let resolvedPort = try await LCSelfSignerDeviceBridge.shared.sideloadIPA(
+            at: tempSignedURL,
+            bundleID: signedResult.mainBundleID,
+            isUpgrade: isUpgrade,
+            rpPairingData: rpPairingData,
+            cachedPort: cachedPort,
+            progress: { installFraction, statusText in
+                let scaled = 0.70 + (0.29 * installFraction)
+                progress?(min(0.99, scaled), statusText)
+            }
+        )
+
+        progress?(1.0, "Installed \(signedResult.displayName).")
 
         return (
             record: record,
@@ -534,32 +563,31 @@ actor LCSelfSignerInstallService {
     // MARK: - Private Phase-2 Loopback Readiness
 
     private func ensureLoopbackReady() async throws {
-        let netState = LCSelfSignerWireGuardServer.shared.currentNetworkState()
-        if netState.isCellularOnly && !netState.isOnWiFi {
-            throw LCSelfSignerError.cellularOnlyNeedsWiFi
-        }
-
-        let initialProbe = await LCSelfSignerWireGuardServer.shared.probeLoopback(timeout: 2.0)
-        if initialProbe.active {
-            return
-        }
-
-        let started = LCSelfSignerWireGuardServer.shared.start()
-        if !started {
-            let recheck = await LCSelfSignerWireGuardServer.shared.probeLoopback(timeout: 1.5)
-            if recheck.active {
-                return
-            }
-            throw LCSelfSignerError.wireGuardPortInUse
-        }
-
-        let postStartProbe = await LCSelfSignerWireGuardServer.shared.probeLoopback(timeout: 2.0)
-        guard postStartProbe.active else {
-            throw LCSelfSignerError.loopbackUnavailable("Loopback tunnel did not answer probe after starting WireGuard reflector.")
-        }
+        try await LCSelfSignerWireGuardServer.ensureLoopbackReady()
     }
 
     // MARK: - Private Helpers
+
+    private static func packageRunningAppBundleAsTempIPA() throws -> URL {
+        let bundleURL = Bundle.main.bundleURL
+        let rawName = bundleURL.lastPathComponent
+        let appName = rawName.lowercased().hasSuffix(".app") ? rawName : "\(rawName).app"
+        let tempIPAURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lc-self-source-\(UUID().uuidString).ipa")
+
+        let mappings: [[String: Any]] = [
+            [
+                "sourcePath": bundleURL.path,
+                "archivePrefix": "Payload/\(appName)",
+                "excludedNames": [".DS_Store", "_CodeSignature"]
+            ]
+        ]
+        if let zipError = LCCreateZipArchive(tempIPAURL.path, mappings) {
+            try? FileManager.default.removeItem(at: tempIPAURL)
+            throw LCSelfSignerError.signingFailed("Failed to package installed LiveContainer bundle: \(zipError)")
+        }
+        return tempIPAURL
+    }
 
     private static func makePortalTeam(from account: LCSignerAccountRecord) throws -> SideSign.Team {
         guard let selected = account.selectedTeam else {

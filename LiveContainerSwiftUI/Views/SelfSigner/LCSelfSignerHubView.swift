@@ -78,7 +78,13 @@ struct LCSelfSignerHubView: View {
             await signerManager.refreshDiagnostics()
         }
         .onChange(of: signerManager.activeHubSection) { _, newSection in
-            guard newSection != .overview, navigationPath.last != newSection else { return }
+            if newSection == .overview {
+                if !navigationPath.isEmpty {
+                    navigationPath.removeAll()
+                }
+                return
+            }
+            guard navigationPath.last != newSection else { return }
             navigationPath = [newSection]
         }
     }

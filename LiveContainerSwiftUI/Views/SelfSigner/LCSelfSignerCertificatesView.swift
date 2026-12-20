@@ -37,12 +37,18 @@ struct LCSelfSignerCertificatesView: View {
             hostKeychainSyncSection
             portalCertificatesSection
             smartAnisetteSection
+            signingPreferencesSection
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Certificates & Anisette")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable {
             await reloadCertificates()
+        }
+        .task {
+            if signerManager.certificates.isEmpty && signerManager.activeAccount != nil && !signerManager.isBusy {
+                await reloadCertificates()
+            }
         }
         .alert("Revoke Certificate?", item: $certificateToRevoke) { cert in
             Button("Revoke Certificate", role: .destructive) {
@@ -200,7 +206,51 @@ struct LCSelfSignerCertificatesView: View {
         }
     }
 
+    // MARK: - Signing Preferences
+
+    private var signingPreferencesSection: some View {
+        Section {
+            Toggle(isOn: preferProfileOnlyRefreshBinding) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Fast Profile-Only Refresh (<5s)")
+                    Text("Renews provisioning profiles without re-signing binaries when the certificate has not changed.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Toggle(isOn: stripWatchAppsOnSignBinding) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Strip Watch Apps When Signing")
+                    Text("Removes embedded WatchKit companions to conserve free team App ID quota.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Signing Preferences")
+        }
+    }
+
     // MARK: - Bindings & Actions
+
+    private var preferProfileOnlyRefreshBinding: Binding<Bool> {
+        Binding(
+            get: { signerManager.settings.preferProfileOnlyRefresh },
+            set: { newValue in
+                signerManager.updateSettings { $0.preferProfileOnlyRefresh = newValue }
+            }
+        )
+    }
+
+    private var stripWatchAppsOnSignBinding: Binding<Bool> {
+        Binding(
+            get: { signerManager.settings.stripWatchAppsOnSign },
+            set: { newValue in
+                signerManager.updateSettings { $0.stripWatchAppsOnSign = newValue }
+            }
+        )
+    }
 
     private var anisetteStrategyBinding: Binding<LCAnisetteStrategy> {
         Binding(
@@ -284,10 +334,10 @@ private struct CertificateRow: View {
 
             HStack(spacing: 6) {
                 if cert.isLocalKeyAvailable {
-                    badge("Local Key Available", color: .green)
+                    LCStatusPill(text: "Local Key Available", tint: .green)
                 }
                 if cert.isXcodeManaged {
-                    badge("Xcode-Managed", color: .indigo)
+                    LCStatusPill(text: "Xcode-Managed", tint: .indigo)
                 }
             }
 
@@ -306,14 +356,5 @@ private struct CertificateRow: View {
             }
         }
         .padding(.vertical, 4)
-    }
-
-    private func badge(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.14), in: Capsule())
     }
 }

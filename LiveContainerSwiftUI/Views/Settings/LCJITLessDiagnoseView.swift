@@ -222,6 +222,9 @@ struct LCJITLessDiagnoseView : View {
                         } else if store == .ADP {
                             Text("lc.common.ADP".loc)
                                 .foregroundStyle(.gray)
+                        } else if store == .SelfSigner {
+                            Text("Self-Signer (Standalone)")
+                                .foregroundStyle(.gray)
                         } else {
                             Text("lc.common.unknown".loc)
                                 .foregroundStyle(.gray)
@@ -359,7 +362,8 @@ struct LCJITLessDiagnoseView : View {
         }
         expectedTeamId = teamId
         
-        if let fetchedAppGroupId = LCSharedUtils.appGroupID() {
+        store = LCUtils.store()
+        if let fetchedAppGroupId = LCSharedUtils.appGroupID(), !fetchedAppGroupId.isEmpty, fetchedAppGroupId != "Unknown" {
             appGroupId = fetchedAppGroupId
             if UserDefaults.sideStoreExist() {
                 if fetchedAppGroupId == "group.com.SideStore.SideStore." + teamId {
@@ -372,14 +376,20 @@ struct LCJITLessDiagnoseView : View {
             }
         } else {
             appGroupId = "lc.common.unknown".loc
-            appGroupIdColor = .red
+            appGroupIdColor = store == .SelfSigner ? .gray : .red
         }
-        
-        store = LCUtils.store()
+
         appGroupAccessible = LCSharedUtils.appGroupPath() != nil
         certificateDataFound = LCUtils.certificateData() != nil
         certificatePasswordFound = LCSharedUtils.certificatePassword() != nil
-        if let lastUpdateDate = LCUtils.appGroupUserDefault.object(forKey: "LCCertificateUpdateDate") as? Date {
+        certLastUpdateDateStr = nil
+        let lastUpdateDate: Date? = (LCUtils.appGroupUserDefault.object(forKey: "LCCertificateUpdateDate") as? Date)
+            ?? (UserDefaults.standard.object(forKey: "LCCertificateUpdateDate") as? Date)
+            ?? {
+                let ts = UserDefaults.standard.double(forKey: "LCSelfSignerLastCertSyncAt")
+                return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+            }()
+        if let lastUpdateDate {
             let formatter1 = DateFormatter()
             formatter1.dateStyle = .short
             formatter1.timeStyle = .medium
@@ -400,7 +410,7 @@ struct LCJITLessDiagnoseView : View {
         }
 
         isJITLessTestInProgress = true
-        let currentStoreName = storeName
+        let currentStoreName = LCUtils.getStoreName()
         Task { @MainActor in
             let (success, errorMessage): (Bool, String?) = await withCheckedContinuation { continuation in
                 LCUtils.validateJITLessSetup { success, error in

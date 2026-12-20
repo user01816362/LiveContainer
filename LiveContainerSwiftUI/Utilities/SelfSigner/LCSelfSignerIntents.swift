@@ -71,7 +71,7 @@ struct RefreshLiveContainerIntent: AppIntent, LongRunningIntent, CancellableInte
                 }
             } onCancel: { _ in
                 Task { @MainActor in
-                    LCSelfSignerManager.shared.handleAppDidEnterBackground()
+                    await LCSelfSignerManager.shared.cancelActiveRefreshAndStopLoopback()
                 }
             }
 
@@ -115,7 +115,7 @@ struct RefreshAllSideloadedAppsIntent: AppIntent, LongRunningIntent, Cancellable
                 }
             } onCancel: { _ in
                 Task { @MainActor in
-                    LCSelfSignerManager.shared.handleAppDidEnterBackground()
+                    await LCSelfSignerManager.shared.cancelActiveRefreshAndStopLoopback()
                 }
             }
 

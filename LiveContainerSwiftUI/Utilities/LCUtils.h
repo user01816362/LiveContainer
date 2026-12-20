@@ -7,6 +7,7 @@ typedef NS_ENUM(NSInteger, Store){
     SideStore = 0,
     AltStore = 1,
     ADP = 2,
+    SelfSigner = 3,
     Unknown = -1
 };
 

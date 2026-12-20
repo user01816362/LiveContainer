@@ -58,6 +58,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     // ipa choosing stuff
     @State var choosingIPA = false
     @State var choosingIPAForEdit = false
+    @State var choosingIPAForSideload = false
     @State var errorShow = false
     @State var errorInfo = ""
 
@@ -283,7 +284,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
 
     private var appListScrollView: some View {
         ScrollView {
-            if sharedModel.multiLCStatus != 2 {
+            if sharedModel.multiLCStatus != 2 && searchContext.query.isEmpty {
                 LCSelfSignerExpiryBanner()
             }
             updatesReadyBanner
@@ -326,10 +327,15 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         sharedModel.isStudioPresented = true
     }
 
+    private func openSelfSignerHub() {
+        signerManager.activeHubSection = .overview
+        signerManager.isHubPresented = true
+    }
+
     @ToolbarContentBuilder
     private var appListToolbar: some ToolbarContent {
-        if UserDefaults.sideStoreExist() {
-            ToolbarItemGroup(placement: .topBarLeading) {
+        ToolbarItemGroup(placement: .topBarLeading) {
+            if UserDefaults.sideStoreExist() {
                 let iconSize = min(24, max(20, UIFont.preferredFont(forTextStyle: .body).lineHeight))
                 Button {
                     LCUtils.openSideStore(delegate: self)
@@ -346,28 +352,19 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 .accessibilityShowsLargeContentViewer {
                     Label("Open SideStore", systemImage: "arrow.up.forward.app")
                 }
+            }
 
-                LCAgentTopBarButton {
-                    openStudioHub()
-                }
+            LCAgentTopBarButton {
+                openStudioHub()
+            }
 
+            if sharedModel.multiLCStatus != 2 {
                 LCSelfSignerTopBarButton {
-                    LCSelfSignerManager.shared.isHubPresented = true
+                    openSelfSignerHub()
                 }
             }
-            .visibilityPriority(.high)
-        } else {
-            ToolbarItemGroup(placement: .topBarLeading) {
-                LCAgentTopBarButton {
-                    openStudioHub()
-                }
-
-                LCSelfSignerTopBarButton {
-                    LCSelfSignerManager.shared.isHubPresented = true
-                }
-            }
-            .visibilityPriority(.high)
         }
+        .visibilityPriority(.high)
 
         ToolbarItem(placement: .topBarTrailing) {
             Button("lc.appList.openLink".loc, systemImage: "link", action: {
@@ -408,15 +405,28 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             if sharedModel.multiLCStatus != 2 {
                 if !isFetchingManifest {
                     Menu {
-                        Button("lc.appList.installFromIpa".loc, systemImage: "doc.badge.plus", action: {
-                            choosingIPA = true
-                        })
-                        Button("lc.appList.installAndEditIpa".loc, systemImage: "slider.horizontal.2.square.on.square", action: {
-                            choosingIPAForEdit = true
-                        })
-                        Button("lc.appList.installFromUrl".loc, systemImage: "link.badge.plus", action: {
-                            Task { await startInstallFromUrl() }
-                        })
+                        Section("LiveContainer") {
+                            Button("lc.appList.installFromIpa".loc, systemImage: "doc.badge.plus", action: {
+                                choosingIPA = true
+                            })
+                            Button("lc.appList.installAndEditIpa".loc, systemImage: "slider.horizontal.2.square.on.square", action: {
+                                choosingIPAForEdit = true
+                            })
+                            Button("lc.appList.installFromUrl".loc, systemImage: "link.badge.plus", action: {
+                                Task { await startInstallFromUrl() }
+                            })
+                        }
+                        Section("Device (Signed)") {
+                            Button {
+                                if signerManager.activeAccount == nil {
+                                    openSelfSignerHub()
+                                } else {
+                                    choosingIPAForSideload = true
+                                }
+                            } label: {
+                                Label("Sideload IPA to Device", systemImage: "plus.app")
+                            }
+                        }
                     } label: {
                         Label("add", systemImage: "plus")
                     }
@@ -449,6 +459,20 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 Task { await startInstallApp(fileUrl, forceEdit: true) }
             }, onDismiss: {
                 choosingIPAForEdit = false
+            })
+            .betterFileImporter(isPresented: $choosingIPAForSideload, types: [.ipa, .tipa], multiple: false, callback: { fileUrls in
+                guard let fileUrl = fileUrls.first else { return }
+                Task {
+                    signerManager.activeHubSection = .overview
+                    signerManager.isHubPresented = true
+                    do {
+                        _ = try await signerManager.sideloadIPA(from: fileUrl)
+                    } catch {
+                        // Error already scrubbed and recorded by LCSelfSignerManager.handleOperationError(_:).
+                    }
+                }
+            }, onDismiss: {
+                choosingIPAForSideload = false
             })
             .alert("lc.appList.installation".loc, isPresented: $installReplaceAlert.show) {
                 ForEach(installOptions, id: \.self) { installOption in
@@ -533,7 +557,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
 
     private var standaloneSignInSheetBinding: Binding<Bool> {
         Binding(
-            get: { signerManager.isSignInSheetPresented && !signerManager.isHubPresented },
+            get: { signerManager.isSignInSheetPresented && !signerManager.isHubPresented && sharedModel.selectedTab == .apps },
             set: { signerManager.isSignInSheetPresented = $0 }
         )
     }
@@ -561,6 +585,8 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             }
             .sheet(isPresented: hubPresentedBinding) {
                 LCSelfSignerHubView()
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: standaloneSignInSheetBinding) {
                 LCSelfSignerSignInSheet()

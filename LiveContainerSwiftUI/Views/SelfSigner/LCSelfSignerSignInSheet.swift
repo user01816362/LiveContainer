@@ -32,12 +32,17 @@ struct LCSelfSignerSignInSheet: View {
                 .padding()
             }
             .scrollBounceBehavior(.basedOnSize)
-            .background(Color(.systemGroupedBackground))
+            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle(signerManager.pendingTwoFactorPrompt == nil ? "Apple Account" : "Two-Factor Verification")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { cancelAndDismiss() }
+                }
+            }
+            .onAppear {
+                if appleID.isEmpty {
+                    appleID = signerManager.prefilledSignInAppleID ?? ""
                 }
             }
             .onChange(of: signerManager.pendingTwoFactorPrompt) { _, newPrompt in
@@ -53,6 +58,7 @@ struct LCSelfSignerSignInSheet: View {
                 if signerManager.pendingTwoFactorPrompt != nil {
                     signerManager.submitTwoFactorReply(.cancel)
                 }
+                signerManager.prefilledSignInAppleID = nil
             }
         }
         .interactiveDismissDisabled(isSubmitting || signerManager.pendingTwoFactorPrompt != nil)
@@ -111,7 +117,7 @@ struct LCSelfSignerSignInSheet: View {
                     .padding(.horizontal, 16)
                     .frame(minHeight: 48)
             }
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
             if let localError { errorBanner(localError) }
 
@@ -254,7 +260,7 @@ struct LCSelfSignerSignInSheet: View {
                     if digits != newValue { twoFactorCode = digits }
                 }
                 .padding(.vertical, 12)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
             if let errorMessage, !errorMessage.isEmpty { errorBanner(errorMessage) }
 

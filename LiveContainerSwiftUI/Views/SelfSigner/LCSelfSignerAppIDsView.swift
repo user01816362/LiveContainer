@@ -58,6 +58,11 @@ struct LCSelfSignerAppIDsView: View {
         .refreshable {
             await reloadAppIDs()
         }
+        .task {
+            if signerManager.appIDs.isEmpty && signerManager.activeAccount != nil && !signerManager.isBusy {
+                await reloadAppIDs()
+            }
+        }
     }
 
     private var quotaSection: some View {

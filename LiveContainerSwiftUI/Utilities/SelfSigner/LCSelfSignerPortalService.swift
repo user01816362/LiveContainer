@@ -8,6 +8,9 @@
 
 import Foundation
 import SideSign
+#if canImport(UIKit)
+import UIKit
+#endif
 
 actor LCSelfSignerPortalService {
     static let shared = LCSelfSignerPortalService()
@@ -247,7 +250,8 @@ actor LCSelfSignerPortalService {
         udid: String,
         deviceName: String,
         team: SideSign.Team,
-        session: SideSign.Session
+        session: SideSign.Session,
+        deviceModel: String? = nil
     ) async throws {
         let trimmedUDID = udid.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedUDID.isEmpty else {
@@ -272,11 +276,12 @@ actor LCSelfSignerPortalService {
         }
 
         let safeName = Self.sanitizedPortalName(deviceName, fallback: "LiveContainer Device")
+        let deviceType = await Self.resolvedDeviceType(for: deviceModel)
         do {
             _ = try await SideSign.DeveloperPortal.shared.registerDevice(
                 name: safeName,
                 identifier: trimmedUDID,
-                type: .iPhone,
+                type: deviceType,
                 team: team,
                 session: session
             )
@@ -296,7 +301,8 @@ actor LCSelfSignerPortalService {
         appName: String,
         appGroupIDs: [String],
         team: SideSign.Team,
-        session: SideSign.Session
+        session: SideSign.Session,
+        deviceModel: String? = nil
     ) async throws -> SideSign.ProvisioningProfile {
         let cleanedBundleID = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedBundleID.isEmpty else {
@@ -347,11 +353,12 @@ actor LCSelfSignerPortalService {
             )
         }
 
+        let deviceType = await Self.resolvedDeviceType(for: deviceModel)
         do {
             return try await SideSign.DeveloperPortal.shared.downloadProvisioningProfile(
                 for: resolvedAppID,
                 isTeamProfile: true,
-                deviceType: .iPhone,
+                deviceType: deviceType,
                 team: team,
                 session: session
             )
@@ -363,6 +370,28 @@ actor LCSelfSignerPortalService {
     }
 
     // MARK: - Private Helpers
+
+    private static func resolvedDeviceType(for deviceModel: String?) async -> SideSign.DeviceType {
+        if let normalized = deviceModel?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !normalized.isEmpty {
+            if normalized.hasPrefix("ipad") {
+                return .iPad
+            }
+            if normalized.hasPrefix("iphone") {
+                return .iPhone
+            }
+        }
+        #if canImport(UIKit)
+        let isPad = await MainActor.run {
+            UIDevice.current.userInterfaceIdiom == .pad
+        }
+        return isPad ? .iPad : .iPhone
+        #else
+        return .iPhone
+        #endif
+    }
 
     private func configureAppGroupsBestEffort(
         groupIdentifiers: [String],

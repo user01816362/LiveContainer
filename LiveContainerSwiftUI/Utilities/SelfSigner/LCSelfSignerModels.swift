@@ -332,6 +332,7 @@ enum LCSelfSignerError: LocalizedError, Sendable {
     case anisetteFailed(String)
     case authenticationCancelled
     case authenticationFailed(String)
+    case sessionExpired(appleID: String)
     case portalError(String)
     case signingFailed(String)
     case installationFailed(String)
@@ -368,6 +369,8 @@ enum LCSelfSignerError: LocalizedError, Sendable {
             return "Sign-in was cancelled."
         case .authenticationFailed(let msg):
             return "Apple Account authentication failed: \(msg)"
+        case .sessionExpired(let appleID):
+            return "Apple session for \(appleID) expired. Please sign in again to continue."
         case .portalError(let msg):
             return "Apple Developer Portal error: \(msg)"
         case .signingFailed(let msg):

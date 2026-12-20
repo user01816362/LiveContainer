@@ -830,7 +830,37 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
 
     // MARK: - Loopback Probe & Diagnostics
 
-    func probeLoopback(timeout: TimeInterval = 2.0) async -> (active: Bool, backend: LCLoopbackBackend) {
+    static func ensureLoopbackReady(timeout: TimeInterval = 3.0) async throws {
+        let server = LCSelfSignerWireGuardServer.shared
+        let netState = server.currentNetworkState()
+        if netState.isCellularOnly && !netState.isOnWiFi {
+            throw LCSelfSignerError.cellularOnlyNeedsWiFi
+        }
+
+        let initialProbe = await server.probeLoopback(timeout: timeout)
+        if initialProbe.active {
+            return
+        }
+
+        let started = server.start()
+        if !started {
+            let recheck = await server.probeLoopback(timeout: min(timeout, 2.0))
+            if recheck.active {
+                return
+            }
+            if server.isPortOccupiedByOtherApp {
+                throw LCSelfSignerError.wireGuardPortInUse
+            }
+            throw LCSelfSignerError.loopbackUnavailable("Unable to start the local WireGuard loopback reflector.")
+        }
+
+        let postStartProbe = await server.probeLoopback(timeout: timeout)
+        guard postStartProbe.active else {
+            throw LCSelfSignerError.loopbackUnavailable("Loopback tunnel did not answer probe after starting WireGuard reflector.")
+        }
+    }
+
+    func probeLoopback(timeout: TimeInterval = 3.0) async -> (active: Bool, backend: LCLoopbackBackend) {
         if !isRunning {
             _ = start()
         }
@@ -1034,6 +1064,48 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
         let listenerPort = UInt16(bigEndian: actualAddr.sin_port)
         guard listenerPort != 0 else { return false }
 
+        let now = ProcessInfo.processInfo.systemUptime
+        let overallDeadline = now + max(0.3, timeout)
+        let firstAttemptBudget = min(1.4, max(0.3, timeout * 0.5))
+        let firstDeadline = min(overallDeadline, now + firstAttemptBudget)
+
+        if attemptTCPLoopbackConnect(
+            listenerFD: listenerFD,
+            listenerPort: listenerPort,
+            targetIP: targetIP,
+            deadline: firstDeadline
+        ) {
+            return true
+        }
+
+        // On cold launch, the first SYN may trigger an active WireGuard re-handshake and be dropped
+        // while Darwin waits for its 1.0s SYN RTO. Pause briefly and retry once within budget.
+        let remainingAfterFirst = overallDeadline - ProcessInfo.processInfo.systemUptime
+        guard remainingAfterFirst > 0.25 else {
+            return false
+        }
+
+        let retryDelay = min(0.6, max(0.05, remainingAfterFirst - 0.2))
+        Darwin.usleep(useconds_t(retryDelay * 1_000_000))
+
+        guard ProcessInfo.processInfo.systemUptime < overallDeadline else {
+            return false
+        }
+
+        return attemptTCPLoopbackConnect(
+            listenerFD: listenerFD,
+            listenerPort: listenerPort,
+            targetIP: targetIP,
+            deadline: overallDeadline
+        )
+    }
+
+    private static func attemptTCPLoopbackConnect(
+        listenerFD: Int32,
+        listenerPort: UInt16,
+        targetIP: String,
+        deadline: TimeInterval
+    ) -> Bool {
         let clientFD = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard clientFD >= 0 else { return false }
         defer { Darwin.close(clientFD) }
@@ -1056,7 +1128,6 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
             return false
         }
 
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         var clientConnected = (connectRC == 0)
 
         while ProcessInfo.processInfo.systemUptime < deadline {

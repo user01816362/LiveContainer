@@ -285,33 +285,39 @@ static UIWindow * _Nullable LCPrimaryHostWindowInScene(UIWindowScene * _Nullable
 #pragma mark Setup
 
 + (Store) store {
-    static Store ans;
+    static Store staticStore = Unknown;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         // use uttype to accurately detect store
-        if([UTType typeWithIdentifier:[NSString stringWithFormat:@"io.sidestore.Installed.%@", NSBundle.mainBundle.bundleIdentifier]]) {
-            ans = SideStore;
+        if ([UTType typeWithIdentifier:[NSString stringWithFormat:@"io.sidestore.Installed.%@", NSBundle.mainBundle.bundleIdentifier]]) {
+            staticStore = SideStore;
         } else if ([UTType typeWithIdentifier:[NSString stringWithFormat:@"io.altstore.Installed.%@", NSBundle.mainBundle.bundleIdentifier]]) {
-            ans = AltStore;
+            staticStore = AltStore;
         } else {
-            ans = Unknown;
-        }
-        
-        if(ans != Unknown) {
-            return;
-        }
-        
-        if([[LCSharedUtils appGroupID] containsString:@"AltStore"] && ![[LCSharedUtils appGroupID] isEqualToString:@"group.com.rileytestut.AltStore"]) {
-            ans = AltStore;
-        } else if ([[LCSharedUtils appGroupID] containsString:@"SideStore"] && ![[LCSharedUtils appGroupID] isEqualToString:@"group.com.SideStore.SideStore"]) {
-            ans = SideStore;
-        } else if (![[LCSharedUtils appGroupID] containsString:@"Unknown"] ) {
-            ans = ADP;
-        } else {
-            ans = Unknown;
+            NSString *groupID = [LCSharedUtils appGroupID];
+            if ([groupID containsString:@"AltStore"] && ![groupID isEqualToString:@"group.com.rileytestut.AltStore"]) {
+                staticStore = AltStore;
+            } else if ([groupID containsString:@"SideStore"] && ![groupID isEqualToString:@"group.com.SideStore.SideStore"]) {
+                staticStore = SideStore;
+            } else if ([groupID hasPrefix:@"group.com.kdt.livecontainer."]) {
+                staticStore = SelfSigner;
+            } else if (groupID.length > 0 && ![groupID containsString:@"Unknown"]) {
+                staticStore = ADP;
+            } else {
+                staticStore = Unknown;
+            }
         }
     });
-    return ans;
+
+    if (staticStore != Unknown) {
+        return staticStore;
+    }
+
+    if ([NSUserDefaults.standardUserDefaults doubleForKey:@"LCSelfSignerLastCertSyncAt"] > 0) {
+        return SelfSigner;
+    }
+
+    return Unknown;
 }
 
 + (NSString *)appUrlScheme {
@@ -432,9 +438,10 @@ static UIWindow * _Nullable LCPrimaryHostWindowInScene(UIWindowScene * _Nullable
     NSArray* appGroupsToFind = @[
         @"group.com.SideStore.SideStore",
         @"group.com.rileytestut.AltStore",
+        @"group.com.kdt.livecontainer",
     ];
     
-    // remove the team id prefix in app group id added by SideStore/AltStore
+    // remove the team id suffix in app group id added by SideStore/AltStore/Self-Signer
     for(NSString* appGroup in appGroupsToFind) {
         NSUInteger appGroupCount = [dict[@"com.apple.security.application-groups"] count];
         for(int i = 0; i < appGroupCount; ++i) {

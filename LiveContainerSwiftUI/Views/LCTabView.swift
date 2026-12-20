@@ -386,6 +386,8 @@ struct LCTabView: View {
                 sharedModel.activeStudioSection = .agent
             }
             sharedModel.isStudioPresented = true
+        case "selfsigner":
+            LCSelfSignerManager.shared.handleDeepLinkURL(url)
         default:
             return
         }
