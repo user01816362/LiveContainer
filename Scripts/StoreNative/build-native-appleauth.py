@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import plistlib
 import shutil
 import subprocess
 from pathlib import Path
@@ -123,7 +124,7 @@ def build(work: Path) -> None:
     )
     cmake_file.write_text(configured, encoding="utf-8")
 
-    libraries: list[tuple[Path, Path]] = []
+    frameworks: list[Path] = []
     for sdk in ("iphoneos", "iphonesimulator"):
         folder = work / sdk
         prefix = folder / "libzip-install"
@@ -176,15 +177,31 @@ def build(work: Path) -> None:
             source / "include/lc_store_native_download.h",
             headers / "lc_store_native_download.h",
         )
-        (headers / "module.modulemap").write_text(
-            'module apple_auth {\n'
+        framework = folder / "apple_auth.framework"
+        (framework / "Headers").mkdir(parents=True)
+        (framework / "Modules").mkdir(parents=True)
+        shutil.copyfile(library, framework / "apple_auth")
+        shutil.copytree(headers, framework / "Headers", dirs_exist_ok=True)
+        (framework / "Modules/module.modulemap").write_text(
+            'framework module apple_auth {\n'
             '  header "apple_auth/client_c_api.h"\n'
             '  header "lc_store_native_download.h"\n'
             '  export *\n'
             '}\n',
             encoding="utf-8",
         )
-        libraries.append((library, headers))
+        info = {
+            "CFBundleExecutable": "apple_auth",
+            "CFBundleIdentifier": "org.livecontainer.appleauth",
+            "CFBundleInfoDictionaryVersion": "6.0",
+            "CFBundleName": "apple_auth",
+            "CFBundlePackageType": "FMWK",
+            "CFBundleShortVersionString": "0.1.3",
+            "CFBundleVersion": "1",
+        }
+        with (framework / "Info.plist").open("wb") as plist:
+            plistlib.dump(info, plist, fmt=plistlib.FMT_XML, sort_keys=True)
+        frameworks.append(framework)
 
     artifact = PACKAGE / "Artifacts/apple_auth.xcframework"
     artifact.parent.mkdir(parents=True, exist_ok=True)
@@ -193,8 +210,8 @@ def build(work: Path) -> None:
             raise RuntimeError(f"Unsafe XCFramework output: {artifact}")
         shutil.rmtree(artifact)
     create_args: list[object] = ["xcodebuild", "-create-xcframework"]
-    for library, headers in libraries:
-        create_args += ["-library", library, "-headers", headers]
+    for framework in frameworks:
+        create_args += ["-framework", framework]
     create_args += ["-output", artifact]
     run(*create_args)
     print(f"Built native AppleAuth XCFramework at {artifact}")
