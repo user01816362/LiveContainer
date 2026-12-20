@@ -58,6 +58,7 @@ final class LCSelfSignerManager {
     var pendingTwoFactorPrompt: LCTwoFactorPromptKind?
     var isPairingInProgress: Bool = false
     var livePairingPIN: String?
+    var pairingStageMessage: String?
 
     // MARK: - Computed Properties
 

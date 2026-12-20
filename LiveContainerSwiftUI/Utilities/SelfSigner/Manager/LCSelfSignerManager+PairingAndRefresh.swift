@@ -43,24 +43,34 @@ extension LCSelfSignerManager {
 
         isPairingInProgress = true
         livePairingPIN = nil
+        pairingStageMessage = "Requesting Local Network permission…"
         lastError = nil
-
-        LCSelfSignerPairingPiPController.shared.prepareForPairing()
 
         defer {
             isPairingInProgress = false
             livePairingPIN = nil
+            pairingStageMessage = nil
         }
 
         await requestNotificationPermissionBestEffort()
 
         do {
             let result = try await LCSelfSignerDeviceBridge.shared.startInAppPairing(
-                hostName: "LiveContainer"
+                hostName: "LiveContainer",
+                onStatus: { [weak self] status in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.pairingStageMessage = status
+                        if status.hasPrefix("Visible in Settings") {
+                            LCSelfSignerPairingPiPController.shared.prepareForPairing()
+                        }
+                    }
+                }
             ) { [weak self] pin in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.livePairingPIN = pin
+                    self.pairingStageMessage = "Enter PIN \(pin) in Settings"
                     LCSelfSignerPairingPiPController.shared.showPIN(pin)
                     self.postPairingPINNotification(pin: pin)
                 }
@@ -113,6 +123,7 @@ extension LCSelfSignerManager {
         clearPairingPINNotifications()
         isPairingInProgress = false
         livePairingPIN = nil
+        pairingStageMessage = nil
     }
 
     /// Non-destructive pairing file importer: validates the file before persisting

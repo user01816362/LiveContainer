@@ -135,6 +135,15 @@ struct LCSelfSignerPairingVPNView: View {
                 )
             }
 
+            if !signerManager.pairingStatus.isOnWiFi {
+                warningRow(
+                    icon: "wifi.exclamationmark",
+                    color: .orange,
+                    title: "Wi-Fi Required for Initial Pairing",
+                    detail: "Connect to any Wi-Fi network so iOS Settings can discover LiveContainer via Bonjour under Privacy & Security › Developer Mode."
+                )
+            }
+
             if signerManager.isPairingInProgress {
                 activePairingCard
                     .listRowBackground(Color.clear)
@@ -161,7 +170,7 @@ struct LCSelfSignerPairingVPNView: View {
         } header: {
             Text("In-App Zero-Computer Self-Pairing")
         } footer: {
-            Text("On iOS 27+, LiveContainer pairs directly on-device over the loopback tunnel without a computer.")
+            Text("On iOS 27+, LiveContainer advertises as a local Mac pairing host over Wi-Fi Bonjour (requires Wi-Fi and Local Network permission).")
         }
     }
 
@@ -280,9 +289,10 @@ struct LCSelfSignerPairingVPNView: View {
             HStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.small)
-                Text("Waiting for Settings…")
+                Text(signerManager.pairingStageMessage ?? "Waiting for Settings…")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
             }
             .padding(.vertical, 14)
         }
