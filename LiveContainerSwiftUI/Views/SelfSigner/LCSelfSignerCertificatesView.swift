@@ -1,0 +1,319 @@
+//
+//  LCSelfSignerCertificatesView.swift
+//  LiveContainerSwiftUI
+//
+
+import SwiftUI
+
+/// Manages LiveContainer host certificate sync, Apple Developer Portal certificates,
+/// and Smart Anisette strategy configuration.
+struct LCSelfSignerCertificatesView: View {
+    private let signerManager = LCSelfSignerManager.shared
+
+    @State private var certificateToRevoke: LCSignerCertificateRecord?
+    @State private var isSyncingCert = false
+    @State private var isRevokingCert = false
+    @State private var statusMessage: String?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        List {
+            if let statusMessage {
+                Section {
+                    Label(statusMessage, systemImage: "checkmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.green)
+                }
+            }
+
+            if let errorMessage {
+                Section {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            hostKeychainSyncSection
+            portalCertificatesSection
+            smartAnisetteSection
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Certificates & Anisette")
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable {
+            await reloadCertificates()
+        }
+        .alert("Revoke Certificate?", item: $certificateToRevoke) { cert in
+            Button("Revoke Certificate", role: .destructive) {
+                Task { await revoke(cert) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { cert in
+            if cert.isXcodeManaged {
+                Text("'\(cert.name)' is Xcode-managed and is never automatically revoked by LiveContainer. Revoking it may invalidate apps signed from Xcode on \(cert.machineName).")
+            } else {
+                Text("Revoking '\(cert.name)' (\(cert.serialNumber)) will invalidate apps signed with it until they are re-signed.")
+            }
+        }
+    }
+
+    // MARK: - Host Keychain Sync Card
+
+    private var hostKeychainSyncSection: some View {
+        let summary = signerManager.hostCertificateSummary
+        return Section {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    Image(systemName: summary.present ? "checkmark.seal.fill" : "exclamationmark.shield.fill")
+                        .font(.title2)
+                        .foregroundStyle(summary.present ? .green : .orange)
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(summary.present ? "JIT-less Certificate Synced" : "Host Certificate Not Synced")
+                            .font(.headline)
+                        Text("Shared with JIT-less launcher, Modules, and Studio binary signing.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if summary.present {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let teamID = summary.teamID {
+                            LabeledContent("Team ID") {
+                                Text(teamID)
+                                    .font(.caption.monospaced())
+                            }
+                        }
+                        if let expiresAt = summary.expiresAt {
+                            LabeledContent("Expires") {
+                                Text(expiresAt.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.caption)
+                            }
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await syncCertificate(forceRegenerate: false) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isSyncingCert {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Text("Sync Cert")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isSyncingCert || signerManager.activeAccount == nil)
+
+                    Button {
+                        Task { await syncCertificate(forceRegenerate: true) }
+                    } label: {
+                        Text("Regenerate")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isSyncingCert || signerManager.activeAccount == nil)
+                }
+            }
+            .padding(.vertical, 6)
+        } header: {
+            Text("LiveContainer Host Keychain")
+        }
+    }
+
+    // MARK: - Portal Certificates
+
+    private var portalCertificatesSection: some View {
+        Section {
+            if signerManager.certificates.isEmpty {
+                Text(signerManager.activeAccount == nil
+                     ? "Sign in with an Apple Account to view development certificates."
+                     : "No development certificates found. Pull to refresh or sync to create one.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(signerManager.certificates) { cert in
+                    CertificateRow(cert: cert) {
+                        certificateToRevoke = cert
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            certificateToRevoke = cert
+                        } label: {
+                            Label("Revoke", systemImage: "trash")
+                        }
+                        .disabled(isRevokingCert)
+                    }
+                }
+            }
+        } header: {
+            Text("Apple Developer Portal Certificates")
+        } footer: {
+            Text("Xcode-managed certificates are protected and never automatically revoked. Swipe or tap Revoke only when you intentionally want to free a slot.")
+        }
+    }
+
+    // MARK: - Smart Anisette
+
+    private var smartAnisetteSection: some View {
+        Section {
+            Picker("Anisette Mode", selection: anisetteStrategyBinding) {
+                ForEach(LCAnisetteStrategy.allCases) { strategy in
+                    Text(strategy.displayName).tag(strategy)
+                }
+            }
+
+            Text(signerManager.settings.anisetteStrategy.summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            TextField("Custom Anisette URL (optional)", text: customAnisetteURLBinding)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+
+            if let source = signerManager.lastAnisetteSource ?? signerManager.settings.lastWorkingAnisetteURL,
+               !source.isEmpty {
+                LabeledContent("Last Working Source") {
+                    Text(source)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+        } header: {
+            Text("Smart Anisette")
+        } footer: {
+            Text("Smart Hybrid uses 0 MB idle RAM by querying fast remote Mac/Windows Anisette v3 servers first, and automatically falls back to On-Device Anisette (ODA) if remote servers are unreachable.")
+        }
+    }
+
+    // MARK: - Bindings & Actions
+
+    private var anisetteStrategyBinding: Binding<LCAnisetteStrategy> {
+        Binding(
+            get: { signerManager.settings.anisetteStrategy },
+            set: { newValue in
+                signerManager.updateSettings { $0.anisetteStrategy = newValue }
+            }
+        )
+    }
+
+    private var customAnisetteURLBinding: Binding<String> {
+        Binding(
+            get: { signerManager.settings.customAnisetteURL },
+            set: { newValue in
+                signerManager.updateSettings { $0.customAnisetteURL = newValue }
+            }
+        )
+    }
+
+    private func syncCertificate(forceRegenerate: Bool) async {
+        guard !isSyncingCert else { return }
+        isSyncingCert = true
+        errorMessage = nil
+        statusMessage = nil
+        defer { isSyncingCert = false }
+
+        do {
+            statusMessage = try await signerManager.syncJITLessCertificateNow(forceRegenerate: forceRegenerate)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func revoke(_ cert: LCSignerCertificateRecord) async {
+        guard !isRevokingCert else { return }
+        isRevokingCert = true
+        errorMessage = nil
+        statusMessage = nil
+        defer { isRevokingCert = false }
+
+        do {
+            try await signerManager.revokeCertificate(serial: cert.serialNumber)
+            statusMessage = "Revoked certificate \(cert.serialNumber)."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func reloadCertificates() async {
+        errorMessage = nil
+        do {
+            try await signerManager.reloadPortalMetadata()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct CertificateRow: View {
+    let cert: LCSignerCertificateRecord
+    let onRevokeTap: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(cert.name)
+                        .font(.subheadline.weight(.semibold))
+                    if !cert.machineName.isEmpty {
+                        Text(cert.machineName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button("Revoke", role: .destructive, action: onRevokeTap)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+
+            HStack(spacing: 6) {
+                if cert.isLocalKeyAvailable {
+                    badge("Local Key Available", color: .green)
+                }
+                if cert.isXcodeManaged {
+                    badge("Xcode-Managed", color: .indigo)
+                }
+            }
+
+            HStack {
+                Text("Serial: \(cert.serialNumber)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                if let expiry = cert.expirationDate {
+                    Text("Exp \(expiry.formatted(date: .abbreviated, time: .omitted))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func badge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+    }
+}

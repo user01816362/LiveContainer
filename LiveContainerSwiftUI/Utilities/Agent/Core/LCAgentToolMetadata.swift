@@ -115,7 +115,11 @@ enum LCAgentToolMetadata {
         "linux_exec": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true),
         "linux_fs": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true),
         "linux_browser": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true),
-        "github_manage": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true)
+        "github_manage": Classification(executionMode: .serialMutating, group: .linuxCLI, deferLoading: true),
+
+        // MARK: SelfSigner Accounts, Signing, Refresh & Device Tools (2 tools — deferred)
+        "account_manage": Classification(executionMode: .serialMutating, group: .selfSigner, deferLoading: true),
+        "signer_manage": Classification(executionMode: .serialMutating, group: .selfSigner, deferLoading: true)
     ]
 
     /// Pure read-only action values on multi-action tools that are safe to execute concurrently.
@@ -153,6 +157,19 @@ enum LCAgentToolMetadata {
             "list_workflows",
             "list_releases",
             "api_get"
+        ],
+        "account_manage": [
+            "status",
+            "list_accounts",
+            "list_app_ids",
+            "list_certificates",
+            "diagnose",
+            "get_config"
+        ],
+        "signer_manage": [
+            "list_sideloaded",
+            "refresh_status",
+            "device_tools_status"
         ],
         "debug_inspect": [
             "ui_tree_rich",

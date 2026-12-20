@@ -21,7 +21,8 @@ enum LCAgentToolsetRouter {
         .debugRuntime,
         .appOpsContainers,
         .studioIDE,
-        .linuxCLI
+        .linuxCLI,
+        .selfSigner
     ]
 
     // MARK: - `load_toolset` Tool Definition
@@ -34,7 +35,7 @@ enum LCAgentToolsetRouter {
             "properties": .object([
                 "groups": .object([
                     "type": .string("array"),
-                    "description": .string("Domain tool groups to unlock: 'binary_re', 'debug_runtime', 'app_ops_containers', 'studio_ide', 'linux_cli'."),
+                    "description": .string("Domain tool groups to unlock: 'binary_re', 'debug_runtime', 'app_ops_containers', 'studio_ide', 'linux_cli', 'self_signer'."),
                     "items": .object([
                         "type": .string("string"),
                         "enum": .array([
@@ -42,7 +43,8 @@ enum LCAgentToolsetRouter {
                             .string(LCAgentToolGroup.debugRuntime.rawValue),
                             .string(LCAgentToolGroup.appOpsContainers.rawValue),
                             .string(LCAgentToolGroup.studioIDE.rawValue),
-                            .string(LCAgentToolGroup.linuxCLI.rawValue)
+                            .string(LCAgentToolGroup.linuxCLI.rawValue),
+                            .string(LCAgentToolGroup.selfSigner.rawValue)
                         ])
                     ])
                 ])
@@ -70,7 +72,8 @@ enum LCAgentToolsetRouter {
         hasActiveDump: Bool,
         isDebugStudioActive: Bool,
         hasActiveProjectOrBuilder: Bool = false,
-        isLinuxWorkspacePresented: Bool = false
+        isLinuxWorkspacePresented: Bool = false,
+        isSelfSignerHubPresented: Bool = false
     ) -> Set<LCAgentToolGroup> {
         var groups: Set<LCAgentToolGroup> = []
         if hasActiveDump {
@@ -84,6 +87,9 @@ enum LCAgentToolsetRouter {
         }
         if isLinuxWorkspacePresented {
             groups.insert(.linuxCLI)
+        }
+        if isSelfSignerHubPresented {
+            groups.insert(.selfSigner)
         }
         return groups
     }
@@ -155,6 +161,7 @@ enum LCAgentToolsetRouter {
     - `app_ops_containers`: App settings (JIT launch scripts, Settings.bundle prefs, auto-clean stats), lifecycle/launch/multitask/install/uninstall/resign, data containers & privacy profiles (`apply_current_device`, presets), cache `estimate`/`deep_clean`, SQLite queries, modules, AltStore sources, downloads, LiveContainer settings (certs, `developer_mode`, `LCKeepMinimizedAppsActive`, SideStore/dyld/bundle export), diagnostics.
     - `studio_ide`: Builder projects (create/write/edit/delete/notes), Swift/ObjC/C/Python/Web build & export, live lint toggles, on-device toolchain download/pause/resume/cancel/verify, online iOS SDK search/download/verify, Apple docs lookup, and `web_fetch` / `github_search` / `download_file`.
     - `linux_cli`: Linux OS create/update/install/start/stop/import/export, terminal prefs/themes/shortcuts, headless shell exec (`git`, `gh`, `python3`, `node`), guest OS filesystem read/write/mkdir/rename/delete, WKWebView browser (nav/UA/bookmarks/history/console/network/JS/snapshots), and authenticated GitHub auth (PAT/sign-out/OAuth client ID) & API/PR/workflow management.
+    - `self_signer`: Apple Account/team/certificate/App ID inspection & sync (`account_manage`), loopback & pairing diagnostics, native Sign-In sheet launch, sideloaded app tracking & 2-phase VPN-split refreshing (`signer_manage`), IPA sideloading, Cryptex1 Developer Disk Image mounting, and GPS Location Simulation.
     """
 
     // MARK: - Execution (`load_toolset`)

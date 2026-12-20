@@ -35,6 +35,9 @@
 		A1B2C3D42F9000030070E560 /* GhosttyTheme in Frameworks */ = {isa = PBXBuildFile; productRef = A1B2C3D42F9000040070E560 /* GhosttyTheme */; };
 		A1B2C3D42F9000050070E560 /* SwiptermKit in Frameworks */ = {isa = PBXBuildFile; productRef = A1B2C3D42F9000060070E560 /* SwiptermKit */; };
 		A1B2C3D42F9000070070E560 /* SwiptermKernel in Frameworks */ = {isa = PBXBuildFile; productRef = A1B2C3D42F9000080070E560 /* SwiptermKernel */; };
+		B2C3D4E52F9100010070E560 /* IDevice in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100020070E560 /* IDevice */; };
+		B2C3D4E52F9100030070E560 /* SideSign in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100040070E560 /* SideSign */; };
+		B2C3D4E52F9100050070E560 /* AnisetteKit in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100060070E560 /* AnisetteKit */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -341,6 +344,9 @@
 				A1B2C3D42F9000030070E560 /* GhosttyTheme in Frameworks */,
 				A1B2C3D42F9000050070E560 /* SwiptermKit in Frameworks */,
 				A1B2C3D42F9000070070E560 /* SwiptermKernel in Frameworks */,
+				B2C3D4E52F9100010070E560 /* IDevice in Frameworks */,
+				B2C3D4E52F9100030070E560 /* SideSign in Frameworks */,
+				B2C3D4E52F9100050070E560 /* AnisetteKit in Frameworks */,
 				E16D95752E1CD2B90068EB63 /* LiveContainerShared.framework in Frameworks */,
 				174140D62D9C176F00F3F928 /* libarchive.tbd in Frameworks */,
 			);
@@ -561,6 +567,9 @@
 				A1B2C3D42F9000040070E560 /* GhosttyTheme */,
 				A1B2C3D42F9000060070E560 /* SwiptermKit */,
 				A1B2C3D42F9000080070E560 /* SwiptermKernel */,
+				B2C3D4E52F9100020070E560 /* IDevice */,
+				B2C3D4E52F9100040070E560 /* SideSign */,
+				B2C3D4E52F9100060070E560 /* AnisetteKit */,
 			);
 			productName = LiveContainerSwiftUI;
 			productReference = 17413FB52D9C0BAE00F3F928 /* LiveContainerSwiftUI.framework */;
@@ -818,6 +827,9 @@
 				17FCB2D02F1B26B90070E560 /* XCRemoteSwiftPackageReference "swift-asn1" */,
 				A1B2C3D42F9000100070E560 /* XCRemoteSwiftPackageReference "libghostty-spm" */,
 				A1B2C3D42F9000110070E560 /* XCRemoteSwiftPackageReference "SwiptermKit" */,
+				B2C3D4E52F9100100070E560 /* XCLocalSwiftPackageReference "SwiftPackages/IDeviceSPM" */,
+				B2C3D4E52F9100110070E560 /* XCRemoteSwiftPackageReference "SideSign" */,
+				B2C3D4E52F9100120070E560 /* XCRemoteSwiftPackageReference "AnisetteKit" */,
 			);
 			preferredProjectObjectVersion = 56;
 			productRefGroup = 17DCE99E2C7067EC00731D42 /* Products */;
@@ -1967,6 +1979,13 @@
 		};
 /* End XCConfigurationList section */
 
+/* Begin XCLocalSwiftPackageReference section */
+		B2C3D4E52F9100100070E560 /* XCLocalSwiftPackageReference "SwiftPackages/IDeviceSPM" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = SwiftPackages/IDeviceSPM;
+		};
+/* End XCLocalSwiftPackageReference section */
+
 /* Begin XCRemoteSwiftPackageReference section */
 		17FCB2D02F1B26B90070E560 /* XCRemoteSwiftPackageReference "swift-asn1" */ = {
 			isa = XCRemoteSwiftPackageReference;
@@ -1990,6 +2009,22 @@
 			requirement = {
 				kind = exactVersion;
 				version = 0.2.2026120804;
+			};
+		};
+		B2C3D4E52F9100110070E560 /* XCRemoteSwiftPackageReference "SideSign" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/SideStore/SideSign.git";
+			requirement = {
+				branch = main;
+				kind = branch;
+			};
+		};
+		B2C3D4E52F9100120070E560 /* XCRemoteSwiftPackageReference "AnisetteKit" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/mahee96/AnisetteKit.git";
+			requirement = {
+				branch = main;
+				kind = branch;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
@@ -2019,6 +2054,21 @@
 			isa = XCSwiftPackageProductDependency;
 			package = A1B2C3D42F9000110070E560 /* XCRemoteSwiftPackageReference "SwiptermKit" */;
 			productName = SwiptermKernel;
+		};
+		B2C3D4E52F9100020070E560 /* IDevice */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B2C3D4E52F9100100070E560 /* XCLocalSwiftPackageReference "SwiftPackages/IDeviceSPM" */;
+			productName = IDevice;
+		};
+		B2C3D4E52F9100040070E560 /* SideSign */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B2C3D4E52F9100110070E560 /* XCRemoteSwiftPackageReference "SideSign" */;
+			productName = SideSign;
+		};
+		B2C3D4E52F9100060070E560 /* AnisetteKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B2C3D4E52F9100120070E560 /* XCRemoteSwiftPackageReference "AnisetteKit" */;
+			productName = AnisetteKit;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

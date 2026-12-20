@@ -2402,7 +2402,8 @@ final class LCAgentSessionManager {
                     hasActiveDump: !activeDumpIDs.isEmpty,
                     isDebugStudioActive: isDebugStudioActive,
                     hasActiveProjectOrBuilder: activeProjectId != nil || DataManager.shared.model.isBuilderPresented,
-                    isLinuxWorkspacePresented: DataManager.shared.model.isLinuxWorkspacePresented
+                    isLinuxWorkspacePresented: DataManager.shared.model.isLinuxWorkspacePresented,
+                    isSelfSignerHubPresented: LCSelfSignerManager.shared.isHubPresented
                 )
                 if !autoGroups.isSubset(of: currentThread.loadedToolGroups) {
                     currentThread.loadedToolGroups.formUnion(autoGroups)

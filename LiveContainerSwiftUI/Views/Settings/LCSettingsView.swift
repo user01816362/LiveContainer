@@ -116,6 +116,17 @@ struct LCSettingsView: View {
         NavigationStack {
             Form {
                 if sharedModel.multiLCStatus != 2 {
+                    LCSelfSignerSettingsSection(
+                        onSuccess: { message in
+                            successInfo = message
+                            successShow = true
+                        },
+                        onError: { message in
+                            errorInfo = message
+                            errorShow = true
+                        }
+                    )
+
                     Section{
                         if !certificateDataFound {
                             Button {
@@ -149,7 +160,7 @@ struct LCSettingsView: View {
                         }
 
                     } header: {
-                        Text("lc.settings.jitLess".loc)
+                        Text("Advanced & Manual Certificate")
                     } footer: {
                         Text("lc.settings.jitLessDesc".loc)
                     }
@@ -806,6 +817,144 @@ struct LCSettingsView: View {
                 onSideStoreCertificateCallback(certificateData: certData, password: password)
 
             }
+        }
+    }
+}
+
+private struct LCSelfSignerSettingsSection: View {
+    private let signerManager = LCSelfSignerManager.shared
+    let onSuccess: (String) -> Void
+    let onError: (String) -> Void
+
+    @State private var isHubSheetPresented = false
+    @State private var isRefreshingSelf = false
+
+    var body: some View {
+        Section {
+            Button {
+                signerManager.activeHubSection = .overview
+                isHubSheetPresented = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(healthColor)
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(signerManager.activeAccount?.appleID ?? "Set Up Apple Account")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(statusSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Image(systemName: "chevron.forward")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Task { await performRefreshSelf() }
+            } label: {
+                HStack(spacing: 8) {
+                    if isRefreshingSelf || signerManager.isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                    }
+                    Text(isRefreshingSelf ? "Refreshing LiveContainer…" : "Refresh LiveContainer Now")
+                }
+                .frame(minHeight: 36)
+            }
+            .disabled(isRefreshingSelf || signerManager.isBusy || signerManager.activeAccount == nil)
+
+            Toggle("Auto-Sync JIT-less Certificate", isOn: autoSyncBinding)
+
+            Toggle("7-Day Expiry Reminders", isOn: remindersBinding)
+
+            Picker("Anisette Mode", selection: anisetteBinding) {
+                ForEach(LCAnisetteStrategy.allCases) { strategy in
+                    Text(strategy.displayName).tag(strategy)
+                }
+            }
+        } header: {
+            Text("Account & Self-Signing")
+        } footer: {
+            Text("Sign in once to self-refresh LiveContainer, automatically sync your JIT-less signing certificate, and sideload IPAs directly on-device.")
+        }
+        .sheet(isPresented: $isHubSheetPresented) {
+            LCSelfSignerHubView()
+        }
+    }
+
+    private var healthColor: Color {
+        switch signerManager.health {
+        case .ready: return .green
+        case .attention: return .orange
+        case .expiredOrError: return .red
+        case .unconfigured: return .secondary
+        }
+    }
+
+    private var statusSubtitle: String {
+        if let account = signerManager.activeAccount {
+            let teamSummary = account.selectedTeam?.kind.displayName ?? "Apple Developer"
+            return signerManager.hostCertificateSummary.present
+                ? "\(teamSummary) • Cert Synced"
+                : "\(teamSummary) • Tap to Sync Cert"
+        }
+        return "Open Account & Self-Signer Hub"
+    }
+
+    private var autoSyncBinding: Binding<Bool> {
+        Binding(
+            get: { signerManager.settings.autoSyncJITLessCertificate },
+            set: { newValue in
+                signerManager.updateSettings { $0.autoSyncJITLessCertificate = newValue }
+            }
+        )
+    }
+
+    private var remindersBinding: Binding<Bool> {
+        Binding(
+            get: { signerManager.settings.autoRefreshRemindersEnabled },
+            set: { newValue in
+                signerManager.updateSettings { $0.autoRefreshRemindersEnabled = newValue }
+            }
+        )
+    }
+
+    private var anisetteBinding: Binding<LCAnisetteStrategy> {
+        Binding(
+            get: { signerManager.settings.anisetteStrategy },
+            set: { newValue in
+                signerManager.updateSettings { $0.anisetteStrategy = newValue }
+            }
+        )
+    }
+
+    private func performRefreshSelf() async {
+        guard !isRefreshingSelf else { return }
+        isRefreshingSelf = true
+        defer { isRefreshingSelf = false }
+        do {
+            let summary = try await signerManager.refreshSelf()
+            let count = summary.refreshedBundleIDs.count
+            onSuccess("Refreshed LiveContainer (\(count) target\(count == 1 ? "" : "s")) in \(String(format: "%.1fs", summary.durationSeconds)).")
+        } catch {
+            onError(error.localizedDescription)
         }
     }
 }

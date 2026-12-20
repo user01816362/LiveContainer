@@ -1777,6 +1777,7 @@ enum LCAgentToolRegistry {
       + LCAgentForensicsTools.toolDefinitions
       + LCAgentWebTools.toolDefinitions
       + LCAgentLinuxTools.toolDefinitions
+      + LCAgentSignerTools.toolDefinitions
     ).map(LCAgentToolMetadata.classify(tool:))
 
     // MARK: - Execution Dispatcher
@@ -1884,6 +1885,17 @@ enum LCAgentToolRegistry {
             }
             return LCAgentToolExecutionOutcome(
                 content: "Unknown Linux/GitHub tool '\(call.name)'.",
+                isError: true
+            )
+        case "account_manage", "signer_manage":
+            if let signerOutcome = await LCAgentSignerTools.execute(
+                toolCall: call,
+                progressHandler: progressHandler
+            ) {
+                return signerOutcome
+            }
+            return LCAgentToolExecutionOutcome(
+                content: "Unknown SelfSigner tool '\(call.name)'.",
                 isError: true
             )
 

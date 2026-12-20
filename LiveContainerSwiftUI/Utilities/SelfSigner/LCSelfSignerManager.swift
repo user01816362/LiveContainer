@@ -1,0 +1,1527 @@
+//
+//  LCSelfSignerManager.swift
+//  LiveContainerSwiftUI
+//
+//  Central @MainActor @Observable coordinator for LiveContainer SelfSigner:
+//  accounts, certificates, App IDs, pairing, loopback diagnostics, 2-phase
+//  sideload/refresh workflows, Device Tools (DDI + Location Simulation),
+//  and local expiry reminder scheduling.
+//
+
+import Foundation
+import Observation
+import SideSign
+import UserNotifications
+#if canImport(UIKit)
+import UIKit
+#endif
+
+@MainActor
+@Observable
+final class LCSelfSignerManager {
+    static let shared = LCSelfSignerManager()
+
+    enum HubSection: String, CaseIterable, Identifiable, Sendable {
+        case overview
+        case accounts
+        case certificates
+        case appIDs
+        case pairing
+        case deviceTools
+
+        var id: String { rawValue }
+    }
+
+    // MARK: - Observable State (Locked Contract)
+
+    var isHubPresented: Bool = false
+    var isSignInSheetPresented: Bool = false
+    var activeHubSection: HubSection = .overview
+
+    var accounts: [LCSignerAccountRecord] = []
+    var activeAccountID: String?
+    var certificates: [LCSignerCertificateRecord] = []
+    var appIDs: [LCSignerAppIDRecord] = []
+    var sideloadedApps: [LCSideloadedAppRecord] = []
+    var settings: LCSelfSignerSettings = LCSelfSignerSettings()
+    var pairingStatus: LCPairingStatus = LCPairingStatus()
+    var deviceToolsStatus: LCDeviceToolsStatus = LCDeviceToolsStatus()
+
+    var isBusy: Bool = false
+    var busyMessage: String = ""
+    var busyProgress: Double = 0
+    var lastError: String?
+    var lastNotice: String?
+    var lastAnisetteSource: String?
+
+    var pendingTwoFactorPrompt: LCTwoFactorPromptKind?
+    var isPairingInProgress: Bool = false
+    var livePairingPIN: String?
+
+    // MARK: - Computed Properties
+
+    var activeAccount: LCSignerAccountRecord? {
+        if let activeAccountID,
+           let matched = accounts.first(where: { $0.id == activeAccountID }) {
+            return matched
+        }
+        return accounts.first
+    }
+
+    var health: LCSelfSignerHealth {
+        guard let account = activeAccount else {
+            return .unconfigured
+        }
+        let hasLocalCert = account.activeCertificateSerial != nil
+            && LCSelfSignerKeychain.loadP12(accountID: account.id, teamID: account.selectedTeamID) != nil
+        let hasUsableCert = hasLocalCert || hostCertificateSummary.present
+
+        if sideloadedApps.contains(where: \.isExpired) || !hasUsableCert || lastError != nil {
+            return .expiredOrError
+        }
+        if !expiringSoonApps.isEmpty
+            || !pairingStatus.isPaired
+            || !pairingStatus.loopbackActive
+            || pairingStatus.wireGuardPortOccupiedByOtherApp
+            || pairingStatus.isCellularOnly {
+            return .attention
+        }
+        return .ready
+    }
+
+    var expiringSoonApps: [LCSideloadedAppRecord] {
+        sideloadedApps
+            .filter(\.isExpiringSoon)
+            .sorted { $0.expirationDate < $1.expirationDate }
+    }
+
+    var hostCertificateSummary: (present: Bool, teamID: String?, expiresAt: Date?) {
+        LCSelfSignerCertificateBridge.currentHostCertificateSummary()
+    }
+
+    // MARK: - Private Non-Observed State
+
+    @ObservationIgnored private var isInitialized = false
+    @ObservationIgnored private var pendingTwoFactorContinuation: CheckedContinuation<LCTwoFactorUserReply, Never>?
+    @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
+
+    private static let expiryNotificationPrefix = "lc.selfsigner.expiry."
+    private static let pairingPINNotificationID = "lc.selfsigner.pairing.pin"
+
+    // MARK: - Initialization & Lifecycle
+
+    private init() {
+        bootstrapStateIfNeeded()
+        registerLifecycleObservers()
+    }
+
+    private func bootstrapStateIfNeeded() {
+        guard !isInitialized else { return }
+        loadSnapshotFromDisk()
+        reloadPairingStatusFromKeychain()
+        seedSelfLiveContainerRecordIfNeeded()
+        isInitialized = true
+    }
+
+    private func registerLifecycleObservers() {
+        #if canImport(UIKit)
+        let center = NotificationCenter.default
+        let activeObserver = center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleAppDidBecomeActive()
+            }
+        }
+        let backgroundObserver = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleAppDidEnterBackground()
+            }
+        }
+        lifecycleObservers = [activeObserver, backgroundObserver]
+        #endif
+    }
+
+    func ensureInitializedForBackgroundIntent() async {
+        bootstrapStateIfNeeded()
+        reloadPairingStatusFromKeychain()
+        seedSelfLiveContainerRecordIfNeeded()
+        if pairingStatus.isPaired {
+            _ = LCSelfSignerWireGuardServer.shared.start()
+        }
+        await refreshDiagnostics()
+    }
+
+    func handleAppDidBecomeActive() async {
+        bootstrapStateIfNeeded()
+        reloadPairingStatusFromKeychain()
+        if pairingStatus.isPaired {
+            _ = LCSelfSignerWireGuardServer.shared.start()
+        }
+        await refreshDiagnostics()
+    }
+
+    func handleAppDidEnterBackground() {
+        let hasActiveSession = isBusy || isPairingInProgress || deviceToolsStatus.isSimulatingLocation
+        LCSelfSignerWireGuardServer.shared.stopIfIdle(hasActiveSession: hasActiveSession)
+    }
+
+    // MARK: - Diagnostics
+
+    func refreshDiagnostics() async {
+        reloadPairingStatusFromKeychain()
+
+        let netState = LCSelfSignerWireGuardServer.shared.currentNetworkState()
+        let probe = await LCSelfSignerWireGuardServer.shared.probeLoopback(timeout: 1.5)
+
+        var updated = pairingStatus
+        updated.loopbackActive = probe.active
+        updated.loopbackBackend = probe.backend
+        updated.wireGuardPortOccupiedByOtherApp = LCSelfSignerWireGuardServer.shared.isPortOccupiedByOtherApp
+        updated.isOnWiFi = netState.isOnWiFi
+        updated.isCellularOnly = netState.isCellularOnly
+        updated.developerModeEnabled = netState.developerModeEnabled
+        pairingStatus = updated
+    }
+
+    // MARK: - Authentication & Accounts
+
+    func signIn(appleID: String, password: String) async throws {
+        beginBusy("Signing in to Apple Account…", progress: 0.15)
+        lastError = nil
+        pendingTwoFactorPrompt = nil
+
+        defer {
+            cancelPendingTwoFactorIfNeeded()
+            endBusy()
+        }
+
+        do {
+            let currentSettings = settings
+            let authResult = try await LCSelfSignerAuthService.shared.signIn(
+                appleID: appleID,
+                password: password,
+                settings: currentSettings,
+                twoFactorHandler: { [weak self] prompt in
+                    guard let self else { return .cancel }
+                    return await self.requestTwoFactorReply(for: prompt)
+                }
+            )
+
+            var signedInAccount = authResult.account
+            if let existing = accounts.first(where: { $0.id == signedInAccount.id }) {
+                if signedInAccount.teams.contains(where: { $0.teamID == existing.selectedTeamID }) {
+                    signedInAccount.selectedTeamID = existing.selectedTeamID
+                }
+                signedInAccount.lastRefreshedAt = existing.lastRefreshedAt
+            }
+
+            upsertAccount(signedInAccount)
+            activeAccountID = signedInAccount.id
+
+            updateBusy("Preparing signing certificate…", progress: 0.60)
+            let team = try Self.makePortalTeam(from: signedInAccount)
+            let identity = try await LCSelfSignerPortalService.shared.ensureLocalSigningIdentity(
+                account: signedInAccount,
+                team: team,
+                session: authResult.session,
+                forceRegenerate: false
+            )
+
+            signedInAccount.activeCertificateSerial = identity.serial
+            signedInAccount.activeCertificateName = identity.name
+            signedInAccount.activeCertificateExpiry = identity.expiry
+            upsertAccount(signedInAccount)
+
+            var syncNote = ""
+            if settings.autoSyncJITLessCertificate {
+                updateBusy("Syncing signing certificate to LiveContainer…", progress: 0.80)
+                let outcome = LCSelfSignerCertificateBridge.syncToLiveContainerHostKeychain(
+                    p12Data: identity.p12Data,
+                    password: identity.password
+                )
+                if outcome.synced {
+                    syncNote = " Host signing certificate synced."
+                }
+            }
+
+            bindUnassignedSelfRecord(to: signedInAccount)
+            persistSnapshot()
+
+            updateBusy("Loading certificates and App IDs…", progress: 0.90)
+            if let fetchedCerts = try? await LCSelfSignerPortalService.shared.fetchCertificates(
+                team: team,
+                session: authResult.session,
+                accountID: signedInAccount.id
+            ) {
+                certificates = fetchedCerts
+            }
+            if let fetchedAppIDs = try? await LCSelfSignerPortalService.shared.fetchAppIDs(
+                team: team,
+                session: authResult.session
+            ) {
+                appIDs = fetchedAppIDs
+            }
+
+            scheduleExpiryReminders()
+            lastNotice = "Signed in as \(signedInAccount.appleID).\(syncNote)"
+            isSignInSheetPresented = false
+        } catch {
+            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+            lastError = clean
+            throw error
+        }
+    }
+
+    func submitTwoFactorReply(_ reply: LCTwoFactorUserReply) {
+        pendingTwoFactorPrompt = nil
+        guard let continuation = pendingTwoFactorContinuation else { return }
+        pendingTwoFactorContinuation = nil
+        continuation.resume(returning: reply)
+    }
+
+    func switchAccount(id: String) {
+        let normalized = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let target = accounts.first(where: {
+            $0.id.lowercased() == normalized || $0.appleID.lowercased() == normalized
+        }) else {
+            lastError = LCSelfSignerError.accountNotFound(id).localizedDescription
+            return
+        }
+        activeAccountID = target.id
+        certificates = []
+        appIDs = []
+        lastError = nil
+        lastNotice = "Switched active account to \(target.appleID)."
+        persistSnapshot()
+    }
+
+    func selectTeam(teamID: String, forAccountID accountID: String? = nil) {
+        let trimmedTeam = teamID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedAccountID = accountID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? activeAccountID
+        guard let idx = accounts.firstIndex(where: { account in
+            if let resolvedAccountID, !resolvedAccountID.isEmpty {
+                return account.id.caseInsensitiveCompare(resolvedAccountID) == .orderedSame
+                    || account.appleID.caseInsensitiveCompare(resolvedAccountID) == .orderedSame
+            }
+            return true
+        }) else {
+            lastError = LCSelfSignerError.notSignedIn.localizedDescription
+            return
+        }
+
+        guard let team = accounts[idx].teams.first(where: {
+            $0.teamID.caseInsensitiveCompare(trimmedTeam) == .orderedSame
+        }) else {
+            lastError = "Team '\(trimmedTeam)' is not available on account \(accounts[idx].appleID)."
+            return
+        }
+
+        accounts[idx].selectedTeamID = team.teamID
+        if accounts[idx].id == activeAccount?.id {
+            certificates = []
+            appIDs = []
+        }
+        lastError = nil
+        lastNotice = "Selected team \(team.name) (\(team.teamID))."
+        persistSnapshot()
+    }
+
+    func removeAccount(id: String) {
+        let normalized = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let idx = accounts.firstIndex(where: {
+            $0.id.lowercased() == normalized || $0.appleID.lowercased() == normalized
+        }) else {
+            return
+        }
+        let removed = accounts.remove(at: idx)
+        LCSelfSignerKeychain.deleteAllSecrets(
+            forAccountID: removed.id,
+            teamIDs: removed.teams.map(\.teamID)
+        )
+
+        if activeAccountID == removed.id {
+            activeAccountID = accounts.first?.id
+            certificates = []
+            appIDs = []
+        }
+        lastError = nil
+        lastNotice = "Removed account \(removed.appleID)."
+        persistSnapshot()
+    }
+
+    func updateSettings(_ mutate: (inout LCSelfSignerSettings) -> Void) {
+        var copy = settings
+        mutate(&copy)
+        copy.reminderLeadHours = max(1, min(168, copy.reminderLeadHours))
+        settings = copy
+        persistSnapshot()
+        scheduleExpiryReminders()
+    }
+
+    // MARK: - Portal Metadata & Certificates
+
+    func reloadPortalMetadata() async throws {
+        guard let account = activeAccount else {
+            throw LCSelfSignerError.notSignedIn
+        }
+        let team = try Self.makePortalTeam(from: account)
+
+        beginBusy("Refreshing Apple Developer Portal metadata…", progress: 0.25)
+        lastError = nil
+        defer { endBusy() }
+
+        do {
+            let session = try await LCSelfSignerAuthService.shared.loadValidSession(
+                accountID: account.id,
+                settings: settings
+            )
+
+            updateBusy("Fetching certificates…", progress: 0.55)
+            let fetchedCerts = try await LCSelfSignerPortalService.shared.fetchCertificates(
+                team: team,
+                session: session,
+                accountID: account.id
+            )
+
+            updateBusy("Fetching App IDs…", progress: 0.80)
+            let fetchedAppIDs = try await LCSelfSignerPortalService.shared.fetchAppIDs(
+                team: team,
+                session: session
+            )
+
+            certificates = fetchedCerts
+            appIDs = fetchedAppIDs
+
+            if let localCert = fetchedCerts.first(where: \.isLocalKeyAvailable),
+               let idx = accounts.firstIndex(where: { $0.id == account.id }) {
+                accounts[idx].activeCertificateSerial = localCert.serialNumber
+                accounts[idx].activeCertificateName = localCert.name
+                accounts[idx].activeCertificateExpiry = localCert.expirationDate
+            }
+
+            persistSnapshot()
+            lastNotice = "Loaded \(fetchedCerts.count) certificate(s) and \(fetchedAppIDs.count) App ID(s)."
+        } catch {
+            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+            lastError = clean
+            throw error
+        }
+    }
+
+    func syncJITLessCertificateNow(forceRegenerate: Bool = false) async throws -> String {
+        guard var account = activeAccount else {
+            throw LCSelfSignerError.notSignedIn
+        }
+        let team = try Self.makePortalTeam(from: account)
+
+        beginBusy(
+            forceRegenerate ? "Regenerating signing certificate…" : "Syncing signing certificate…",
+            progress: 0.25
+        )
+        lastError = nil
+        defer { endBusy() }
+
+        do {
+            let session = try await LCSelfSignerAuthService.shared.loadValidSession(
+                accountID: account.id,
+                settings: settings
+            )
+
+            updateBusy("Ensuring local development certificate…", progress: 0.55)
+            let identity = try await LCSelfSignerPortalService.shared.ensureLocalSigningIdentity(
+                account: account,
+                team: team,
+                session: session,
+                forceRegenerate: forceRegenerate
+            )
+
+            updateBusy("Syncing PKCS#12 to LiveContainer host Keychain…", progress: 0.85)
+            let outcome = LCSelfSignerCertificateBridge.syncToLiveContainerHostKeychain(
+                p12Data: identity.p12Data,
+                password: identity.password
+            )
+            guard outcome.synced else {
+                throw LCSelfSignerError.signingFailed(outcome.message)
+            }
+
+            account.activeCertificateSerial = identity.serial
+            account.activeCertificateName = identity.name
+            account.activeCertificateExpiry = identity.expiry
+            upsertAccount(account)
+
+            if let refreshedCerts = try? await LCSelfSignerPortalService.shared.fetchCertificates(
+                team: team,
+                session: session,
+                accountID: account.id
+            ) {
+                certificates = refreshedCerts
+            }
+
+            persistSnapshot()
+            lastNotice = outcome.message
+            return outcome.message
+        } catch {
+            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+            lastError = clean
+            throw error
+        }
+    }
+
+    func revokeCertificate(serial: String) async throws {
+        guard var account = activeAccount else {
+            throw LCSelfSignerError.notSignedIn
+        }
+        let team = try Self.makePortalTeam(from: account)
+
+        beginBusy("Revoking certificate…", progress: 0.30)
+        lastError = nil
+        defer { endBusy() }
+
+        do {
+            let session = try await LCSelfSignerAuthService.shared.loadValidSession(
+                accountID: account.id,
+                settings: settings
+            )
+
+            try await LCSelfSignerPortalService.shared.revokeCertificate(
+                serial: serial,
+                team: team,
+                session: session,
+                accountID: account.id
+            )
+
+            let targetNorm = Self.normalizedSerial(serial)
+            certificates.removeAll { Self.normalizedSerial($0.serialNumber) == targetNorm }
+
+            if let activeSerial = account.activeCertificateSerial,
+               Self.normalizedSerial(activeSerial) == targetNorm {
+                account.activeCertificateSerial = nil
+                account.activeCertificateName = nil
+                account.activeCertificateExpiry = nil
+                upsertAccount(account)
+            }
+
+            persistSnapshot()
+            lastNotice = "Revoked certificate \(serial)."
+        } catch {
+            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+            lastError = clean
+            throw error
+        }
+    }
+
+    // MARK: - Pairing & Loopback
+
+    func startInAppPairing() async throws {
+        isPairingInProgress = true
+        livePairingPIN = nil
+        lastError = nil
+
+        defer {
+            isPairingInProgress = false
+            livePairingPIN = nil
+        }
+
+        await requestNotificationPermissionBestEffort()
+
+        do {
+            let result = try await LCSelfSignerDeviceBridge.shared.startInAppPairing(
+                hostName: "LiveContainer"
+            ) { [weak self] pin in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.livePairingPIN = pin
+                    self.postPairingPINNotification(pin: pin)
+                }
+            }
+
+            guard LCSelfSignerKeychain.saveRPPairingData(result.rpPairingData) else {
+                throw LCSelfSignerError.pairingFailed("Could not save pairing record to host Keychain.")
+            }
+
+            reloadPairingStatusFromKeychain()
+            var updated = pairingStatus
+            if let udid = result.udid, !udid.isEmpty {
+                updated.deviceUDID = udid
+            }
+            if let name = result.deviceName, !name.isEmpty {
+                updated.deviceName = name
+            }
+            if let model = result.deviceModel, !model.isEmpty {
+                updated.deviceModel = model
+            }
+            updated.lastVerifiedAt = Date()
+            pairingStatus = updated
+
+            _ = LCSelfSignerWireGuardServer.shared.start()
+            persistSnapshot()
+            await refreshDiagnostics()
+            lastNotice = "Device paired successfully\(updated.deviceName.map { " (\($0))" } ?? "")."
+        } catch {
+            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+            lastError = clean
+            throw error
+        }
+    }
+
+    func cancelInAppPairing() async {
+        await LCSelfSignerDeviceBridge.shared.cancelInAppPairing()
+        isPairingInProgress = false
+        livePairingPIN = nil
+    }
+
+    /// Non-destructive pairing file importer: validates the file before persisting
+    /// and NEVER deletes existing Keychain pairing data if parsing fails.
+    func importPairingFile(from url: URL) throws -> LCPairingRecordKind {
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let rawData: Data
+        do {
+            rawData = try Data(contentsOf: url)
+        } catch {
+            throw LCSelfSignerError.pairingFailed("Could not read pairing file: \(error.localizedDescription)")
+        }
+
+        guard !rawData.isEmpty else {
+            throw LCSelfSignerError.pairingFailed("The selected pairing file is empty.")
+        }
+
+        let extracted = try Self.classifyAndExtractPairingPayloads(
+            data: rawData,
+            fileExtension: url.pathExtension.lowercased()
+        )
+
+        if let rpPayload = extracted.rpPairingData {
+            guard LCSelfSignerKeychain.saveRPPairingData(rpPayload) else {
+                throw LCSelfSignerError.pairingFailed("Failed to store RemotePairing record in host Keychain.")
+            }
+        }
+        if let ldPayload = extracted.lockdownData {
+            guard LCSelfSignerKeychain.saveLockdownPairingData(ldPayload) else {
+                throw LCSelfSignerError.pairingFailed("Failed to store Lockdown pairing record in host Keychain.")
+            }
+        }
+
+        reloadPairingStatusFromKeychain()
+        pairingStatus.lastVerifiedAt = Date()
+        _ = LCSelfSignerWireGuardServer.shared.start()
+        persistSnapshot()
+        lastError = nil
+        lastNotice = "Imported pairing file (\(pairingStatus.recordKind.rawValue))."
+        return pairingStatus.recordKind
+    }
+
+    func removePairingFiles() {
+        LCSelfSignerKeychain.deleteRPPairingData()
+        LCSelfSignerKeychain.deleteLockdownPairingData()
+
+        var updated = pairingStatus
+        updated.recordKind = .none
+        updated.deviceUDID = nil
+        updated.deviceName = nil
+        updated.deviceModel = nil
+        updated.lastVerifiedAt = nil
+        updated.cachedRPPairingPort = nil
+        pairingStatus = updated
+
+        persistSnapshot()
+        lastError = nil
+        lastNotice = "Removed stored pairing files."
+    }
+
+    func exportLoopbackConfigFile() throws -> URL {
+        try LCSelfSignerWireGuardServer.shared.exportLoopbackConfigFile()
+    }
+
+    // MARK: - Refresh & Sideloading
+
+    func refreshSelf(
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> LCRefreshSummary {
+        seedSelfLiveContainerRecordIfNeeded()
+        guard let selfApp = sideloadedApps.first(where: \.isSelfLiveContainer) else {
+            throw LCSelfSignerError.invalidIPA("LiveContainer self record is unavailable.")
+        }
+        return try await refreshRecords([selfApp], progress: progress)
+    }
+
+    func refreshAll(
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> LCRefreshSummary {
+        seedSelfLiveContainerRecordIfNeeded()
+        guard !sideloadedApps.isEmpty else {
+            throw LCSelfSignerError.invalidIPA("No sideloaded apps are currently tracked.")
+        }
+        return try await refreshRecords(sideloadedApps, progress: progress)
+    }
+
+    func refreshApp(
+        bundleID: String,
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> LCRefreshSummary {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let app = sideloadedApps.first(where: {
+            $0.signedBundleID.caseInsensitiveCompare(trimmed) == .orderedSame
+                || $0.originalBundleID.caseInsensitiveCompare(trimmed) == .orderedSame
+        }) else {
+            throw LCSelfSignerError.invalidIPA("No tracked sideloaded app matched '\(trimmed)'.")
+        }
+        return try await refreshRecords([app], progress: progress)
+    }
+
+    private func refreshRecords(
+        _ targets: [LCSideloadedAppRecord],
+        progress: (@Sendable (Double, String) -> Void)?
+    ) async throws -> LCRefreshSummary {
+        guard var account = activeAccount else {
+            throw LCSelfSignerError.notSignedIn
+        }
+        let (rpData, udid, deviceName) = try requireRPPairingContext()
+
+        beginBusy("Refreshing \(targets.count) app(s)…", progress: 0.02)
+        lastError = nil
+        defer { endBusy() }
+
+        let accountID = account.id
+        let currentSettings = settings
+        let cachedPort = pairingStatus.cachedRPPairingPort
+
+        do {
+            let result = try await LCSelfSignerInstallService.shared.refreshApps(
+                targets,
+                account: account,
+                settings: currentSettings,
+                rpPairingData: rpData,
+                cachedPort: cachedPort,
+                deviceUDID: udid,
+                deviceName: deviceName,
+                onProgress: { [weak self] frac, message in
+                    progress?(frac, message)
+                    Task { @MainActor [weak self] in
+                        self?.updateBusy(message, progress: frac)
+                    }
+                },
+                onBeforeSelfReinstall: { [weak self] prospectiveApps in
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.mergeUpdatedApps(prospectiveApps)
+                        if let idx = self.accounts.firstIndex(where: { $0.id == accountID }) {
+                            self.accounts[idx].lastRefreshedAt = Date()
+                        }
+                        self.persistSnapshot()
+                        self.scheduleExpiryReminders()
+                    }
+                }
+            )
+
+            mergeUpdatedApps(result.updatedApps)
+            account.activeCertificateSerial = result.updatedCertSerial
+            account.activeCertificateExpiry = result.updatedCertExpiry
+            account.lastRefreshedAt = Date()
+            upsertAccount(account)
+
+            if result.resolvedPort > 0 {
+                pairingStatus.cachedRPPairingPort = result.resolvedPort
+            }
+            pairingStatus.lastVerifiedAt = Date()
+
+            persistSnapshot()
+            scheduleExpiryReminders()
+
+            let refreshedCount = result.summary.refreshedBundleIDs.count
+            let failedCount = result.summary.failedItems.count
+            if failedCount == 0 {
+                lastNotice = "Refreshed \(refreshedCount) app(s) successfully."
+            } else {
+                lastNotice = "Refreshed \(refreshedCount) app(s) with \(failedCount) failure(s)."
+            }
+            return result.summary
+        } catch {
+            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+            lastError = clean
+            throw error
+        }
+    }
+
+    func sideloadIPA(
+        from url: URL,
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> LCSideloadedAppRecord {
+        guard var account = activeAccount else {
+            throw LCSelfSignerError.notSignedIn
+        }
+        let (rpData, udid, deviceName) = try requireRPPairingContext()
+
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        beginBusy("Sideloading \(url.lastPathComponent)…", progress: 0.02)
+        lastError = nil
+        defer { endBusy() }
+
+        let currentSettings = settings
+        let cachedPort = pairingStatus.cachedRPPairingPort
+
+        do {
+            let result = try await LCSelfSignerInstallService.shared.sideloadIPA(
+                at: url,
+                account: account,
+                settings: currentSettings,
+                rpPairingData: rpData,
+                cachedPort: cachedPort,
+                deviceUDID: udid,
+                deviceName: deviceName,
+                progress: { [weak self] frac, message in
+                    progress?(frac, message)
+                    Task { @MainActor [weak self] in
+                        self?.updateBusy(message, progress: frac)
+                    }
+                }
+            )
+
+            upsertSideloadedApp(result.record)
+            account.activeCertificateSerial = result.updatedCertSerial
+            account.activeCertificateExpiry = result.updatedCertExpiry
+            account.lastRefreshedAt = Date()
+            upsertAccount(account)
+
+            if result.resolvedPort > 0 {
+                pairingStatus.cachedRPPairingPort = result.resolvedPort
+            }
+            pairingStatus.lastVerifiedAt = Date()
+
+            persistSnapshot()
+            scheduleExpiryReminders()
+            lastNotice = "Installed \(result.record.displayName) (\(result.record.signedBundleID))."
+            return result.record
+        } catch {
+            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+            lastError = clean
+            throw error
+        }
+    }
+
+    func uninstallSideloadedApp(bundleID: String) async throws {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw LCSelfSignerError.invalidIPA("Bundle identifier is required.")
+        }
+
+        let currentHostBundleID = Bundle.main.bundleIdentifier
+        if let matched = sideloadedApps.first(where: {
+            $0.signedBundleID.caseInsensitiveCompare(trimmed) == .orderedSame
+        }), matched.isSelfLiveContainer {
+            throw LCSelfSignerError.securityPolicyBlocked(
+                "Cannot uninstall the running LiveContainer host app from within itself."
+            )
+        }
+        if let currentHostBundleID,
+           currentHostBundleID.caseInsensitiveCompare(trimmed) == .orderedSame {
+            throw LCSelfSignerError.securityPolicyBlocked(
+                "Cannot uninstall the running LiveContainer host app from within itself."
+            )
+        }
+
+        guard let rpData = LCSelfSignerKeychain.loadRPPairingData(), !rpData.isEmpty else {
+            throw LCSelfSignerError.missingPairingFile
+        }
+
+        beginBusy("Uninstalling \(trimmed)…", progress: 0.30)
+        lastError = nil
+        defer { endBusy() }
+
+        do {
+            let resolvedPort = try await LCSelfSignerInstallService.shared.uninstallSideloadedApp(
+                bundleID: trimmed,
+                rpPairingData: rpData,
+                cachedPort: pairingStatus.cachedRPPairingPort
+            )
+            if resolvedPort > 0 {
+                pairingStatus.cachedRPPairingPort = resolvedPort
+            }
+            sideloadedApps.removeAll {
+                $0.signedBundleID.caseInsensitiveCompare(trimmed) == .orderedSame
+            }
+            UNUserNotificationCenter.current().removePendingNotificationRequests(
+                withIdentifiers: ["\(Self.expiryNotificationPrefix)\(trimmed)"]
+            )
+            persistSnapshot()
+            lastNotice = "Uninstalled \(trimmed)."
+        } catch {
+            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+            lastError = clean
+            throw error
+        }
+    }
+
+    // MARK: - Device Tools (DDI & Location Simulation)
+
+    func refreshDeviceToolsStatus() async {
+        let rpData = LCSelfSignerKeychain.loadRPPairingData()
+        let status = await LCSelfSignerDeviceToolsService.shared.refreshStatus(
+            rpPairingData: rpData,
+            cachedPort: pairingStatus.cachedRPPairingPort
+        )
+        deviceToolsStatus = status
+    }
+
+    func mountDDI() async throws -> String {
+        guard let rpData = LCSelfSignerKeychain.loadRPPairingData(), !rpData.isEmpty else {
+            throw LCSelfSignerError.missingPairingFile
+        }
+
+        beginBusy("Mounting Developer Disk Image…", progress: 0.25)
+        lastError = nil
+        defer { endBusy() }
+
+        do {
+            let result = try await LCSelfSignerDeviceToolsService.shared.ensureAndMountDDI(
+                rpPairingData: rpData,
+                cachedPort: pairingStatus.cachedRPPairingPort
+            ) { [weak self] message in
+                Task { @MainActor [weak self] in
+                    self?.updateBusy(message, progress: nil)
+                }
+            }
+
+            if result.resolvedPort > 0 {
+                pairingStatus.cachedRPPairingPort = result.resolvedPort
+            }
+            await refreshDeviceToolsStatus()
+            persistSnapshot()
+
+            let message = if let version = result.version, !version.isEmpty {
+                "Developer Disk Image mounted (version \(version))."
+            } else {
+                "Developer Disk Image mounted."
+            }
+            lastNotice = message
+            return message
+        } catch {
+            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+            lastError = clean
+            throw error
+        }
+    }
+
+    func setSimulatedLocation(latitude: Double, longitude: Double, label: String?) async throws {
+        guard latitude.isFinite, longitude.isFinite,
+              (-90.0...90.0).contains(latitude),
+              (-180.0...180.0).contains(longitude) else {
+            throw LCSelfSignerError.locationFailed(
+                "Coordinates out of range. Latitude must be -90...90 and longitude -180...180."
+            )
+        }
+        guard let rpData = LCSelfSignerKeychain.loadRPPairingData(), !rpData.isEmpty else {
+            throw LCSelfSignerError.missingPairingFile
+        }
+
+        beginBusy("Applying simulated location…", progress: 0.40)
+        lastError = nil
+        defer { endBusy() }
+
+        do {
+            let result = try await LCSelfSignerDeviceToolsService.shared.setLocation(
+                latitude: latitude,
+                longitude: longitude,
+                label: label,
+                rpPairingData: rpData,
+                cachedPort: pairingStatus.cachedRPPairingPort
+            )
+            deviceToolsStatus = result.status
+            if result.resolvedPort > 0 {
+                pairingStatus.cachedRPPairingPort = result.resolvedPort
+            }
+            persistSnapshot()
+            let coordText = String(format: "%.4f, %.4f", latitude, longitude)
+            let labelSuffix = label.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
+            lastNotice = "Simulating location at \(coordText)\(labelSuffix)."
+        } catch {
+            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+            lastError = clean
+            throw error
+        }
+    }
+
+    func clearSimulatedLocation() async throws {
+        beginBusy("Clearing simulated location…", progress: 0.50)
+        lastError = nil
+        defer { endBusy() }
+
+        do {
+            let status = try await LCSelfSignerDeviceToolsService.shared.clearLocation()
+            deviceToolsStatus = status
+            lastNotice = "Cleared simulated location."
+        } catch {
+            let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+            lastError = clean
+            throw error
+        }
+    }
+
+    // MARK: - Two-Factor Continuation Helpers
+
+    private func requestTwoFactorReply(for prompt: LCTwoFactorPromptKind) async -> LCTwoFactorUserReply {
+        cancelPendingTwoFactorIfNeeded()
+        pendingTwoFactorPrompt = prompt
+        return await withCheckedContinuation { continuation in
+            self.pendingTwoFactorContinuation = continuation
+        }
+    }
+
+    private func cancelPendingTwoFactorIfNeeded() {
+        pendingTwoFactorPrompt = nil
+        if let continuation = pendingTwoFactorContinuation {
+            pendingTwoFactorContinuation = nil
+            continuation.resume(returning: .cancel)
+        }
+    }
+
+    // MARK: - Persistence (Non-Sensitive JSON Store)
+
+    private static var storeFileURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("SelfSigner", isDirectory: true)
+            .appendingPathComponent("store.json")
+    }
+
+    private func loadSnapshotFromDisk() {
+        let url = Self.storeFileURL
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url) else {
+            return
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let snapshot: LCSelfSignerStoreSnapshot?
+        if let isoDecoded = try? decoder.decode(LCSelfSignerStoreSnapshot.self, from: data) {
+            snapshot = isoDecoded
+        } else {
+            snapshot = try? JSONDecoder().decode(LCSelfSignerStoreSnapshot.self, from: data)
+        }
+
+        guard let snapshot else { return }
+
+        accounts = snapshot.accounts
+        activeAccountID = snapshot.activeAccountID ?? snapshot.accounts.first?.id
+        sideloadedApps = snapshot.sideloadedApps
+        settings = snapshot.settings
+        lastAnisetteSource = snapshot.settings.lastWorkingAnisetteURL
+        pairingStatus.deviceUDID = snapshot.cachedDeviceUDID
+        pairingStatus.deviceName = snapshot.cachedDeviceName
+        pairingStatus.deviceModel = snapshot.cachedDeviceModel
+        pairingStatus.cachedRPPairingPort = snapshot.cachedRPPairingPort
+        pairingStatus.lastVerifiedAt = snapshot.lastPairingVerifiedAt
+    }
+
+    private func persistSnapshot() {
+        let snapshot = LCSelfSignerStoreSnapshot(
+            schemaVersion: LCSelfSignerStoreSnapshot.currentSchemaVersion,
+            accounts: accounts,
+            activeAccountID: activeAccountID,
+            sideloadedApps: sideloadedApps,
+            settings: settings,
+            cachedDeviceUDID: pairingStatus.deviceUDID,
+            cachedDeviceName: pairingStatus.deviceName,
+            cachedDeviceModel: pairingStatus.deviceModel,
+            cachedRPPairingPort: pairingStatus.cachedRPPairingPort,
+            lastPairingVerifiedAt: pairingStatus.lastVerifiedAt
+        )
+
+        let url = Self.storeFileURL
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(snapshot)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // Avoid interrupting signing operations if non-critical metadata write fails.
+        }
+    }
+
+    // MARK: - Keychain & Self-Record Helpers
+
+    private func reloadPairingStatusFromKeychain() {
+        let rpData = LCSelfSignerKeychain.loadRPPairingData()
+        let ldData = LCSelfSignerKeychain.loadLockdownPairingData()
+        let inspected = LCSelfSignerDeviceBridge.shared.inspectPairingRecord(
+            rpData: rpData,
+            lockdownData: ldData
+        )
+
+        var updated = pairingStatus
+        updated.recordKind = inspected.kind
+        if let udid = inspected.udid, !udid.isEmpty {
+            updated.deviceUDID = udid
+        } else if inspected.kind == .none {
+            updated.deviceUDID = nil
+        }
+        if let name = inspected.name, !name.isEmpty {
+            updated.deviceName = name
+        } else if inspected.kind == .none {
+            updated.deviceName = nil
+        }
+        if let model = inspected.model, !model.isEmpty {
+            updated.deviceModel = model
+        } else if inspected.kind == .none {
+            updated.deviceModel = nil
+        }
+        pairingStatus = updated
+    }
+
+    private func seedSelfLiveContainerRecordIfNeeded() {
+        guard let mainBundleID = Bundle.main.bundleIdentifier, !mainBundleID.isEmpty else {
+            return
+        }
+
+        let info = Bundle.main.infoDictionary ?? [:]
+        let displayName = (info["CFBundleDisplayName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (info["CFBundleName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "LiveContainer"
+        let version = (info["CFBundleShortVersionString"] as? String)
+            ?? (info["CFBundleVersion"] as? String)
+            ?? "1.0"
+        let embeddedProfile = Self.parseEmbeddedMobileProvision(in: Bundle.main.bundleURL)
+        let detectedTeamID = LCSharedUtils.teamIdentifier()
+            ?? embeddedProfile?.teamID
+            ?? activeAccount?.selectedTeamID
+            ?? ""
+
+        if let existingIdx = sideloadedApps.firstIndex(where: \.isSelfLiveContainer) {
+            var existing = sideloadedApps[existingIdx]
+            existing.version = version
+            if existing.signedBundleID.isEmpty {
+                existing.signedBundleID = mainBundleID
+            }
+            if existing.teamID.isEmpty && !detectedTeamID.isEmpty {
+                existing.teamID = detectedTeamID
+            }
+            if existing.accountID.isEmpty, let accountID = activeAccount?.id {
+                existing.accountID = accountID
+            }
+            if existing.extensions.isEmpty {
+                existing.extensions = Self.discoverInstalledExtensions(in: Bundle.main.bundleURL, mainBundleID: mainBundleID)
+            }
+            sideloadedApps[existingIdx] = existing
+            return
+        }
+
+        guard !detectedTeamID.isEmpty || embeddedProfile != nil else {
+            return
+        }
+
+        let now = Date()
+        let fallbackExpiry = embeddedProfile?.expirationDate ?? now.addingTimeInterval(7 * 86_400)
+        let originalBundleID = Self.stripTeamSuffix(from: mainBundleID, teamID: detectedTeamID)
+        let extensions = Self.discoverInstalledExtensions(in: Bundle.main.bundleURL, mainBundleID: mainBundleID)
+
+        let record = LCSideloadedAppRecord(
+            displayName: displayName,
+            originalBundleID: originalBundleID,
+            signedBundleID: mainBundleID,
+            version: version,
+            accountID: activeAccount?.id ?? "",
+            teamID: detectedTeamID,
+            certificateSerial: activeAccount?.activeCertificateSerial ?? "",
+            profileUUID: embeddedProfile?.uuid,
+            extensions: extensions,
+            isSelfLiveContainer: true,
+            installedAt: now,
+            lastRefreshedAt: now,
+            expirationDate: fallbackExpiry,
+            cachedIPAFileName: nil
+        )
+        sideloadedApps.insert(record, at: 0)
+        persistSnapshot()
+    }
+
+    private func bindUnassignedSelfRecord(to account: LCSignerAccountRecord) {
+        guard let idx = sideloadedApps.firstIndex(where: \.isSelfLiveContainer) else { return }
+        if sideloadedApps[idx].accountID.isEmpty {
+            sideloadedApps[idx].accountID = account.id
+        }
+        if sideloadedApps[idx].teamID.isEmpty {
+            sideloadedApps[idx].teamID = account.selectedTeamID
+        }
+        if sideloadedApps[idx].certificateSerial.isEmpty, let serial = account.activeCertificateSerial {
+            sideloadedApps[idx].certificateSerial = serial
+        }
+    }
+
+    private func upsertAccount(_ account: LCSignerAccountRecord) {
+        if let idx = accounts.firstIndex(where: { $0.id == account.id }) {
+            accounts[idx] = account
+        } else {
+            accounts.append(account)
+        }
+    }
+
+    private func upsertSideloadedApp(_ record: LCSideloadedAppRecord) {
+        if let idx = sideloadedApps.firstIndex(where: {
+            $0.signedBundleID.caseInsensitiveCompare(record.signedBundleID) == .orderedSame
+                || (record.isSelfLiveContainer && $0.isSelfLiveContainer)
+        }) {
+            sideloadedApps[idx] = record
+        } else {
+            sideloadedApps.append(record)
+        }
+    }
+
+    private func mergeUpdatedApps(_ updated: [LCSideloadedAppRecord]) {
+        for app in updated {
+            upsertSideloadedApp(app)
+        }
+    }
+
+    private func requireRPPairingContext() throws -> (rpData: Data, udid: String, deviceName: String) {
+        guard let rpData = LCSelfSignerKeychain.loadRPPairingData(), !rpData.isEmpty else {
+            throw LCSelfSignerError.missingPairingFile
+        }
+        let inspected = LCSelfSignerDeviceBridge.shared.inspectPairingRecord(rpData: rpData, lockdownData: nil)
+        let udid = pairingStatus.deviceUDID ?? inspected.udid
+        guard let udid, !udid.isEmpty else {
+            throw LCSelfSignerError.pairingFailed(
+                "Device UDID could not be read from the pairing record. Re-pair this device or import a complete .rppairing file."
+            )
+        }
+        let deviceName = pairingStatus.deviceName ?? inspected.name ?? "LiveContainer Device"
+        return (rpData, udid, deviceName)
+    }
+
+    // MARK: - Busy State Helpers
+
+    private func beginBusy(_ message: String, progress: Double?) {
+        isBusy = true
+        busyMessage = message
+        busyProgress = progress.map { max(0, min(1, $0)) } ?? 0
+    }
+
+    private func updateBusy(_ message: String, progress: Double?) {
+        busyMessage = message
+        if let progress {
+            busyProgress = max(0, min(1, progress))
+        }
+    }
+
+    private func endBusy() {
+        isBusy = false
+        busyMessage = ""
+        busyProgress = 0
+    }
+
+    // MARK: - Local Notifications (Expiry Reminders & Pairing PIN)
+
+    private func requestNotificationPermissionBestEffort() async {
+        let center = UNUserNotificationCenter.current()
+        let current = await center.notificationSettings()
+        if current.authorizationStatus == .notDetermined {
+            _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+        }
+    }
+
+    private func postPairingPINNotification(pin: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "LiveContainer Pairing PIN"
+        content.body = "Enter PIN \(pin) in Settings › Privacy & Security › Developer Mode."
+        content.sound = .default
+        content.interruptionLevel = .timeSensitive
+
+        let request = UNNotificationRequest(
+            identifier: Self.pairingPINNotificationID,
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request)
+    }
+
+    private func scheduleExpiryReminders() {
+        let appsSnapshot = sideloadedApps
+        let enabled = settings.autoRefreshRemindersEnabled
+        let leadHours = max(1, min(168, settings.reminderLeadHours))
+
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let existing = await center.pendingNotificationRequests()
+            let staleIDs = existing
+                .map(\.identifier)
+                .filter { $0.hasPrefix(Self.expiryNotificationPrefix) }
+            if !staleIDs.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: staleIDs)
+            }
+
+            guard enabled, !appsSnapshot.isEmpty else { return }
+
+            let notifSettings = await center.notificationSettings()
+            if notifSettings.authorizationStatus == .notDetermined {
+                _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+            }
+
+            let now = Date()
+            let calendar = Calendar.current
+            for app in appsSnapshot {
+                let fireDate = app.expirationDate.addingTimeInterval(-Double(leadHours) * 3600.0)
+                guard fireDate > now.addingTimeInterval(60) else { continue }
+
+                let content = UNMutableNotificationContent()
+                content.title = "\(app.displayName) Expiring Soon"
+                content.body = "Open LiveContainer or run the Refresh shortcut to renew \(app.displayName) before it expires."
+                content.sound = .default
+
+                let components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: fireDate)
+                let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
+                let request = UNNotificationRequest(
+                    identifier: "\(Self.expiryNotificationPrefix)\(app.signedBundleID)",
+                    content: content,
+                    trigger: trigger
+                )
+                try? await center.add(request)
+            }
+        }
+    }
+
+    // MARK: - Static Parsing Helpers
+
+    private static func makePortalTeam(from account: LCSignerAccountRecord) throws -> SideSign.Team {
+        guard let selected = account.selectedTeam else {
+            throw LCSelfSignerError.missingTeam
+        }
+        let teamType: SideSign.TeamType
+        switch selected.kind {
+        case .free: teamType = .free
+        case .individual: teamType = .individual
+        case .organization: teamType = .organization
+        case .unknown: teamType = .unknown
+        }
+        let portalAccount = SideSign.Account(
+            appleID: account.appleID,
+            identifier: account.dsid,
+            firstName: account.displayName,
+            lastName: ""
+        )
+        return SideSign.Team(
+            identifier: selected.teamID,
+            name: selected.name,
+            type: teamType,
+            account: portalAccount
+        )
+    }
+
+    private struct ExtractedPairingPayloads {
+        var rpPairingData: Data?
+        var lockdownData: Data?
+    }
+
+    private static func classifyAndExtractPairingPayloads(
+        data: Data,
+        fileExtension: String
+    ) throws -> ExtractedPairingPayloads {
+        var parsedDict: [String: Any]?
+        if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+            parsedDict = plist
+        } else if let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
+            parsedDict = json
+        }
+
+        guard let root = parsedDict else {
+            throw LCSelfSignerError.pairingFailed(
+                "Unrecognized pairing file format. Expected a valid .rppairing or .mobiledevicepairing plist/JSON file."
+            )
+        }
+
+        // 1. Check for composite wrapper containers with nested RPPairing + Lockdown entries.
+        let nestedRPValue = root["rppairing"] ?? root["rp_pairing"] ?? root["RPPairing"] ?? root["RemotePairing"]
+        let nestedLDValue = root["lockdown"] ?? root["Lockdown"] ?? root["mobiledevicepairing"]
+
+        if nestedRPValue != nil || nestedLDValue != nil {
+            var result = ExtractedPairingPayloads()
+            if let nestedRPValue {
+                result.rpPairingData = serializeNestedPairingValue(nestedRPValue, preferJSON: true)
+            }
+            if let nestedLDValue {
+                result.lockdownData = serializeNestedPairingValue(nestedLDValue, preferJSON: false)
+            }
+            if result.rpPairingData != nil || result.lockdownData != nil {
+                return result
+            }
+        }
+
+        // 2. Inspect top-level keys to classify RPPairing vs Lockdown vs Composite.
+        let rpExclusiveSignals = [
+            "public_key",
+            "private_key",
+            "remote_unlock_host_key",
+            "client_key",
+            "host_cert",
+            "identifier",
+            "alt_irk",
+            "altIRK",
+            "ed25519_key",
+            "peer_public_key",
+            "mac_address",
+            "peer_info",
+            "peerDeviceInfo"
+        ]
+        let lockdownSignals = [
+            "HostID",
+            "SystemBUID",
+            "DeviceCertificate",
+            "HostCertificate",
+            "RootCertificate"
+        ]
+
+        let hasRPSignals = rpExclusiveSignals.contains { root[$0] != nil }
+        let hasLockdownSignals = lockdownSignals.contains { root[$0] != nil }
+
+        if hasRPSignals && hasLockdownSignals {
+            return ExtractedPairingPayloads(rpPairingData: data, lockdownData: data)
+        }
+        if hasRPSignals {
+            return ExtractedPairingPayloads(rpPairingData: data, lockdownData: nil)
+        }
+        if hasLockdownSignals {
+            if fileExtension == "rppairing" {
+                return ExtractedPairingPayloads(rpPairingData: data, lockdownData: data)
+            }
+            return ExtractedPairingPayloads(rpPairingData: nil, lockdownData: data)
+        }
+
+        throw LCSelfSignerError.pairingFailed(
+            "The selected file does not contain valid RemotePairing or Lockdown pairing credentials."
+        )
+    }
+
+    private static func serializeNestedPairingValue(_ value: Any, preferJSON: Bool) -> Data? {
+        if let rawData = value as? Data, !rawData.isEmpty {
+            return rawData
+        }
+        if let str = value as? String, !str.isEmpty {
+            if let b64 = Data(base64Encoded: str), !b64.isEmpty {
+                return b64
+            }
+            return Data(str.utf8)
+        }
+        if let dict = value as? [String: Any] {
+            if preferJSON,
+               JSONSerialization.isValidJSONObject(dict),
+               let jsonData = try? JSONSerialization.data(withJSONObject: dict) {
+                return jsonData
+            }
+            return try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+        }
+        return nil
+    }
+
+    private struct EmbeddedProfileInfo {
+        let uuid: String?
+        let teamID: String?
+        let expirationDate: Date?
+    }
+
+    private static func parseEmbeddedMobileProvision(in bundleURL: URL) -> EmbeddedProfileInfo? {
+        let provURL = bundleURL.appendingPathComponent("embedded.mobileprovision")
+        guard let raw = try? Data(contentsOf: provURL), !raw.isEmpty else {
+            return nil
+        }
+
+        let startMarker = Data("<?xml".utf8)
+        let endMarker = Data("</plist>".utf8)
+        guard let startRange = raw.range(of: startMarker),
+              let endRange = raw.range(of: endMarker, in: startRange.lowerBound..<raw.endIndex) else {
+            return nil
+        }
+
+        let xmlData = raw.subdata(in: startRange.lowerBound..<endRange.upperBound)
+        guard let dict = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil) as? [String: Any] else {
+            return nil
+        }
+
+        let uuid = dict["UUID"] as? String
+        let teamID = (dict["TeamIdentifier"] as? [String])?.first
+        let expirationDate = dict["ExpirationDate"] as? Date
+        return EmbeddedProfileInfo(uuid: uuid, teamID: teamID, expirationDate: expirationDate)
+    }
+
+    private static func discoverInstalledExtensions(
+        in bundleURL: URL,
+        mainBundleID: String
+    ) -> [LCSignedExtensionRecord] {
+        var records: [LCSignedExtensionRecord] = []
+        for folderName in ["PlugIns", "Extensions"] {
+            let extDir = bundleURL.appendingPathComponent(folderName, isDirectory: true)
+            guard let entries = try? FileManager.default.contentsOfDirectory(
+                at: extDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+
+            for entry in entries where entry.pathExtension.lowercased() == "appex" {
+                let infoURL = entry.appendingPathComponent("Info.plist")
+                guard let data = try? Data(contentsOf: infoURL),
+                      let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                      let extBundleID = plist["CFBundleIdentifier"] as? String,
+                      !extBundleID.isEmpty else {
+                    continue
+                }
+                let relPath = "\(folderName)/\(entry.lastPathComponent)"
+                let profileInfo = parseEmbeddedMobileProvision(in: entry)
+                let suffix = extBundleID.hasPrefix(mainBundleID + ".")
+                    ? String(extBundleID.dropFirst(mainBundleID.count + 1))
+                    : entry.deletingPathExtension().lastPathComponent
+                records.append(
+                    LCSignedExtensionRecord(
+                        relativePath: relPath,
+                        originalBundleID: "com.kdt.livecontainer.\(suffix)",
+                        signedBundleID: extBundleID,
+                        profileUUID: profileInfo?.uuid
+                    )
+                )
+            }
+        }
+        return records.sorted { $0.relativePath < $1.relativePath }
+    }
+
+    private static func stripTeamSuffix(from bundleID: String, teamID: String) -> String {
+        guard !teamID.isEmpty else { return bundleID }
+        let suffix = ".\(teamID)"
+        if bundleID.hasSuffix(suffix) {
+            return String(bundleID.dropLast(suffix.count))
+        }
+        return bundleID
+    }
+
+    private static func normalizedSerial(_ raw: String) -> String {
+        let stripped = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ":", with: "")
+            .replacingOccurrences(of: " ", with: "")
+            .uppercased()
+            .drop { $0 == "0" }
+        return stripped.isEmpty ? "0" : String(stripped)
+    }
+}

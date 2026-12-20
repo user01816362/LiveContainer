@@ -1,0 +1,200 @@
+//
+//  LCSelfSignerAccountsView.swift
+//  LiveContainerSwiftUI
+//
+
+import SwiftUI
+
+/// Manages signed-in Apple Accounts and their associated Developer Teams.
+struct LCSelfSignerAccountsView: View {
+    private let signerManager = LCSelfSignerManager.shared
+    @State private var accountToRemove: LCSignerAccountRecord?
+    @State private var localError: String?
+
+    var body: some View {
+        List {
+            if let localError {
+                Section {
+                    Label(localError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            if signerManager.accounts.isEmpty {
+                Section {
+                    ContentUnavailableView {
+                        Label("No Apple Accounts", systemImage: "person.crop.circle.badge.plus")
+                    } description: {
+                        Text("Sign in with an Apple Account to sign LiveContainer, sync your JIT-less certificate, and sideload IPAs.")
+                    } actions: {
+                        Button("Add Apple Account") {
+                            signerManager.isSignInSheetPresented = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .listRowBackground(Color.clear)
+                }
+            } else {
+                Section {
+                    ForEach(signerManager.accounts) { account in
+                        AccountRow(
+                            account: account,
+                            isActive: account.id == signerManager.activeAccountID,
+                            onSelect: {
+                                signerManager.switchAccount(id: account.id)
+                            },
+                            onSelectTeam: { teamID in
+                                signerManager.selectTeam(teamID: teamID, forAccountID: account.id)
+                            }
+                        )
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                accountToRemove = account
+                            } label: {
+                                Label("Remove", systemImage: "trash")
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Signed-In Accounts")
+                } footer: {
+                    Text("Tap an account to make it active for signing and certificate sync. Multi-team accounts can switch teams inline.")
+                }
+            }
+
+            Section {
+                Button {
+                    signerManager.isSignInSheetPresented = true
+                } label: {
+                    Label("Add Apple Account", systemImage: "plus.circle.fill")
+                        .frame(minHeight: 44)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Accounts & Teams")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    signerManager.isSignInSheetPresented = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("Add Apple Account")
+            }
+        }
+        .refreshable {
+            await reloadMetadata()
+        }
+        .confirmationDialog("Remove Apple Account?", item: $accountToRemove, titleVisibility: .visible) { account in
+            Button("Remove \(account.appleID)", role: .destructive) {
+                signerManager.removeAccount(id: account.id)
+            }
+        } message: { account in
+            Text("Local authentication tokens and cached credentials for \(account.appleID) will be deleted from this device.")
+        }
+    }
+
+    private func reloadMetadata() async {
+        localError = nil
+        do {
+            try await signerManager.reloadPortalMetadata()
+        } catch {
+            localError = error.localizedDescription
+        }
+    }
+}
+
+private struct AccountRow: View {
+    let account: LCSignerAccountRecord
+    let isActive: Bool
+    let onSelect: () -> Void
+    let onSelectTeam: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: onSelect) {
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(account.appleID)
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        if !account.displayName.isEmpty, account.displayName != account.appleID {
+                            Text(account.displayName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        HStack(spacing: 6) {
+                            teamBadge
+                            if let expiry = account.activeCertificateExpiry {
+                                Text("Cert exp \(expiry.formatted(date: .abbreviated, time: .omitted))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(isActive ? .isSelected : [])
+
+            if account.teams.count > 1 {
+                Picker("Developer Team", selection: teamSelectionBinding) {
+                    ForEach(account.teams) { team in
+                        Text("\(team.name) — \(team.kind.displayName)")
+                            .tag(team.teamID)
+                    }
+                }
+                .pickerStyle(.menu)
+                .font(.subheadline)
+            } else if let team = account.selectedTeam {
+                HStack {
+                    Text("Team")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(team.name) (\(team.teamID))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var teamSelectionBinding: Binding<String> {
+        Binding(
+            get: { account.selectedTeamID },
+            set: { onSelectTeam($0) }
+        )
+    }
+
+    private var teamBadge: some View {
+        let isPaid = account.isPaidTeam
+        let label = isPaid ? "Paid (1 yr)" : "Free (7 days)"
+        let color: Color = isPaid ? .blue : .orange
+
+        return Text(label)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
+    }
+}

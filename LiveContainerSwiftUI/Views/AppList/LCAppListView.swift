@@ -75,6 +75,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     @EnvironmentObject private var downloadManager: LCDownloadManager
     @ObservedObject private var sourcesVM = AltStoreSourcesViewModel.shared
     private let agentManager = LCAgentSessionManager.shared
+    private let signerManager = LCSelfSignerManager.shared
     @StateObject private var installUrlInput = InputHelper()
     
     @State private var jitLog = ""
@@ -282,6 +283,9 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
 
     private var appListScrollView: some View {
         ScrollView {
+            if sharedModel.multiLCStatus != 2 {
+                LCSelfSignerExpiryBanner()
+            }
             updatesReadyBanner
             visibleAppsSection
             hiddenAppsSection
@@ -347,12 +351,20 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 LCAgentTopBarButton {
                     openStudioHub()
                 }
+
+                LCSelfSignerTopBarButton {
+                    LCSelfSignerManager.shared.isHubPresented = true
+                }
             }
             .visibilityPriority(.high)
         } else {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItemGroup(placement: .topBarLeading) {
                 LCAgentTopBarButton {
                     openStudioHub()
+                }
+
+                LCSelfSignerTopBarButton {
+                    LCSelfSignerManager.shared.isHubPresented = true
                 }
             }
             .visibilityPriority(.high)
@@ -513,6 +525,20 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             )
     }
 
+    private var hubPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { signerManager.isHubPresented },
+            set: { signerManager.isHubPresented = $0 }
+        )
+    }
+
+    private var standaloneSignInSheetBinding: Binding<Bool> {
+        Binding(
+            get: { signerManager.isSignInSheetPresented && !signerManager.isHubPresented },
+            set: { signerManager.isSignInSheetPresented = $0 }
+        )
+    }
+
     private func applySheetsAndLifecycle<Content: View>(_ content: Content) -> some View {
         content
             .sheet(isPresented: $jitAlert.show, onDismiss: {
@@ -533,6 +559,12 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             }
             .sheet(isPresented: $customSortViewPresent) {
                 LCCustomSortView()
+            }
+            .sheet(isPresented: hubPresentedBinding) {
+                LCSelfSignerHubView()
+            }
+            .sheet(isPresented: standaloneSignInSheetBinding) {
+                LCSelfSignerSignInSheet()
             }
             .onAppear {
                 if !isViewAppeared {

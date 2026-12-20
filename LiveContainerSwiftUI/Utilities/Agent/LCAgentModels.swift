@@ -2267,6 +2267,7 @@ enum LCAgentToolGroup: String, CaseIterable, Codable, Equatable, Hashable, Senda
     case appOpsContainers = "app_ops_containers"
     case studioIDE = "studio_ide"
     case linuxCLI = "linux_cli"
+    case selfSigner = "self_signer"
 }
 
 struct LCAgentToolDefinition: Sendable {
