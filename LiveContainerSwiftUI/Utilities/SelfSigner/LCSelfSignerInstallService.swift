@@ -545,7 +545,7 @@ actor LCSelfSignerInstallService {
         }
 
         let beforeUpgradeHook: (@Sendable () -> Void)? = isSelfUpgrade
-            ? {
+            ? { @Sendable in
                 _ = Task { @MainActor in
                     Self.beginGracefulSelfSuspendForUpgrade()
                 }

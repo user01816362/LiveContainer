@@ -364,7 +364,7 @@ struct LCAgentFloatingOverlayView: View {
         } label: {
             Image(systemName: isMuted ? "mic.slash.fill" : "mic.fill")
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(isMuted ? .secondary : .red)
+                .foregroundStyle(isMuted ? Color.secondary : Color.red)
                 .contentTransition(.symbolEffect(.replace))
                 .frame(width: 38, height: 38)
                 .background(bgColor, in: Circle())
