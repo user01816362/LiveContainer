@@ -40,8 +40,8 @@ enum LCSelfSignerCertificateBridge {
         let teamID = LCUtils.getCertTeamId(withKeyData: p12Data, password: password)
         let expiry = (try? SideSign.KeyStore(p12Data: p12Data, password: password))?.certificate.notAfter
 
-        let saved = LCSharedUtils.saveCertificateData(p12Data, password: password)
-        if saved {
+        LCSharedUtils.saveCertificateData(p12Data, password: password)
+        if LCUtils.certificateData() != nil {
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "LCSelfSignerLastCertSyncAt")
             return SyncOutcome(
                 synced: true,

@@ -1651,10 +1651,11 @@ private enum MachOSigner {
         var pageHashes: [Data] = []
         pageHashes.reserveCapacity(pageCount)
         output.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
             for pageIdx in 0..<pageCount {
                 let start = pageIdx * pageSize
                 let end = min(start + pageSize, dataoff)
-                let slice = UnsafeRawBufferPointer(rebasing: rawBuf[start..<end])
+                let slice = UnsafeRawBufferPointer(start: base.advanced(by: start), count: end - start)
                 pageHashes.append(Data(SHA256.hash(bufferPointer: slice)))
             }
         }
