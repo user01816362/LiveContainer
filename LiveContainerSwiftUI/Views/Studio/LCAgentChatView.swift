@@ -28,6 +28,11 @@ private struct LCAgentEditMessageDraft: Identifiable {
     let originalText: String
 }
 
+private struct LCAgentTextSelectionDraft: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
 private struct LCAgentIndexedBlock: Identifiable {
     let id: String
     let block: LCAgentContentBlock
@@ -99,16 +104,24 @@ struct LCAgentChatView: View {
     @State private var showReviewSheet = false
     @State private var showSettingsSheet = false
     @State private var showDumpPickerSheet = false
+    @State private var showSessionChangesSheet = false
+    @State private var selectedDiffFilePath: String?
     @State private var showContextPopover = false
     @State private var skillsMemorySheetTab: LCAgentSkillsAndMemoryTab?
     @State private var previewImageItem: LCAgentImagePreviewItem?
     @State private var editingMessageDraft: LCAgentEditMessageDraft?
+    @State private var textSelectionDraft: LCAgentTextSelectionDraft?
     @State private var isTransitioningToFloating = false
     @FocusState private var isComposerFocused: Bool
 
     private var activeProjectRoot: URL? {
         guard let projectId = manager.activeProjectId, !projectId.isEmpty else { return nil }
         return LCStudioProjectStore.projectDirectory(id: projectId)
+    }
+
+    private var activeProviderModels: [LCAgentModelOption] {
+        let matching = manager.availableModels.filter { $0.provider == manager.config.activeProvider }
+        return matching.isEmpty ? manager.config.activeProvider.fallbackModels : matching
     }
 
     var body: some View {
@@ -120,8 +133,9 @@ struct LCAgentChatView: View {
         let supportsVision = manager.activeModelOption?.supportsVision ?? true
 
         let transcriptView = LCAgentTranscriptScrollView(
+            threadID: thread?.id ?? manager.currentThread.id,
+            hasCompletedInitialLoad: manager.hasCompletedInitialLoad,
             messages: thread?.messages ?? [],
-            fileChanges: thread?.fileChanges ?? [],
             isRunning: manager.isRunning,
             isIncognito: manager.isIncognito,
             pendingQuestions: manager.pendingQuestions,
@@ -132,6 +146,13 @@ struct LCAgentChatView: View {
             activeProject: activeProject,
             activeDebugAppName: sharedModel.activeDebugApp?.displayName,
             latestDumpName: dumpStore.entries.first?.displayName,
+            availableModelsForRegenerate: activeProviderModels,
+            turnVariantInfo: { userMessageID in
+                manager.turnVariantInfo(forUserMessageID: userMessageID)
+            },
+            turnFileChanges: { userMessageID in
+                manager.fileChanges(forTurnUserMessageID: userMessageID)
+            },
             onExitIncognito: {
                 manager.exitIncognitoMode(restorePrevious: true)
             },
@@ -144,7 +165,6 @@ struct LCAgentChatView: View {
             onNewSession: {
                 manager.createNewSession(projectId: manager.activeProjectId)
             },
-            onOpenFileInIDE: onOpenFileInIDE,
             onOpenDump: onOpenDump,
             onPreviewImage: { image, caption in
                 previewImageItem = LCAgentImagePreviewItem(image: image, caption: caption)
@@ -152,8 +172,25 @@ struct LCAgentChatView: View {
             onEditMessage: { messageID, existingText in
                 editingMessageDraft = LCAgentEditMessageDraft(id: messageID, originalText: existingText)
             },
-            onRegenerateLast: {
-                manager.regenerateLastAssistantTurn()
+            onRegenerateTurn: { userMessageID, overrideModelID in
+                manager.regenerateTurn(forUserMessageID: userMessageID, overrideModelID: overrideModelID)
+            },
+            onSelectTurnVariant: { userMessageID, index in
+                manager.selectTurnVariant(forUserMessageID: userMessageID, index: index)
+            },
+            onForkSession: { messageID in
+                manager.forkSession(upToMessageID: messageID)
+            },
+            onSelectMessageText: { text in
+                textSelectionDraft = LCAgentTextSelectionDraft(text: text)
+            },
+            onOpenSessionChanges: {
+                selectedDiffFilePath = nil
+                showSessionChangesSheet = true
+            },
+            onOpenFileDiff: { change in
+                selectedDiffFilePath = change.filePath
+                showSessionChangesSheet = true
             },
             onDeleteTurn: { messageID in
                 manager.deleteTurn(startingAt: messageID)
@@ -248,7 +285,12 @@ struct LCAgentChatView: View {
                     hasActiveDebugApp: (DataManager.shared.model.activeDebugManager ?? sharedModel.activeDebugManager) != nil,
                     activeDebugAppName: sharedModel.activeDebugApp?.displayName,
                     activeProject: activeProject,
+                    uniqueEditedFileCount: manager.uniqueEditedFileCount,
                     onOpenModelSwitcher: { showModelSwitcherSheet = true },
+                    onOpenSessionChanges: {
+                        selectedDiffFilePath = nil
+                        showSessionChangesSheet = true
+                    },
                     onSelectReasoningEffort: { effort in
                         var updated = manager.config
                         updated.reasoningEffort = effort
@@ -374,6 +416,17 @@ struct LCAgentChatView: View {
                 addDumpAttachment(entry)
             }
         }
+        .sheet(isPresented: $showSessionChangesSheet, onDismiss: {
+            selectedDiffFilePath = nil
+        }) {
+            LCAgentSessionChangesSheet(
+                initialSelectedFilePath: selectedDiffFilePath,
+                onOpenFileInIDE: onOpenFileInIDE
+            )
+        }
+        .sheet(item: $textSelectionDraft) { draft in
+            LCAgentMessageTextSelectionSheet(text: draft.text)
+        }
         .sheet(item: $skillsMemorySheetTab) { tab in
             LCAgentSkillsAndMemorySheet(
                 initialTab: tab,
@@ -453,6 +506,21 @@ struct LCAgentChatView: View {
 
             content.toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if manager.uniqueEditedFileCount > 0 {
+                        Button {
+                            selectedDiffFilePath = nil
+                            showSessionChangesSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.badge.gearshape")
+                                    .font(.caption.weight(.semibold))
+                                Text("Changes (\(manager.uniqueEditedFileCount))")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                            }
+                        }
+                        .accessibilityLabel("Session changes, \(manager.uniqueEditedFileCount) edited files")
+                    }
+
                     Button {
                         manager.createNewSession(projectId: manager.activeProjectId)
                     } label: {
@@ -1701,8 +1769,9 @@ private struct LCAgentQuickModelSwitcherSheet: View {
 // MARK: - Smart Auto-Follow Transcript Scroll Area
 
 private struct LCAgentTranscriptScrollView<ComposerContent: View>: View {
+    let threadID: UUID
+    let hasCompletedInitialLoad: Bool
     let messages: [LCAgentMessage]
-    let fileChanges: [LCAgentFileChangeSummary]
     let isRunning: Bool
     let isIncognito: Bool
     let pendingQuestions: [LCAgentQuestion]
@@ -1713,17 +1782,24 @@ private struct LCAgentTranscriptScrollView<ComposerContent: View>: View {
     let activeProject: LCStudioProjectInfo?
     let activeDebugAppName: String?
     let latestDumpName: String?
+    let availableModelsForRegenerate: [LCAgentModelOption]
+    let turnVariantInfo: (UUID) -> (activeIndex: Int, count: Int)?
+    let turnFileChanges: (UUID) -> [LCAgentFileChangeSummary]
 
     let onExitIncognito: () -> Void
     let onSelectStarterPrompt: (String) -> Void
     let onOpenSettings: () -> Void
     let onOpenModelSwitcher: () -> Void
     let onNewSession: () -> Void
-    let onOpenFileInIDE: ((String) -> Void)?
     let onOpenDump: ((String) -> Void)?
     let onPreviewImage: (UIImage, String?) -> Void
     let onEditMessage: (UUID, String) -> Void
-    let onRegenerateLast: () -> Void
+    let onRegenerateTurn: (UUID?, String?) -> Void
+    let onSelectTurnVariant: (UUID, Int) -> Void
+    let onForkSession: (UUID) -> Void
+    let onSelectMessageText: (String) -> Void
+    let onOpenSessionChanges: () -> Void
+    let onOpenFileDiff: (LCAgentFileChangeSummary) -> Void
     let onDeleteTurn: (UUID) -> Void
     let onSubmitQuestionAnswers: ([String: String]) -> Void
     let onCancelQuestion: () -> Void
@@ -1732,181 +1808,278 @@ private struct LCAgentTranscriptScrollView<ComposerContent: View>: View {
     let onDismissError: () -> Void
     @ViewBuilder let composerContent: () -> ComposerContent
 
+    var body: some View {
+        Group {
+            if !hasCompletedInitialLoad {
+                VStack {
+                    Spacer(minLength: 0)
+                    ProgressView()
+                        .controlSize(.regular)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                LCAgentThreadScrollBody(
+                    messages: messages,
+                    isRunning: isRunning,
+                    pendingQuestions: pendingQuestions,
+                    wasInterrupted: wasInterrupted,
+                    lastError: lastError,
+                    lastErrorKind: lastErrorKind,
+                    needsConfiguration: needsConfiguration,
+                    activeProject: activeProject,
+                    activeDebugAppName: activeDebugAppName,
+                    latestDumpName: latestDumpName,
+                    availableModelsForRegenerate: availableModelsForRegenerate,
+                    turnVariantInfo: turnVariantInfo,
+                    turnFileChanges: turnFileChanges,
+                    onSelectStarterPrompt: onSelectStarterPrompt,
+                    onOpenSettings: onOpenSettings,
+                    onOpenModelSwitcher: onOpenModelSwitcher,
+                    onNewSession: onNewSession,
+                    onOpenDump: onOpenDump,
+                    onPreviewImage: onPreviewImage,
+                    onEditMessage: onEditMessage,
+                    onRegenerateTurn: onRegenerateTurn,
+                    onSelectTurnVariant: onSelectTurnVariant,
+                    onForkSession: onForkSession,
+                    onSelectMessageText: onSelectMessageText,
+                    onOpenSessionChanges: onOpenSessionChanges,
+                    onOpenFileDiff: onOpenFileDiff,
+                    onDeleteTurn: onDeleteTurn,
+                    onSubmitQuestionAnswers: onSubmitQuestionAnswers,
+                    onCancelQuestion: onCancelQuestion,
+                    onResumeInterrupted: onResumeInterrupted,
+                    onRetryLastTurn: onRetryLastTurn,
+                    onDismissError: onDismissError
+                )
+                .id(threadID)
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if isIncognito {
+                LCAgentIncognitoBannerView(onExit: onExitIncognito)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity)
+                    .background(.bar)
+                    .overlay(alignment: .bottom) {
+                        Divider()
+                            .opacity(0.35)
+                    }
+            }
+        }
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            composerContent()
+        }
+    }
+}
+
+private struct LCAgentThreadScrollBody: View {
+    let messages: [LCAgentMessage]
+    let isRunning: Bool
+    let pendingQuestions: [LCAgentQuestion]
+    let wasInterrupted: Bool
+    let lastError: String?
+    let lastErrorKind: LCAgentErrorKind?
+    let needsConfiguration: Bool
+    let activeProject: LCStudioProjectInfo?
+    let activeDebugAppName: String?
+    let latestDumpName: String?
+    let availableModelsForRegenerate: [LCAgentModelOption]
+    let turnVariantInfo: (UUID) -> (activeIndex: Int, count: Int)?
+    let turnFileChanges: (UUID) -> [LCAgentFileChangeSummary]
+
+    let onSelectStarterPrompt: (String) -> Void
+    let onOpenSettings: () -> Void
+    let onOpenModelSwitcher: () -> Void
+    let onNewSession: () -> Void
+    let onOpenDump: ((String) -> Void)?
+    let onPreviewImage: (UIImage, String?) -> Void
+    let onEditMessage: (UUID, String) -> Void
+    let onRegenerateTurn: (UUID?, String?) -> Void
+    let onSelectTurnVariant: (UUID, Int) -> Void
+    let onForkSession: (UUID) -> Void
+    let onSelectMessageText: (String) -> Void
+    let onOpenSessionChanges: () -> Void
+    let onOpenFileDiff: (LCAgentFileChangeSummary) -> Void
+    let onDeleteTurn: (UUID) -> Void
+    let onSubmitQuestionAnswers: ([String: String]) -> Void
+    let onCancelQuestion: () -> Void
+    let onResumeInterrupted: () -> Void
+    let onRetryLastTurn: () -> Void
+    let onDismissError: () -> Void
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    @State private var visibleWindowLimit = 60
     @State private var isFollowingBottom = true
     @State private var isNearBottom = true
     @State private var isUserInteracting = false
     @State private var lastAutoScrollAt: Date = .distantPast
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if messages.isEmpty && !isRunning {
-                        LCAgentWelcomeEmptyState(
-                            needsConfiguration: needsConfiguration,
-                            activeProject: activeProject,
-                            activeDebugAppName: activeDebugAppName,
-                            latestDumpName: latestDumpName,
-                            onOpenSettings: onOpenSettings,
-                            onSelectPrompt: onSelectStarterPrompt
-                        )
-                    } else {
-                        LCAgentMessageHistorySection(
-                            messages: messages,
-                            fileChanges: fileChanges,
-                            isRunning: isRunning,
-                            onOpenFileInIDE: onOpenFileInIDE,
-                            onOpenDump: onOpenDump,
-                            onPreviewImage: onPreviewImage,
-                            onEditMessage: onEditMessage,
-                            onRegenerateLast: onRegenerateLast,
-                            onDeleteTurn: onDeleteTurn
-                        )
-                    }
-
-                    // Isolated leaf view observing high-frequency live streaming properties
-                    LCAgentLiveStreamingSection(
-                        isFollowingBottom: isFollowingBottom,
-                        onAutoFollowTick: {
-                            if isFollowingBottom {
-                                scrollToBottom(proxy, animated: false, throttle: true)
-                            }
-                        }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if messages.isEmpty && !isRunning {
+                    LCAgentWelcomeEmptyState(
+                        needsConfiguration: needsConfiguration,
+                        activeProject: activeProject,
+                        activeDebugAppName: activeDebugAppName,
+                        latestDumpName: latestDumpName,
+                        onOpenSettings: onOpenSettings,
+                        onSelectPrompt: onSelectStarterPrompt
                     )
-
-                    if !pendingQuestions.isEmpty {
-                        LCAgentQuestionCard(
-                            questions: pendingQuestions,
-                            onSubmit: onSubmitQuestionAnswers,
-                            onCancel: onCancelQuestion
-                        )
-                    }
-
-                    if !isRunning && (wasInterrupted || LCAgentDisplayHelpers.nonEmpty(lastError) != nil) {
-                        LCAgentInterruptedBanner(
-                            title: wasInterrupted ? "Run Interrupted" : "Last Turn Failed",
-                            detail: lastError ?? "The previous run stopped before finishing. You can resume or retry.",
-                            errorKind: lastErrorKind,
-                            showResume: wasInterrupted,
-                            onResume: onResumeInterrupted,
-                            onRetry: onRetryLastTurn,
-                            onOpenSettings: onOpenSettings,
-                            onSwitchModel: onOpenModelSwitcher,
-                            onNewSession: onNewSession,
-                            onDismiss: onDismissError
-                        )
-                    }
-
-                    Color.clear
-                        .frame(height: 12)
-                        .id("agent-transcript-bottom")
+                } else {
+                    LCAgentMessageHistorySection(
+                        messages: messages,
+                        visibleWindowLimit: $visibleWindowLimit,
+                        isRunning: isRunning,
+                        availableModelsForRegenerate: availableModelsForRegenerate,
+                        turnVariantInfo: turnVariantInfo,
+                        turnFileChanges: turnFileChanges,
+                        onOpenDump: onOpenDump,
+                        onPreviewImage: onPreviewImage,
+                        onEditMessage: onEditMessage,
+                        onRegenerateTurn: onRegenerateTurn,
+                        onSelectTurnVariant: onSelectTurnVariant,
+                        onForkSession: onForkSession,
+                        onSelectMessageText: onSelectMessageText,
+                        onOpenSessionChanges: onOpenSessionChanges,
+                        onOpenFileDiff: onOpenFileDiff,
+                        onDeleteTurn: onDeleteTurn
+                    )
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 6)
+
+                // Isolated leaf view observing high-frequency live streaming properties
+                LCAgentLiveStreamingSection(
+                    isFollowingBottom: isFollowingBottom,
+                    onAutoFollowTick: {
+                        if isFollowingBottom {
+                            scrollToBottomImmediately(throttle: true)
+                        }
+                    }
+                )
+
+                if !pendingQuestions.isEmpty {
+                    LCAgentQuestionCard(
+                        questions: pendingQuestions,
+                        onSubmit: onSubmitQuestionAnswers,
+                        onCancel: onCancelQuestion
+                    )
+                }
+
+                if !isRunning && (wasInterrupted || LCAgentDisplayHelpers.nonEmpty(lastError) != nil) {
+                    LCAgentInterruptedBanner(
+                        title: wasInterrupted ? "Run Interrupted" : "Last Turn Failed",
+                        detail: lastError ?? "The previous run stopped before finishing. You can resume or retry.",
+                        errorKind: lastErrorKind,
+                        showResume: wasInterrupted,
+                        onResume: onResumeInterrupted,
+                        onRetry: onRetryLastTurn,
+                        onOpenSettings: onOpenSettings,
+                        onSwitchModel: onOpenModelSwitcher,
+                        onNewSession: onNewSession,
+                        onDismiss: onDismissError
+                    )
+                }
+
+                Color.clear
+                    .frame(height: 12)
             }
-            .defaultScrollAnchor(.bottom)
-            .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
-            .scrollDismissesKeyboard(.interactively)
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                let distanceFromBottom = geometry.contentSize.height - (geometry.contentOffset.y + geometry.containerSize.height)
-                return distanceFromBottom <= 48
-            } action: { _, nearBottom in
-                isNearBottom = nearBottom
-                if nearBottom {
-                    isFollowingBottom = true
-                } else if isUserInteracting {
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
+        }
+        .scrollPosition($scrollPosition)
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(.bottom, for: .sizeChanges)
+        .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+        .scrollDismissesKeyboard(.interactively)
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.visibleRect.maxY >= geometry.contentSize.height - 48
+        } action: { _, nearBottom in
+            isNearBottom = nearBottom
+            if nearBottom {
+                isFollowingBottom = true
+            } else if isUserInteracting {
+                isFollowingBottom = false
+            }
+        }
+        .onScrollPhaseChange { _, newPhase in
+            switch newPhase {
+            case .interacting:
+                isUserInteracting = true
+                if !isNearBottom {
                     isFollowingBottom = false
                 }
-            }
-            .onScrollPhaseChange { _, newPhase in
-                switch newPhase {
-                case .interacting:
-                    isUserInteracting = true
-                    if !isNearBottom {
-                        isFollowingBottom = false
-                    }
-                case .decelerating:
-                    if !isNearBottom {
-                        isFollowingBottom = false
-                    }
-                case .idle:
-                    isUserInteracting = false
-                    if isNearBottom {
-                        isFollowingBottom = true
-                    }
-                default:
-                    break
+            case .decelerating:
+                if !isNearBottom {
+                    isFollowingBottom = false
                 }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if !isFollowingBottom && (!messages.isEmpty || isRunning) {
-                    Button {
-                        isFollowingBottom = true
-                        scrollToBottom(proxy, animated: !reduceMotion)
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 44, height: 44)
-                            .glassEffect(.regular.interactive(), in: .circle)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, 14)
-                    .padding(.bottom, 10)
-                    .transition(reduceMotion ? .opacity : .scale(scale: 0.85).combined(with: .opacity))
-                    .accessibilityLabel("Jump to latest message")
-                }
-            }
-            .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: isFollowingBottom)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if isIncognito {
-                    LCAgentIncognitoBannerView(onExit: onExitIncognito)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity)
-                        .background(.bar)
-                        .overlay(alignment: .bottom) {
-                            Divider()
-                                .opacity(0.35)
-                        }
-                }
-            }
-            .safeAreaBar(edge: .bottom, spacing: 0) {
-                composerContent()
-            }
-            .onChange(of: messages.count) { _, _ in
-                if isFollowingBottom {
-                    scrollToBottom(proxy, animated: !reduceMotion)
-                }
-            }
-            .onChange(of: isRunning) { wasRunning, isNowRunning in
-                if wasRunning && !isNowRunning && isFollowingBottom {
-                    scrollToBottom(proxy, animated: !reduceMotion)
-                }
-            }
-            .onChange(of: pendingQuestions.count) { _, count in
-                if count > 0 {
+            case .idle:
+                isUserInteracting = false
+                if isNearBottom {
                     isFollowingBottom = true
-                    scrollToBottom(proxy, animated: !reduceMotion)
                 }
+            default:
+                break
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if !isFollowingBottom && (!messages.isEmpty || isRunning) {
+                Button {
+                    isFollowingBottom = true
+                    if reduceMotion {
+                        scrollToBottomImmediately()
+                    } else {
+                        withAnimation(.snappy(duration: 0.25)) {
+                            scrollPosition.scrollTo(edge: .bottom)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Color.primary)
+                        .frame(width: 44, height: 44)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 14)
+                .padding(.bottom, 10)
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.85).combined(with: .opacity))
+                .accessibilityLabel("Jump to latest message")
+            }
+        }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: isFollowingBottom)
+        .onChange(of: messages.count) { oldCount, newCount in
+            if oldCount > 0 && newCount > oldCount && isFollowingBottom {
+                scrollToBottomImmediately()
+            }
+        }
+        .onChange(of: isRunning) { wasRunning, isNowRunning in
+            if wasRunning && !isNowRunning && isFollowingBottom {
+                scrollToBottomImmediately()
+            }
+        }
+        .onChange(of: pendingQuestions.count) { _, count in
+            if count > 0 {
+                isFollowingBottom = true
+                scrollToBottomImmediately()
             }
         }
     }
 
-    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool, throttle: Bool = false) {
+    private func scrollToBottomImmediately(throttle: Bool = false) {
         let now = Date()
         if throttle {
             guard now.timeIntervalSince(lastAutoScrollAt) >= 0.08 else { return }
         }
         lastAutoScrollAt = now
 
-        if animated {
-            withAnimation(.easeOut(duration: 0.2)) {
-                proxy.scrollTo("agent-transcript-bottom", anchor: .bottom)
-            }
-        } else {
-            proxy.scrollTo("agent-transcript-bottom", anchor: .bottom)
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            scrollPosition.scrollTo(edge: .bottom)
         }
     }
 }
@@ -2212,42 +2385,133 @@ private struct LCAgentWelcomeEmptyState: View {
 
 private struct LCAgentMessageHistorySection: View {
     let messages: [LCAgentMessage]
-    let fileChanges: [LCAgentFileChangeSummary]
+    @Binding var visibleWindowLimit: Int
     let isRunning: Bool
-    let onOpenFileInIDE: ((String) -> Void)?
+    let availableModelsForRegenerate: [LCAgentModelOption]
+    let turnVariantInfo: (UUID) -> (activeIndex: Int, count: Int)?
+    let turnFileChanges: (UUID) -> [LCAgentFileChangeSummary]
     let onOpenDump: ((String) -> Void)?
     let onPreviewImage: (UIImage, String?) -> Void
     let onEditMessage: (UUID, String) -> Void
-    let onRegenerateLast: () -> Void
+    let onRegenerateTurn: (UUID?, String?) -> Void
+    let onSelectTurnVariant: (UUID, Int) -> Void
+    let onForkSession: (UUID) -> Void
+    let onSelectMessageText: (String) -> Void
+    let onOpenSessionChanges: () -> Void
+    let onOpenFileDiff: (LCAgentFileChangeSummary) -> Void
     let onDeleteTurn: (UUID) -> Void
 
     var body: some View {
         let resultsByCallID = buildToolResultLookup()
         let pairedToolUseIDs = buildPairedToolUseIDs()
         let visibleMessages = filterVisibleMessages(pairedToolUseIDs: pairedToolUseIDs)
+        let turnMetadata = buildTurnMetadata(visibleMessages: visibleMessages)
         let lastAssistantID = visibleMessages.last(where: { $0.role == .assistant })?.id
+        let lastUserMessageID = messages.last(where: { $0.role == .user })?.id
+        let hiddenEarlierCount = max(0, visibleMessages.count - visibleWindowLimit)
+        let windowedMessages = hiddenEarlierCount > 0
+            ? Array(visibleMessages.suffix(visibleWindowLimit))
+            : visibleMessages
 
-        ForEach(visibleMessages) { message in
+        if hiddenEarlierCount > 0 {
+            Button {
+                visibleWindowLimit += 60
+            } label: {
+                Label(
+                    "Show \(hiddenEarlierCount) earlier \(hiddenEarlierCount == 1 ? "message" : "messages")",
+                    systemImage: "arrow.up.circle"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 40)
+                .background {
+                    Capsule()
+                        .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                }
+                .overlay {
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                }
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+        }
+
+        ForEach(windowedMessages) { message in
+            let turnUserID = turnMetadata.turnUserIDByMessageID[message.id]
+            let isFinalInTurn = turnMetadata.finalAssistantIDs.contains(message.id)
+            let isStreamingThisMessage = isRunning
+                && message.role == .assistant
+                && isFinalInTurn
+                && turnUserID != nil
+                && turnUserID == lastUserMessageID
+            let variantInfo = (message.role == .assistant && isFinalInTurn)
+                ? turnUserID.flatMap { turnVariantInfo($0) }
+                : nil
+            let changesForTurn = (message.role == .assistant && isFinalInTurn)
+                ? (turnUserID.map { turnFileChanges($0) } ?? [])
+                : []
+
             LCAgentMessageRow(
                 message: message,
                 toolResultsByCallID: resultsByCallID,
                 pairedToolUseIDs: pairedToolUseIDs,
+                turnUserMessageID: turnUserID,
                 isLatestAssistant: message.id == lastAssistantID,
+                isStreamingThisMessage: isStreamingThisMessage,
+                variantInfo: variantInfo,
+                turnChanges: changesForTurn,
+                availableModelsForRegenerate: availableModelsForRegenerate,
                 isRunning: isRunning,
                 onOpenDump: onOpenDump,
                 onPreviewImage: onPreviewImage,
                 onEditMessage: onEditMessage,
-                onRegenerateLast: onRegenerateLast,
+                onRegenerateTurn: onRegenerateTurn,
+                onSelectTurnVariant: onSelectTurnVariant,
+                onForkSession: onForkSession,
+                onSelectMessageText: onSelectMessageText,
+                onOpenSessionChanges: onOpenSessionChanges,
+                onOpenFileDiff: onOpenFileDiff,
                 onDeleteTurn: onDeleteTurn
             )
         }
+    }
 
-        if !fileChanges.isEmpty {
-            LCAgentFileChangesSection(
-                changes: fileChanges,
-                onOpenFileInIDE: onOpenFileInIDE
-            )
+    private struct TurnMetadata {
+        let turnUserIDByMessageID: [UUID: UUID]
+        let finalAssistantIDs: Set<UUID>
+    }
+
+    private func buildTurnMetadata(visibleMessages: [LCAgentMessage]) -> TurnMetadata {
+        var turnUserIDByMessageID: [UUID: UUID] = [:]
+        var currentTurnUserID: UUID?
+
+        for message in messages {
+            switch message.role {
+            case .user:
+                currentTurnUserID = message.id
+                turnUserIDByMessageID[message.id] = message.id
+            case .assistant, .tool:
+                if let currentTurnUserID {
+                    turnUserIDByMessageID[message.id] = currentTurnUserID
+                }
+            }
         }
+
+        var lastVisibleAssistantByTurn: [UUID: UUID] = [:]
+        for message in visibleMessages where message.role == .assistant {
+            if let turnID = turnUserIDByMessageID[message.id] {
+                lastVisibleAssistantByTurn[turnID] = message.id
+            }
+        }
+
+        return TurnMetadata(
+            turnUserIDByMessageID: turnUserIDByMessageID,
+            finalAssistantIDs: Set(lastVisibleAssistantByTurn.values)
+        )
     }
 
     private func filterVisibleMessages(pairedToolUseIDs: Set<String>) -> [LCAgentMessage] {
@@ -2311,18 +2575,28 @@ private struct LCAgentMessageHistorySection: View {
     }
 }
 
-// MARK: - Message Row (Unary Container for LazyVStack Fast Path)
+// MARK: - Message Row
 
 private struct LCAgentMessageRow: View {
     let message: LCAgentMessage
     let toolResultsByCallID: [String: LCAgentToolResultPayload]
     let pairedToolUseIDs: Set<String>
+    let turnUserMessageID: UUID?
     let isLatestAssistant: Bool
+    let isStreamingThisMessage: Bool
+    let variantInfo: (activeIndex: Int, count: Int)?
+    let turnChanges: [LCAgentFileChangeSummary]
+    let availableModelsForRegenerate: [LCAgentModelOption]
     let isRunning: Bool
     let onOpenDump: ((String) -> Void)?
     let onPreviewImage: (UIImage, String?) -> Void
     let onEditMessage: (UUID, String) -> Void
-    let onRegenerateLast: () -> Void
+    let onRegenerateTurn: (UUID?, String?) -> Void
+    let onSelectTurnVariant: (UUID, Int) -> Void
+    let onForkSession: (UUID) -> Void
+    let onSelectMessageText: (String) -> Void
+    let onOpenSessionChanges: () -> Void
+    let onOpenFileDiff: (LCAgentFileChangeSummary) -> Void
     let onDeleteTurn: (UUID) -> Void
 
     var body: some View {
@@ -2330,15 +2604,18 @@ private struct LCAgentMessageRow: View {
             switch message.role {
             case .user:
                 LCAgentUserBubble(
-                    messageID: message.id,
                     displayText: message.displayText.trimmingCharacters(in: .whitespacesAndNewlines),
                     attachedContextLabels: message.attachedContextLabels ?? [],
                     imageBlocks: indexedImages(from: message.imageBlocks),
                     createdAt: message.createdAt,
+                    wasEdited: message.wasEdited,
                     isRunning: isRunning,
                     onPreviewImage: onPreviewImage,
                     onEdit: {
                         onEditMessage(message.id, message.displayText)
+                    },
+                    onFork: {
+                        onForkSession(message.id)
                     },
                     onDelete: {
                         onDeleteTurn(message.id)
@@ -2346,17 +2623,25 @@ private struct LCAgentMessageRow: View {
                 )
             case .assistant:
                 LCAgentAssistantMessageBody(
-                    messageID: message.id,
-                    blocks: message.blocks,
-                    plainText: message.plainText,
-                    createdAt: message.createdAt,
-                    usage: message.usage,
+                    message: message,
                     toolResultsByCallID: toolResultsByCallID,
+                    turnUserMessageID: turnUserMessageID,
                     isLatestAssistant: isLatestAssistant,
+                    isStreamingThisMessage: isStreamingThisMessage,
+                    variantInfo: variantInfo,
+                    turnChanges: turnChanges,
+                    availableModelsForRegenerate: availableModelsForRegenerate,
                     isRunning: isRunning,
                     onOpenDump: onOpenDump,
                     onPreviewImage: onPreviewImage,
-                    onRegenerateLast: onRegenerateLast,
+                    onRegenerateTurn: onRegenerateTurn,
+                    onSelectTurnVariant: onSelectTurnVariant,
+                    onForkSession: {
+                        onForkSession(message.id)
+                    },
+                    onSelectMessageText: onSelectMessageText,
+                    onOpenSessionChanges: onOpenSessionChanges,
+                    onOpenFileDiff: onOpenFileDiff,
                     onDelete: {
                         onDeleteTurn(message.id)
                     }
@@ -2416,67 +2701,78 @@ private struct LCAgentMessageRow: View {
 // MARK: - User Message Bubble
 
 private struct LCAgentUserBubble: View {
-    let messageID: UUID
     let displayText: String
     let attachedContextLabels: [String]
     let imageBlocks: [LCAgentImageBlockItem]
     let createdAt: Date
+    let wasEdited: Bool
     let isRunning: Bool
     let onPreviewImage: (UIImage, String?) -> Void
     let onEdit: () -> Void
+    let onFork: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 6) {
-            if !attachedContextLabels.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 6) {
-                        ForEach(attachedContextLabels, id: \.self) { label in
-                            LCAgentBadgePill(label, systemImage: "paperclip", tint: .accentColor)
+        HStack(spacing: 0) {
+            Spacer(minLength: 48)
+
+            VStack(alignment: .trailing, spacing: 6) {
+                if !attachedContextLabels.isEmpty {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 6) {
+                            ForEach(attachedContextLabels, id: \.self) { label in
+                                LCAgentBadgePill(label, systemImage: "paperclip", tint: .accentColor)
+                            }
                         }
                     }
+                    .scrollIndicators(.hidden)
                 }
-                .scrollIndicators(.hidden)
-            }
 
-            if !imageBlocks.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        ForEach(imageBlocks) { imageItem in
-                            LCAgentCachedBase64ImageView(
-                                base64: imageItem.dataBase64,
-                                caption: imageItem.caption,
-                                contentMode: .fill,
-                                maxHeight: 140,
-                                cornerRadius: 14,
-                                onTap: { uiImage in
-                                    onPreviewImage(uiImage, imageItem.caption)
-                                }
-                            )
-                            .frame(maxWidth: 200)
+                if !imageBlocks.isEmpty {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 8) {
+                            ForEach(imageBlocks) { imageItem in
+                                LCAgentCachedBase64ImageView(
+                                    base64: imageItem.dataBase64,
+                                    caption: imageItem.caption,
+                                    contentMode: .fill,
+                                    maxHeight: 140,
+                                    cornerRadius: 14,
+                                    onTap: { uiImage in
+                                        onPreviewImage(uiImage, imageItem.caption)
+                                    }
+                                )
+                                .frame(maxWidth: 200)
+                            }
                         }
                     }
+                    .scrollIndicators(.hidden)
                 }
-                .scrollIndicators(.hidden)
-            }
 
-            if !displayText.isEmpty {
-                Text(displayText)
-                    .font(.body)
-                    .foregroundStyle(.white)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background {
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .fill(Color.accentColor)
-                    }
-            }
+                if !displayText.isEmpty {
+                    Text(displayText)
+                        .font(.body)
+                        .foregroundStyle(Color.white)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background {
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .fill(Color.accentColor)
+                        }
+                }
 
-            Text(LCAgentDisplayHelpers.formatTimeOnly(createdAt))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .padding(.trailing, 4)
+                LCAgentUserActionFooter(
+                    createdAt: createdAt,
+                    wasEdited: wasEdited,
+                    displayText: displayText,
+                    isRunning: isRunning,
+                    onEdit: onEdit,
+                    onFork: onFork,
+                    onDelete: onDelete
+                )
+            }
+            .frame(maxWidth: 480, alignment: .trailing)
         }
         .contextMenu {
             if !displayText.isEmpty {
@@ -2488,36 +2784,90 @@ private struct LCAgentUserBubble: View {
                 }
             }
             if !isRunning {
+                Button("Fork from Here", systemImage: "arrow.triangle.branch", action: onFork)
                 Button("Delete Turn", systemImage: "trash", role: .destructive, action: onDelete)
             }
         }
-        .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in
-            min(width * 0.82, 480)
+    }
+}
+
+private struct LCAgentUserActionFooter: View {
+    let createdAt: Date
+    let wasEdited: Bool
+    let displayText: String
+    let isRunning: Bool
+    let onEdit: () -> Void
+    let onFork: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            HStack(spacing: 4) {
+                Text(LCAgentDisplayHelpers.formatTimeOnly(createdAt))
+                if wasEdited {
+                    Text("· Edited")
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(Color.secondary)
+
+            if !displayText.isEmpty || !isRunning {
+                Menu {
+                    if !displayText.isEmpty {
+                        Button("Copy", systemImage: "doc.on.doc") {
+                            UIPasteboard.general.string = displayText
+                        }
+                        if !isRunning {
+                            Button("Edit & Resend", systemImage: "pencil", action: onEdit)
+                        }
+                    }
+                    if !isRunning {
+                        Button("Fork from Here", systemImage: "arrow.triangle.branch", action: onFork)
+                        Divider()
+                        Button("Delete Turn", systemImage: "trash", role: .destructive, action: onDelete)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Message actions")
+            }
         }
+        .padding(.vertical, -10)
     }
 }
 
 // MARK: - Assistant Message Body
 
 private struct LCAgentAssistantMessageBody: View {
-    let messageID: UUID
-    let blocks: [LCAgentContentBlock]
-    let plainText: String
-    let createdAt: Date
-    let usage: LCAgentTokenUsage?
+    let message: LCAgentMessage
     let toolResultsByCallID: [String: LCAgentToolResultPayload]
+    let turnUserMessageID: UUID?
     let isLatestAssistant: Bool
+    let isStreamingThisMessage: Bool
+    let variantInfo: (activeIndex: Int, count: Int)?
+    let turnChanges: [LCAgentFileChangeSummary]
+    let availableModelsForRegenerate: [LCAgentModelOption]
     let isRunning: Bool
     let onOpenDump: ((String) -> Void)?
     let onPreviewImage: (UIImage, String?) -> Void
-    let onRegenerateLast: () -> Void
+    let onRegenerateTurn: (UUID?, String?) -> Void
+    let onSelectTurnVariant: (UUID, Int) -> Void
+    let onForkSession: () -> Void
+    let onSelectMessageText: (String) -> Void
+    let onOpenSessionChanges: () -> Void
+    let onOpenFileDiff: (LCAgentFileChangeSummary) -> Void
     let onDelete: () -> Void
 
     @State private var copyTick = 0
     @State private var copied = false
+    @State private var showDetailsPopover = false
 
     private var indexedBlocks: [LCAgentIndexedBlock] {
-        blocks.enumerated().map { index, block in
+        message.blocks.enumerated().map { index, block in
             let stableID: String
             switch block {
             case .toolUse(let call):
@@ -2525,11 +2875,11 @@ private struct LCAgentAssistantMessageBody: View {
             case .toolResult(let payload):
                 stableID = "result-\(payload.toolUseId)"
             case .thinking:
-                stableID = "thinking-\(messageID.uuidString)-\(index)"
+                stableID = "thinking-\(message.id.uuidString)-\(index)"
             case .providerReasoning(let provider, _, _, _):
-                stableID = "provider-reasoning-\(provider)-\(messageID.uuidString)-\(index)"
+                stableID = "provider-reasoning-\(provider)-\(message.id.uuidString)-\(index)"
             case .text:
-                stableID = "text-\(messageID.uuidString)-\(index)"
+                stableID = "text-\(message.id.uuidString)-\(index)"
             case .image(let dataBase64, _, _):
                 stableID = "image-\(index)-\(LCAgentImageCache.cacheKey(for: dataBase64))"
             }
@@ -2538,7 +2888,7 @@ private struct LCAgentAssistantMessageBody: View {
     }
 
     private var copyableText: String {
-        plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+        message.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
@@ -2608,50 +2958,36 @@ private struct LCAgentAssistantMessageBody: View {
                 }
             }
 
-            // Timestamp, token usage, and compact action bar
-            HStack(spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(LCAgentDisplayHelpers.formatTimeOnly(createdAt))
-                    if let usage, usage.totalTokens > 0 {
-                        Text("·")
-                        Text("\(usage.inputTokens) in / \(usage.outputTokens) out")
-                            .monospacedDigit()
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .padding(.leading, 4)
+            if !turnChanges.isEmpty {
+                LCAgentTurnChangesChip(
+                    changes: turnChanges,
+                    onOpenSessionChanges: onOpenSessionChanges,
+                    onOpenFileDiff: onOpenFileDiff
+                )
+            }
 
-                Spacer(minLength: 4)
-
-                if !copyableText.isEmpty {
-                    Button {
-                        UIPasteboard.general.string = copyableText
-                        copyTick += 1
-                        copied = true
-                    } label: {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.caption)
-                            .foregroundStyle(copied ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .sensoryFeedback(.success, trigger: copyTick)
-                    .accessibilityLabel(copied ? "Response copied" : "Copy response")
-                }
-
-                if isLatestAssistant && !isRunning {
-                    Button(action: onRegenerateLast) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Regenerate response")
-                }
+            if !isStreamingThisMessage {
+                LCAgentAssistantActionFooter(
+                    message: message,
+                    copyableText: copyableText,
+                    variantInfo: variantInfo,
+                    isLatestAssistant: isLatestAssistant,
+                    isRunning: isRunning,
+                    turnUserMessageID: turnUserMessageID,
+                    availableModelsForRegenerate: availableModelsForRegenerate,
+                    showDetailsPopover: $showDetailsPopover,
+                    copyTick: $copyTick,
+                    copied: $copied,
+                    onSelectVariant: { newIndex in
+                        if let turnUserMessageID {
+                            onSelectTurnVariant(turnUserMessageID, newIndex)
+                        }
+                    },
+                    onRegenerateTurn: onRegenerateTurn,
+                    onSelectText: onSelectMessageText,
+                    onForkSession: onForkSession,
+                    onDelete: onDelete
+                )
             }
         }
         .contextMenu {
@@ -2661,9 +2997,20 @@ private struct LCAgentAssistantMessageBody: View {
                     copyTick += 1
                     copied = true
                 }
+                Button("Select Text", systemImage: "text.cursor") {
+                    onSelectMessageText(copyableText)
+                }
             }
             if isLatestAssistant && !isRunning {
-                Button("Regenerate Response", systemImage: "arrow.clockwise", action: onRegenerateLast)
+                Button("Regenerate Response", systemImage: "arrow.clockwise") {
+                    onRegenerateTurn(turnUserMessageID, nil)
+                }
+            }
+            if !isRunning {
+                Button("Fork Session from Here", systemImage: "arrow.triangle.branch", action: onForkSession)
+            }
+            Button("Turn Details", systemImage: "info.circle") {
+                showDetailsPopover = true
             }
             if !isRunning {
                 Button("Delete Turn", systemImage: "trash", role: .destructive, action: onDelete)
@@ -2720,6 +3067,167 @@ private struct LCAgentAssistantMessageBody: View {
             return result.isError ? "Failed" : "Completed"
         }
         return "Running…"
+    }
+}
+
+private struct LCAgentAssistantActionFooter: View {
+    let message: LCAgentMessage
+    let copyableText: String
+    let variantInfo: (activeIndex: Int, count: Int)?
+    let isLatestAssistant: Bool
+    let isRunning: Bool
+    let turnUserMessageID: UUID?
+    let availableModelsForRegenerate: [LCAgentModelOption]
+    @Binding var showDetailsPopover: Bool
+    @Binding var copyTick: Int
+    @Binding var copied: Bool
+    let onSelectVariant: (Int) -> Void
+    let onRegenerateTurn: (UUID?, String?) -> Void
+    let onSelectText: (String) -> Void
+    let onForkSession: () -> Void
+    let onDelete: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                leadingGroup
+                Spacer(minLength: 4)
+                trailingGroup
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                leadingGroup
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    trailingGroup
+                }
+            }
+        }
+    }
+
+    private var leadingGroup: some View {
+        HStack(spacing: 6) {
+            if let variantInfo, variantInfo.count > 1 {
+                LCAgentVersionPagerPill(
+                    activeIndex: variantInfo.activeIndex,
+                    count: variantInfo.count,
+                    isDisabled: isRunning,
+                    onSelect: onSelectVariant
+                )
+            }
+
+            Button {
+                showDetailsPopover = true
+            } label: {
+                HStack(spacing: 5) {
+                    Text(LCAgentDisplayHelpers.formatTimeOnly(message.createdAt))
+                    if let usage = message.usage, usage.totalTokens > 0 {
+                        Text("·")
+                        Text(LCAgentDisplayHelpers.formatTokenCount(usage.totalTokens))
+                            .monospacedDigit()
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(Color.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 4)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Turn details, \(LCAgentDisplayHelpers.formatTimeOnly(message.createdAt))")
+            .popover(isPresented: $showDetailsPopover, arrowEdge: .bottom) {
+                LCAgentTurnDetailsPopover(message: message)
+                    .presentationCompactAdaptation(.popover)
+            }
+        }
+    }
+
+    private var trailingGroup: some View {
+        HStack(spacing: 0) {
+            if !copyableText.isEmpty {
+                Button {
+                    UIPasteboard.general.string = copyableText
+                    copyTick += 1
+                    copied = true
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.caption)
+                        .foregroundStyle(copied ? Color.green : Color.secondary)
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .sensoryFeedback(.success, trigger: copyTick)
+                .accessibilityLabel(copied ? "Response copied" : "Copy response")
+            }
+
+            if isLatestAssistant && !isRunning {
+                Button {
+                    onRegenerateTurn(turnUserMessageID, nil)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Regenerate response")
+            }
+
+            Menu {
+                if !copyableText.isEmpty {
+                    ShareLink(item: copyableText) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
+
+                    Button("Select Text", systemImage: "text.cursor") {
+                        onSelectText(copyableText)
+                    }
+                }
+
+                if !isRunning && turnUserMessageID != nil && !availableModelsForRegenerate.isEmpty {
+                    Menu("Regenerate with Model…", systemImage: "sparkles") {
+                        ForEach(availableModelsForRegenerate) { model in
+                            Button {
+                                onRegenerateTurn(turnUserMessageID, model.id)
+                            } label: {
+                                if model.id == message.modelID {
+                                    Label(model.displayName, systemImage: "checkmark")
+                                } else {
+                                    Text(model.displayName)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !isRunning {
+                    Button("Fork Session from Here", systemImage: "arrow.triangle.branch", action: onForkSession)
+                }
+
+                Button("Turn Details", systemImage: "info.circle") {
+                    showDetailsPopover = true
+                }
+
+                if !isRunning {
+                    Divider()
+                    Button("Delete Turn", systemImage: "trash", role: .destructive, action: onDelete)
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("More response actions")
+        }
     }
 }
 
@@ -2801,40 +3309,6 @@ private struct LCAgentEditMessageSheet: View {
     }
 }
 
-// MARK: - Inline File Changes Section
-
-private struct LCAgentFileChangesSection: View {
-    let changes: [LCAgentFileChangeSummary]
-    let onOpenFileInIDE: ((String) -> Void)?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "doc.text.magnifyingglass")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                Text("Edited Files (\(changes.count))")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-
-            ForEach(changes) { change in
-                LCAgentDiffCard(
-                    filePath: change.filePath,
-                    additions: change.addedLines,
-                    deletions: change.removedLines,
-                    unifiedDiff: change.diffPreview,
-                    onOpenInIDE: onOpenFileInIDE.map { open in
-                        { open(change.filePath) }
-                    }
-                )
-            }
-        }
-    }
-}
-
 // MARK: - Floating Liquid Glass Multimodal Composer
 
 private struct LCAgentComposerBar: View {
@@ -2871,8 +3345,10 @@ private struct LCAgentComposerBar: View {
     let hasActiveDebugApp: Bool
     let activeDebugAppName: String?
     let activeProject: LCStudioProjectInfo?
+    let uniqueEditedFileCount: Int
 
     let onOpenModelSwitcher: () -> Void
+    let onOpenSessionChanges: () -> Void
     let onSelectReasoningEffort: (LCAgentReasoningEffort) -> Void
     let onNewSession: () -> Void
     let onOpenSkillsAndMemory: () -> Void
@@ -3258,6 +3734,37 @@ private struct LCAgentComposerBar: View {
                                 }
                             )
                             .presentationCompactAdaptation(.popover)
+                        }
+
+                        // 2b. Session Changes Pill (works in both full-sheet & floating overlay)
+                        if uniqueEditedFileCount > 0 {
+                            Button(action: onOpenSessionChanges) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "doc.badge.gearshape")
+                                        .font(.caption.weight(.semibold))
+                                        .accessibilityHidden(true)
+                                    Text("Changes (\(uniqueEditedFileCount))")
+                                        .font(.caption.weight(.semibold).monospacedDigit())
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background {
+                                    Capsule()
+                                        .fill(Color.accentColor.opacity(0.14))
+                                }
+                                .overlay {
+                                    Capsule()
+                                        .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.75)
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .accessibilityLabel("Session changes, \(uniqueEditedFileCount) edited files")
+                            .accessibilityHint("Opens all edited files for this session.")
                         }
 
                         // 3. Pick Dump Pill

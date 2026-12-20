@@ -181,6 +181,7 @@ final class LCAgentSessionManager {
     private(set) var credentialsRevision: Int = 0
     private(set) var providerCredentialsMap: [LCAgentProviderKind: Bool] = [:]
     private(set) var backgroundExecutionNote: String? = nil
+    private(set) var hasCompletedInitialLoad: Bool = false
 
     var buildBridge: (any LCAgentBuildBridge)? = nil
 
@@ -192,6 +193,10 @@ final class LCAgentSessionManager {
 
     @ObservationIgnored private var activeRunTask: Task<Void, Never>? = nil
     @ObservationIgnored private var activeRunProjectId: String? = nil
+    @ObservationIgnored private var activeTurnUserMessageID: UUID? = nil
+    @ObservationIgnored private var activeRunCheckpointID: UUID? = nil
+    @ObservationIgnored private var activeRunEffectiveConfig: LCAgentProviderConfig? = nil
+    @ObservationIgnored private var pendingRegenerationAnchorID: UUID? = nil
     @ObservationIgnored private var preIncognitoSessionId: UUID? = nil
     @ObservationIgnored private var activeReviewTask: Task<Void, Never>? = nil
     @ObservationIgnored private var reviewThreadID: UUID? = nil
@@ -205,7 +210,6 @@ final class LCAgentSessionManager {
 
     // Lazy startup hydration & off-main persistence coordination
     @ObservationIgnored private var hasStartedInitialLoad = false
-    @ObservationIgnored private var hasCompletedInitialLoad = false
     @ObservationIgnored private var initialLoadTask: Task<Void, Never>? = nil
     @ObservationIgnored private var reloadGeneration: Int = 0
     @ObservationIgnored private var sessionSwitchGeneration: Int = 0
@@ -878,6 +882,9 @@ final class LCAgentSessionManager {
         sessionSwitchGeneration &+= 1
         if isRunning {
             cancelRun()
+        } else {
+            finalizePendingRegenerationIfNeeded()
+            resetTransientRunTrackingState()
         }
         cancelActiveReview()
         clearPendingQuestionsState()
@@ -913,6 +920,9 @@ final class LCAgentSessionManager {
         let generation = sessionSwitchGeneration
         if isRunning {
             cancelRun()
+        } else {
+            pendingRegenerationAnchorID = nil
+            resetTransientRunTrackingState()
         }
         cancelActiveReview()
         clearPendingQuestionsState()
@@ -920,6 +930,7 @@ final class LCAgentSessionManager {
         // Wipe ephemeral incognito messages from memory immediately.
         currentThread.messages = []
         currentThread.fileChanges = []
+        currentThread.turnVariantGroups = [:]
         currentThread.lastError = nil
 
         reviewFindings = []
@@ -1127,6 +1138,14 @@ final class LCAgentSessionManager {
         sessionSwitchGeneration &+= 1
         if isRunning {
             cancelRun()
+        } else if pendingRegenerationAnchorID != nil {
+            finalizePendingRegenerationIfNeeded()
+            resetTransientRunTrackingState()
+            if !isIncognito && !currentThread.messages.isEmpty {
+                persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
+            }
+        } else {
+            resetTransientRunTrackingState()
         }
         cancelActiveReview()
         clearPendingQuestionsState()
@@ -1164,15 +1183,27 @@ final class LCAgentSessionManager {
         if isIncognito {
             if isRunning {
                 cancelRun()
+            } else {
+                pendingRegenerationAnchorID = nil
+                resetTransientRunTrackingState()
             }
             currentThread.messages = []
             currentThread.fileChanges = []
+            currentThread.turnVariantGroups = [:]
             isIncognito = false
             preIncognitoSessionId = nil
         }
         guard id != currentThread.id else { return }
         if isRunning {
             cancelRun()
+        } else if pendingRegenerationAnchorID != nil {
+            finalizePendingRegenerationIfNeeded()
+            resetTransientRunTrackingState()
+            if !currentThread.messages.isEmpty {
+                persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
+            }
+        } else {
+            resetTransientRunTrackingState()
         }
         cancelActiveReview()
         clearPendingQuestionsState()
@@ -1210,8 +1241,13 @@ final class LCAgentSessionManager {
     func deleteSession(id: UUID) {
         ensureLoaded()
         didMutateSessionBeforeLoad = true
-        if id == currentThread.id && isRunning {
-            cancelRun()
+        if id == currentThread.id {
+            if isRunning {
+                cancelRun()
+            } else {
+                pendingRegenerationAnchorID = nil
+                resetTransientRunTrackingState()
+            }
         }
         if id == currentThread.id || id == reviewThreadID {
             cancelActiveReview()
@@ -1618,7 +1654,7 @@ final class LCAgentSessionManager {
         let showingQueueDetail = detailText.hasSuffix("queued update") || detailText.hasSuffix("queued updates")
         guard showingQueueDetail else { return }
         if queuedSteers.isEmpty {
-            detailText = config.selectedModelID
+            detailText = (activeRunEffectiveConfig ?? config).selectedModelID
         } else {
             detailText = "\(queuedSteers.count) queued update\(queuedSteers.count == 1 ? "" : "s")"
         }
@@ -1686,6 +1722,9 @@ final class LCAgentSessionManager {
             partialResults: partialResults,
             reason: "Stopped by user."
         )
+
+        finalizePendingRegenerationIfNeeded()
+        resetTransientRunTrackingState()
 
         isRunning = false
         runStartedAt = nil
@@ -1768,6 +1807,21 @@ final class LCAgentSessionManager {
             return
         }
 
+        // If retrying immediately after a failed/cancelled regeneration that produced zero messages,
+        // replace that empty variant slot cleanly instead of accumulating an empty branch.
+        if let lastUser = currentThread.messages.last,
+           lastUser.role == .user,
+           var group = currentThread.turnVariantGroups[lastUser.id],
+           group.variants.indices.contains(group.activeIndex),
+           group.variants[group.activeIndex].messages.isEmpty,
+           group.variants.count > 1 {
+            group.variants.remove(at: group.activeIndex)
+            group.activeIndex = max(0, min(group.activeIndex, group.variants.count - 1))
+            currentThread.turnVariantGroups[lastUser.id] = group
+            pendingRegenerationAnchorID = lastUser.id
+            activeTurnUserMessageID = lastUser.id
+        }
+
         currentThread.updatedAt = Date()
         persistCurrentThread(saveEvenIfEmpty: false)
         startAgentLoop()
@@ -1801,17 +1855,122 @@ final class LCAgentSessionManager {
 
     // MARK: - Turn Management Actions
 
-    func regenerateLastAssistantTurn() {
-        guard !isRunning else { return }
-        guard let lastUserIndex = currentThread.messages.lastIndex(where: { $0.role == .user }) else {
-            return
+    var uniqueEditedFileCount: Int {
+        Set(currentThread.fileChanges.map(\.filePath)).count
+    }
+
+    func fileChanges(forTurnUserMessageID anchorUserMessageID: UUID) -> [LCAgentFileChangeSummary] {
+        currentThread.fileChanges.filter { $0.turnUserMessageID == anchorUserMessageID }
+    }
+
+    func turnVariantInfo(forUserMessageID anchorUserMessageID: UUID) -> (activeIndex: Int, count: Int)? {
+        guard let group = currentThread.turnVariantGroups[anchorUserMessageID],
+              group.variants.count > 1 else {
+            return nil
         }
+        let clampedIndex = min(max(0, group.activeIndex), group.variants.count - 1)
+        return (activeIndex: clampedIndex, count: group.variants.count)
+    }
+
+    func regenerateLastAssistantTurn() {
+        regenerateTurn(forUserMessageID: nil, overrideModelID: nil)
+    }
+
+    func regenerateTurn(forUserMessageID anchorUserMessageID: UUID? = nil, overrideModelID: String? = nil) {
+        guard !isRunning else { return }
+
+        let resolvedAnchorIdx: Int?
+        if let anchorUserMessageID {
+            resolvedAnchorIdx = currentThread.messages.firstIndex(where: {
+                $0.id == anchorUserMessageID && $0.role == .user
+            })
+        } else {
+            resolvedAnchorIdx = currentThread.messages.lastIndex(where: { $0.role == .user })
+        }
+        guard let anchorIdx = resolvedAnchorIdx else { return }
+        let anchorID = currentThread.messages[anchorIdx].id
 
         clearPendingQuestionsState()
 
-        let trailingStart = currentThread.messages.index(after: lastUserIndex)
-        if trailingStart < currentThread.messages.endIndex {
-            currentThread.messages.removeSubrange(trailingStart...)
+        let sliceStart = currentThread.messages.index(after: anchorIdx)
+        var sliceEnd = sliceStart
+        while sliceEnd < currentThread.messages.count && currentThread.messages[sliceEnd].role != .user {
+            sliceEnd += 1
+        }
+        let existingSlice = Array(currentThread.messages[sliceStart..<sliceEnd])
+        let trailingMessages: [LCAgentMessage]? = sliceEnd < currentThread.messages.count
+            ? Array(currentThread.messages[sliceEnd...])
+            : nil
+
+        var affectedUserIDs: Set<UUID> = [anchorID]
+        if let trailingMessages {
+            for msg in trailingMessages where msg.role == .user {
+                affectedUserIDs.insert(msg.id)
+            }
+        }
+        let existingFileChanges = currentThread.fileChanges.filter { fc in
+            fc.turnUserMessageID.map { affectedUserIDs.contains($0) } ?? false
+        }
+
+        let existingModelID = existingSlice.last(where: { $0.role == .assistant && $0.modelID != nil })?.modelID
+        let existingProvider = existingSlice.last(where: { $0.role == .assistant && $0.provider != nil })?.provider
+        let existingCreatedAt = existingSlice.first?.createdAt ?? Date()
+
+        if var group = currentThread.turnVariantGroups[anchorID] {
+            if group.variants.indices.contains(group.activeIndex) {
+                if existingSlice.isEmpty
+                    && group.variants[group.activeIndex].messages.isEmpty
+                    && group.variants.count > 1 {
+                    group.variants.remove(at: group.activeIndex)
+                    group.activeIndex = max(0, min(group.activeIndex, group.variants.count - 1))
+                } else {
+                    var updated = group.variants[group.activeIndex]
+                    updated.messages = existingSlice
+                    updated.fileChanges = existingFileChanges
+                    updated.trailingMessages = trailingMessages
+                    if updated.modelID == nil {
+                        updated.modelID = existingModelID
+                    }
+                    if updated.provider == nil {
+                        updated.provider = existingProvider
+                    }
+                    group.variants[group.activeIndex] = updated
+                }
+            } else if !existingSlice.isEmpty {
+                group.variants.append(
+                    LCAgentTurnVariant(
+                        messages: existingSlice,
+                        fileChanges: existingFileChanges,
+                        trailingMessages: trailingMessages,
+                        modelID: existingModelID,
+                        provider: existingProvider,
+                        createdAt: existingCreatedAt
+                    )
+                )
+                group.activeIndex = group.variants.count - 1
+            }
+            currentThread.turnVariantGroups[anchorID] = group
+        } else if !existingSlice.isEmpty {
+            let initialVariant = LCAgentTurnVariant(
+                messages: existingSlice,
+                fileChanges: existingFileChanges,
+                trailingMessages: trailingMessages,
+                modelID: existingModelID,
+                provider: existingProvider,
+                createdAt: existingCreatedAt
+            )
+            currentThread.turnVariantGroups[anchorID] = LCAgentTurnVariantGroup(
+                anchorUserMessageID: anchorID,
+                variants: [initialVariant],
+                activeIndex: 0
+            )
+        }
+
+        if sliceStart < currentThread.messages.endIndex {
+            currentThread.messages.removeSubrange(sliceStart...)
+        }
+        currentThread.fileChanges.removeAll { fc in
+            fc.turnUserMessageID.map { affectedUserIDs.contains($0) } ?? false
         }
 
         repairUnansweredToolCallsIfNeeded(
@@ -1819,12 +1978,259 @@ final class LCAgentSessionManager {
         )
         recalculateThreadTokenTotals()
 
+        pendingRegenerationAnchorID = anchorID
+        activeTurnUserMessageID = anchorID
+
         currentThread.lastError = nil
         currentThread.wasInterrupted = false
         lastErrorKind = nil
         currentThread.updatedAt = Date()
         persistCurrentThread(saveEvenIfEmpty: false)
-        startAgentLoop()
+        startAgentLoop(overrideModelID: overrideModelID)
+    }
+
+    func selectTurnVariant(forUserMessageID anchorUserMessageID: UUID, index: Int) {
+        guard !isRunning else { return }
+        guard var group = currentThread.turnVariantGroups[anchorUserMessageID],
+              group.variants.indices.contains(index),
+              index != group.activeIndex else {
+            return
+        }
+        guard let anchorIdx = currentThread.messages.firstIndex(where: {
+            $0.id == anchorUserMessageID && $0.role == .user
+        }) else {
+            return
+        }
+
+        clearPendingQuestionsState()
+
+        let sliceStart = currentThread.messages.index(after: anchorIdx)
+        var sliceEnd = sliceStart
+        while sliceEnd < currentThread.messages.count && currentThread.messages[sliceEnd].role != .user {
+            sliceEnd += 1
+        }
+        let currentSlice = Array(currentThread.messages[sliceStart..<sliceEnd])
+        let currentTrailing: [LCAgentMessage]? = sliceEnd < currentThread.messages.count
+            ? Array(currentThread.messages[sliceEnd...])
+            : nil
+
+        var outgoingUserIDs: Set<UUID> = [anchorUserMessageID]
+        if let currentTrailing {
+            for msg in currentTrailing where msg.role == .user {
+                outgoingUserIDs.insert(msg.id)
+            }
+        }
+        let outgoingFileChanges = currentThread.fileChanges.filter { fc in
+            fc.turnUserMessageID.map { outgoingUserIDs.contains($0) } ?? false
+        }
+
+        if group.variants.indices.contains(group.activeIndex) {
+            var outgoingVariant = group.variants[group.activeIndex]
+            outgoingVariant.messages = currentSlice
+            outgoingVariant.fileChanges = outgoingFileChanges
+            outgoingVariant.trailingMessages = currentTrailing
+            if outgoingVariant.modelID == nil {
+                outgoingVariant.modelID = currentSlice.last(where: { $0.role == .assistant && $0.modelID != nil })?.modelID
+            }
+            if outgoingVariant.provider == nil {
+                outgoingVariant.provider = currentSlice.last(where: { $0.role == .assistant && $0.provider != nil })?.provider
+            }
+            group.variants[group.activeIndex] = outgoingVariant
+        }
+
+        let targetVariant = group.variants[index]
+        var replacementMessages = targetVariant.messages
+        if let targetTrailing = targetVariant.trailingMessages, !targetTrailing.isEmpty {
+            replacementMessages.append(contentsOf: targetTrailing)
+        }
+        currentThread.messages.replaceSubrange(sliceStart..<currentThread.messages.endIndex, with: replacementMessages)
+
+        currentThread.fileChanges.removeAll { fc in
+            fc.turnUserMessageID.map { outgoingUserIDs.contains($0) } ?? false
+        }
+        if !targetVariant.fileChanges.isEmpty {
+            currentThread.fileChanges.append(contentsOf: targetVariant.fileChanges)
+        }
+
+        group.activeIndex = index
+        currentThread.turnVariantGroups[anchorUserMessageID] = group
+
+        recalculateThreadTokenTotals()
+        if !targetVariant.messages.isEmpty {
+            currentThread.lastError = nil
+            lastErrorKind = nil
+            if !Self.hasUnansweredToolCalls(in: currentThread.messages) {
+                currentThread.wasInterrupted = false
+                phaseText = "Ready"
+                detailText = ""
+            } else {
+                currentThread.wasInterrupted = true
+                phaseText = "Interrupted"
+            }
+        }
+
+        currentThread.updatedAt = Date()
+        persistCurrentThread(saveEvenIfEmpty: false)
+        refreshStatusSummary()
+    }
+
+    func forkSession(upToMessageID messageID: UUID) {
+        ensureLoaded()
+        guard let cutoffIdx = currentThread.messages.firstIndex(where: { $0.id == messageID }) else {
+            return
+        }
+
+        let sourceMessages = Array(currentThread.messages[...cutoffIdx])
+        let sourceTitle = currentThread.title
+        let sourceProjectId = currentThread.projectId ?? activeProjectId
+        let sourceFileChanges = currentThread.fileChanges
+        let sourceLoadedToolGroups = currentThread.loadedToolGroups
+
+        didMutateSessionBeforeLoad = true
+        sessionSwitchGeneration &+= 1
+        if isRunning {
+            cancelRun()
+        } else if pendingRegenerationAnchorID != nil {
+            finalizePendingRegenerationIfNeeded()
+            resetTransientRunTrackingState()
+        } else {
+            resetTransientRunTrackingState()
+        }
+        if !isIncognito && !currentThread.messages.isEmpty {
+            persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
+        }
+
+        cancelActiveReview()
+        clearPendingQuestionsState()
+        reviewFindings = []
+        queuedSteers = []
+        backgroundExecutionNote = nil
+        runStartedAt = nil
+        currentTurnIndex = 0
+        lastErrorKind = nil
+        resetLiveStreamingBuffers()
+        liveText = ""
+        liveThinking = ""
+        liveWritePreview = nil
+
+        let includedUserIDs = Set(sourceMessages.filter { $0.role == .user }.map(\.id))
+        let cutoffTimestamp = sourceMessages.last?.createdAt
+        let matchingFileChanges = sourceFileChanges.filter { fc in
+            if let turnID = fc.turnUserMessageID {
+                return includedUserIDs.contains(turnID)
+            }
+            return cutoffTimestamp.map { fc.timestamp <= $0 } ?? true
+        }
+
+        let baseTitle: String
+        let trimmedTitle = sourceTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedTitle.isEmpty || trimmedTitle == "New Session" {
+            if let firstUser = sourceMessages.first(where: { $0.role == .user }) {
+                baseTitle = Self.deriveSessionTitle(from: firstUser.displayText)
+            } else {
+                baseTitle = "Forked Session"
+            }
+        } else {
+            baseTitle = trimmedTitle
+        }
+        let forkedTitle = baseTitle.hasSuffix(" (Fork)") ? baseTitle : "\(baseTitle) (Fork)"
+
+        var totalInput = 0
+        var totalOutput = 0
+        for message in sourceMessages {
+            if let usage = message.usage {
+                totalInput += max(0, usage.inputTokens)
+                totalOutput += max(0, usage.outputTokens)
+            }
+        }
+
+        let now = Date()
+        currentThread = LCAgentSessionThread(
+            id: UUID(),
+            title: isIncognito ? "Incognito Chat" : forkedTitle,
+            projectId: sourceProjectId,
+            createdAt: now,
+            updatedAt: now,
+            messages: sourceMessages,
+            fileChanges: matchingFileChanges,
+            totalInputTokens: totalInput,
+            totalOutputTokens: totalOutput,
+            lastError: nil,
+            wasInterrupted: false,
+            loadedToolGroups: sourceLoadedToolGroups,
+            turnVariantGroups: [:]
+        )
+
+        if repairUnansweredToolCallsIfNeeded(reason: "Forked before tool execution completed.") {
+            recalculateThreadTokenTotals()
+        }
+
+        phaseText = "Ready"
+        detailText = ""
+        if !isIncognito {
+            persistCurrentThread(saveEvenIfEmpty: true, immediate: true)
+        }
+        refreshStatusSummary()
+    }
+
+    private func finalizePendingRegenerationIfNeeded() {
+        guard let anchorID = pendingRegenerationAnchorID else { return }
+        pendingRegenerationAnchorID = nil
+
+        guard let anchorIdx = currentThread.messages.firstIndex(where: {
+            $0.id == anchorID && $0.role == .user
+        }) else {
+            return
+        }
+        guard var group = currentThread.turnVariantGroups[anchorID] else {
+            return
+        }
+
+        let sliceStart = currentThread.messages.index(after: anchorIdx)
+        var sliceEnd = sliceStart
+        while sliceEnd < currentThread.messages.count && currentThread.messages[sliceEnd].role != .user {
+            sliceEnd += 1
+        }
+        let newSlice = Array(currentThread.messages[sliceStart..<sliceEnd])
+        let newTrailing: [LCAgentMessage]? = sliceEnd < currentThread.messages.count
+            ? Array(currentThread.messages[sliceEnd...])
+            : nil
+
+        var affectedUserIDs: Set<UUID> = [anchorID]
+        if let newTrailing {
+            for msg in newTrailing where msg.role == .user {
+                affectedUserIDs.insert(msg.id)
+            }
+        }
+        let newFileChanges = currentThread.fileChanges.filter { fc in
+            fc.turnUserMessageID.map { affectedUserIDs.contains($0) } ?? false
+        }
+
+        let fallbackRunConfig = activeRunEffectiveConfig ?? config
+        let resolvedModelID = newSlice.last(where: { $0.role == .assistant && $0.modelID != nil })?.modelID
+            ?? fallbackRunConfig.selectedModelID
+        let resolvedProvider = newSlice.last(where: { $0.role == .assistant && $0.provider != nil })?.provider
+            ?? fallbackRunConfig.activeProvider
+
+        // Always append the new attempt (even if zero messages were produced on cancel/failure)
+        // so the prior variant stays preserved and the user can immediately step back via ‹.
+        let newVariant = LCAgentTurnVariant(
+            messages: newSlice,
+            fileChanges: newFileChanges,
+            trailingMessages: newTrailing,
+            modelID: resolvedModelID,
+            provider: resolvedProvider,
+            createdAt: newSlice.first?.createdAt ?? Date()
+        )
+        group.variants.append(newVariant)
+        group.activeIndex = group.variants.count - 1
+        currentThread.turnVariantGroups[anchorID] = group
+    }
+
+    private func resetTransientRunTrackingState() {
+        activeTurnUserMessageID = nil
+        activeRunCheckpointID = nil
+        activeRunEffectiveConfig = nil
     }
 
     func editAndResend(messageID: UUID, newText: String) {
@@ -1857,6 +2263,16 @@ final class LCAgentSessionManager {
             }
         }
 
+        let removedUserIDs = Set(
+            currentThread.messages[idx...].filter { $0.role == .user }.map(\.id)
+        )
+        for removedID in removedUserIDs {
+            currentThread.turnVariantGroups.removeValue(forKey: removedID)
+        }
+        currentThread.fileChanges.removeAll { fc in
+            fc.turnUserMessageID.map { removedUserIDs.contains($0) } ?? false
+        }
+
         currentThread.messages.removeSubrange(idx...)
 
         repairUnansweredToolCallsIfNeeded(
@@ -1875,7 +2291,8 @@ final class LCAgentSessionManager {
             LCAgentMessage(
                 role: .user,
                 blocks: editedBlocks,
-                attachedContextLabels: preservedLabels
+                attachedContextLabels: preservedLabels,
+                wasEdited: true
             )
         )
         recalculateThreadTokenTotals()
@@ -1917,6 +2334,16 @@ final class LCAgentSessionManager {
             }
         }()
 
+        let deletedUserIDs = Set(deletedSlice.filter { $0.role == .user }.map(\.id))
+        for deletedID in deletedUserIDs {
+            currentThread.turnVariantGroups.removeValue(forKey: deletedID)
+        }
+        if !deletedUserIDs.isEmpty {
+            currentThread.fileChanges.removeAll { fc in
+                fc.turnUserMessageID.map { deletedUserIDs.contains($0) } ?? false
+            }
+        }
+
         currentThread.messages.removeSubrange(idx..<endIdx)
 
         if endIdx == originalCount || deletedContainsPendingQuestion || currentThread.messages.isEmpty {
@@ -1929,6 +2356,7 @@ final class LCAgentSessionManager {
             cancelActiveReview()
             reviewFindings = []
             currentThread.fileChanges = []
+            currentThread.turnVariantGroups = [:]
             currentThread.lastError = nil
             currentThread.wasInterrupted = false
             lastErrorKind = nil
@@ -2166,6 +2594,57 @@ final class LCAgentSessionManager {
         projects = LCStudioProjectStore.listProjects()
     }
 
+    func revertTurnCheckpoint(checkpointID: UUID) async throws -> String {
+        guard !isRunning else {
+            throw LCAgentCheckpointError.ioFailed(
+                "Cannot revert a checkpoint while the agent is actively running. Stop the current run first."
+            )
+        }
+
+        var candidateProjectIDs: [String] = []
+        var seenProjectIDs: Set<String> = []
+        func appendCandidate(_ id: String?) {
+            guard let trimmed = id?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  seenProjectIDs.insert(trimmed).inserted else {
+                return
+            }
+            candidateProjectIDs.append(trimmed)
+        }
+
+        appendCandidate(activeProjectId)
+        appendCandidate(currentThread.projectId)
+        for project in projects {
+            appendCandidate(project.id)
+        }
+
+        let initialCandidates = candidateProjectIDs
+        let restored = try await Task.detached(priority: .userInitiated) { () throws -> LCAgentCheckpoint in
+            var allProjectIDs = initialCandidates
+            var seen = Set(initialCandidates)
+            for project in LCStudioProjectStore.listProjects() {
+                if seen.insert(project.id).inserted {
+                    allProjectIDs.append(project.id)
+                }
+            }
+
+            for projectId in allProjectIDs {
+                let checkpoints = LCAgentCheckpointStore.listCheckpoints(projectId: projectId)
+                if let match = checkpoints.first(where: { $0.id == checkpointID }) {
+                    let projectDir = LCStudioProjectStore.projectDirectory(id: match.projectId)
+                    try LCAgentCheckpointStore.restoreCheckpoint(match, to: projectDir)
+                    return match
+                }
+            }
+
+            throw LCAgentCheckpointError.snapshotNotFound(checkpointID.uuidString)
+        }.value
+
+        projects = LCStudioProjectStore.listProjects()
+        refreshStatusSummary()
+        return "Restored checkpoint '\(restored.label)' (\(restored.fileCount) file\(restored.fileCount == 1 ? "" : "s"))."
+    }
+
     // MARK: - Non-Destructive Context Compaction
 
     /// Returns a compacted copy of `messages` ready for provider transmission without
@@ -2274,15 +2753,41 @@ final class LCAgentSessionManager {
     private func startAgentLoop(
         initialToolResults: [LCAgentContentBlock] = [],
         pendingCallsToFinish: [LCAgentToolCall] = [],
-        followUpImages: [LCAgentImageAttachment] = []
+        followUpImages: [LCAgentImageAttachment] = [],
+        overrideModelID: String? = nil
     ) {
         guard !isRunning else { return }
+
+        let isResumingAskUser = !initialToolResults.isEmpty || !pendingCallsToFinish.isEmpty
+        let runConfig: LCAgentProviderConfig
+        if let existing = activeRunEffectiveConfig, isResumingAskUser, overrideModelID == nil {
+            runConfig = existing
+        } else {
+            var effective = config
+            if let rawOverride = overrideModelID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawOverride.isEmpty {
+                effective.selectedModelID = rawOverride
+            }
+            runConfig = effective
+        }
+        activeRunEffectiveConfig = runConfig
+
+        if isResumingAskUser {
+            if activeTurnUserMessageID == nil {
+                activeTurnUserMessageID = pendingRegenerationAnchorID
+                    ?? currentThread.messages.last(where: { $0.role == .user })?.id
+            }
+        } else {
+            activeTurnUserMessageID = pendingRegenerationAnchorID
+                ?? currentThread.messages.last(where: { $0.role == .user })?.id
+            activeRunCheckpointID = nil
+        }
 
         isRunning = true
         activeRunProjectId = activeProjectId
         runStartedAt = Date()
         currentTurnIndex = 0
-        didAutoCheckpointThisRun = false
+        didAutoCheckpointThisRun = isResumingAskUser ? didAutoCheckpointThisRun : false
         currentThread.wasInterrupted = true
         currentThread.lastError = nil
         lastErrorKind = nil
@@ -2291,7 +2796,7 @@ final class LCAgentSessionManager {
         liveThinking = ""
         liveWritePreview = nil
         phaseText = "Thinking…"
-        detailText = config.selectedModelID
+        detailText = runConfig.selectedModelID
         backgroundExecutionNote = nil
         persistCurrentThread(saveEvenIfEmpty: true)
         refreshStatusSummary()
@@ -2300,6 +2805,7 @@ final class LCAgentSessionManager {
         activeRunTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.runAgentLoop(
+                runConfig: runConfig,
                 initialToolResults: initialToolResults,
                 pendingCallsToFinish: pendingCallsToFinish,
                 followUpImages: followUpImages
@@ -2308,6 +2814,7 @@ final class LCAgentSessionManager {
     }
 
     private func runAgentLoop(
+        runConfig: LCAgentProviderConfig,
         initialToolResults: [LCAgentContentBlock],
         pendingCallsToFinish: [LCAgentToolCall],
         followUpImages: [LCAgentImageAttachment] = []
@@ -2353,7 +2860,7 @@ final class LCAgentSessionManager {
                 }
             }
 
-            let maxTurns = max(1, min(config.maxTurns, 100))
+            let maxTurns = max(1, min(runConfig.maxTurns, 100))
             var consecutiveEmptyReplies = 0
 
             for turnIndex in 1...maxTurns {
@@ -2379,15 +2886,17 @@ final class LCAgentSessionManager {
                             )
                         }
                     }
-                    currentThread.messages.append(
-                        LCAgentMessage(role: .user, blocks: steerBlocks)
-                    )
+                    let steerMessage = LCAgentMessage(role: .user, blocks: steerBlocks)
+                    currentThread.messages.append(steerMessage)
+                    if pendingRegenerationAnchorID == nil {
+                        activeTurnUserMessageID = steerMessage.id
+                    }
                     currentThread.updatedAt = Date()
                     persistCurrentThread(saveEvenIfEmpty: true)
                 }
 
                 phaseText = turnIndex == 1 ? "Thinking…" : "Step \(turnIndex)…"
-                detailText = consecutiveEmptyReplies > 0 ? "Empty reply — retrying once…" : config.selectedModelID
+                detailText = consecutiveEmptyReplies > 0 ? "Empty reply — retrying once…" : runConfig.selectedModelID
                 resetLiveStreamingBuffers()
                 liveText = ""
                 liveThinking = ""
@@ -2395,7 +2904,8 @@ final class LCAgentSessionManager {
                 refreshStatusSummary()
                 updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: phaseText)
 
-                let isAppleOnDevice = isAppleOnDeviceMode
+                let isAppleOnDevice = runConfig.activeWireFormat == .appleOnDevice
+                    || runConfig.activeProvider == .appleFoundationModels
                 let activeDumpIDs = LCAgentContextCompactor.extractActiveDumpIDs(from: currentThread.messages)
                 let isDebugStudioActive = DataManager.shared.model.activeDebugManager != nil
                 let autoGroups = LCAgentToolsetRouter.autoPreActivatedGroups(
@@ -2429,7 +2939,7 @@ final class LCAgentSessionManager {
                 let combinedTools = LCAgentToolRegistry.allDefinitions + dynamicMCPTools
                 let toolsToSend = LCAgentToolsetRouter.selectToolsForTurn(
                     allTools: combinedTools,
-                    config: config,
+                    config: runConfig,
                     loadedGroups: currentThread.loadedToolGroups,
                     isAppleOnDevice: isAppleOnDevice
                 )
@@ -2439,15 +2949,16 @@ final class LCAgentSessionManager {
                 let reservedOverheadTokens = Self.estimateTextTokens(systemPrompt) + activeToolsOverhead
                 let apiMessages = Self.compactMessagesForAPI(
                     currentThread.messages,
-                    contextWindow: resolvedContextWindow(),
+                    contextWindow: resolvedContextWindow(for: runConfig),
                     reservedOverheadTokens: reservedOverheadTokens
                 )
 
                 var scannersByToolId: [String: LCPartialToolInputScanner] = [:]
                 var completedBlocks: [LCAgentContentBlock]? = nil
                 var completedUsage = LCAgentTokenUsage()
+                var usedFallbackThisTurn = false
 
-                let fallbackConfig = resolvedFallbackConfigIfReady()
+                let fallbackConfig = resolvedFallbackConfigIfReady(for: runConfig)
                 let fallbackToolsToSend: [LCAgentToolDefinition]? = fallbackConfig.map { fbConfig in
                     LCAgentToolsetRouter.selectToolsForTurn(
                         allTools: combinedTools,
@@ -2457,7 +2968,7 @@ final class LCAgentSessionManager {
                     )
                 }
                 let stream = LCAgentLLMClient.streamTurn(
-                    config: config,
+                    config: runConfig,
                     systemPrompt: systemPrompt,
                     messages: apiMessages,
                     tools: toolsToSend,
@@ -2502,6 +3013,9 @@ final class LCAgentSessionManager {
                     case .retryStatus(let attempt, let delaySeconds, let reason):
                         flushLiveStreamingBuffers(force: true)
                         if attempt <= 0 {
+                            if fallbackConfig != nil {
+                                usedFallbackThisTurn = true
+                            }
                             phaseText = "Using fallback…"
                             detailText = reason
                         } else {
@@ -2539,11 +3053,14 @@ final class LCAgentSessionManager {
                     consecutiveEmptyReplies = 0
                     currentThread.totalInputTokens += max(0, completedUsage.inputTokens)
                     currentThread.totalOutputTokens += max(0, completedUsage.outputTokens)
+                    let effectiveTurnConfig = (usedFallbackThisTurn ? fallbackConfig : nil) ?? runConfig
                     currentThread.messages.append(
                         LCAgentMessage(
                             role: .assistant,
                             blocks: finalBlocks,
-                            usage: completedUsage
+                            usage: completedUsage,
+                            modelID: effectiveTurnConfig.selectedModelID,
+                            provider: effectiveTurnConfig.activeProvider
                         )
                     )
                     currentThread.updatedAt = Date()
@@ -2594,6 +3111,8 @@ final class LCAgentSessionManager {
             }
 
             // Completed cleanly.
+            finalizePendingRegenerationIfNeeded()
+            resetTransientRunTrackingState()
             isRunning = false
             activeRunProjectId = nil
             pendingPartialToolResults = []
@@ -2620,6 +3139,8 @@ final class LCAgentSessionManager {
             // Cancellation is finalized by cancelRun(); just ensure cleanup if cancelled externally.
             resetLiveStreamingBuffers()
             if isRunning {
+                finalizePendingRegenerationIfNeeded()
+                resetTransientRunTrackingState()
                 isRunning = false
                 activeRunProjectId = nil
                 pendingPartialToolResults = []
@@ -2639,6 +3160,8 @@ final class LCAgentSessionManager {
         } catch LCAgentError.cancelled {
             resetLiveStreamingBuffers()
             if isRunning {
+                finalizePendingRegenerationIfNeeded()
+                resetTransientRunTrackingState()
                 isRunning = false
                 activeRunProjectId = nil
                 pendingPartialToolResults = []
@@ -2658,6 +3181,8 @@ final class LCAgentSessionManager {
         } catch {
             flushLiveStreamingBuffers(force: true)
             let scrubbed = LCAgentKeychain.scrubSecrets(from: error.localizedDescription)
+            finalizePendingRegenerationIfNeeded()
+            resetTransientRunTrackingState()
             isRunning = false
             activeRunProjectId = nil
             pendingPartialToolResults = []
@@ -2801,16 +3326,19 @@ final class LCAgentSessionManager {
                 } else {
                     // Take a lazy automatic APFS snapshot right before the first mutating project edit in this run.
                     // Never write automatic checkpoints to disk while Incognito Mode is active.
-                    if config.autoCheckpoint && !isIncognito && !didAutoCheckpointThisRun && Self.isMutatingProjectTool(call.name) {
+                    let activeAutoCheckpoint = (activeRunEffectiveConfig ?? config).autoCheckpoint
+                    if activeAutoCheckpoint && !isIncognito && !didAutoCheckpointThisRun && Self.isMutatingProjectTool(call.name) {
                         let targetProjectId = call.decodedArguments()?["project_id"]?.stringValue ?? activeRunProjectId
                         if let targetProjectId, !targetProjectId.isEmpty {
                             let projectDir = LCStudioProjectStore.projectDirectory(id: targetProjectId)
                             if FileManager.default.fileExists(atPath: projectDir.path) {
-                                _ = try? LCAgentCheckpointStore.createCheckpoint(
+                                if let checkpoint = try? LCAgentCheckpointStore.createCheckpoint(
                                     projectId: targetProjectId,
                                     projectDir: projectDir,
                                     label: "Before Agent Edit"
-                                )
+                                ) {
+                                    activeRunCheckpointID = checkpoint.id
+                                }
                                 didAutoCheckpointThisRun = true
                             }
                         }
@@ -2857,7 +3385,17 @@ final class LCAgentSessionManager {
                 }
 
                 if let fileChange = outcome.fileChange {
-                    currentThread.fileChanges.append(fileChange)
+                    let stampedChange = LCAgentFileChangeSummary(
+                        id: fileChange.id,
+                        filePath: fileChange.filePath,
+                        addedLines: fileChange.addedLines,
+                        removedLines: fileChange.removedLines,
+                        diffPreview: fileChange.diffPreview,
+                        timestamp: fileChange.timestamp,
+                        turnUserMessageID: activeTurnUserMessageID,
+                        checkpointID: activeRunCheckpointID
+                    )
+                    currentThread.fileChanges.append(stampedChange)
                     projects = LCStudioProjectStore.listProjects()
                 }
 
@@ -2937,8 +3475,9 @@ final class LCAgentSessionManager {
         config.activeWireFormat == .appleOnDevice || config.activeProvider == .appleFoundationModels
     }
 
-    private func resolvedFallbackConfigIfReady() -> LCAgentProviderConfig? {
-        guard let candidate = config.resolvedForFallback() else { return nil }
+    private func resolvedFallbackConfigIfReady(for targetConfig: LCAgentProviderConfig? = nil) -> LCAgentProviderConfig? {
+        let baseConfig = targetConfig ?? config
+        guard let candidate = baseConfig.resolvedForFallback() else { return nil }
         guard candidate.activeProvider != .appleFoundationModels,
               candidate.activeWireFormat != .appleOnDevice else {
             return nil
@@ -3208,8 +3747,16 @@ final class LCAgentSessionManager {
         return sections.joined(separator: "\n\n")
     }
 
-    private func resolvedContextWindow() -> Int {
-        activeContextWindow
+    private func resolvedContextWindow(for targetConfig: LCAgentProviderConfig? = nil) -> Int {
+        guard let targetConfig else {
+            return activeContextWindow
+        }
+        let modelID = targetConfig.selectedModelID
+        if let option = availableModels.first(where: { $0.id == modelID })
+            ?? targetConfig.activeProvider.fallbackModels.first(where: { $0.id == modelID }) {
+            return option.contextWindow
+        }
+        return targetConfig.activeProvider.fallbackModels.first?.contextWindow ?? activeContextWindow
     }
 
     private static func makeCleanResponseSnippet(from rawText: String, maxChars: Int = 120) -> String {
@@ -3626,8 +4173,9 @@ final class LCAgentSessionManager {
         updateContinuedTaskPresentation(title: "LiveContainer Agent", subtitle: initialSub)
 
         task.expirationHandler = { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.handleContinuedProcessingExpired()
+            guard let self else { return }
+            _ = Task { @MainActor in
+                self.handleContinuedProcessingExpired()
             }
         }
 

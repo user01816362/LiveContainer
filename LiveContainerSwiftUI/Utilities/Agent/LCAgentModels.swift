@@ -1740,6 +1740,9 @@ struct LCAgentMessage: Identifiable, Codable, Equatable, Sendable {
     let createdAt: Date
     let usage: LCAgentTokenUsage?
     let attachedContextLabels: [String]?
+    let modelID: String?
+    let provider: LCAgentProviderKind?
+    var wasEdited: Bool
 
     init(
         id: UUID = UUID(),
@@ -1747,7 +1750,10 @@ struct LCAgentMessage: Identifiable, Codable, Equatable, Sendable {
         blocks: [LCAgentContentBlock],
         createdAt: Date = Date(),
         usage: LCAgentTokenUsage? = nil,
-        attachedContextLabels: [String]? = nil
+        attachedContextLabels: [String]? = nil,
+        modelID: String? = nil,
+        provider: LCAgentProviderKind? = nil,
+        wasEdited: Bool = false
     ) {
         self.id = id
         self.role = role
@@ -1755,6 +1761,9 @@ struct LCAgentMessage: Identifiable, Codable, Equatable, Sendable {
         self.createdAt = createdAt
         self.usage = usage
         self.attachedContextLabels = attachedContextLabels
+        self.modelID = modelID
+        self.provider = provider
+        self.wasEdited = wasEdited
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1764,6 +1773,9 @@ struct LCAgentMessage: Identifiable, Codable, Equatable, Sendable {
         case createdAt
         case usage
         case attachedContextLabels
+        case modelID
+        case provider
+        case wasEdited
     }
 
     init(from decoder: Decoder) throws {
@@ -1774,6 +1786,9 @@ struct LCAgentMessage: Identifiable, Codable, Equatable, Sendable {
         self.createdAt = try container.decode(Date.self, forKey: .createdAt)
         self.usage = try container.decodeIfPresent(LCAgentTokenUsage.self, forKey: .usage)
         self.attachedContextLabels = try container.decodeIfPresent([String].self, forKey: .attachedContextLabels)
+        self.modelID = try container.decodeIfPresent(String.self, forKey: .modelID)
+        self.provider = try container.decodeIfPresent(LCAgentProviderKind.self, forKey: .provider)
+        self.wasEdited = try container.decodeIfPresent(Bool.self, forKey: .wasEdited) ?? false
     }
 
     var plainText: String {
@@ -1844,6 +1859,8 @@ struct LCAgentFileChangeSummary: Identifiable, Codable, Equatable, Sendable {
     let removedLines: Int
     let diffPreview: String
     let timestamp: Date
+    let turnUserMessageID: UUID?
+    let checkpointID: UUID?
 
     init(
         id: UUID = UUID(),
@@ -1851,7 +1868,9 @@ struct LCAgentFileChangeSummary: Identifiable, Codable, Equatable, Sendable {
         addedLines: Int,
         removedLines: Int,
         diffPreview: String,
-        timestamp: Date = Date()
+        timestamp: Date = Date(),
+        turnUserMessageID: UUID? = nil,
+        checkpointID: UUID? = nil
     ) {
         self.id = id
         self.filePath = filePath
@@ -1859,6 +1878,31 @@ struct LCAgentFileChangeSummary: Identifiable, Codable, Equatable, Sendable {
         self.removedLines = removedLines
         self.diffPreview = diffPreview
         self.timestamp = timestamp
+        self.turnUserMessageID = turnUserMessageID
+        self.checkpointID = checkpointID
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case filePath
+        case addedLines
+        case removedLines
+        case diffPreview
+        case timestamp
+        case turnUserMessageID
+        case checkpointID
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.filePath = try container.decode(String.self, forKey: .filePath)
+        self.addedLines = try container.decode(Int.self, forKey: .addedLines)
+        self.removedLines = try container.decode(Int.self, forKey: .removedLines)
+        self.diffPreview = try container.decode(String.self, forKey: .diffPreview)
+        self.timestamp = try container.decode(Date.self, forKey: .timestamp)
+        self.turnUserMessageID = try container.decodeIfPresent(UUID.self, forKey: .turnUserMessageID)
+        self.checkpointID = try container.decodeIfPresent(UUID.self, forKey: .checkpointID)
     }
 }
 
@@ -1992,6 +2036,84 @@ struct LCAgentSessionSummary: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+struct LCAgentTurnVariant: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    var messages: [LCAgentMessage]
+    var fileChanges: [LCAgentFileChangeSummary]
+    var trailingMessages: [LCAgentMessage]?
+    var modelID: String?
+    var provider: LCAgentProviderKind?
+    let createdAt: Date
+
+    init(
+        id: UUID = UUID(),
+        messages: [LCAgentMessage],
+        fileChanges: [LCAgentFileChangeSummary] = [],
+        trailingMessages: [LCAgentMessage]? = nil,
+        modelID: String? = nil,
+        provider: LCAgentProviderKind? = nil,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.messages = messages
+        self.fileChanges = fileChanges
+        self.trailingMessages = trailingMessages
+        self.modelID = modelID
+        self.provider = provider
+        self.createdAt = createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case messages
+        case fileChanges
+        case trailingMessages
+        case modelID
+        case provider
+        case createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.messages = try container.decodeIfPresent([LCAgentMessage].self, forKey: .messages) ?? []
+        self.fileChanges = try container.decodeIfPresent([LCAgentFileChangeSummary].self, forKey: .fileChanges) ?? []
+        self.trailingMessages = try container.decodeIfPresent([LCAgentMessage].self, forKey: .trailingMessages)
+        self.modelID = try container.decodeIfPresent(String.self, forKey: .modelID)
+        self.provider = try container.decodeIfPresent(LCAgentProviderKind.self, forKey: .provider)
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+    }
+}
+
+struct LCAgentTurnVariantGroup: Codable, Equatable, Sendable {
+    let anchorUserMessageID: UUID
+    var variants: [LCAgentTurnVariant]
+    var activeIndex: Int
+
+    init(
+        anchorUserMessageID: UUID,
+        variants: [LCAgentTurnVariant],
+        activeIndex: Int = 0
+    ) {
+        self.anchorUserMessageID = anchorUserMessageID
+        self.variants = variants
+        self.activeIndex = activeIndex
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case anchorUserMessageID
+        case variants
+        case activeIndex
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.anchorUserMessageID = try container.decode(UUID.self, forKey: .anchorUserMessageID)
+        self.variants = try container.decodeIfPresent([LCAgentTurnVariant].self, forKey: .variants) ?? []
+        self.activeIndex = try container.decodeIfPresent(Int.self, forKey: .activeIndex) ?? 0
+    }
+}
+
 struct LCAgentSessionThread: Identifiable, Codable, Equatable, Sendable {
     let id: UUID
     var title: String
@@ -2005,6 +2127,7 @@ struct LCAgentSessionThread: Identifiable, Codable, Equatable, Sendable {
     var lastError: String?
     var wasInterrupted: Bool
     var loadedToolGroups: Set<LCAgentToolGroup>
+    var turnVariantGroups: [UUID: LCAgentTurnVariantGroup] = [:]
 
     init(
         id: UUID = UUID(),
@@ -2018,7 +2141,8 @@ struct LCAgentSessionThread: Identifiable, Codable, Equatable, Sendable {
         totalOutputTokens: Int = 0,
         lastError: String? = nil,
         wasInterrupted: Bool = false,
-        loadedToolGroups: Set<LCAgentToolGroup> = []
+        loadedToolGroups: Set<LCAgentToolGroup> = [],
+        turnVariantGroups: [UUID: LCAgentTurnVariantGroup] = [:]
     ) {
         self.id = id
         self.title = title
@@ -2032,6 +2156,7 @@ struct LCAgentSessionThread: Identifiable, Codable, Equatable, Sendable {
         self.lastError = lastError
         self.wasInterrupted = wasInterrupted
         self.loadedToolGroups = loadedToolGroups
+        self.turnVariantGroups = turnVariantGroups
     }
 
     enum CodingKeys: String, CodingKey {
@@ -2047,6 +2172,7 @@ struct LCAgentSessionThread: Identifiable, Codable, Equatable, Sendable {
         case lastError
         case wasInterrupted
         case loadedToolGroups
+        case turnVariantGroups
     }
 
     init(from decoder: Decoder) throws {
@@ -2063,6 +2189,7 @@ struct LCAgentSessionThread: Identifiable, Codable, Equatable, Sendable {
         self.lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
         self.wasInterrupted = try container.decodeIfPresent(Bool.self, forKey: .wasInterrupted) ?? false
         self.loadedToolGroups = try container.decodeIfPresent(Set<LCAgentToolGroup>.self, forKey: .loadedToolGroups) ?? []
+        self.turnVariantGroups = try container.decodeIfPresent([UUID: LCAgentTurnVariantGroup].self, forKey: .turnVariantGroups) ?? [:]
     }
 
     var summary: LCAgentSessionSummary {
