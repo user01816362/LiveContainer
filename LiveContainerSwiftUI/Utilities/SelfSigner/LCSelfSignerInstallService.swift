@@ -184,8 +184,8 @@ actor LCSelfSignerInstallService {
                         mainProfile: mainProfile,
                         extensionProfiles: extensionProfilesByKey,
                         targetMainBundleID: app.signedBundleID,
-                        appGroups: appGroups,
-                        stripWatchApps: settings.stripWatchAppsOnSign
+                        stripWatchApps: settings.stripWatchAppsOnSign,
+                        appGroups: appGroups
                     )
                     preparedJobs.append(
                         .fullResign(
@@ -482,8 +482,8 @@ actor LCSelfSignerInstallService {
             mainProfile: mainProfile,
             extensionProfiles: extensionProfiles,
             targetMainBundleID: targetMainBundleID,
-            appGroups: appGroups,
-            stripWatchApps: settings.stripWatchAppsOnSign
+            stripWatchApps: settings.stripWatchAppsOnSign,
+            appGroups: appGroups
         )
 
         // ============================================================
