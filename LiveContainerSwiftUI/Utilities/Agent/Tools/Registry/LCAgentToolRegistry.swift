@@ -42,6 +42,7 @@ enum LCAgentToolRegistry {
     static let allDefinitions: [LCAgentToolDefinition] = (
         coreToolDefinitions + [
         LCAgentToolSpilloverStore.toolDefinition,
+        LCStoreAgentTool.definition,
         LCAgentToolsetRouter.toolDefinition,
         LCAgentFileManagerTools.toolDefinition,
         LCAgentSDKTools.toolDefinition,
@@ -169,6 +170,8 @@ enum LCAgentToolRegistry {
                 content: "Unknown Linux/GitHub tool '\(call.name)'.",
                 isError: true
             )
+        case "store_discover":
+            return await LCStoreAgentTool.execute(args)
         case "account_manage", "signer_manage":
             if let signerOutcome = await LCAgentSignerTools.execute(
                 toolCall: call,

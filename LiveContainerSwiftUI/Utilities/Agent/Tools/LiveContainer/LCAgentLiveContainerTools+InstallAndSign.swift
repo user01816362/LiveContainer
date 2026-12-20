@@ -22,7 +22,10 @@ extension LCAgentLiveContainerTools {
         guard !rawPath.isEmpty else {
             return errorOutcome("Missing required parameter 'path'.")
         }
-        let replaceExisting = args["replace_existing"]?.boolValue ?? true
+        let replaceExisting = args["replace_existing"]?.boolValue ?? false
+        guard !replaceExisting || args["confirm"]?.boolValue == true else {
+            return errorOutcome("Replacing an app requires explicit user approval and confirm=true.")
+        }
 
         let resolvedURL: URL
         switch resolveAllowedLocalArtifactPath(rawPath) {
@@ -93,7 +96,7 @@ extension LCAgentLiveContainerTools {
                     if replaceExisting {
                         return options.first(where: { $0.isReplace }) ?? options.first
                     } else {
-                        return options.first(where: { !$0.isReplace }) ?? options.first
+                        return options.first(where: { !$0.isReplace })
                     }
                 },
                 progressHandler: { fraction, status in

@@ -236,7 +236,8 @@ enum LCAgentLiveContainerTools {
                 inputSchema: schema(
                     properties: [
                         "path": prop("string", "Path to the .ipa, .tipa, or .app bundle (relative to Documents/, StudioProjects/, AppGroup/, or tmp/, or an absolute path inside those sandbox roots)."),
-                        "replace_existing": prop("boolean", "When true (default), replaces an existing installed app with the same bundle ID; when false, installs a separate clone if one already exists.")
+                        "replace_existing": prop("boolean", "Default false installs a separate copy. True replaces an existing app with the same bundle ID and requires confirm=true."),
+                        "confirm": prop("boolean", "Set only after the user explicitly approves replacement.")
                     ],
                     required: ["path"]
                 )

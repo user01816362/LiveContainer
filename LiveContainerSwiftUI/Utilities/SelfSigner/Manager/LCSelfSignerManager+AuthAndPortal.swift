@@ -91,7 +91,14 @@ extension LCSelfSignerManager {
             }
 
             scheduleExpiryReminders()
+            let teamSummary = signedInAccount.selectedTeam.map { "\($0.name) (\($0.kind.displayName))" } ?? team.name
             lastNotice = "Signed in as \(signedInAccount.appleID).\(syncNote)"
+            activeResultBanner = LCResultBannerPayload(
+                style: .success,
+                title: "Signed in as \(signedInAccount.appleID)",
+                detail: syncNote.isEmpty ? teamSummary : "\(teamSummary) • Signing certificate synced",
+                autoDismissAfter: .seconds(4)
+            )
             prefilledSignInAppleID = nil
             isSignInSheetPresented = false
         } catch {

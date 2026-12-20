@@ -13,11 +13,19 @@ struct LCSelfSignerSignInSheet: View {
     @State private var appleID = ""
     @State private var password = ""
     @State private var twoFactorCode = ""
+    @State private var knownTrustedPhones: [LCTwoFactorPhoneOption] = []
+    @State private var twoFactorInFlightMessage: String?
     @State private var isSubmitting = false
     @State private var localError: String?
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable { case appleID, password, twoFactorCode }
+
+    private enum ActiveTwoFactorChannel: Equatable {
+        case trustedDevice
+        case sms(phoneID: String)
+        case voice(phoneID: String)
+    }
 
     var body: some View {
         NavigationStack {
@@ -25,6 +33,8 @@ struct LCSelfSignerSignInSheet: View {
                 VStack(spacing: 18) {
                     if let prompt = signerManager.pendingTwoFactorPrompt {
                         twoFactorContent(for: prompt)
+                    } else if let statusMessage = twoFactorInFlightMessage, isSubmitting {
+                        twoFactorProgressView(message: statusMessage)
                     } else {
                         credentialsContent
                     }
@@ -33,7 +43,7 @@ struct LCSelfSignerSignInSheet: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle(signerManager.pendingTwoFactorPrompt == nil ? "Apple Account" : "Two-Factor Verification")
+            .navigationTitle(isInTwoFactorFlow ? "Two-Factor Verification" : "Apple Account")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -47,22 +57,33 @@ struct LCSelfSignerSignInSheet: View {
             }
             .onChange(of: signerManager.pendingTwoFactorPrompt) { _, newPrompt in
                 twoFactorCode = ""
-                switch newPrompt {
-                case .trustedDeviceCode, .smsCode, .voiceCode:
-                    focusedField = .twoFactorCode
-                default:
-                    break
+                if let newPrompt {
+                    twoFactorInFlightMessage = nil
+                    switch newPrompt {
+                    case .chooseMethod(let phones):
+                        if !phones.isEmpty { knownTrustedPhones = phones }
+                    case .trustedDeviceCode:
+                        focusedField = .twoFactorCode
+                    case .smsCode(let phones, _, _), .voiceCode(let phones, _, _):
+                        if !phones.isEmpty { knownTrustedPhones = phones }
+                        focusedField = .twoFactorCode
+                    }
                 }
             }
             .onDisappear {
                 if signerManager.pendingTwoFactorPrompt != nil {
                     signerManager.submitTwoFactorReply(.cancel)
                 }
+                twoFactorInFlightMessage = nil
                 signerManager.prefilledSignInAppleID = nil
             }
         }
         .tint(.blue)
         .interactiveDismissDisabled(isSubmitting || signerManager.pendingTwoFactorPrompt != nil)
+    }
+
+    private var isInTwoFactorFlow: Bool {
+        signerManager.pendingTwoFactorPrompt != nil || (twoFactorInFlightMessage != nil && isSubmitting)
     }
 
     // MARK: - Credentials Entry
@@ -127,12 +148,14 @@ struct LCSelfSignerSignInSheet: View {
             Button {
                 Task { await performSignIn() }
             } label: {
-                HStack(spacing: 8) {
-                    if isSubmitting { ProgressView().controlSize(.small) }
-                    Text(isSubmitting ? "Signing In…" : "Sign In")
-                        .font(.headline)
-                }
-                .frame(maxWidth: .infinity)
+                LCGlassButtonLabel(
+                    title: isSubmitting ? "Signing In…" : "Sign In",
+                    systemImage: "arrow.right.circle.fill",
+                    prominent: true,
+                    fillsWidth: true,
+                    isBusy: isSubmitting,
+                    font: .headline
+                )
             }
             .buttonStyle(.glassProminent)
             .tint(.blue)
@@ -159,34 +182,64 @@ struct LCSelfSignerSignInSheet: View {
     private func twoFactorContent(for prompt: LCTwoFactorPromptKind) -> some View {
         switch prompt {
         case .chooseMethod(let phones):
-            chooseMethodView(phones: phones)
+            chooseMethodView(phones: phones.isEmpty ? knownTrustedPhones : phones)
         case .trustedDeviceCode(let errorMessage):
             codeEntryView(
                 title: "Enter Verification Code",
                 subtitle: "A 6-digit code was sent to your trusted Apple devices.",
                 errorMessage: errorMessage,
-                phones: [],
-                resendAction: { signerManager.submitTwoFactorReply(.useTrustedDevice) }
+                phones: knownTrustedPhones,
+                currentChannel: .trustedDevice,
+                resendAction: {
+                    submitTwoFactor(.useTrustedDevice, statusMessage: "Requesting trusted device code…")
+                }
             )
         case .smsCode(let phones, let activePhoneID, let errorMessage):
-            let number = phones.first(where: { $0.id == activePhoneID })?.number ?? "your trusted phone"
+            let resolvedPhones = phones.isEmpty ? knownTrustedPhones : phones
+            let number = resolvedPhones.first(where: { $0.id == activePhoneID })?.number ?? "your trusted phone"
             codeEntryView(
                 title: "Enter SMS Code",
                 subtitle: "Enter the 6-digit code sent via text message to \(number).",
                 errorMessage: errorMessage,
-                phones: phones,
-                resendAction: { signerManager.submitTwoFactorReply(.useSMS(phoneID: activePhoneID)) }
+                phones: resolvedPhones,
+                currentChannel: .sms(phoneID: activePhoneID),
+                resendAction: {
+                    submitTwoFactor(.useSMS(phoneID: activePhoneID), statusMessage: "Resending SMS code…")
+                }
             )
         case .voiceCode(let phones, let activePhoneID, let errorMessage):
-            let number = phones.first(where: { $0.id == activePhoneID })?.number ?? "your trusted phone"
+            let resolvedPhones = phones.isEmpty ? knownTrustedPhones : phones
+            let number = resolvedPhones.first(where: { $0.id == activePhoneID })?.number ?? "your trusted phone"
             codeEntryView(
                 title: "Enter Voice Call Code",
                 subtitle: "Enter the 6-digit code delivered by phone call to \(number).",
                 errorMessage: errorMessage,
-                phones: phones,
-                resendAction: { signerManager.submitTwoFactorReply(.useVoice(phoneID: activePhoneID)) }
+                phones: resolvedPhones,
+                currentChannel: .voice(phoneID: activePhoneID),
+                resendAction: {
+                    submitTwoFactor(.useVoice(phoneID: activePhoneID), statusMessage: "Requesting voice call code…")
+                }
             )
         }
+    }
+
+    private func twoFactorProgressView(message: String) -> some View {
+        VStack(spacing: 16) {
+            ProgressView()
+                .controlSize(.large)
+                .tint(.blue)
+
+            Text(message)
+                .font(.headline)
+                .multilineTextAlignment(.center)
+
+            Text("Communicating directly with Apple Account servers…")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 48)
     }
 
     private func chooseMethodView(phones: [LCTwoFactorPhoneOption]) -> some View {
@@ -199,36 +252,88 @@ struct LCSelfSignerSignInSheet: View {
             Text("Choose Verification Method")
                 .font(.title3.weight(.semibold))
 
+            Text("Select where Apple should deliver your 6-digit verification code.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
             GlassEffectContainer(spacing: 10) {
                 VStack(spacing: 10) {
                     Button {
-                        signerManager.submitTwoFactorReply(.useTrustedDevice)
+                        submitTwoFactor(.useTrustedDevice, statusMessage: "Requesting trusted device code…")
                     } label: {
-                        Label("Trusted Apple Device", systemImage: "iphone.radiowaves.left.and.right")
-                            .frame(maxWidth: .infinity)
+                        LCGlassButtonLabel(
+                            title: "Trusted Apple Device",
+                            systemImage: "iphone.radiowaves.left.and.right",
+                            prominent: true,
+                            fillsWidth: true,
+                            font: .headline
+                        )
                     }
                     .buttonStyle(.glassProminent)
                     .tint(.blue)
                     .controlSize(.large)
 
-                    ForEach(phones) { phone in
+                    if phones.isEmpty {
                         Button {
-                            signerManager.submitTwoFactorReply(.useSMS(phoneID: phone.id))
+                            submitTwoFactor(.useSMS(phoneID: "1"), statusMessage: "Sending SMS verification code…")
                         } label: {
-                            Label("SMS — \(phone.number)", systemImage: "message.fill")
-                                .frame(maxWidth: .infinity)
+                            LCGlassButtonLabel(
+                                title: "Send SMS Code",
+                                systemImage: "message.fill",
+                                fillsWidth: true,
+                                font: .headline
+                            )
                         }
                         .buttonStyle(.glass)
                         .controlSize(.large)
 
                         Button {
-                            signerManager.submitTwoFactorReply(.useVoice(phoneID: phone.id))
+                            submitTwoFactor(.useVoice(phoneID: "1"), statusMessage: "Requesting voice call code…")
                         } label: {
-                            Label("Voice Call — \(phone.number)", systemImage: "phone.fill")
-                                .frame(maxWidth: .infinity)
+                            LCGlassButtonLabel(
+                                title: "Voice Call Code",
+                                systemImage: "phone.fill",
+                                fillsWidth: true,
+                                font: .headline
+                            )
                         }
                         .buttonStyle(.glass)
                         .controlSize(.large)
+                    } else {
+                        ForEach(phones) { phone in
+                            Button {
+                                submitTwoFactor(
+                                    .useSMS(phoneID: phone.id),
+                                    statusMessage: "Sending SMS to \(phone.number)…"
+                                )
+                            } label: {
+                                LCGlassButtonLabel(
+                                    title: "SMS — \(phone.number)",
+                                    systemImage: "message.fill",
+                                    fillsWidth: true,
+                                    font: .headline
+                                )
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.large)
+
+                            Button {
+                                submitTwoFactor(
+                                    .useVoice(phoneID: phone.id),
+                                    statusMessage: "Requesting call to \(phone.number)…"
+                                )
+                            } label: {
+                                LCGlassButtonLabel(
+                                    title: "Voice Call — \(phone.number)",
+                                    systemImage: "phone.fill",
+                                    fillsWidth: true,
+                                    font: .headline
+                                )
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.large)
+                        }
                     }
                 }
             }
@@ -240,6 +345,7 @@ struct LCSelfSignerSignInSheet: View {
         subtitle: String,
         errorMessage: String?,
         phones: [LCTwoFactorPhoneOption],
+        currentChannel: ActiveTwoFactorChannel,
         resendAction: @escaping () -> Void
     ) -> some View {
         VStack(spacing: 14) {
@@ -272,11 +378,15 @@ struct LCSelfSignerSignInSheet: View {
 
             Button {
                 guard twoFactorCode.count == 6 else { return }
-                signerManager.submitTwoFactorReply(.code(twoFactorCode))
+                submitTwoFactor(.code(twoFactorCode), statusMessage: "Verifying security code…")
             } label: {
-                Text("Verify Code")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
+                LCGlassButtonLabel(
+                    title: "Verify Code",
+                    systemImage: "checkmark.shield.fill",
+                    prominent: true,
+                    fillsWidth: true,
+                    font: .headline
+                )
             }
             .buttonStyle(.glassProminent)
             .tint(.blue)
@@ -285,34 +395,100 @@ struct LCSelfSignerSignInSheet: View {
 
             GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
-                    Button("Resend Code") {
+                    Button {
                         twoFactorCode = ""
                         resendAction()
+                    } label: {
+                        LCGlassButtonLabel(
+                            title: "Resend Code",
+                            systemImage: "arrow.clockwise",
+                            fillsWidth: true
+                        )
                     }
                     .buttonStyle(.glass)
                     .controlSize(.regular)
 
-                    if !phones.isEmpty {
-                        Menu("Switch Method") {
-                            Button("Trusted Apple Device") {
-                                signerManager.submitTwoFactorReply(.useTrustedDevice)
+                    Menu {
+                        if currentChannel != .trustedDevice {
+                            Button {
+                                submitTwoFactor(
+                                    .useTrustedDevice,
+                                    statusMessage: "Requesting trusted device code…"
+                                )
+                            } label: {
+                                Label("Trusted Apple Device", systemImage: "iphone.radiowaves.left.and.right")
                             }
-                            ForEach(phones) { phone in
-                                Button("SMS to \(phone.number)") {
-                                    signerManager.submitTwoFactorReply(.useSMS(phoneID: phone.id))
+                        }
+
+                        if phones.isEmpty {
+                            if case .sms = currentChannel {
+                                // Already on SMS — user can tap Resend Code.
+                            } else {
+                                Button {
+                                    submitTwoFactor(
+                                        .useSMS(phoneID: "1"),
+                                        statusMessage: "Sending SMS verification code…"
+                                    )
+                                } label: {
+                                    Label("Send SMS Code", systemImage: "message.fill")
                                 }
-                                Button("Voice Call to \(phone.number)") {
-                                    signerManager.submitTwoFactorReply(.useVoice(phoneID: phone.id))
+                            }
+
+                            if case .voice = currentChannel {
+                                // Already on Voice — user can tap Resend Code.
+                            } else {
+                                Button {
+                                    submitTwoFactor(
+                                        .useVoice(phoneID: "1"),
+                                        statusMessage: "Requesting voice call code…"
+                                    )
+                                } label: {
+                                    Label("Voice Call Code", systemImage: "phone.fill")
+                                }
+                            }
+                        } else {
+                            ForEach(phones) { phone in
+                                if currentChannel != .sms(phoneID: phone.id) {
+                                    Button {
+                                        submitTwoFactor(
+                                            .useSMS(phoneID: phone.id),
+                                            statusMessage: "Sending SMS to \(phone.number)…"
+                                        )
+                                    } label: {
+                                        Label("SMS to \(phone.number)", systemImage: "message.fill")
+                                    }
+                                }
+                                if currentChannel != .voice(phoneID: phone.id) {
+                                    Button {
+                                        submitTwoFactor(
+                                            .useVoice(phoneID: phone.id),
+                                            statusMessage: "Requesting call to \(phone.number)…"
+                                        )
+                                    } label: {
+                                        Label("Voice Call to \(phone.number)", systemImage: "phone.fill")
+                                    }
                                 }
                             }
                         }
-                        .buttonStyle(.glass)
-                        .controlSize(.regular)
+                    } label: {
+                        LCGlassButtonLabel(
+                            title: "Switch Method",
+                            systemImage: "arrow.left.arrow.right",
+                            fillsWidth: true
+                        )
                     }
+                    .buttonStyle(.glass)
+                    .controlSize(.regular)
                 }
             }
             .font(.subheadline)
         }
+    }
+
+    private func submitTwoFactor(_ reply: LCTwoFactorUserReply, statusMessage: String) {
+        focusedField = nil
+        twoFactorInFlightMessage = statusMessage
+        signerManager.submitTwoFactorReply(reply)
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -337,8 +513,13 @@ struct LCSelfSignerSignInSheet: View {
         let email = appleID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !email.isEmpty, !password.isEmpty else { return }
         localError = nil
+        knownTrustedPhones = []
+        twoFactorInFlightMessage = nil
         isSubmitting = true
-        defer { isSubmitting = false }
+        defer {
+            twoFactorInFlightMessage = nil
+            isSubmitting = false
+        }
 
         do {
             try await signerManager.signIn(appleID: email, password: password)
@@ -356,6 +537,7 @@ struct LCSelfSignerSignInSheet: View {
     }
 
     private func cancelAndDismiss() {
+        twoFactorInFlightMessage = nil
         if signerManager.pendingTwoFactorPrompt != nil {
             signerManager.submitTwoFactorReply(.cancel)
         }

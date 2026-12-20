@@ -56,6 +56,8 @@ struct AppReplaceOption : Hashable, Sendable {
 struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     @State var didAppear = false
     // ipa choosing stuff
+    @State private var showingStore = false
+    @State private var storeDestination: LCStoreHubView.Destination?
     @State var choosingIPA = false
     @State var choosingIPAForEdit = false
     @State var choosingIPAForSideload = false
@@ -328,6 +330,23 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         sharedModel.isStudioPresented = true
     }
 
+    private func finishStoreSelection() {
+        defer { storeDestination = nil }
+        guard sharedModel.multiLCStatus != 2, let storeDestination else { return }
+        switch storeDestination {
+        case .guest: choosingIPA = true
+        case .device: startDeviceImport()
+        }
+    }
+
+    private func startDeviceImport() {
+        if signerManager.activeAccount == nil {
+            openSelfSignerHub()
+        } else {
+            choosingIPAForSideload = true
+        }
+    }
+
     private func openSelfSignerHub() {
         signerManager.activeHubSection = .overview
         signerManager.isHubPresented = true
@@ -359,6 +378,13 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 LCAgentTopBarButton {
                     openStudioHub()
                 }
+
+                LCTopBarStatusButton(
+                    systemImage: "storefront",
+                    accessibilityLabelText: "Discover",
+                    accessibilityHintText: "Browse the App Store or open a TestFlight invitation.",
+                    largeContentTitle: "Discover"
+                ) { showingStore = true }
 
                 LCSelfSignerTopBarButton {
                     openSelfSignerHub()
@@ -419,11 +445,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                         }
                         Section("Device (Signed)") {
                             Button {
-                                if signerManager.activeAccount == nil {
-                                    openSelfSignerHub()
-                                } else {
-                                    choosingIPAForSideload = true
-                                }
+                                startDeviceImport()
                             } label: {
                                 Label("Sideload IPA to Device", systemImage: "plus.app")
                             }
@@ -629,6 +651,13 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             }
             .sheet(isPresented: $customSortViewPresent) {
                 LCCustomSortView()
+            }
+            .sheet(isPresented: $showingStore, onDismiss: finishStoreSelection) {
+                LCStoreHubView { destination in
+                    storeDestination = destination
+                    showingStore = false
+                }
+                .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: hubPresentedBinding) {
                 LCSelfSignerHubView()
