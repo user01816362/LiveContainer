@@ -34,7 +34,7 @@ enum StoreChecks {
         let query = try LCStoreCatalog.request("رسم & art", country: "US")
         precondition(URLComponents(url: query.url!, resolvingAgainstBaseURL: false)?.queryItems?.first?.value == "رسم & art")
         let page = LCStoreCatalog.App(trackId: 1, trackName: "A", artistName: "B", bundleId: "C",
-                                      version: nil, minimumOsVersion: nil, formattedPrice: nil, artworkUrl100: nil)
+                                      version: nil, minimumOsVersion: nil, price: nil, formattedPrice: nil, artworkUrl100: nil)
         let partial = try LCStoreCatalog.merge(.failure(.limited), .success([page]))
         precondition(partial.partial && partial.apps.count == 1)
         let merged = try LCStoreCatalog.merge(.success([page]), .success([page]))

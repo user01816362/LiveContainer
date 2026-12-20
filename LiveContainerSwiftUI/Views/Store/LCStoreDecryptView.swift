@@ -1,9 +1,8 @@
 //  LCStoreDecryptView.swift
 //  LiveContainerSwiftUI
 //
-//  File-based FairPlay decryption UI. Honest about the prerequisite: a
-//  16-byte credential must already exist; LiveContainer cannot mint one or
-//  download App Store apps on stock iOS.
+//  File-based FairPlay decryption UI. A 16-byte credential must already be
+//  imported; the separate Store download flow cannot mint it.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -12,7 +11,7 @@ import UniformTypeIdentifiers
 final class LCStoreDecryptController: ObservableObject {
     @Published var busy = false
     @Published var fraction: Double = 0
-    @Published var stage = ""
+    @Published var stage: LCStoreDecryptStage = .extracting
     @Published var errorText: String?
     @Published var result: LCStoreDecryptResult?
     @Published var redact = true
@@ -21,9 +20,29 @@ final class LCStoreDecryptController: ObservableObject {
     @Published var showsCredential = false
     @Published var credentialStored = false
 
+    private var ownsSelectedIPA = false
+    private var decryptTask: Task<Void, Never>?
+
     func refreshCredential() {
         credentialStored = LCStoreCredentialStore.hasCredential()
         if !credentialStored { credentialText = "" }
+    }
+
+    func selectIPA(_ url: URL, importedCopy: Bool) {
+        if ownsSelectedIPA, selectedIPA != url, let selectedIPA {
+            try? FileManager.default.removeItem(at: selectedIPA)
+        }
+        selectedIPA = url
+        ownsSelectedIPA = importedCopy
+        result = nil
+        errorText = nil
+    }
+
+    func cleanupSelectedImport() {
+        guard ownsSelectedIPA, let selectedIPA else { return }
+        try? FileManager.default.removeItem(at: selectedIPA)
+        self.selectedIPA = nil
+        ownsSelectedIPA = false
     }
 
     func saveCredentialFromText() {
@@ -75,7 +94,7 @@ final class LCStoreDecryptController: ObservableObject {
         }
         busy = true
         fraction = 0
-        stage = ""
+        stage = .extracting
         errorText = nil
         result = nil
 
@@ -84,33 +103,41 @@ final class LCStoreDecryptController: ObservableObject {
             in: LCPath.docPath.appendingPathComponent("Decrypted", isDirectory: true)
         )
         let options = LCStoreDecryptOptions(redactAccountData: redact)
-        let progress = self
-        Task.detached(priority: .userInitiated) {
+        let controller = self
+        decryptTask = Task.detached(priority: .userInitiated) {
             do {
                 let scoped = source.startAccessingSecurityScopedResource()
                 defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-                let value = try LCStoreDecryptService.decrypt(
+                let value = try await LCStoreDecryptService.decrypt(
                     source: source,
                     destination: output,
                     credentials: credentials,
                     options: options
-                ) { fraction, label in
+                ) { fraction, stage in
                     Task { @MainActor in
-                        progress.fraction = fraction
-                        progress.stage = label
+                        controller.fraction = fraction
+                        controller.stage = stage
                     }
                 }
                 await MainActor.run {
-                    self.result = value
-                    self.busy = false
+                    controller.result = value
+                    controller.busy = false
+                    controller.decryptTask = nil
+                    controller.cleanupSelectedImport()
                 }
             } catch {
                 await MainActor.run {
-                    self.errorText = self.localized(error)
-                    self.busy = false
+                    controller.errorText = error is CancellationError ? nil : controller.localized(error)
+                    controller.busy = false
+                    controller.decryptTask = nil
+                    if error is CancellationError { controller.cleanupSelectedImport() }
                 }
             }
         }
+    }
+
+    func cancel() {
+        decryptTask?.cancel()
     }
 
     private func localized(_ error: Error) -> String {
@@ -122,6 +149,7 @@ final class LCStoreDecryptController: ObservableObject {
 
 struct LCStoreDecryptView: View {
     let installDecrypted: (URL, LCStoreHubView.Destination) -> Void
+    let initialIPA: URL?
     @StateObject private var controller = LCStoreDecryptController()
     @State private var showingIPAImporter = false
     @State private var showingCredentialImporter = false
@@ -192,8 +220,9 @@ struct LCStoreDecryptView: View {
                 .disabled(controller.busy || controller.selectedIPA == nil || !controller.credentialStored)
                 if controller.busy {
                     ProgressView(value: controller.fraction)
-                    Text(controller.stage.isEmpty ? "lc.store.decrypt.working".loc : controller.stage)
+                    Text(controller.stage.localizationKey.loc)
                         .font(.caption).foregroundStyle(.secondary)
+                    Button("lc.store.cancel".loc, role: .cancel) { controller.cancel() }
                 }
                 if let error = controller.errorText {
                     Text(error).foregroundStyle(.red).font(.caption)
@@ -208,6 +237,9 @@ struct LCStoreDecryptView: View {
                         result.bundleIdentifier ?? "—", result.version ?? "—"
                     ))
                     .font(.caption).foregroundStyle(.secondary)
+                    ShareLink(item: result.outputURL) {
+                        Label("lc.store.download.shareDecrypted".loc, systemImage: "square.and.arrow.up")
+                    }
                     Button("lc.store.decrypt.installGuest".loc, systemImage: "square.stack.3d.up") {
                         installDecrypted(result.outputURL, .guest)
                     }
@@ -222,9 +254,7 @@ struct LCStoreDecryptView: View {
         }
         .betterFileImporter(isPresented: $showingIPAImporter, types: [.ipa, .tipa], multiple: false) { urls in
             guard let first = urls.first else { return }
-            controller.selectedIPA = first
-            controller.result = nil
-            controller.errorText = nil
+            controller.selectIPA(first, importedCopy: true)
         } onDismiss: {
             showingIPAImporter = false
         }
@@ -238,6 +268,15 @@ struct LCStoreDecryptView: View {
         } onDismiss: {
             showingCredentialImporter = false
         }
-        .onAppear { controller.refreshCredential() }
+        .onAppear {
+            controller.refreshCredential()
+            if controller.selectedIPA == nil, let initialIPA {
+                controller.selectIPA(initialIPA, importedCopy: false)
+            }
+        }
+        .onDisappear {
+            if controller.busy { controller.cancel() }
+            else { controller.cleanupSelectedImport() }
+        }
     }
 }

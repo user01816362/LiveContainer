@@ -1,10 +1,12 @@
 #import <Foundation/Foundation.h>
+#include <stdint.h>
 
 typedef NS_OPTIONS(NSUInteger, LCArchiveExtractOptions) {
     LCArchiveExtractOptionNone                 = 0,
     LCArchiveExtractOptionSkipUnsafeLinks      = 1 << 0,
     LCArchiveExtractOptionStripLeadingSlashes  = 1 << 1,
     LCArchiveExtractOptionNormalizePermissions = 1 << 2,
+    LCArchiveExtractOptionRejectDuplicatePaths = 1 << 3,
 };
 
 extern int extract(NSString* _Nonnull fileToExtract, NSString* _Nonnull extractionPath, NSProgress* _Nullable progress);
@@ -17,6 +19,18 @@ extern NSString * _Nullable LCExtractArchiveAtPath(
     NSString * _Nonnull fileToExtract,
     NSString * _Nonnull extractionPath,
     LCArchiveExtractOptions options,
+    NSProgress * _Nullable progress
+);
+
+/// Extracts an archive with explicit expansion and entry-count limits. The
+/// limits cover declared entry sizes and streamed data, preventing archive
+/// bombs from exhausting the caller's container.
+extern NSString * _Nullable LCExtractArchiveAtPathWithLimits(
+    NSString * _Nonnull fileToExtract,
+    NSString * _Nonnull extractionPath,
+    LCArchiveExtractOptions options,
+    uint64_t maximumExpandedBytes,
+    uint64_t maximumEntries,
     NSProgress * _Nullable progress
 );
 

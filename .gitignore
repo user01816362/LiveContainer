@@ -10,3 +10,4 @@ apps_nightly.json
 # Local SDKs and docs
 /sdks/
 doc/
+Vendor/LiveContainerStoreAuth/Artifacts/

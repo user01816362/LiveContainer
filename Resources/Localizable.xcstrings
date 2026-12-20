@@ -33154,13 +33154,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "يفك تشفير ملف IPA مشفر على هذا الجهاز باستخدام بيانات اعتماد من 16 بايت تستوردها بنفسك. لا تستطيع LiveContainer إنشاء بيانات الاعتماد أو تنزيل تطبيقات App Store على iOS العادي؛ ولا تتطلب هذه الخطوات جيلبريك أو جهاز Mac."
+            "value" : "يفك تشفير ملف IPA محلي على هذا الجهاز باستخدام اعتماد FairPlay من 16 بايت تستورده. يمكنك تنزيل تطبيقات App Store من قسم App Store بحساب منفصل، لكن تسجيل الدخول لا يوفر اعتماد فك التشفير المطلوب. لا تحتاج هذه الخطوات إلى جيلبريك أو جهاز Mac."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Decrypts an encrypted IPA on this device using a 16-byte credential you import. LiveContainer cannot mint that credential or download App Store apps on stock iOS; none of these steps need a jailbreak or a Mac."
+            "value" : "Decrypts a local IPA on this device using an imported 16-byte FairPlay credential. App Store downloads are available in the App Store section through a separate account; Store sign-in does not provide the decryption credential. No jailbreak or Mac is required."
           }
         }
       }
@@ -33373,6 +33373,36 @@
         }
       }
     },
+    "lc.store.decrypt.stage.extracting" : {
+      "localizations" : {
+        "ar" : { "stringUnit" : { "state" : "translated", "value" : "جارٍ استخراج ملف IPA…" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Extracting IPA…" } }
+      }
+    },
+    "lc.store.decrypt.stage.decrypting" : {
+      "localizations" : {
+        "ar" : { "stringUnit" : { "state" : "translated", "value" : "جارٍ فك تشفير الملفات التنفيذية…" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Decrypting app binaries…" } }
+      }
+    },
+    "lc.store.decrypt.stage.redacting" : {
+      "localizations" : {
+        "ar" : { "stringUnit" : { "state" : "translated", "value" : "جارٍ إزالة بيانات الحساب…" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Removing account metadata…" } }
+      }
+    },
+    "lc.store.decrypt.stage.rebuilding" : {
+      "localizations" : {
+        "ar" : { "stringUnit" : { "state" : "translated", "value" : "جارٍ إنشاء ملف IPA مفكوك التشفير…" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Rebuilding decrypted IPA…" } }
+      }
+    },
+    "lc.store.decrypt.stage.complete" : {
+      "localizations" : {
+        "ar" : { "stringUnit" : { "state" : "translated", "value" : "اكتمل فك التشفير" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Decryption complete" } }
+      }
+    },
     "lc.store.decrypt.resultHeader" : {
       "localizations" : {
         "ar" : {
@@ -33485,6 +33515,22 @@
         }
       }
     },
+      "lc.store.decrypt.error.bundleMismatch": {
+        "localizations": {
+          "en": {
+            "stringUnit": {
+              "state": "translated",
+              "value": "The decrypted IPA bundle ID does not match the selected App Store app."
+            }
+          },
+          "ar": {
+            "stringUnit": {
+              "state": "translated",
+              "value": "معرّف حزمة ملف IPA بعد فك التشفير لا يطابق تطبيق App Store المحدد."
+            }
+          }
+        }
+      },
     "lc.store.decrypt.error.credential" : {
       "localizations" : {
         "ar" : {
@@ -33549,6 +33595,22 @@
         }
       }
     },
+      "lc.store.decrypt.error.redaction": {
+        "localizations": {
+          "en": {
+            "stringUnit": {
+              "state": "translated",
+              "value": "Account data could not be removed from the IPA. No output was exported."
+            }
+          },
+          "ar": {
+            "stringUnit": {
+              "state": "translated",
+              "value": "تعذرت إزالة بيانات الحساب من ملف IPA، ولم يتم تصدير أي ملف."
+            }
+          }
+        }
+      },
     "lc.store.decrypt.error.tooLarge" : {
       "localizations" : {
         "ar" : {
@@ -33794,13 +33856,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "تعذر استخراج ملف IPA: %@"
+            "value" : "تعذر استخراج ملف IPA."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Could not extract the IPA: %@"
+            "value" : "Could not extract the IPA."
           }
         }
       }
@@ -33810,13 +33872,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "تعذر إنشاء ملف IPA: %@"
+            "value" : "تعذر إنشاء ملف IPA مفكوك التشفير."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Could not create the IPA: %@"
+            "value" : "Could not rebuild the decrypted IPA."
           }
         }
       }
@@ -33881,6 +33943,790 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Keychain read failed (%@)."
+          }
+        }
+      }
+    },
+    "lc.store.account.title" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "حساب App Store"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "App Store Account"
+          }
+        }
+      }
+    },
+    "lc.store.account.signIn" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تسجيل الدخول إلى App Store"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign in to App Store"
+          }
+        }
+      }
+    },
+    "lc.store.account.manage" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "إدارة حساب App Store"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Manage App Store Account"
+          }
+        }
+      }
+    },
+    "lc.store.account.identifier" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "حساب Apple"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple Account"
+          }
+        }
+      }
+    },
+    "lc.store.account.password" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "كلمة المرور"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Password"
+          }
+        }
+      }
+    },
+    "lc.store.account.signedIn" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "جلسة App Store محفوظة"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved App Store session"
+          }
+        }
+      }
+    },
+    "lc.store.account.country" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "بلد طلبات المتجر"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Store request country"
+          }
+        }
+      }
+    },
+    "lc.store.account.storefront" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "واجهة المتجر"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Storefront"
+          }
+        }
+      }
+    },
+    "lc.store.account.chooseCountry" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اختر بلدًا"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a country"
+          }
+        }
+      }
+    },
+    "lc.store.account.countryHint" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اختر البلد المرتبط حاليًا بحساب App Store. لن يغيّر ذلك منطقة حساب Apple."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose the country already used by this App Store account. This does not change your Apple Account region."
+          }
+        }
+      }
+    },
+    "lc.store.account.signInFooter" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تُستخدم جلسة App Store المنفصلة هذه للتنزيلات المؤهلة. البلد إعداد للطلبات ولا يغيّر منطقة حساب Apple أو حقوق الشراء. تُستخدم كلمة المرور لتسجيل الدخول فقط ولا تُحفَظ."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This separate App Store session is used for eligible downloads. The country is a request setting; it does not change your Apple Account region or purchase rights. Your password is used only for sign-in and is not saved."
+          }
+        }
+      }
+    },
+      "lc.store.account.retryCleanup": {
+        "localizations": {
+          "en": {
+            "stringUnit": {
+              "state": "translated",
+              "value": "Retry Store sign-out cleanup"
+            }
+          },
+          "ar": {
+            "stringUnit": {
+              "state": "translated",
+              "value": "أعد محاولة مسح بيانات تسجيل الخروج من المتجر"
+            }
+          }
+        }
+      },
+    "lc.store.account.separateSession" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تُحفَظ جلسة App Store منفصلة عن بيانات Self-Signer للمطوّرين. تسجيل الدخول هنا لا يغيّر منطقة حساب Apple أو حقوق الشراء."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This App Store session is stored separately from Self-Signer developer credentials. Signing in here does not change your Apple Account region or purchase rights."
+          }
+        }
+      }
+    },
+    "lc.store.account.signOut" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تسجيل الخروج من App Store"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign out of App Store"
+          }
+        }
+      }
+    },
+    "lc.store.account.signingIn" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "جارٍ تسجيل الدخول…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Signing in…"
+          }
+        }
+      }
+    },
+    "lc.store.account.verification" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "التحقق"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verification"
+          }
+        }
+      }
+    },
+    "lc.store.account.code" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "رمز التحقق المكوّن من ستة أرقام"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Six-digit verification code"
+          }
+        }
+      }
+    },
+    "lc.store.account.verify" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تحقق"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verify"
+          }
+        }
+      }
+    },
+    "lc.store.account.verificationFooter" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "أدخل رمز التحقق المكوّن من ستة أرقام الذي أرسلته Apple إلى جهاز أو هاتف موثوق."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter the six-digit code Apple sent to a trusted device or phone."
+          }
+        }
+      }
+    },
+    "lc.store.account.error.credentials" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "أدخل حساب Apple وكلمة المرور، ثم اختر بلد المتجر المرتبط بالحساب."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter your Apple Account and password, then choose the account's Store country."
+          }
+        }
+      }
+    },
+    "lc.store.account.error.session" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "جلسة App Store المحفوظة غير صالحة. سجّل الدخول مجددًا."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The saved App Store session is invalid. Sign in again."
+          }
+        }
+      }
+    },
+    "lc.store.account.error.keychain" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تعذّر الوصول إلى جلسة App Store بأمان."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not securely access the App Store session."
+          }
+        }
+      }
+    },
+    "lc.store.account.error.signIn" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "فشل تسجيل الدخول إلى App Store."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "App Store sign-in failed."
+          }
+        }
+      }
+    },
+    "lc.store.account.error.signOut" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تعذّر حذف بيانات جلسة App Store المحلية بالكامل. حاول مجددًا."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not remove all local App Store session data. Try again."
+          }
+        }
+      }
+    },
+    "lc.store.account.error.code" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "أدخل رمزًا من ستة أرقام باستخدام الأرقام 0–9."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter the six-digit code using digits 0–9."
+          }
+        }
+      }
+    },
+    "lc.store.download.action" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تنزيل من App Store"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download from App Store"
+          }
+        }
+      }
+    },
+    "lc.store.download.actionHint" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "نزّل الإصدار الحالي المؤهل، ثم حاول فك تشفير FairPlay محليًا."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download the current eligible version, then try local FairPlay decryption."
+          }
+        }
+      }
+    },
+    "lc.store.download.signInToDownload" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "سجّل الدخول للتنزيل"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign in to download"
+          }
+        }
+      }
+    },
+    "lc.store.download.confirm %@" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تنزيل %@ من App Store؟"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download %@ from App Store?"
+          }
+        }
+      }
+    },
+    "lc.store.download.confirmMessage %@ %@" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "سيستخدم ذلك جلسة المتجر المسجّل بها وبلد الطلبات %@ للتطبيق %@. لن يغيّر منطقة حساب Apple. ظهور التطبيق لا يؤكد حقوق الشراء. خيار الترخيص المجاني يتوقف إذا لم يكن السعر صفرًا ولا يحاول شراء تطبيق مدفوع."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This uses the signed-in Store session and the %@ request country for %@. It does not change your Apple Account region. Catalog visibility does not confirm purchase rights. Free-license acquisition stops unless the current price is exactly zero; no paid purchase is attempted."
+          }
+        }
+      }
+    },
+    "lc.store.download.acquireFree" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "الحصول على ترخيص التطبيق المجاني وتنزيله"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Acquire the free license and download"
+          }
+        }
+      }
+    },
+      "lc.store.download.decrypting": {
+        "localizations": {
+          "en": {
+            "stringUnit": {
+              "state": "translated",
+              "value": "Decrypting IPA…"
+            }
+          },
+          "ar": {
+            "stringUnit": {
+              "state": "translated",
+              "value": "جارٍ فك تشفير ملف IPA…"
+            }
+          }
+        }
+      },
+      "lc.store.download.validating": {
+        "localizations": {
+          "en": {
+            "stringUnit": {
+              "state": "translated",
+              "value": "Validating and preparing IPA…"
+            }
+          },
+          "ar": {
+            "stringUnit": {
+              "state": "translated",
+              "value": "جارٍ التحقق من ملف IPA وتجهيزه…"
+            }
+          }
+        }
+      },
+    "lc.store.download.downloading" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "جارٍ تنزيل ملف IPA والتحقق منه…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloading and validating IPA…"
+          }
+        }
+      }
+    },
+    "lc.store.download.errorHeader" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "فشل تنزيل المتجر"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Store download failed"
+          }
+        }
+      }
+    },
+    "lc.store.download.complete" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اكتمل التنزيل"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download complete"
+          }
+        }
+      }
+    },
+    "lc.store.download.app" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "التطبيق"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "App"
+          }
+        }
+      }
+    },
+    "lc.store.download.bundle" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "معرّف الحزمة"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bundle ID"
+          }
+        }
+      }
+    },
+    "lc.store.download.accountCountry" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "بلد طلب المتجر"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Store request country"
+          }
+        }
+      }
+    },
+    "lc.store.download.size" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "حجم التنزيل"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download size"
+          }
+        }
+      }
+    },
+    "lc.store.download.encryptedIPA" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "النسخة الأصلية المشفّرة"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Encrypted original"
+          }
+        }
+      }
+    },
+    "lc.store.download.decrypted" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ملف IPA المفكوك جاهز"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Decrypted IPA ready"
+          }
+        }
+      }
+    },
+    "lc.store.download.version" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "الإصدار"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Version"
+          }
+        }
+      }
+    },
+    "lc.store.download.shareDecrypted" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "مشاركة ملف IPA المفكوك"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share decrypted IPA"
+          }
+        }
+      }
+    },
+    "lc.store.download.needsCredential" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "حُفظ ملف IPA المشفّر. استورد بيانات اعتماد FairPlay مطابقة من App Store في قسم فك التشفير لإنشاء نسخة قابلة للتثبيت."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The encrypted IPA is saved. Import a matching App Store FairPlay credential in Decrypt to make an installable copy."
+          }
+        }
+      }
+    },
+    "lc.store.download.credentialMismatch" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "بيانات اعتماد FairPlay المستوردة لا تطابق ترخيص App Store هذا. حُفظت النسخة الأصلية المشفّرة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The imported FairPlay credential does not match this App Store license. The encrypted original is preserved."
+          }
+        }
+      }
+    },
+    "lc.store.download.decryptFailed %@" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "حُفظ التنزيل، لكن فك التشفير لم يكتمل: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The download is saved, but decryption did not finish: %@"
+          }
+        }
+      }
+    },
+    "lc.store.download.openDecrypt" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "فتح قسم فك التشفير"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Decrypt"
+          }
+        }
+      }
+    },
+    "lc.store.download.preservedOriginal" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يُحفَظ ملف App Store المشفّر في Documents/StoreDownloads. وتُنشأ نسخة مفكوكة منفصلة مع إزالة بيانات الحساب الوصفية افتراضيًا."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The encrypted App Store IPA is kept in Documents/StoreDownloads. A decrypted copy is separate and has account metadata redacted by default."
           }
         }
       }

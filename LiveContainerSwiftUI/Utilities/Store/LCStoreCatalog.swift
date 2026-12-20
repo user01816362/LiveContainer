@@ -8,6 +8,7 @@ enum LCStoreCatalog {
         let bundleId: String
         let version: String?
         let minimumOsVersion: String?
+        let price: Double?
         let formattedPrice: String?
         let artworkUrl100: URL?
         var id: Int { trackId }

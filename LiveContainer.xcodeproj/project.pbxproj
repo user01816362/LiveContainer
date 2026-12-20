@@ -38,6 +38,7 @@
 		B2C3D4E52F9100010070E560 /* IDevice in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100020070E560 /* IDevice */; };
 		B2C3D4E52F9100030070E560 /* SideSign in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100040070E560 /* SideSign */; };
 		B2C3D4E52F9100050070E560 /* AnisetteKit in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100060070E560 /* AnisetteKit */; };
+		F10000000000000000000003 /* AppleAuth in Frameworks */ = {isa = PBXBuildFile; productRef = F10000000000000000000002 /* AppleAuth */; };
 		C3D4E5F630A1000200731D42 /* SelfSignerAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3D4E5F630A1000100731D42 /* SelfSignerAppIntents.swift */; };
 		C3D4E5F630A1000400731D42 /* AppIntents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C3D4E5F630A1000300731D42 /* AppIntents.framework */; };
 /* End PBXBuildFile section */
@@ -351,6 +352,7 @@
 				B2C3D4E52F9100010070E560 /* IDevice in Frameworks */,
 				B2C3D4E52F9100030070E560 /* SideSign in Frameworks */,
 				B2C3D4E52F9100050070E560 /* AnisetteKit in Frameworks */,
+				F10000000000000000000003 /* AppleAuth in Frameworks */,
 				E16D95752E1CD2B90068EB63 /* LiveContainerShared.framework in Frameworks */,
 				174140D62D9C176F00F3F928 /* libarchive.tbd in Frameworks */,
 			);
@@ -577,6 +579,7 @@
 				B2C3D4E52F9100020070E560 /* IDevice */,
 				B2C3D4E52F9100040070E560 /* SideSign */,
 				B2C3D4E52F9100060070E560 /* AnisetteKit */,
+				F10000000000000000000002 /* AppleAuth */,
 			);
 			productName = LiveContainerSwiftUI;
 			productReference = 17413FB52D9C0BAE00F3F928 /* LiveContainerSwiftUI.framework */;
@@ -837,6 +840,7 @@
 				B2C3D4E52F9100100070E560 /* XCLocalSwiftPackageReference "SwiftPackages/IDeviceSPM" */,
 				B2C3D4E52F9100110070E560 /* XCRemoteSwiftPackageReference "SideSign" */,
 				B2C3D4E52F9100120070E560 /* XCRemoteSwiftPackageReference "AnisetteKit" */,
+				F10000000000000000000001 /* XCLocalSwiftPackageReference "Vendor/LiveContainerStoreAuth" */,
 			);
 			preferredProjectObjectVersion = 56;
 			productRefGroup = 17DCE99E2C7067EC00731D42 /* Products */;
@@ -1994,6 +1998,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = SwiftPackages/IDeviceSPM;
 		};
+		F10000000000000000000001 /* XCLocalSwiftPackageReference "Vendor/LiveContainerStoreAuth" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Vendor/LiveContainerStoreAuth;
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCRemoteSwiftPackageReference section */
@@ -2079,6 +2087,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = B2C3D4E52F9100120070E560 /* XCRemoteSwiftPackageReference "AnisetteKit" */;
 			productName = AnisetteKit;
+		};
+		F10000000000000000000002 /* AppleAuth */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F10000000000000000000001 /* XCLocalSwiftPackageReference "Vendor/LiveContainerStoreAuth" */;
+			productName = AppleAuth;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

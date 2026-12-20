@@ -29,6 +29,8 @@ enum LCFairPlayError: LocalizedError, Sendable {
     case aesFailed
     case noEncryptedSlice
     case incompleteDecryption
+    case bundleMismatch
+    case redactionFailed
     case extractionFailed(String)
     case archiveFailed(String)
     case outputExists
@@ -54,6 +56,8 @@ enum LCFairPlayError: LocalizedError, Sendable {
         case .aesFailed: "AES processing failed."
         case .noEncryptedSlice: "No encrypted ARM Mach-O slice was found."
         case .incompleteDecryption: "Encrypted ARM Mach-O slices remain; no IPA was exported."
+        case .bundleMismatch: "The decrypted IPA bundle ID does not match the selected App Store app."
+        case .redactionFailed: "Account data could not be removed from the IPA. No output was exported."
         case .extractionFailed(let detail): "Could not extract the IPA: \(detail)"
         case .archiveFailed(let detail): "Could not create the IPA: \(detail)"
         case .outputExists: "The output must be a different file."
@@ -81,6 +85,8 @@ enum LCFairPlayError: LocalizedError, Sendable {
         case .aesFailed: "lc.store.decrypt.error.aes"
         case .noEncryptedSlice: "lc.store.decrypt.error.noSlice"
         case .incompleteDecryption: "lc.store.decrypt.error.incomplete"
+        case .bundleMismatch: "lc.store.decrypt.error.bundleMismatch"
+        case .redactionFailed: "lc.store.decrypt.error.redaction"
         case .extractionFailed: "lc.store.decrypt.error.extraction"
         case .archiveFailed: "lc.store.decrypt.error.archive"
         case .outputExists: "lc.store.decrypt.error.outputExists"

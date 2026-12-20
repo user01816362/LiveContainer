@@ -78,7 +78,7 @@ enum LCStoreAgentToolDecrypt {
         let options = LCStoreDecryptOptions(redactAccountData: redact)
         do {
             let result = try await Task.detached(priority: .userInitiated) {
-                try LCStoreDecryptService.decrypt(
+                try await LCStoreDecryptService.decrypt(
                     source: source,
                     destination: output,
                     credentials: credentials,
@@ -100,8 +100,8 @@ enum LCStoreAgentToolDecrypt {
     }
 
     private static func localized(_ error: Error) -> String {
-        if let failure = error as? LCFairPlayError { return failure.errorDescription ?? failure.localizationKey }
-        if let failure = error as? LCStoreCredentialError { return failure.errorDescription ?? failure.localizationKey }
+        if let failure = error as? LCFairPlayError { return failure.localizationKey.loc }
+        if let failure = error as? LCStoreCredentialError { return failure.localizationKey.loc }
         return error.localizedDescription
     }
 

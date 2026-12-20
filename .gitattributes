@@ -1,0 +1,3 @@
+# Preserve upstream patch context and license text byte-for-byte.
+Scripts/StoreNative/Upstream/*.patch whitespace=-trailing-space,-blank-at-eof
+Vendor/LiveContainerStoreAuth/Licenses/* whitespace=-trailing-space,-blank-at-eof

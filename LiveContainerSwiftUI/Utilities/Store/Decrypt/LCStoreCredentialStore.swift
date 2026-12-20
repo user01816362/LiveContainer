@@ -35,6 +35,23 @@ enum LCStoreCredentialStore {
     private static let service = "com.kdt.livecontainer.store.fairplay.credential"
     private static let account = "primary"
 
+    private static var accessGroups: [String?] {
+        guard let teamID = LCSharedUtils.teamIdentifier(), !teamID.isEmpty else { return [nil] }
+        return ["\(teamID).com.kdt.livecontainer.host", nil]
+    }
+
+    private static func baseQuery(accessGroup: String?) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
+    }
+
     static func hasCredential() -> Bool { load() != nil }
 
     static func credentials() -> [Data] {
@@ -75,48 +92,53 @@ enum LCStoreCredentialStore {
     @discardableResult
     static func save(_ credential: Data) throws -> Data {
         let value = try validate(credential)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
         let attributes: [String: Any] = [
             kSecValueData as String: value,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]
-        let addStatus = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
-        if addStatus == errSecDuplicateItem {
-            let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-            guard updateStatus == errSecSuccess else {
-                throw LCStoreCredentialError.saveFailed(updateStatus)
+        var lastStatus: OSStatus = errSecMissingEntitlement
+        var saved = false
+        for group in accessGroups {
+            let query = baseQuery(accessGroup: group)
+            let addStatus = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
+            if addStatus == errSecSuccess {
+                saved = true
+                break
             }
-        } else if addStatus != errSecSuccess {
-            throw LCStoreCredentialError.saveFailed(addStatus)
+            if addStatus == errSecDuplicateItem {
+                let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+                if updateStatus == errSecSuccess {
+                    saved = true
+                    break
+                }
+                lastStatus = updateStatus
+            } else {
+                lastStatus = addStatus
+            }
+            if lastStatus != errSecMissingEntitlement { break }
         }
+        guard saved else { throw LCStoreCredentialError.saveFailed(lastStatus) }
         return value
     }
 
     static func load() -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data, data.count == 16 else { return nil }
-        return data
+        for group in accessGroups {
+            var query = baseQuery(accessGroup: group)
+            query[kSecReturnData as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &item)
+            if status == errSecMissingEntitlement || status == errSecItemNotFound { continue }
+            guard status == errSecSuccess, let data = item as? Data, data.count == 16 else { return nil }
+            return data
+        }
+        return nil
     }
 
     static func delete() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        _ = SecItemDelete(query as CFDictionary)
+        for group in accessGroups {
+            _ = SecItemDelete(baseQuery(accessGroup: group) as CFDictionary)
+        }
     }
 
 }

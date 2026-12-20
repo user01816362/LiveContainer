@@ -113,6 +113,10 @@ static int copy_data(
     int64_t totalBytes,
     int64_t *lastReportedUnits,
     CFAbsoluteTime *lastReportTime,
+    uint64_t maximumExpandedBytes,
+    uint64_t *expandedBytes,
+    uint64_t declaredEntrySize,
+    BOOL hasDeclaredEntrySize,
     BOOL *outCancelled,
     NSString **outErrorMessage
 ) {
@@ -140,6 +144,21 @@ static int copy_data(
             }
             return r;
         }
+        if (offset < 0 || (uint64_t)size > UINT64_MAX - (uint64_t)offset) {
+            if (outErrorMessage && !*outErrorMessage) {
+                *outErrorMessage = @"Archive entry has an invalid data offset.";
+            }
+            return ARCHIVE_FAILED;
+        }
+        uint64_t endOffset = (uint64_t)offset + (uint64_t)size;
+        if ((hasDeclaredEntrySize && endOffset > declaredEntrySize) ||
+            endOffset > maximumExpandedBytes ||
+            !expandedBytes || (uint64_t)size > maximumExpandedBytes - *expandedBytes) {
+            if (outErrorMessage && !*outErrorMessage) {
+                *outErrorMessage = @"Archive exceeds the configured expanded-size limit.";
+            }
+            return ARCHIVE_FAILED;
+        }
         la_ssize_t writeResult = archive_write_data_block(aw, buff, size, offset);
         if (writeResult < ARCHIVE_OK) {
             const char *errC = archive_error_string(aw);
@@ -149,14 +168,18 @@ static int copy_data(
             }
             return (int)writeResult;
         }
+        *expandedBytes += (uint64_t)size;
         LCUpdateProgressFromArchive(ar, progress, totalBytes, lastReportedUnits, lastReportTime);
     }
 }
 
-NSString * _Nullable LCExtractArchiveAtPath(
+static NSString * _Nullable LCExtractArchiveAtPathInternal(
     NSString * _Nonnull fileToExtract,
     NSString * _Nonnull extractionPath,
     LCArchiveExtractOptions options,
+    uint64_t maximumExpandedBytes,
+    uint64_t maximumEntries,
+    BOOL enforceLimits,
     NSProgress * _Nullable progress
 ) {
     if (fileToExtract.length == 0 || extractionPath.length == 0) {
@@ -185,6 +208,8 @@ NSString * _Nullable LCExtractArchiveAtPath(
     BOOL skipUnsafeLinks = (options & LCArchiveExtractOptionSkipUnsafeLinks) != 0;
     BOOL stripLeadingSlashes = (options & LCArchiveExtractOptionStripLeadingSlashes) != 0;
     BOOL normalizePermissions = (options & LCArchiveExtractOptionNormalizePermissions) != 0;
+    BOOL rejectDuplicatePaths = (options & LCArchiveExtractOptionRejectDuplicatePaths) != 0;
+    NSMutableSet<NSString *> *seenPaths = rejectDuplicatePaths ? [NSMutableSet set] : nil;
 
     struct stat st;
     int64_t totalBytes = (stat(fileToExtract.fileSystemRepresentation, &st) == 0 && st.st_size > 0) ? (int64_t)st.st_size : 1;
@@ -229,6 +254,9 @@ NSString * _Nullable LCExtractArchiveAtPath(
     struct archive_entry *entry = NULL;
     int64_t lastReportedUnits = 0;
     CFAbsoluteTime lastReportTime = CFAbsoluteTimeGetCurrent();
+    uint64_t entryCount = 0;
+    uint64_t declaredExpandedBytes = 0;
+    uint64_t streamedExpandedBytes = 0;
 
     for (;;) {
         if (progress && progress.isCancelled) {
@@ -249,6 +277,23 @@ NSString * _Nullable LCExtractArchiveAtPath(
                 ? @"This archive uses Zstandard (.zst) compression, which is not supported by iOS system libarchive. Repackage with gzip/xz or import the extracted .dylib/.framework."
                 : [NSString stringWithFormat:@"Failed while reading archive header: %s", readErr ?: "corrupt or unsupported archive format"];
             break;
+        }
+
+        if (enforceLimits) {
+            if (entryCount >= maximumEntries) {
+                errorMessage = @"Archive exceeds the configured entry-count limit.";
+                break;
+            }
+            entryCount++;
+            if (archive_entry_filetype(entry) == AE_IFREG && archive_entry_size_is_set(entry)) {
+                la_int64_t entrySize = archive_entry_size(entry);
+                if (entrySize < 0 || (uint64_t)entrySize > maximumExpandedBytes ||
+                    (uint64_t)entrySize > maximumExpandedBytes - declaredExpandedBytes) {
+                    errorMessage = @"Archive exceeds the configured expanded-size limit.";
+                    break;
+                }
+                declaredExpandedBytes += (uint64_t)entrySize;
+            }
         }
 
         const char *entryPathC = archive_entry_pathname(entry);
@@ -281,6 +326,13 @@ NSString * _Nullable LCExtractArchiveAtPath(
             !LCEnsureExistingAncestorWithinRoot(resolvedDest.stringByDeletingLastPathComponent, canonicalRoot, rootPrefix)) {
             errorMessage = [NSString stringWithFormat:@"Rejected escaping archive path: %s", entryPathC];
             break;
+        }
+        if (seenPaths) {
+            if ([seenPaths containsObject:resolvedDest]) {
+                errorMessage = @"Archive contains duplicate entry paths.";
+                break;
+            }
+            [seenPaths addObject:resolvedDest];
         }
 
         // Validate symlink targets against the entry's directory so relative framework symlinks work
@@ -352,7 +404,12 @@ NSString * _Nullable LCExtractArchiveAtPath(
         if (archive_entry_size(entry) > 0) {
             BOOL cancelled = NO;
             NSString *copyErr = nil;
-            r = copy_data(a, ext, progress, totalBytes, &lastReportedUnits, &lastReportTime, &cancelled, &copyErr);
+            BOOL hasDeclaredSize = archive_entry_size_is_set(entry);
+            uint64_t declaredSize = hasDeclaredSize && archive_entry_size(entry) >= 0
+                ? (uint64_t)archive_entry_size(entry) : maximumExpandedBytes;
+            r = copy_data(a, ext, progress, totalBytes, &lastReportedUnits, &lastReportTime,
+                          maximumExpandedBytes, &streamedExpandedBytes, declaredSize, hasDeclaredSize,
+                          &cancelled, &copyErr);
             if (cancelled) {
                 errorMessage = @"Extraction cancelled.";
                 break;
@@ -386,6 +443,30 @@ NSString * _Nullable LCExtractArchiveAtPath(
     archive_write_free(ext);
 
     return errorMessage;
+}
+
+NSString * _Nullable LCExtractArchiveAtPath(
+    NSString * _Nonnull fileToExtract,
+    NSString * _Nonnull extractionPath,
+    LCArchiveExtractOptions options,
+    NSProgress * _Nullable progress
+) {
+    return LCExtractArchiveAtPathInternal(fileToExtract, extractionPath, options, UINT64_MAX, UINT64_MAX, NO, progress);
+}
+
+NSString * _Nullable LCExtractArchiveAtPathWithLimits(
+    NSString * _Nonnull fileToExtract,
+    NSString * _Nonnull extractionPath,
+    LCArchiveExtractOptions options,
+    uint64_t maximumExpandedBytes,
+    uint64_t maximumEntries,
+    NSProgress * _Nullable progress
+) {
+    if (maximumExpandedBytes == 0 || maximumEntries == 0) {
+        return @"Archive extraction limits must be positive.";
+    }
+    return LCExtractArchiveAtPathInternal(fileToExtract, extractionPath, options,
+                                          maximumExpandedBytes, maximumEntries, YES, progress);
 }
 
 int extract(NSString *fileToExtract, NSString *extractionPath, NSProgress *progress) {

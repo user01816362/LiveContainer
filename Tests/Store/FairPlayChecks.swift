@@ -17,6 +17,11 @@
 
 import Foundation
 
+// Standalone harness shim; production uses the app's Objective-C helper.
+enum LCSharedUtils {
+    static func teamIdentifier() -> String? { nil }
+}
+
 @main
 struct FairPlayChecks {
     static func main() throws {

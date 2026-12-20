@@ -24,13 +24,39 @@ struct LCStoreDecryptResult: Sendable {
     let version: String?
 }
 
+enum LCStoreDecryptStage: Sendable {
+    case extracting
+    case decrypting
+    case redacting
+    case rebuilding
+    case complete
+
+    var localizationKey: String {
+        switch self {
+        case .extracting: "lc.store.decrypt.stage.extracting"
+        case .decrypting: "lc.store.decrypt.stage.decrypting"
+        case .redacting: "lc.store.decrypt.stage.redacting"
+        case .rebuilding: "lc.store.decrypt.stage.rebuilding"
+        case .complete: "lc.store.decrypt.stage.complete"
+        }
+    }
+}
+
+private final class LCStoreDecryptExtractionProgress: @unchecked Sendable {
+    let value = Progress(totalUnitCount: 0)
+    func cancel() { value.cancel() }
+}
+
 enum LCStoreDecryptService {
+    private static let maxArchiveExpandedBytes: UInt64 = 12 * 1024 * 1024 * 1024
+    private static let maxArchiveEntries: UInt64 = 200_000
     private static let maxLicenseBytes = 1 * 1024 * 1024
     private static let maxPageKeyBytes = 32 * 1024 * 1024
     private static let maxMetadataBytes = 16 * 1024 * 1024
     private static let accountMetadataKeys: Set<String> = [
-        "apple-id", "appleid", "username", "playlistname", "firstname", "lastname",
+        "appleid", "username", "playlistname", "firstname", "lastname", "fullname",
         "purchaserid", "downloaderid", "dspersonid", "altdsid", "familyid", "accountinfo",
+        "accountid", "appleaccountid", "ownerid", "buyingaccountid", "purchaseaccountid", "dsid",
     ]
 
     static func outputURL(for source: URL, in directory: URL) -> URL {
@@ -49,8 +75,8 @@ enum LCStoreDecryptService {
         destination: URL,
         credentials: [Data],
         options: LCStoreDecryptOptions = LCStoreDecryptOptions(),
-        onStage: @Sendable (Double, String) -> Void = { _, _ in }
-    ) throws -> LCStoreDecryptResult {
+        onStage: @Sendable (Double, LCStoreDecryptStage) -> Void = { _, _ in }
+    ) async throws -> LCStoreDecryptResult {
         let valid = credentials.filter { $0.count == 16 }
         guard !valid.isEmpty else { throw LCFairPlayError.noCredential }
         guard source.standardizedFileURL != destination.standardizedFileURL else {
@@ -64,19 +90,35 @@ enum LCStoreDecryptService {
             "LCFairPlay-\(UUID().uuidString)", isDirectory: true
         )
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: work.path)
         defer { try? fm.removeItem(at: work) }
         let extracted = work.appendingPathComponent("extracted", isDirectory: true)
         try fm.createDirectory(at: extracted, withIntermediateDirectories: true)
+        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: extracted.path)
         let result = work.appendingPathComponent("result.ipa")
 
-        onStage(0.05, "Extracting \(source.lastPathComponent)…")
-        let extractError = LCExtractArchiveAtPath(
-            source.path,
-            extracted.path,
-            [.skipUnsafeLinks, .stripLeadingSlashes, .normalizePermissions],
-            nil
-        )
-        if let extractError { throw LCFairPlayError.extractionFailed(extractError) }
+        onStage(0.05, .extracting)
+        let extractionProgress = LCStoreDecryptExtractionProgress()
+        let extractError = await withTaskCancellationHandler {
+            LCExtractArchiveAtPathWithLimits(
+                source.path,
+                extracted.path,
+                [.skipUnsafeLinks, .stripLeadingSlashes, .normalizePermissions, .rejectDuplicatePaths],
+                maxArchiveExpandedBytes,
+                maxArchiveEntries,
+                extractionProgress.value
+            )
+        } onCancel: {
+            extractionProgress.cancel()
+        }
+        try Task.checkCancellation()
+        if let extractError {
+            if extractError == "Archive contains duplicate entry paths." {
+                throw LCFairPlayError.duplicatePath
+            }
+            throw LCFairPlayError.extractionFailed(extractError)
+        }
+        try protectTree(at: extracted)
         try Task.checkCancellation()
 
         let relativePaths = (try fm.subpathsOfDirectory(atPath: extracted.path))
@@ -89,7 +131,7 @@ enum LCStoreDecryptService {
         let plans = try licensePlans(relativePaths: relativePaths, extracted: extracted)
         guard !plans.isEmpty else { throw LCFairPlayError.missingLicense }
 
-        onStage(0.25, "Decrypting \(plans.count) executable\(plans.count == 1 ? "" : "s")…")
+        onStage(0.25, .decrypting)
         var changed = 0
         for plan in plans {
             try Task.checkCancellation()
@@ -124,11 +166,15 @@ enum LCStoreDecryptService {
         }
 
         if options.redactAccountData {
-            onStage(0.7, "Removing account data…")
-            try redactAccountData(in: extracted, relativePaths: relativePaths)
+            onStage(0.7, .redacting)
+            do {
+                try redactAccountData(in: extracted, relativePaths: relativePaths)
+            } catch {
+                throw LCFairPlayError.redactionFailed
+            }
         }
 
-        onStage(0.85, "Rebuilding IPA…")
+        onStage(0.85, .rebuilding)
         let zipError = LCCreateZipArchive(result.path, [
             ["sourcePath": extracted.path, "archivePrefix": ""]
         ])
@@ -137,8 +183,23 @@ enum LCStoreDecryptService {
 
         let parent = destination.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: parent.path)
+        var parentValues = URLResourceValues()
+        parentValues.isExcludedFromBackup = true
+        var protectedParent = parent
+        try protectedParent.setResourceValues(parentValues)
+        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: result.path)
         try fm.moveItem(at: result, to: destination)
-        onStage(1, "Done")
+        do {
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var output = destination
+            try output.setResourceValues(values)
+        } catch {
+            try? fm.removeItem(at: destination)
+            throw error
+        }
+        onStage(1, .complete)
         return LCStoreDecryptResult(
             outputURL: destination,
             decryptedSliceCount: changed,
@@ -260,39 +321,71 @@ enum LCStoreDecryptService {
     }
 
     private static func redactAccountData(in root: URL, relativePaths: [String]) throws {
-        for path in relativePaths where path.split(separator: "/").contains(where: {
-            String($0).caseInsensitiveCompare("SC_Info") == .orderedSame
-        }) {
-            try? FileManager.default.removeItem(at: root.appendingPathComponent(path))
-        }
-        for path in relativePaths where path.caseInsensitiveCompare("iTunesMetadata.plist") == .orderedSame {
-            let url = root.appendingPathComponent(path)
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let size = attributes[.size] as? NSNumber,
-                  size.intValue <= maxMetadataBytes,
-                  let data = try? Data(contentsOf: url),
-                  var metadata = try? PropertyListSerialization.propertyList(
-                      from: data, options: [], format: nil
-                  ) as? [String: Any] else { continue }
-            for key in Array(metadata.keys) where accountMetadataKeys.contains(key.lowercased()) {
-                metadata.removeValue(forKey: key)
+        var scInfoDirectories = Set<String>()
+        for path in relativePaths {
+            let components = path.split(separator: "/").map(String.init)
+            if let index = components.firstIndex(where: { $0.caseInsensitiveCompare("SC_Info") == .orderedSame }) {
+                scInfoDirectories.insert(components.prefix(index + 1).joined(separator: "/"))
             }
-            for key in Array(metadata.keys) {
-                guard key.caseInsensitiveCompare("com.apple.iTunesStore.downloadInfo") == .orderedSame,
-                      var download = metadata[key] as? [String: Any] else { continue }
-                for field in Array(download.keys)
-                where field.caseInsensitiveCompare("accountInfo") == .orderedSame {
-                    download.removeValue(forKey: field)
-                }
-                metadata[key] = download
+        }
+        for path in scInfoDirectories {
+            let url = root.appendingPathComponent(path)
+            if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+        }
+        for path in relativePaths where URL(fileURLWithPath: path).lastPathComponent
+            .caseInsensitiveCompare("iTunesMetadata.plist") == .orderedSame {
+            let url = root.appendingPathComponent(path)
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard (attributes[.type] as? FileAttributeType) == .typeRegular,
+                  let size = attributes[.size] as? NSNumber,
+                  size.intValue <= maxMetadataBytes else { throw LCFairPlayError.redactionFailed }
+            let data = try Data(contentsOf: url)
+            guard let metadata = try PropertyListSerialization.propertyList(
+                from: data, options: [], format: nil
+            ) as? [String: Any],
+                  let redacted = redactPropertyList(metadata) as? [String: Any] else {
+                throw LCFairPlayError.redactionFailed
             }
             let format: PropertyListSerialization.PropertyListFormat =
                 data.starts(with: Data("bplist00".utf8)) ? .binary : .xml
-            if let clear = try? PropertyListSerialization.data(
-                fromPropertyList: metadata, format: format, options: 0
-            ) {
-                try clear.write(to: url)
+            let clear = try PropertyListSerialization.data(
+                fromPropertyList: redacted, format: format, options: 0
+            )
+            try clear.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
+        }
+    }
+
+    private static func redactPropertyList(_ value: Any) -> Any {
+        if let dictionary = value as? [String: Any] {
+            var result: [String: Any] = [:]
+            for (key, value) in dictionary {
+                let normalized = key.lowercased().filter { $0.isLetter || $0.isNumber }
+                guard !accountMetadataKeys.contains(normalized) else { continue }
+                result[key] = redactPropertyList(value)
             }
+            return result
+        }
+        if let array = value as? [Any] {
+            return array.map(redactPropertyList)
+        }
+        return value
+    }
+
+    private static func protectTree(at root: URL) throws {
+        let fm = FileManager.default
+        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: root.path)
+        guard let enumerator = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
+        ) else { return }
+        for case let url as URL in enumerator {
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
+            guard values.isSymbolicLink != true,
+                  values.isRegularFile == true || values.isDirectory == true else { continue }
+            try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
         }
     }
 }
