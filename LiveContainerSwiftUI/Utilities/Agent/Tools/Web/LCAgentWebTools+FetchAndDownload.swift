@@ -115,6 +115,9 @@ extension LCAgentWebTools {
             return errorOutcome(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))
         }
 
+        guard !LCStoreCatalog.isStorePage(validatedURL) else {
+            return errorOutcome("Open Apple product and invitation pages through Discover. A file download needs a direct URL.")
+        }
         let scopeRaw = trimmedArg(args, "destination_scope").lowercased()
         let scope = scopeRaw.isEmpty ? "tmp" : scopeRaw
         let rootURL: URL

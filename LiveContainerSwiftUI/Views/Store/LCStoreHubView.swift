@@ -12,6 +12,7 @@ struct LCStoreHubView: View {
     @State private var invite = ""
     @State private var searchID: UUID?
     @State private var apps: [LCStoreCatalog.App] = []
+    @State private var partial = false
     @State private var loading = false
     @State private var error: String?
     @State private var openFailed = false
@@ -19,36 +20,36 @@ struct LCStoreHubView: View {
     var body: some View {
         NavigationStack {
             List {
-                Picker("Source", selection: $beta) {
-                    Text("App Store").tag(false)
-                    Text("TestFlight").tag(true)
+                Picker("lc.store.source".loc, selection: $beta) {
+                    Text("lc.store.appStore".loc).tag(false)
+                    Text("lc.store.testFlight".loc).tag(true)
                 }
                 .pickerStyle(.segmented)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 if beta { invitation } else { catalog }
             }
-            .navigationTitle("Discover")
+            .navigationTitle("lc.store.title".loc)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close", systemImage: "xmark") { dismiss() }
+                    Button("lc.store.close".loc, systemImage: "xmark") { dismiss() }
                 }
                 if !beta {
                     ToolbarItem {
                         Button { pickingRegion = true } label: {
                             Text("\(LCStoreRegionPicker.flag(country)) \(country)")
                         }
-                        .accessibilityLabel("Browse region, \(LCStoreRegionPicker.name(country))")
+                        .accessibilityLabel("lc.store.browseRegion %@".localizeWithFormat(LCStoreRegionPicker.name(country)))
                     }
                 }
             }
             .sheet(isPresented: $pickingRegion) { LCStoreRegionPicker(country: $country) }
-            .alert("Couldn’t open the Apple link", isPresented: $openFailed) {
-                Button("OK", role: .cancel) {}
+            .alert("lc.store.openError".loc, isPresented: $openFailed) {
+                Button("lc.common.ok".loc, role: .cancel) {}
             }
-            .onChange(of: country) { reset(submit: !query.isEmpty) }
-            .onChange(of: query) { reset() }
-            .onChange(of: beta) { reset() }
+            .onChange(of: country) { _, _ in reset(submit: !query.isEmpty) }
+            .onChange(of: query) { _, _ in reset() }
+            .onChange(of: beta) { _, _ in reset() }
             .task(id: searchID) { await load() }
         }
     }
@@ -56,63 +57,72 @@ struct LCStoreHubView: View {
     @ViewBuilder private var catalog: some View {
         Section {
             HStack {
-                TextField("App name, ID or App Store link", text: $query)
+                TextField("lc.store.searchPlaceholder".loc, text: $query)
                     .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
                     .submitLabel(.search)
                     .onSubmit { reset(submit: true) }
-                Button(loading ? "Cancel" : "Search") { reset(submit: !loading) }
+                Button(loading ? "lc.store.cancel".loc : "lc.store.search".loc) { reset(submit: !loading) }
                     .buttonStyle(.borderless)
                     .disabled(query.isEmpty)
             }
         } footer: {
-            Text("Browsing \(LCStoreRegionPicker.name(country)). Purchases and downloads use your App Store account.")
+            Text("lc.store.browsingFooter %@".localizeWithFormat(LCStoreRegionPicker.name(country)))
         }
 
         if loading {
-            ProgressView("Searching…")
+            ProgressView("lc.store.searching".loc)
         } else if let error {
             Section {
                 Text(error)
-                Button("Retry") { reset(submit: true) }
+                Button("lc.store.retry".loc) { reset(submit: true) }
             }
         } else if searchID != nil {
+            if partial {
+                Section {
+                    Text("lc.store.partial".loc)
+                    Button("lc.store.retry".loc) { reset(submit: true) }
+                }
+            }
             if apps.isEmpty {
-                ContentUnavailableView("No results in \(country)", systemImage: "magnifyingglass",
-                                       description: Text("Try another name or region."))
+                ContentUnavailableView("lc.store.noResults %@".localizeWithFormat(country), systemImage: "magnifyingglass",
+                                       description: Text("lc.store.noResultsHint".loc))
             }
             ForEach(apps) { app in
                 Button { open(app.link(in: country)) } label: {
                     LCStoreResultRow(app: app)
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint("Opens the App Store")
+                .accessibilityHint("lc.store.opensAppStore".loc)
             }
         } else {
             Section {
-                Button("Import into LiveContainer", systemImage: "square.stack.3d.up") { importIPA(.guest) }
-                Button("Sign and Install on Device", systemImage: "iphone") { importIPA(.device) }
+                Button("lc.store.importGuest".loc, systemImage: "square.stack.3d.up") { importIPA(.guest) }
+                Button("lc.store.installDevice".loc, systemImage: "iphone") { importIPA(.device) }
             } header: {
-                Text("Have your own IPA?")
+                Text("lc.store.haveIPA".loc)
             } footer: {
-                Text("Import a compatible IPA to run inside LiveContainer, or use Self-Signer for a separate app on this device.")
+                Text("lc.store.importFooter".loc)
             }
         }
     }
 
     private var invitation: some View {
         Section {
-            TextField("https://testflight.apple.com/join/…", text: $invite)
+            TextField("lc.store.invitationPlaceholder".loc, text: $invite)
                 .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
             if let url = LCStoreCatalog.invitation(invite) {
-                Button("Open Invitation", systemImage: "arrow.up.forward.app") { open(url) }
+                Button("lc.store.openInvitation".loc, systemImage: "arrow.up.forward.app") { open(url) }
             } else if !invite.isEmpty {
-                Text("Paste the full public join link from the developer. For a private invitation, open the original email.")
+                Text("lc.store.invitationHelp".loc)
             }
-            Link("Get TestFlight", destination: URL(string: "https://apps.apple.com/app/id899247664")!)
+            Link("lc.store.getTestFlight".loc, destination: URL(string: "https://apps.apple.com/app/id899247664")!)
         } header: {
-            Text("Public invitation")
+            Text("lc.store.publicInvitation".loc)
         } footer: {
-            Text("If you haven’t joined, review the invitation and tap Accept in TestFlight. Apple checks eligibility and available places. If the beta is closed, contact the developer.")
+            Text("lc.store.invitationFooter".loc)
         }
     }
 
@@ -121,6 +131,7 @@ struct LCStoreHubView: View {
     }
 
     private func reset(submit: Bool = false) {
+        partial = false
         apps = []
         error = nil
         loading = submit
@@ -128,15 +139,16 @@ struct LCStoreHubView: View {
     }
 
     private func load() async {
-        guard let id = searchID else { return }
+        guard let id = searchID, !Task.isCancelled else { return }
         defer { if id == searchID { loading = false } }
         do {
             let results = try await LCStoreCatalog.search(query, country: country)
             guard !Task.isCancelled, id == searchID else { return }
-            apps = results
+            apps = results.apps
+            partial = results.partial
         } catch {
             guard !Task.isCancelled, id == searchID else { return }
-            self.error = error.localizedDescription
+            self.error = (error as? LCStoreCatalog.Failure)?.localizationKey.loc ?? error.localizedDescription
         }
     }
 }

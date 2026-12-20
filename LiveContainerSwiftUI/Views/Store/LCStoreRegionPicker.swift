@@ -40,12 +40,12 @@ struct LCStoreRegionPicker: View {
                         .accessibilityAddTraits(country == code ? .isSelected : [])
                     }
                 } header: {
-                    Text("Browsing only. Some regions have no catalog. Your Apple Account stays unchanged.")
+                    Text("lc.store.regionFooter".loc)
                 }
             }
-            .searchable(text: $filter, prompt: "Region or country code")
-            .navigationTitle("Browse Region")
-            .toolbar { Button("Cancel") { dismiss() } }
+            .searchable(text: $filter, prompt: "lc.store.regionSearch".loc)
+            .navigationTitle("lc.store.regionTitle".loc)
+            .toolbar { Button("lc.store.cancel".loc) { dismiss() } }
         }
     }
 }

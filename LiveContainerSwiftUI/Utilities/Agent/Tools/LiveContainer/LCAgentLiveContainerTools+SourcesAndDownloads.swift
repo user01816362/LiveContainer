@@ -459,6 +459,9 @@ extension LCAgentLiveContainerTools {
             guard let url = validateHTTPURL(rawURL) else {
                 return errorOutcome("Provide a valid http:// or https:// 'url' for download_ipa.")
             }
+            guard !LCStoreCatalog.isStorePage(url) else {
+                return errorOutcome("Open Apple product and invitation pages through Discover. A file download needs a direct URL.")
+            }
             let displayName = trimmedArg(args, "display_name")
             let bundleId = trimmedArg(args, "bundle_id")
             let rawSourceURL = trimmedArg(args, "source_url")

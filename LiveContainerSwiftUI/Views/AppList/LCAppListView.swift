@@ -381,9 +381,9 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
 
                 LCTopBarStatusButton(
                     systemImage: "storefront",
-                    accessibilityLabelText: "Discover",
-                    accessibilityHintText: "Browse the App Store or open a TestFlight invitation.",
-                    largeContentTitle: "Discover"
+                    accessibilityLabelText: "lc.store.title".loc,
+                    accessibilityHintText: "lc.store.topBarHint".loc,
+                    largeContentTitle: "lc.store.title".loc
                 ) { showingStore = true }
 
                 LCSelfSignerTopBarButton {
