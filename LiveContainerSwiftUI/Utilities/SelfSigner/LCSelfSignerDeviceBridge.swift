@@ -461,40 +461,51 @@ private final class LCSelfSignerAudioKeepAlive {
 
     private func installObservers() {
         let center = NotificationCenter.default
-        func addObserver(_ name: Notification.Name, _ handler: @escaping @MainActor (LCSelfSignerAudioKeepAlive, Notification) -> Void) {
-            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+        func addSimpleObserver(
+            _ name: Notification.Name,
+            object: Any? = nil,
+            _ handler: @escaping @MainActor (LCSelfSignerAudioKeepAlive) -> Void
+        ) {
+            let token = center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    handler(self, note)
+                    handler(self)
                 }
             }
             observers.append(token)
         }
 
         #if os(iOS)
-        addObserver(AVAudioSession.didBecomeInactiveNotification) { me, note in
+        let deactivatedToken = center.addObserver(
+            forName: AVAudioSession.didBecomeInactiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
             let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
-            if context?.source != .app {
-                me.handleDeactivated()
+            let isExternal = context?.source != .app
+            MainActor.assumeIsolated {
+                guard let self, isExternal else { return }
+                self.handleDeactivated()
             }
         }
-        addObserver(AVAudioSession.resumptionRecommendationNotification) { me, _ in
+        observers.append(deactivatedToken)
+
+        addSimpleObserver(AVAudioSession.resumptionRecommendationNotification) { me in
             me.handleResumptionRecommended()
         }
-        addObserver(AVAudioSession.routeChangeNotification) { me, _ in
+        addSimpleObserver(AVAudioSession.routeChangeNotification) { me in
             me.scheduleResume()
         }
-        addObserver(AVAudioSession.mediaServicesWereResetNotification) { me, _ in
+        addSimpleObserver(AVAudioSession.mediaServicesWereResetNotification) { me in
             me.handleMediaServicesReset()
         }
         #endif
 
-        addObserver(.AVAudioEngineConfigurationChange) { me, note in
-            guard (note.object as? AVAudioEngine) === me.engine else { return }
+        addSimpleObserver(.AVAudioEngineConfigurationChange, object: engine) { me in
             me.scheduleResume()
         }
         #if canImport(UIKit)
-        addObserver(UIApplication.didBecomeActiveNotification) { me, _ in
+        addSimpleObserver(UIApplication.didBecomeActiveNotification) { me in
             me.isInterrupted = false
             me.scheduleResume()
         }
@@ -573,10 +584,11 @@ private final class LCRPPairingBonjourBrowser: NSObject, NetServiceBrowserDelega
     }
 
     nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        nonisolated(unsafe) let foundService = service
         MainActor.assumeIsolated {
-            service.delegate = self
-            resolvingServices.append(service)
-            service.resolve(withTimeout: 1.5)
+            foundService.delegate = self
+            resolvingServices.append(foundService)
+            foundService.resolve(withTimeout: 1.5)
         }
     }
 
@@ -587,9 +599,10 @@ private final class LCRPPairingBonjourBrowser: NSObject, NetServiceBrowserDelega
     }
 
     nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
+        let resolvedPort = sender.port
         MainActor.assumeIsolated {
-            if sender.port > 0 && sender.port <= Int(UInt16.max) {
-                let port = UInt16(sender.port)
+            if resolvedPort > 0 && resolvedPort <= Int(UInt16.max) {
+                let port = UInt16(resolvedPort)
                 if port != 62078 && seenPorts.insert(port).inserted {
                     discoveredPorts.append(port)
                 }
