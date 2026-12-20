@@ -2,12 +2,14 @@ import SwiftUI
 
 struct LCStoreHubView: View {
     enum Destination { case guest, device }
+    enum Source: Int { case appStore, testFlight, decrypt }
     let importIPA: (Destination) -> Void
+    let installDecrypted: (URL, Destination) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @AppStorage("LCStoreBrowseCountry") private var country = LCStoreCatalog.defaultCountry
     @State private var pickingRegion = false
-    @State private var beta = false
+    @State private var source: Source = .appStore
     @State private var query = ""
     @State private var invite = ""
     @State private var searchID: UUID?
@@ -20,21 +22,29 @@ struct LCStoreHubView: View {
     var body: some View {
         NavigationStack {
             List {
-                Picker("lc.store.source".loc, selection: $beta) {
-                    Text("lc.store.appStore".loc).tag(false)
-                    Text("lc.store.testFlight".loc).tag(true)
+                Picker("lc.store.source".loc, selection: $source) {
+                    Text("lc.store.appStore".loc).tag(Source.appStore)
+                    Text("lc.store.testFlight".loc).tag(Source.testFlight)
+                    Text("lc.store.decrypt.short".loc).tag(Source.decrypt)
                 }
                 .pickerStyle(.segmented)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
-                if beta { invitation } else { catalog }
+                switch source {
+                case .testFlight: invitation
+                case .decrypt:
+                    LCStoreDecryptView { url, destination in
+                        installDecrypted(url, destination)
+                    }
+                case .appStore: catalog
+                }
             }
             .navigationTitle("lc.store.title".loc)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("lc.store.close".loc, systemImage: "xmark") { dismiss() }
                 }
-                if !beta {
+                if source == .appStore {
                     ToolbarItem {
                         Button { pickingRegion = true } label: {
                             Text("\(LCStoreRegionPicker.flag(country)) \(country)")
@@ -49,7 +59,7 @@ struct LCStoreHubView: View {
             }
             .onChange(of: country) { _, _ in reset(submit: !query.isEmpty) }
             .onChange(of: query) { _, _ in reset() }
-            .onChange(of: beta) { _, _ in reset() }
+            .onChange(of: source) { _, _ in reset() }
             .task(id: searchID) { await load() }
         }
     }

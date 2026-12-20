@@ -51,7 +51,8 @@ enum LCAgentToolRegistry {
         LCAgentSkillManager.skillsManageToolDefinition,
         LCAgentMemoryManager.agentMemoryToolDefinition,
         LCAgentMemoryManager.agentSessionsToolDefinition
-    ] + LCAgentSelfConfigTools.toolDefinitions
+    ] + LCStoreAgentToolDecrypt.definitions
+      + LCAgentSelfConfigTools.toolDefinitions
       + LCAgentLiveContainerTools.toolDefinitions
       + LCAgentBinaryPatchTools.toolDefinitions
       + LCAgentExtendedAppTools.toolDefinitions
@@ -172,6 +173,8 @@ enum LCAgentToolRegistry {
             )
         case "store_discover":
             return await LCStoreAgentTool.execute(args)
+        case "store_credential_status", "store_decrypt":
+            return await LCStoreAgentToolDecrypt.execute(name: call.name, args: args)
         case "account_manage", "signer_manage":
             if let signerOutcome = await LCAgentSignerTools.execute(
                 toolCall: call,

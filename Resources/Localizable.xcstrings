@@ -33116,6 +33116,775 @@
         }
       }
     }
+,
+    "lc.store.decrypt.short" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "فك التشفير"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Decrypt"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.title" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "فك تشفير ملف IPA محلي"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Decrypt a local IPA"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.footer" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يفك تشفير ملف IPA مشفر على هذا الجهاز باستخدام بيانات اعتماد من 16 بايت تستوردها بنفسك. لا تستطيع LiveContainer إنشاء بيانات الاعتماد أو تنزيل تطبيقات App Store على iOS العادي؛ ولا تتطلب هذه الخطوات جيلبريك أو جهاز Mac."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Decrypts an encrypted IPA on this device using a 16-byte credential you import. LiveContainer cannot mint that credential or download App Store apps on stock iOS; none of these steps need a jailbreak or a Mac."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.selectIPA" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اختر ملف IPA مشفر"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose encrypted IPA"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.selected %@" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "المحدد: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selected: %@"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.credentialHeader" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "بيانات اعتماد FairPlay"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FairPlay credential"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.credentialStored" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تم حفظ بيانات اعتماد FairPlay على هذا الجهاز"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FairPlay credential stored on this device"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.credentialPlaceholder" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "32 حرفًا سداسيًا عشريًا أو الصق من ملف"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "32 hex characters or paste from a file"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.saveCredential" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "حفظ بيانات الاعتماد"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save credential"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.importCredentialFile" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "استيراد ملف بيانات الاعتماد"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Import credential file"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.removeCredential" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "إزالة بيانات الاعتماد"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove credential"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.credentialFooter" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "16 بايتًا بالضبط (32 حرفًا سداسيًا عشريًا). تُحفظ في سلسلة المفاتيح على هذا الجهاز فقط ولا تُرسل إلى الوكيل أو Apple."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exactly 16 bytes (32 hex characters). Stored in the Keychain on this device only and never sent to the Agent or Apple."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.redact" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "إزالة بيانات الحساب"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove account data"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.redactHint" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يزيل SC_Info ومعرّفات المشتري من ملف IPA بعد فك التشفير. لا يزال التطبيق يعمل بعد إعادة التوقيع."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Strips SC_Info and purchaser identifiers from the decrypted IPA. The app still runs after re-signing."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.action" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "فك تشفير IPA"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Decrypt IPA"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.working" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "جارٍ العمل…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Working…"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.resultHeader" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ملف IPA مفكوك التشفير"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Decrypted IPA"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.resultDetail %@ %@" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · الإصدار %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · version %@"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.installGuest" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "التثبيت داخل LiveContainer"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Install in LiveContainer"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.installDevice" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "التوقيع والتثبيت على الجهاز"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign and install on device"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.clear" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "مسح النتيجة"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear result"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.signInThenChoose" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "سجّل الدخول إلى Self-Signer، ثم اختر ملف IPA المفكوك من Documents/Decrypted لتثبيته."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign in to Self-Signer, then choose the decrypted IPA from Documents/Decrypted to install it."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.noIPA" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اختر ملف IPA مشفر أولًا."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose an encrypted IPA first."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.credential" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "استورد بيانات اعتماد FairPlay من 16 بايت أولًا."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Import a 16-byte FairPlay credential first."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.duplicatePath" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يحتوي ملف IPA على مسارات ملفات مكررة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The IPA contains duplicate file paths."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.unsafePath" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يحتوي ملف IPA على مسار ملف غير آمن."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The IPA contains an unsafe file path."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.badSize" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يحتوي ملف IPA على حجم ملف غير صالح."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The IPA contains an invalid file size."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.tooLarge" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "أحد تراخيص أو ملفات التنفيذ في IPA كبير جدًا."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A license or executable in the IPA is too large."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.missingExecutable" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ملف التنفيذ الخاص بسجل SC_Info مفقود."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The executable for an SC_Info record is missing."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.missingLicense" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "لا يحتوي IPA على زوج ترخيص SINF/SUPF مدعوم."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The IPA has no supported SINF/SUPF license pair."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.unsupportedLicense" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "صيغة ترخيص SINF هذه غير مدعومة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This SINF license format is not supported."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.mismatch" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "بيانات الاعتماد لا تطابق ترخيص هذا الملف."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The credential does not match this IPA's license."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.unsupportedSUPF" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "صيغة مفاتيح صفحات SUPF هذه غير مدعومة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This SUPF page-key format is not supported."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.missingPageKeys" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "سجل SUPF يفتقد مفاتيح الصفحات."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The SUPF record is missing page keys."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.unsupportedSUPP" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "صيغة مفاتيح صفحات SUPP هذه غير مدعومة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This SUPP page-key format is not supported."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.unsupportedMachO" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "صيغة Mach-O هذه غير مدعومة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This Mach-O format is not supported."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.invalidMachO" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "شريحة Mach-O غير صالحة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The Mach-O slice is invalid."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.encryptionRange" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "نطاق التشفير في Mach-O غير مدعوم."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The Mach-O encryption range is not supported."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.crc" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "فشل فحص CRC لملف IPA."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The IPA failed its CRC check."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.aes" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "فشلت معالجة AES."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "AES processing failed."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.incomplete" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "بقيت شرائح ARM Mach-O مشفرة؛ لم يتم تصدير ملف IPA."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Encrypted ARM Mach-O slices remain; no IPA was exported."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.noSlice" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "لم يتم العثور على شريحة ARM Mach-O مشفرة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No encrypted ARM Mach-O slice was found."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.extraction" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تعذر استخراج ملف IPA: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not extract the IPA: %@"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.archive" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تعذر إنشاء ملف IPA: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not create the IPA: %@"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.outputExists" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يجب أن يكون ملف الإخراج مختلفًا."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The output must be a different file."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.credentialFormat" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يجب أن تكون بيانات الاعتماد 16 بايتًا بالضبط أو 32 حرفًا سداسي عشري."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A credential must be exactly 16 bytes, or 32 hexadecimal characters."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.keychainSave" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "فشل الحفظ في سلسلة المفاتيح (%@)."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keychain save failed (%@)."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.keychainLoad" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "فشلت القراءة من سلسلة المفاتيح (%@)."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keychain read failed (%@)."
+          }
+        }
+      }
+    }
   },
   "version" : "1.0"
 }

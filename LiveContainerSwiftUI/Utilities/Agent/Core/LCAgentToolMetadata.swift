@@ -19,6 +19,8 @@ enum LCAgentToolMetadata {
     private static let table: [String: Classification] = [
         // MARK: Core Tools (always loaded eagerly)
         "store_discover": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
+        "store_credential_status": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
+        "store_decrypt": Classification(executionMode: .serialMutating, group: .appOpsContainers, deferLoading: true),
         "ask_user": Classification(executionMode: .interactive, group: .core, deferLoading: false),
         "read_tool_output": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "load_toolset": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),

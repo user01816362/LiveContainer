@@ -656,6 +656,27 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 LCStoreHubView { destination in
                     storeDestination = destination
                     showingStore = false
+                } installDecrypted: { url, destination in
+                    showingStore = false
+                    switch destination {
+                    case .guest:
+                        Task { await startInstallApp(url, forceEdit: false) }
+                    case .device:
+                        if signerManager.activeAccount == nil {
+                            openSelfSignerHub()
+                            signerManager.lastError = "lc.store.decrypt.signInThenChoose".loc
+                        } else {
+                            Task {
+                                signerManager.activeHubSection = .overview
+                                signerManager.isHubPresented = true
+                                do {
+                                    _ = try await signerManager.sideloadIPA(from: url)
+                                } catch {
+                                    // Error is scrubbed and recorded by LCSelfSignerManager.handleOperationError(_:).
+                                }
+                            }
+                        }
+                    }
                 }
                 .presentationDragIndicator(.visible)
             }
