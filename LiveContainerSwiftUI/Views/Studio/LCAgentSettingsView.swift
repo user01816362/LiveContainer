@@ -53,6 +53,27 @@ struct LCAgentSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if manager.isIncognito {
+                    Section {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "eye.slash.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.purple)
+                                .padding(.top, 2)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Incognito Mode Active")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Chat history, tool spillover artifacts, and automatic checkpoints are paused from disk persistence until you exit Incognito Mode.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
                 LCAgentProviderPickerSection(
                     activeProvider: $draftConfig.activeProvider,
                     wireFormatName: draftConfig.activeWireFormat.displayName
@@ -164,6 +185,8 @@ struct LCAgentSettingsView: View {
                 if draftConfig.activeProvider == .openAI {
                     LCAgentOpenAIOptionsSection(
                         useResponsesAPI: $draftConfig.openAIUseResponsesAPI,
+                        isResponsesOnlyModel: LCAgentProviderConfig.isOpenAIResponsesOnlyModel(displayedActiveModelID),
+                        selectedModelID: displayedActiveModelID,
                         organization: $draftConfig.openAIOrganization,
                         project: $draftConfig.openAIProject
                     )
@@ -187,6 +210,7 @@ struct LCAgentSettingsView: View {
                     activeModelDisplayID: displayedActiveModelID,
                     customModelIDDraft: $customModelIDDraft,
                     defaultModelPlaceholder: draftConfig.activeProvider.defaultModelID,
+                    isAppleOnDevice: draftConfig.activeProvider == .appleFoundationModels,
                     isLoadingModels: manager.isLoadingModels,
                     isUsingFallbackModels: manager.isUsingFallbackModels,
                     availableModelCount: resolvedModels.count,
@@ -208,8 +232,11 @@ struct LCAgentSettingsView: View {
                 )
 
                 LCAgentFallbackModelSection(
+                    primaryProvider: draftConfig.activeProvider,
+                    primaryModelID: displayedActiveModelID,
                     fallbackProvider: $draftConfig.fallbackProvider,
                     fallbackModelId: $draftConfig.fallbackModelId,
+                    fallbackProviderHasCredentials: fallbackProviderHasCredentials,
                     availableModels: resolvedFallbackModels,
                     onPersist: {
                         manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
@@ -217,6 +244,9 @@ struct LCAgentSettingsView: View {
                 )
 
                 LCAgentBehaviorSettingsSection(
+                    activeProvider: draftConfig.activeProvider,
+                    selectedModelID: displayedActiveModelID,
+                    isIncognito: manager.isIncognito,
                     enableThinking: $draftConfig.enableThinking,
                     reasoningEffort: $draftConfig.reasoningEffort,
                     autoCheckpoint: $draftConfig.autoCheckpoint,
@@ -432,9 +462,49 @@ struct LCAgentSettingsView: View {
     }
 
     private var resolvedFallbackModels: [LCAgentModelOption] {
-        let provider = draftConfig.fallbackProvider ?? draftConfig.activeProvider
+        guard let provider = draftConfig.fallbackProvider ?? (draftConfig.activeProvider == .appleFoundationModels ? nil : draftConfig.activeProvider) else {
+            return []
+        }
         let fetched = manager.availableModels.filter { $0.provider == provider }
         return fetched.isEmpty ? provider.fallbackModels : fetched
+    }
+
+    private var fallbackProviderHasCredentials: Bool {
+        let targetProvider: LCAgentProviderKind? = draftConfig.fallbackProvider
+            ?? (draftConfig.activeProvider == .appleFoundationModels ? nil : draftConfig.activeProvider)
+        guard let targetProvider else { return true }
+        if targetProvider == draftConfig.activeProvider {
+            switch targetProvider {
+            case .appleFoundationModels:
+                return true
+            case .awsBedrock:
+                if draftConfig.awsAuthMode == .awsSigV4 {
+                    let hasLiveAWS = !LCAgentKeychain.sanitizeSecret(awsAccessKeyIDInput).isEmpty
+                        && !LCAgentKeychain.sanitizeSecret(awsSecretAccessKeyInput).isEmpty
+                    return hasStoredAWSCredentials || hasLiveAWS
+                }
+                return hasStoredKey || !LCAgentKeychain.sanitizeSecret(apiKeyInput).isEmpty
+            case .azureOpenAI:
+                let hasEndpoint = !draftConfig.azureEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                return hasEndpoint && (hasStoredKey || !LCAgentKeychain.sanitizeSecret(apiKeyInput).isEmpty)
+            case .custom:
+                switch draftConfig.customAuthMode {
+                case .none:
+                    return true
+                case .oauthPKCE:
+                    return hasStoredOAuthToken
+                case .bearer, .xAPIKey, .customHeader:
+                    return !draftConfig.customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || hasStoredKey
+                        || !LCAgentKeychain.sanitizeSecret(apiKeyInput).isEmpty
+                case .awsSigV4:
+                    return hasStoredAWSCredentials
+                }
+            case .anthropic, .openAI, .gemini, .deepSeek, .openRouter, .xAI, .groq, .mistral:
+                return hasStoredKey || !LCAgentKeychain.sanitizeSecret(apiKeyInput).isEmpty
+            }
+        }
+        return manager.hasCredentials(for: targetProvider)
     }
 
     private var clearKeyDialogTitle: String {
@@ -1725,6 +1795,8 @@ private struct LCAgentAzureOpenAISection: View {
 
 private struct LCAgentOpenAIOptionsSection: View {
     @Binding var useResponsesAPI: Bool
+    let isResponsesOnlyModel: Bool
+    let selectedModelID: String
     @Binding var organization: String
     @Binding var project: String
 
@@ -1735,9 +1807,29 @@ private struct LCAgentOpenAIOptionsSection: View {
             || !project.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var effectiveUseResponsesBinding: Binding<Bool> {
+        Binding(
+            get: { isResponsesOnlyModel ? true : useResponsesAPI },
+            set: { newValue in
+                guard !isResponsesOnlyModel else { return }
+                useResponsesAPI = newValue
+            }
+        )
+    }
+
     var body: some View {
         Section {
-            Toggle("Use Responses API (/v1/responses)", isOn: $useResponsesAPI)
+            Toggle("Use Responses API (/v1/responses)", isOn: effectiveUseResponsesBinding)
+                .disabled(isResponsesOnlyModel)
+
+            if isResponsesOnlyModel {
+                Label(
+                    "Locked ON for \(selectedModelID) — this model only supports the OpenAI Responses API (/v1/responses).",
+                    systemImage: "lock.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
 
             DisclosureGroup(isExpanded: $showOrgProject) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -2036,6 +2128,13 @@ private struct LCAgentAppleOnDeviceSection: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
+            Label(
+                "Tool-calling (file edits, builds, terminal, and MCP tools) requires a cloud provider. Apple Foundation Models runs in chat-only mode.",
+                systemImage: "exclamationmark.triangle.fill"
+            )
+            .font(.caption)
+            .foregroundStyle(.orange)
+
             Button(action: onTestConnection) {
                 HStack(spacing: 8) {
                     if isTestingConnection {
@@ -2070,6 +2169,7 @@ private struct LCAgentModelSelectionSection: View {
     let activeModelDisplayID: String
     @Binding var customModelIDDraft: String
     let defaultModelPlaceholder: String
+    let isAppleOnDevice: Bool
     let isLoadingModels: Bool
     let isUsingFallbackModels: Bool
     let availableModelCount: Int
@@ -2093,6 +2193,8 @@ private struct LCAgentModelSelectionSection: View {
                     if isLoadingModels {
                         ProgressView()
                             .controlSize(.small)
+                    } else if isAppleOnDevice {
+                        LCAgentBadgePill("System Managed", tint: .secondary)
                     } else {
                         if isUsingFallbackModels {
                             LCAgentBadgePill("Defaults (\(availableModelCount))", tint: .orange)
@@ -2110,6 +2212,7 @@ private struct LCAgentModelSelectionSection: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(isAppleOnDevice)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("Custom ID")
@@ -2120,17 +2223,28 @@ private struct LCAgentModelSelectionSection: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.subheadline.monospaced())
+                    .disabled(isAppleOnDevice)
                     .accessibilityLabel("Custom Model ID")
+
+                if isAppleOnDevice {
+                    Text("Custom model IDs are unavailable for Apple Foundation Models; the system-managed on-device model is always used.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Button(action: onRefreshModels) {
                 Label("Refresh Model Catalog", systemImage: "arrow.clockwise")
             }
-            .disabled(isLoadingModels)
+            .disabled(isLoadingModels || isAppleOnDevice)
         } header: {
             Text("Model")
         } footer: {
-            Text("Leave Custom ID blank to fall back to the provider's default model, or browse live models above.")
+            Text(
+                isAppleOnDevice
+                    ? "Apple Foundation Models uses the on-device system model provided by iOS."
+                    : "Leave Custom ID blank to fall back to the provider's default model, or browse live models above."
+            )
         }
     }
 }
@@ -2138,8 +2252,11 @@ private struct LCAgentModelSelectionSection: View {
 // MARK: - Fallback Model Section
 
 private struct LCAgentFallbackModelSection: View {
+    let primaryProvider: LCAgentProviderKind
+    let primaryModelID: String
     @Binding var fallbackProvider: LCAgentProviderKind?
     @Binding var fallbackModelId: String
+    let fallbackProviderHasCredentials: Bool
     let availableModels: [LCAgentModelOption]
     let onPersist: () -> Void
 
@@ -2147,11 +2264,42 @@ private struct LCAgentFallbackModelSection: View {
         fallbackModelId.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var isApplePrimary: Bool {
+        primaryProvider == .appleFoundationModels
+    }
+
+    private var effectiveFallbackProvider: LCAgentProviderKind? {
+        if let explicit = fallbackProvider {
+            return explicit
+        }
+        return isApplePrimary ? nil : primaryProvider
+    }
+
+    private var isRedundantFallback: Bool {
+        guard !trimmedModelID.isEmpty, let targetProvider = effectiveFallbackProvider else {
+            return false
+        }
+        let trimmedPrimary = primaryModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return targetProvider == primaryProvider
+            && trimmedModelID.caseInsensitiveCompare(trimmedPrimary) == .orderedSame
+    }
+
+    private var isMissingFallbackCredentials: Bool {
+        guard let targetProvider = effectiveFallbackProvider else { return false }
+        guard !trimmedModelID.isEmpty || fallbackProvider != nil else { return false }
+        return !fallbackProviderHasCredentials
+    }
+
     var body: some View {
         Section {
             Picker("Provider", selection: $fallbackProvider) {
-                Text("Same as primary")
-                    .tag(Optional<LCAgentProviderKind>.none)
+                if isApplePrimary {
+                    Text("None (Select a cloud provider)")
+                        .tag(Optional<LCAgentProviderKind>.none)
+                } else {
+                    Text("Same as primary")
+                        .tag(Optional<LCAgentProviderKind>.none)
+                }
                 ForEach(LCAgentProviderKind.allCases.filter { $0 != .appleFoundationModels }) { provider in
                     Label(provider.displayName, systemImage: provider.systemImage)
                         .tag(Optional(provider))
@@ -2163,11 +2311,15 @@ private struct LCAgentFallbackModelSection: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
-                    TextField("Model ID (optional)", text: $fallbackModelId)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .font(.subheadline.monospaced())
-                        .accessibilityLabel("Fallback Model ID")
+                    TextField(
+                        isApplePrimary && fallbackProvider == nil ? "Select a cloud provider above" : "Model ID (optional)",
+                        text: $fallbackModelId
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.subheadline.monospaced())
+                    .disabled(isApplePrimary && fallbackProvider == nil)
+                    .accessibilityLabel("Fallback Model ID")
 
                     if !availableModels.isEmpty {
                         Menu("Pick") {
@@ -2187,6 +2339,7 @@ private struct LCAgentFallbackModelSection: View {
                         .font(.subheadline.weight(.medium))
                         .buttonStyle(.borderless)
                         .frame(minHeight: 36)
+                        .disabled(isApplePrimary && fallbackProvider == nil)
                     }
 
                     if !trimmedModelID.isEmpty {
@@ -2200,6 +2353,30 @@ private struct LCAgentFallbackModelSection: View {
                         .frame(minHeight: 36)
                     }
                 }
+            }
+
+            if isApplePrimary && fallbackProvider == nil {
+                Text("Apple Foundation Models cannot be used as a fallback provider. Choose a cloud provider above to enable automatic failover.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if isRedundantFallback {
+                Label(
+                    "Fallback matches the primary provider and model (\(primaryProvider.displayName) · \(trimmedModelID)), so automatic failover will not trigger.",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+            }
+
+            if isMissingFallbackCredentials, let targetProvider = effectiveFallbackProvider {
+                Label(
+                    "Missing API credentials for \(targetProvider.displayName). Configure credentials for \(targetProvider.displayName) before failover can succeed.",
+                    systemImage: "key.slash.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
             }
         } header: {
             Text("Fallback Model")
@@ -2438,15 +2615,42 @@ private struct LCAgentModelPickerSheet: View {
 // MARK: - Behavior & Safety Controls Section
 
 private struct LCAgentBehaviorSettingsSection: View {
+    let activeProvider: LCAgentProviderKind
+    let selectedModelID: String
+    let isIncognito: Bool
     @Binding var enableThinking: Bool
     @Binding var reasoningEffort: LCAgentReasoningEffort
     @Binding var autoCheckpoint: Bool
     @Binding var maxTurns: Int
 
+    private var isAppleOnDevice: Bool {
+        activeProvider == .appleFoundationModels
+    }
+
+    private var usesReasoningEffortOnly: Bool {
+        switch activeProvider {
+        case .openAI, .azureOpenAI, .xAI, .groq:
+            return true
+        case .anthropic, .gemini, .awsBedrock, .deepSeek, .openRouter, .mistral, .custom, .appleFoundationModels:
+            return false
+        }
+    }
+
+    private var isOpenAIOSeriesModel: Bool {
+        guard activeProvider == .openAI || activeProvider == .azureOpenAI else { return false }
+        let lower = selectedModelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "o1" || lower.hasPrefix("o1-")
+            || lower == "o3" || lower.hasPrefix("o3-")
+            || lower == "o4" || lower.hasPrefix("o4-")
+    }
+
     var body: some View {
         Section {
-            Toggle(isOn: $enableThinking) {
-                Label("Extended Thinking", systemImage: "brain.head.profile")
+            if !usesReasoningEffortOnly {
+                Toggle(isOn: $enableThinking) {
+                    Label("Extended Thinking", systemImage: "brain.head.profile")
+                }
+                .disabled(isAppleOnDevice)
             }
 
             Picker(selection: $reasoningEffort) {
@@ -2462,27 +2666,75 @@ private struct LCAgentBehaviorSettingsSection: View {
             } label: {
                 Label("Reasoning Effort", systemImage: "gauge.with.dots.needle.67percent")
             }
+            .disabled(isAppleOnDevice || (!usesReasoningEffortOnly && !enableThinking))
 
-            HStack(spacing: 8) {
-                if reasoningEffort == .auto {
-                    LCAgentBadgePill("Recommended", systemImage: "sparkles", tint: .purple)
-                } else if reasoningEffort.isDisabled {
-                    LCAgentBadgePill("Disabled", systemImage: "slash.circle", tint: .secondary)
+            if isAppleOnDevice {
+                Label(
+                    "Apple Foundation Models runs on-device without configurable Extended Thinking or Reasoning Effort.",
+                    systemImage: "info.circle"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            } else if usesReasoningEffortOnly {
+                HStack(spacing: 8) {
+                    if reasoningEffort == .auto {
+                        LCAgentBadgePill("Recommended", systemImage: "sparkles", tint: .purple)
+                    } else if reasoningEffort.isDisabled {
+                        LCAgentBadgePill("Disabled", systemImage: "slash.circle", tint: .secondary)
+                    }
+                    Text(reasoningEffort.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(reasoningEffort.subtitle)
+
+                Text(
+                    isOpenAIOSeriesModel
+                        ? "\(activeProvider.displayName) configures \(selectedModelID) via Reasoning Effort (o-series models always use internal reasoning)."
+                        : "\(activeProvider.displayName) configures reasoning directly via Reasoning Effort rather than a separate Extended Thinking toggle."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            } else if !enableThinking {
+                Text("Enable Extended Thinking above to configure reasoning effort for \(activeProvider.displayName).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack(spacing: 8) {
+                    if reasoningEffort == .auto {
+                        LCAgentBadgePill("Recommended", systemImage: "sparkles", tint: .purple)
+                    } else if reasoningEffort.isDisabled {
+                        LCAgentBadgePill("Disabled", systemImage: "slash.circle", tint: .secondary)
+                    }
+                    Text(reasoningEffort.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         } header: {
             Text("Thinking & Reasoning")
         } footer: {
-            Text("Auto (Recommended) saves tokens by using each provider's native dynamic thinking: Anthropic Adaptive Thinking, Gemini dynamic budget (-1 / thinkingLevel), OpenAI model-aware effort, and OpenRouter unified reasoning.")
+            Text(
+                isAppleOnDevice
+                    ? "Switch to a cloud provider to configure Extended Thinking or Reasoning Effort."
+                    : "Auto (Recommended) saves tokens by using each provider's native dynamic thinking: Anthropic Adaptive Thinking, Gemini dynamic budget (-1 / thinkingLevel), OpenAI model-aware effort, and OpenRouter unified reasoning."
+            )
         }
 
         Section {
             Toggle(isOn: $autoCheckpoint) {
                 Label("Auto-Checkpoint Before Edits", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+            }
+            .disabled(isIncognito)
+
+            if isIncognito {
+                Label(
+                    "Paused while Incognito Mode is active — automatic checkpoints are not written to disk.",
+                    systemImage: "eye.slash"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
             Stepper(value: $maxTurns, in: 1...100, step: 5) {

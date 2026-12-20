@@ -180,6 +180,12 @@ struct LCLocationSettingsView: View {
         .onChange(of: searchText) { _, _ in
             recomputeFilteredLocations()
         }
+        .onChange(of: locationStore.settings.naturalGPSDriftEnabled) { _, _ in
+            LCLocationRouteEngine.shared.syncSettingsChange()
+        }
+        .onChange(of: locationStore.settings.backgroundKeepAliveForRoutes) { _, _ in
+            LCLocationRouteEngine.shared.syncSettingsChange()
+        }
         .sheet(isPresented: $isAddingPlace) {
             LCSavedLocationEditorSheet { newPlace in
                 locationStore.upsertSavedLocation(newPlace)

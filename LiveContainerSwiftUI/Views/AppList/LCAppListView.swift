@@ -354,11 +354,11 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 }
             }
 
-            LCAgentTopBarButton {
-                openStudioHub()
-            }
-
             if sharedModel.multiLCStatus != 2 {
+                LCAgentTopBarButton {
+                    openStudioHub()
+                }
+
                 LCSelfSignerTopBarButton {
                     openSelfSignerHub()
                 }
@@ -1227,12 +1227,12 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             jitLog = ""
         }
         let enableJITTask = Task {
-            
-            let _ = await LCUtils.askForJIT(withScript: script, appName: appName, classicMode: classicMode) { newMsg in
+            let didEnable = await LCUtils.askForJIT(withScript: script, appName: appName, classicMode: classicMode) { newMsg in
                 self.jitLog += "\(newMsg)\n"
             }
-            guard let _ = JITEnablerType(rawValue: LCUtils.appGroupUserDefault.integer(forKey: "LCJITEnablerType")) else {
-                return
+            let jitEnabler = JITEnablerType.resolved(from: LCUtils.appGroupUserDefault)
+            if didEnable && jitEnabler == .builtIn {
+                self.jitAlert.close(result: true)
             }
         }
         guard let result = await jitAlert.open(), result else {
@@ -1245,51 +1245,65 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     }
     
     func jitLaunch(withPID pid: Int, withScript script: String? = nil, appName: String) async {
+        let jitEnabler = JITEnablerType.resolved(from: LCUtils.appGroupUserDefault)
+        if jitEnabler == .builtIn {
+            let hostBundleID = Bundle.main.bundleIdentifier ?? "com.kdt.livecontainer"
+            await LCBuiltInJITService.shared.attachToLiveProcessWithScript(
+                pid: pid,
+                bundleID: hostBundleID,
+                appName: appName,
+                script: script
+            )
+            if let jitError = LCBuiltInJITService.shared.lastError, !jitError.isEmpty {
+                errorInfo = jitError
+                errorShow = true
+            }
+            return
+        }
+
         await MainActor.run {
             let encodedData = script?.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
-            
-            if let jitEnabler = JITEnablerType(rawValue: LCUtils.appGroupUserDefault.integer(forKey: "LCJITEnablerType")) {
-                if jitEnabler == .StosDebug || jitEnabler == .StosDebugLC {
-                    let encoded = encodedData.map { "&script=\($0)" } ?? ""
-                    if jitEnabler == .StosDebugLC {
-                        if sharedModel.apps.contains(where: { app in
-                            app.appInfo.urlSchemes().contains("stosdebug") &&
-                            (sharedModel.multiLCStatus != 2 || app.appInfo.isShared)
-                        }) {
-                            let safeAppName = appName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? appName
-                            if let url = URL(string: "stosdebug://enableJIT?bundleId=\(Bundle.main.bundleIdentifier!)&appName=\(safeAppName)&pid=\(pid)&relaunchApp=false&forcePID=true\(encoded)") {
-                                Task { await openWebView(urlString: url.absoluteString) }
-                            }
-                        } else {
-                            errorInfo = "StosDebug is not found. Please install it first and switch it to shared app."
-                            errorShow = true
-                            return
-                        }
-                    } else {
+
+            if jitEnabler == .StosDebug || jitEnabler == .StosDebugLC {
+                let encoded = encodedData.map { "&script=\($0)" } ?? ""
+                if jitEnabler == .StosDebugLC {
+                    if sharedModel.apps.contains(where: { app in
+                        app.appInfo.urlSchemes().contains("stosdebug") &&
+                        (sharedModel.multiLCStatus != 2 || app.appInfo.isShared)
+                    }) {
                         let safeAppName = appName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? appName
-                        if let url = URL(string: "stosdebug://enableJIT?bundleId=\(Bundle.main.bundleIdentifier!)&appName=\(safeAppName)&pid=\(pid)&forcePID=true\(encoded)") {
-                            UIApplication.shared.open(url)
-                        }
-                    }
-                    return
-                }
-                
-                let encoded = encodedData.map { "&script-data=\($0)" } ?? ""
-                if let url = URL(string: "stikjit://enable-jit?bundle-id=\(Bundle.main.bundleIdentifier!)&pid=\(pid)\(encoded)") {
-                    if jitEnabler == .StikJITLC {
-                        if sharedModel.apps.contains(where: { app in
-                            app.appInfo.urlSchemes().contains("stikjit") &&
-                            (sharedModel.multiLCStatus != 2 || app.appInfo.isShared)
-                        }) {
+                        if let url = URL(string: "stosdebug://enableJIT?bundleId=\(Bundle.main.bundleIdentifier!)&appName=\(safeAppName)&pid=\(pid)&relaunchApp=false&forcePID=true\(encoded)") {
                             Task { await openWebView(urlString: url.absoluteString) }
-                        } else {
-                            errorInfo = "StikDebug is not found. Please install it first and switch it to shared app."
-                            errorShow = true
-                            return
                         }
                     } else {
+                        errorInfo = "StosDebug is not found. Please install it first and switch it to shared app."
+                        errorShow = true
+                        return
+                    }
+                } else {
+                    let safeAppName = appName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? appName
+                    if let url = URL(string: "stosdebug://enableJIT?bundleId=\(Bundle.main.bundleIdentifier!)&appName=\(safeAppName)&pid=\(pid)&forcePID=true\(encoded)") {
                         UIApplication.shared.open(url)
                     }
+                }
+                return
+            }
+
+            let encoded = encodedData.map { "&script-data=\($0)" } ?? ""
+            if let url = URL(string: "stikjit://enable-jit?bundle-id=\(Bundle.main.bundleIdentifier!)&pid=\(pid)\(encoded)") {
+                if jitEnabler == .StikJITLC {
+                    if sharedModel.apps.contains(where: { app in
+                        app.appInfo.urlSchemes().contains("stikjit") &&
+                        (sharedModel.multiLCStatus != 2 || app.appInfo.isShared)
+                    }) {
+                        Task { await openWebView(urlString: url.absoluteString) }
+                    } else {
+                        errorInfo = "StikDebug is not found. Please install it first and switch it to shared app."
+                        errorShow = true
+                        return
+                    }
+                } else {
+                    UIApplication.shared.open(url)
                 }
             }
         }

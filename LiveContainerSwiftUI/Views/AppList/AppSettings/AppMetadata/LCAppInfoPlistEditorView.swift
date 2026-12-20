@@ -56,6 +56,20 @@ struct LCAppInfoPlistEditorView: View {
         sharedModel.multiLCStatus == 2
     }
 
+    private var isAppRunningInMultitask: Bool {
+        if model.isAppRunning || sharedModel.activeDebugApp == model {
+            return true
+        }
+        return model.uiContainers.contains { container in
+            MultitaskManager.isUsing(container: container.folderName)
+                || LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) != nil
+        }
+    }
+
+    private var isReadOnly: Bool {
+        isSecondaryLC || isAppRunningInMultitask
+    }
+
     private var canResign: Bool {
         !model.uiDontSign &&
         !model.uiIs32bit &&
@@ -103,7 +117,7 @@ struct LCAppInfoPlistEditorView: View {
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if mode == .structured && !isSecondaryLC {
+                if mode == .structured && !isReadOnly {
                     Button {
                         showAddKeySheet = true
                     } label: {
@@ -118,7 +132,7 @@ struct LCAppInfoPlistEditorView: View {
                     } label: {
                         Label("Save Changes", systemImage: "checkmark.circle")
                     }
-                    .disabled(isSecondaryLC || isSaving || model.isAppRunning || (mode == .rawXML && xmlParseError != nil))
+                    .disabled(isReadOnly || isSaving || (mode == .rawXML && xmlParseError != nil))
 
                     if canResign {
                         Button {
@@ -126,7 +140,7 @@ struct LCAppInfoPlistEditorView: View {
                         } label: {
                             Label("Save & Re-sign App", systemImage: "signature")
                         }
-                        .disabled(isSecondaryLC || isSaving || model.isAppRunning || (mode == .rawXML && xmlParseError != nil))
+                        .disabled(isReadOnly || isSaving || (mode == .rawXML && xmlParseError != nil))
                     }
 
                     if mode == .rawXML {
@@ -136,7 +150,7 @@ struct LCAppInfoPlistEditorView: View {
                         } label: {
                             Label("Format XML", systemImage: "text.alignleft")
                         }
-                        .disabled(xmlParseError != nil)
+                        .disabled(isReadOnly || xmlParseError != nil)
                     }
 
                     Divider()
@@ -153,7 +167,7 @@ struct LCAppInfoPlistEditorView: View {
                         } label: {
                             Label("Restore Original Info.plist", systemImage: "arrow.uturn.backward")
                         }
-                        .disabled(isSaving || model.isAppRunning)
+                        .disabled(isSaving || isAppRunningInMultitask)
                     }
                 } label: {
                     Image(systemName: hasUnsavedChanges ? "ellipsis.circle.fill" : "ellipsis.circle")
@@ -221,10 +235,50 @@ struct LCAppInfoPlistEditorView: View {
 
     private var structuredListView: some View {
         List {
+            if isAppRunningInMultitask && !isSecondaryLC {
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.subheadline)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("App Currently Running (Read-Only)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Close \(model.displayName) in Multitask or Debug Studio before modifying Info.plist.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .listRowBackground(Color.orange.opacity(0.12))
+                }
+            }
+
+            if model.uiUseLCBundleId {
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.subheadline)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("LiveContainer Bundle ID Override Active")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Use LiveContainer Bundle ID is enabled. LiveContainer overrides CFBundleIdentifier at runtime; edits to CFBundleIdentifier are saved to LCOrignalBundleIdentifier.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .listRowBackground(Color.orange.opacity(0.10))
+                }
+            }
+
             Section {
                 if !isSecondaryLC {
                     Toggle("Re-sign App on Save", isOn: $resignAfterSave)
-                        .disabled(!canResign || isSaving)
+                        .disabled(!canResign || isSaving || isAppRunningInMultitask)
 
                     Button {
                         Task { await savePlist(forceResign: resignAfterSave && canResign) }
@@ -243,7 +297,7 @@ struct LCAppInfoPlistEditorView: View {
                         .font(.subheadline.weight(.semibold))
                     }
                     .buttonStyle(.glassProminent)
-                    .disabled(!hasUnsavedChanges || isSaving || model.isAppRunning)
+                    .disabled(!hasUnsavedChanges || isSaving || isAppRunningInMultitask)
                 } else {
                     Label("Secondary LiveContainer cannot edit Info.plist.", systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)
@@ -251,14 +305,6 @@ struct LCAppInfoPlistEditorView: View {
                 }
 
                 LabeledContent("Top-Level Keys", value: "\(entries.count)")
-                if model.uiUseLCBundleId {
-                    Label(
-                        "CFBundleIdentifier edits target LCOrignalBundleIdentifier automatically.",
-                        systemImage: "info.circle"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
-                }
             }
 
             Section {
@@ -286,7 +332,7 @@ struct LCAppInfoPlistEditorView: View {
             NavigationLink {
                 LCPlistDictionaryEditorView(
                     title: key,
-                    isReadOnly: isSecondaryLC,
+                    isReadOnly: isReadOnly,
                     dictionary: Binding(
                         get: {
                             if case .dictionary(let latest) = entries[key] {
@@ -305,7 +351,7 @@ struct LCAppInfoPlistEditorView: View {
                 LCPlistKeyValueRowContent(key: key, value: value)
             }
             .swipeActions(edge: .trailing) {
-                if !isSecondaryLC {
+                if !isReadOnly {
                     Button(role: .destructive) {
                         deleteRootKey(key)
                     } label: {
@@ -318,7 +364,7 @@ struct LCAppInfoPlistEditorView: View {
             NavigationLink {
                 LCPlistArrayEditorView(
                     title: key,
-                    isReadOnly: isSecondaryLC,
+                    isReadOnly: isReadOnly,
                     array: Binding(
                         get: {
                             if case .array(let latest) = entries[key] {
@@ -337,7 +383,7 @@ struct LCAppInfoPlistEditorView: View {
                 LCPlistKeyValueRowContent(key: key, value: value)
             }
             .swipeActions(edge: .trailing) {
-                if !isSecondaryLC {
+                if !isReadOnly {
                     Button(role: .destructive) {
                         deleteRootKey(key)
                     } label: {
@@ -349,7 +395,7 @@ struct LCAppInfoPlistEditorView: View {
         case .boolean(let flag):
             HStack(spacing: 10) {
                 Button {
-                    if !isSecondaryLC {
+                    if !isReadOnly {
                         editingScalar = LCPlistEditableScalarKey(key: key, value: value)
                     }
                 } label: {
@@ -366,10 +412,10 @@ struct LCAppInfoPlistEditorView: View {
                     }
                 ))
                 .labelsHidden()
-                .disabled(isSecondaryLC)
+                .disabled(isReadOnly)
             }
             .swipeActions(edge: .trailing) {
-                if !isSecondaryLC {
+                if !isReadOnly {
                     Button(role: .destructive) {
                         deleteRootKey(key)
                     } label: {
@@ -380,7 +426,7 @@ struct LCAppInfoPlistEditorView: View {
 
         default:
             Button {
-                if !isSecondaryLC {
+                if !isReadOnly {
                     editingScalar = LCPlistEditableScalarKey(key: key, value: value)
                 }
             } label: {
@@ -388,7 +434,7 @@ struct LCAppInfoPlistEditorView: View {
             }
             .buttonStyle(.plain)
             .swipeActions(edge: .trailing) {
-                if !isSecondaryLC {
+                if !isReadOnly {
                     Button(role: .destructive) {
                         deleteRootKey(key)
                     } label: {
@@ -401,6 +447,36 @@ struct LCAppInfoPlistEditorView: View {
 
     private var rawXMLEditorView: some View {
         VStack(spacing: 0) {
+            if isAppRunningInMultitask && !isSecondaryLC {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("App is currently running in Multitask (read-only). Close it before saving changes.")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.14))
+                Divider()
+            }
+
+            if model.uiUseLCBundleId {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("Use LiveContainer Bundle ID is ON — CFBundleIdentifier is overridden at runtime.")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.10))
+                Divider()
+            }
+
             HStack(spacing: 10) {
                 Image(systemName: xmlParseError == nil ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                     .foregroundStyle(xmlParseError == nil ? Color.green : Color.red)
@@ -415,7 +491,7 @@ struct LCAppInfoPlistEditorView: View {
                     }
                     .buttonStyle(.glassProminent)
                     .controlSize(.small)
-                    .disabled(xmlParseError != nil || !hasUnsavedChanges || isSaving || model.isAppRunning)
+                    .disabled(xmlParseError != nil || !hasUnsavedChanges || isSaving || isAppRunningInMultitask)
                 }
             }
             .padding(.horizontal, 14)
@@ -435,7 +511,7 @@ struct LCAppInfoPlistEditorView: View {
             .font(.system(size: 12, design: .monospaced))
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
-            .disabled(isSecondaryLC || isSaving)
+            .disabled(isReadOnly || isSaving)
             .padding(.horizontal, 8)
         }
     }

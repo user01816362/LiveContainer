@@ -50,7 +50,6 @@ uint32_t dyld_get_sdk_version(const struct mach_header * _Null_unspecified mh);
 + (BOOL)isAppGroupAltStoreLike;
 + (Store)store;
 + (NSString * _Null_unspecified)appUrlScheme;
-+ (NSString * _Null_unspecified)storeInstallURLScheme;
 + (NSString * _Null_unspecified)getVersionInfo;
 + (NSString * _Null_unspecified)liveProcessBundleIdentifier;
 + (NSData * _Null_unspecified)bookmarkForURL:(NSURL * _Null_unspecified)url;

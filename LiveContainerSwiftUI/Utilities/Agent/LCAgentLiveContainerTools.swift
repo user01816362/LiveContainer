@@ -4778,6 +4778,16 @@ enum LCAgentLiveContainerTools {
         let hasCertPassword = LCSharedUtils.certificatePassword() != nil
         let certLastUpdated = LCUtils.appGroupUserDefault.object(forKey: "LCCertificateUpdateDate") as? Date
         let txmRequired = LCUtils.isTXMScriptRequired()
+        let activeJITEnabler = JITEnablerType.resolved(from: LCUtils.appGroupUserDefault)
+        let builtInJITState: String = {
+            switch LCBuiltInJITService.shared.state {
+            case .idle: return "idle"
+            case .connecting(let msg): return "connecting(\(msg))"
+            case .attaching(let msg): return "attaching(\(msg))"
+            case .active(let pid, let bid, let name, let mode): return "active(\(name)/\(bid), pid=\(pid), mode=\(mode))"
+            case .failed(let reason): return "failed(\(reason))"
+            }
+        }()
         let lc2Installed = LCUtils.isAppSchemeInstalled("livecontainer2")
         let lc3Installed = LCUtils.isAppSchemeInstalled("livecontainer3")
         let multitaskModeRaw = LCUtils.appGroupUserDefault.integer(forKey: "LCMultitaskMode")
@@ -4805,6 +4815,7 @@ enum LCAgentLiveContainerTools {
             "- installed_schemes: livecontainer2=\(lc2Installed), livecontainer3=\(lc3Installed)",
             "- store: \(storeName) | team_id: \(teamId) | app_group: \(appGroupID) | app_group_accessible=\(appGroupAccessible)",
             "- signing_jitless: configured=\(jitLessConfigured), has_cert_data=\(hasCertData), has_cert_password=\(hasCertPassword), cert_last_updated=\(certLastUpdated.map { formatDate($0) } ?? "unknown"), txm_script_required=\(txmRequired)",
+            "- jit: enabler=\(activeJITEnabler.displayName) (\(activeJITEnabler.rawValue)), builtin_state=\(builtInJITState)",
             multitaskLine,
             "- apps: visible=\(model.apps.count), hidden=\(model.hiddenApps.count) (unlocked=\(model.isHiddenAppUnlocked)), arm32_emulators=\(model.arm32EmuApps.count)",
             "- modules: folders=\(model.moduleFolderNames.count) | active_downloads=\(activeDownloads)",

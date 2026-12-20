@@ -23,16 +23,65 @@ struct LCBuilderPerformanceAndModuleSection: View {
     @State private var certTeamName: String?
     @State private var certExpirationText: String?
 
+    private var isParallelJobsLockedToOne: Bool {
+        prefs.lowMemoryMode || (prefs.memoryCapMB > 0 && prefs.memoryCapMB <= 512)
+    }
+
+    private var parallelJobsLockReason: String {
+        if prefs.lowMemoryMode && prefs.memoryCapMB > 0 && prefs.memoryCapMB <= 512 {
+            return "Locked to 1 parallel job while Low-Memory Mode and a ≤512 MB memory cap are active to avoid iOS Jetsam termination."
+        } else if prefs.lowMemoryMode {
+            return "Locked to 1 parallel job while Low-Memory Mode is enabled to stay within iOS Jetsam limits."
+        } else {
+            return "Locked to 1 parallel job while Memory Cap is 512 MB or lower to avoid iOS Jetsam termination."
+        }
+    }
+
+    private var isAutoAssignNone: Bool {
+        prefs.defaultModuleAssignBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var autoAssignedApp: LCAppModel? {
+        let bundleID = prefs.defaultModuleAssignBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bundleID.isEmpty else { return nil }
+        return sharedModel.apps.first { $0.bundleIdentifier == bundleID }
+    }
+
     private var memoryCapBinding: Binding<Int> {
-        Binding(get: { prefs.memoryCapMB }, set: { prefs.memoryCapMB = $0 })
+        Binding(
+            get: { prefs.memoryCapMB },
+            set: { newValue in
+                prefs.memoryCapMB = newValue
+                if prefs.lowMemoryMode || (newValue > 0 && newValue <= 512) {
+                    if prefs.maxParallelJobs != 1 {
+                        prefs.maxParallelJobs = 1
+                    }
+                }
+            }
+        )
     }
 
     private var maxJobsBinding: Binding<Int> {
-        Binding(get: { prefs.maxParallelJobs }, set: { prefs.maxParallelJobs = $0 })
+        Binding(
+            get: { isParallelJobsLockedToOne ? 1 : prefs.maxParallelJobs },
+            set: { newValue in
+                prefs.maxParallelJobs = isParallelJobsLockedToOne ? 1 : newValue
+            }
+        )
     }
 
     private var lowMemoryBinding: Binding<Bool> {
-        Binding(get: { prefs.lowMemoryMode }, set: { prefs.lowMemoryMode = $0 })
+        Binding(
+            get: { prefs.lowMemoryMode },
+            set: { newValue in
+                prefs.lowMemoryMode = newValue
+                if newValue || (prefs.memoryCapMB > 0 && prefs.memoryCapMB <= 512) {
+                    if prefs.maxParallelJobs != 1 {
+                        prefs.maxParallelJobs = 1
+                    }
+                }
+            }
+        )
     }
 
     private var autoInstallBinding: Binding<Bool> {
@@ -73,10 +122,23 @@ struct LCBuilderPerformanceAndModuleSection: View {
                 HStack {
                     Text("Max Parallel Jobs")
                     Spacer()
-                    Text(prefs.maxParallelJobs == 0 ? "Auto (\(prefs.effectiveCompileJobs))" : "\(prefs.maxParallelJobs)")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                    if isParallelJobsLockedToOne {
+                        Text("1 (Locked)")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(prefs.maxParallelJobs == 0 ? "Auto (\(prefs.effectiveCompileJobs))" : "\(prefs.maxParallelJobs)")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
                 }
+            }
+            .disabled(isParallelJobsLockedToOne)
+
+            if isParallelJobsLockedToOne {
+                Label(parallelJobsLockReason, systemImage: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Toggle("Low-Memory Mode", isOn: lowMemoryBinding)
@@ -115,8 +177,21 @@ struct LCBuilderPerformanceAndModuleSection: View {
             Text("Low-Memory Mode drops debug symbols (`-g`) and limits compile jobs to 1 to stay well below iOS Jetsam memory limits.")
         }
         .task(id: selectedProjectId) {
+            if isParallelJobsLockedToOne && prefs.maxParallelJobs != 1 {
+                prefs.maxParallelJobs = 1
+            }
             await refreshCacheReport()
             refreshCertificateStatus()
+        }
+        .onChange(of: prefs.lowMemoryMode) { _, _ in
+            if isParallelJobsLockedToOne && prefs.maxParallelJobs != 1 {
+                prefs.maxParallelJobs = 1
+            }
+        }
+        .onChange(of: prefs.memoryCapMB) { _, _ in
+            if isParallelJobsLockedToOne && prefs.maxParallelJobs != 1 {
+                prefs.maxParallelJobs = 1
+            }
         }
     }
 
@@ -180,7 +255,13 @@ struct LCBuilderPerformanceAndModuleSection: View {
             .disabled(!prefs.autoInstallBuiltModules)
 
             Toggle("Auto-Enable After Build", isOn: autoEnableBinding)
-                .disabled(!prefs.autoInstallBuiltModules)
+                .disabled(!prefs.autoInstallBuiltModules || isAutoAssignNone)
+
+            if prefs.autoInstallBuiltModules && isAutoAssignNone {
+                Text("Select an app in Auto-Assign to App below to enable automatic module activation after build.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             Picker("Auto-Assign to App", selection: assignBundleBinding) {
                 Text("None").tag("")
@@ -189,6 +270,28 @@ struct LCBuilderPerformanceAndModuleSection: View {
                 }
             }
             .disabled(!prefs.autoInstallBuiltModules)
+
+            if prefs.autoInstallBuiltModules,
+               let targetApp = autoAssignedApp,
+               targetApp.uiDontInjectModuleLoader || targetApp.appInfo.dontInjectModuleLoader {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("ModuleLoader Injection Disabled for \(targetApp.displayName)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        Text("Built modules will not load in \(targetApp.displayName) until \"Don't Inject ModuleLoader\" is turned off in that app's settings.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
         } header: {
             Text("Module Auto-Assign")
         } footer: {

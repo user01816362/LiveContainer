@@ -101,6 +101,77 @@ final class LCSelfSignerManager {
         LCSelfSignerCertificateBridge.currentHostCertificateSummary()
     }
 
+    private var isSecondaryLiveContainer: Bool {
+        LCUtils.appUrlScheme()?.lowercased() != "livecontainer"
+            || DataManager.shared.model.multiLCStatus == 2
+    }
+
+    var canRunDeviceTunnelOperation: Bool {
+        !isSecondaryLiveContainer
+            && pairingStatus.isPaired
+            && !pairingStatus.isCellularOnly
+            && !pairingStatus.wireGuardPortOccupiedByOtherApp
+            && !isPairingInProgress
+            && !isBusy
+    }
+
+    var deviceTunnelBlockingReason: String? {
+        if isSecondaryLiveContainer {
+            return "Self-Signer device operations are only available in primary LiveContainer."
+        }
+        if isPairingInProgress {
+            return "Device pairing is currently in progress."
+        }
+        if isBusy {
+            return busyMessage.isEmpty ? "Another Self-Signer operation is in progress." : busyMessage
+        }
+        if !pairingStatus.isPaired {
+            return "Device is not paired yet. Pair this device or import an .rppairing file first."
+        }
+        if pairingStatus.isCellularOnly {
+            return "Connect to Wi-Fi to use the local pairing tunnel (cellular-only blocks WireGuard loopback)."
+        }
+        if pairingStatus.wireGuardPortOccupiedByOtherApp {
+            return "UDP port 51820 is already in use by another app. Close SideStore or SideInstaller and retry."
+        }
+        return nil
+    }
+
+    var hasMismatchedCertSerialForProfileOnlyRefresh: Bool {
+        guard settings.preferProfileOnlyRefresh,
+              let activeRawSerial = activeAccount?.activeCertificateSerial?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !activeRawSerial.isEmpty else {
+            return false
+        }
+        let normalizedActiveSerial = Self.normalizedSerial(activeRawSerial)
+        return sideloadedApps.contains { app in
+            let appRawSerial = app.certificateSerial.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !appRawSerial.isEmpty else { return false }
+            return Self.normalizedSerial(appRawSerial) != normalizedActiveSerial
+        }
+    }
+
+    func validateCustomAnisetteURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+            return "Anisette server URL cannot contain spaces."
+        }
+        guard let components = URLComponents(string: trimmed) else {
+            return "Enter a valid http:// or https:// Anisette server URL."
+        }
+        guard let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return "Anisette server URL must start with http:// or https://."
+        }
+        guard let host = components.host, !host.isEmpty else {
+            return "Enter a valid Anisette server URL with a host."
+        }
+        return nil
+    }
+
     // MARK: - Private Non-Observed State
 
     @ObservationIgnored private var isInitialized = false
@@ -115,10 +186,16 @@ final class LCSelfSignerManager {
     // MARK: - Initialization & Lifecycle
 
     private init() {
+        guard !isSecondaryLiveContainer else { return }
         bootstrapStateIfNeeded()
         autoSyncHostCertificateFromLocalKeychainIfNeeded()
         registerLifecycleObservers()
         configureAnisetteCallback()
+    }
+
+    private func startWireGuardIfNeeded() {
+        guard !isSecondaryLiveContainer, pairingStatus.isPaired else { return }
+        _ = LCSelfSignerWireGuardServer.shared.start()
     }
 
     private func configureAnisetteCallback() {
@@ -135,6 +212,7 @@ final class LCSelfSignerManager {
     }
 
     private func bootstrapStateIfNeeded() {
+        guard !isSecondaryLiveContainer else { return }
         guard !isInitialized else { return }
         loadSnapshotFromDisk()
         reloadPairingStatusFromKeychain()
@@ -168,16 +246,16 @@ final class LCSelfSignerManager {
     }
 
     func ensureInitializedForBackgroundIntent() async {
+        guard !isSecondaryLiveContainer else { return }
         bootstrapStateIfNeeded()
         reloadPairingStatusFromKeychain()
         seedSelfLiveContainerRecordIfNeeded()
-        if pairingStatus.isPaired {
-            _ = LCSelfSignerWireGuardServer.shared.start()
-        }
+        startWireGuardIfNeeded()
         await refreshDiagnostics()
     }
 
     func handleAppDidBecomeActive() async {
+        guard !isSecondaryLiveContainer else { return }
         bootstrapStateIfNeeded()
         autoSyncHostCertificateFromLocalKeychainIfNeeded()
         reloadPairingStatusFromKeychain()
@@ -185,14 +263,26 @@ final class LCSelfSignerManager {
             clearPairingPINNotifications()
             LCSelfSignerPairingPiPController.shared.stopPiP()
         }
-        if pairingStatus.isPaired {
-            _ = LCSelfSignerWireGuardServer.shared.start()
-        }
+        startWireGuardIfNeeded()
         await refreshDiagnostics()
     }
 
+    private var hasActiveBuiltInJITSession: Bool {
+        if LCBuiltInJITService.shared.isBusy { return true }
+        switch LCBuiltInJITService.shared.state {
+        case .connecting, .attaching, .active:
+            return true
+        case .idle, .failed:
+            return false
+        }
+    }
+
     func handleAppDidEnterBackground() {
-        let hasActiveSession = isBusy || isPairingInProgress || deviceToolsStatus.isSimulatingLocation
+        guard !isSecondaryLiveContainer else { return }
+        let hasActiveSession = isBusy
+            || isPairingInProgress
+            || deviceToolsStatus.isSimulatingLocation
+            || hasActiveBuiltInJITSession
         LCSelfSignerWireGuardServer.shared.stopIfIdle(hasActiveSession: hasActiveSession)
     }
 
@@ -201,7 +291,7 @@ final class LCSelfSignerManager {
         activeOperationTask = nil
         activeOperationID = nil
         endBusy()
-        if !isPairingInProgress && !deviceToolsStatus.isSimulatingLocation {
+        if !isPairingInProgress && !deviceToolsStatus.isSimulatingLocation && !hasActiveBuiltInJITSession {
             LCSelfSignerWireGuardServer.shared.stop()
         }
     }
@@ -209,6 +299,7 @@ final class LCSelfSignerManager {
     // MARK: - Deep-Link Dispatch
 
     func handleDeepLinkURL(_ url: URL) {
+        guard !isSecondaryLiveContainer else { return }
         bootstrapStateIfNeeded()
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             activeHubSection = .overview
@@ -227,7 +318,7 @@ final class LCSelfSignerManager {
         case "refresh-self":
             activeHubSection = .overview
             isHubPresented = true
-            guard !isBusy else { return }
+            guard !isBusy, !isPairingInProgress else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 do {
@@ -242,7 +333,7 @@ final class LCSelfSignerManager {
         case "refresh-all":
             activeHubSection = .overview
             isHubPresented = true
-            guard !isBusy else { return }
+            guard !isBusy, !isPairingInProgress else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 do {
@@ -276,7 +367,7 @@ final class LCSelfSignerManager {
                 return
             }
 
-            guard !isBusy else { return }
+            guard !isBusy, !isPairingInProgress else { return }
             activeOperationTask?.cancel()
             let opID = UUID()
             activeOperationID = opID
@@ -304,7 +395,7 @@ final class LCSelfSignerManager {
         case "clear-location":
             activeHubSection = .locationSimulation
             isHubPresented = true
-            guard !isBusy else { return }
+            guard !isBusy, !isPairingInProgress else { return }
             activeOperationTask?.cancel()
             let opID = UUID()
             activeOperationID = opID
@@ -334,6 +425,7 @@ final class LCSelfSignerManager {
     // MARK: - Diagnostics
 
     func refreshDiagnostics() async {
+        guard !isSecondaryLiveContainer else { return }
         reloadPairingStatusFromKeychain()
 
         let netState = LCSelfSignerWireGuardServer.shared.currentNetworkState()
@@ -679,6 +771,33 @@ final class LCSelfSignerManager {
     // MARK: - Pairing & Loopback
 
     func startInAppPairing() async throws {
+        guard !isSecondaryLiveContainer else {
+            let error = LCSelfSignerError.securityPolicyBlocked(
+                "Self-Signer device pairing is only available in primary LiveContainer."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isPairingInProgress else {
+            let error = LCSelfSignerError.pairingFailed("Device pairing is already in progress.")
+            handleOperationError(error)
+            throw error
+        }
+        guard !isBusy else {
+            let error = LCSelfSignerError.pairingFailed(
+                "Wait for the current Self-Signer operation to finish before starting device pairing."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !deviceToolsStatus.isSimulatingLocation else {
+            let error = LCSelfSignerError.pairingFailed(
+                "Stop active Location Simulation before starting device pairing so the loopback tunnel and PiP session do not conflict."
+            )
+            handleOperationError(error)
+            throw error
+        }
+
         isPairingInProgress = true
         livePairingPIN = nil
         lastError = nil
@@ -725,7 +844,7 @@ final class LCSelfSignerManager {
             LCSelfSignerPairingPiPController.shared.showPairedSuccess()
             postPairingCompleteNotificationIfBackgrounded()
 
-            _ = LCSelfSignerWireGuardServer.shared.start()
+            startWireGuardIfNeeded()
             persistSnapshot()
             await refreshDiagnostics()
             lastNotice = "Device paired successfully\(updated.deviceName.map { " (\($0))" } ?? "")."
@@ -748,6 +867,11 @@ final class LCSelfSignerManager {
     /// Non-destructive pairing file importer: validates the file before persisting
     /// and NEVER deletes existing Keychain pairing data if parsing fails.
     func importPairingFile(from url: URL) throws -> LCPairingRecordKind {
+        guard !isSecondaryLiveContainer else {
+            throw LCSelfSignerError.securityPolicyBlocked(
+                "Self-Signer pairing management is only available in primary LiveContainer."
+            )
+        }
         let didAccess = url.startAccessingSecurityScopedResource()
         defer {
             if didAccess {
@@ -784,7 +908,7 @@ final class LCSelfSignerManager {
 
         reloadPairingStatusFromKeychain()
         pairingStatus.lastVerifiedAt = Date()
-        _ = LCSelfSignerWireGuardServer.shared.start()
+        startWireGuardIfNeeded()
         persistSnapshot()
         lastError = nil
         lastNotice = "Imported pairing file (\(pairingStatus.recordKind.rawValue))."
@@ -853,6 +977,27 @@ final class LCSelfSignerManager {
         _ targets: [LCSideloadedAppRecord],
         progress: (@Sendable (Double, String) -> Void)?
     ) async throws -> LCRefreshSummary {
+        guard !isSecondaryLiveContainer else {
+            let error = LCSelfSignerError.securityPolicyBlocked(
+                "Self-Signer app refresh is only available in primary LiveContainer."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isPairingInProgress else {
+            let error = LCSelfSignerError.tunnelFailed(
+                "Device pairing is currently in progress. Finish or cancel pairing before refreshing apps."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isBusy else {
+            let error = LCSelfSignerError.tunnelFailed(
+                "Another Self-Signer operation is already in progress. Wait for it to finish before refreshing apps."
+            )
+            handleOperationError(error)
+            throw error
+        }
         guard var account = activeAccount else {
             throw LCSelfSignerError.notSignedIn
         }
@@ -955,6 +1100,27 @@ final class LCSelfSignerManager {
         from url: URL,
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) async throws -> LCSideloadedAppRecord {
+        guard !isSecondaryLiveContainer else {
+            let error = LCSelfSignerError.securityPolicyBlocked(
+                "Self-Signer sideloading is only available in primary LiveContainer."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isPairingInProgress else {
+            let error = LCSelfSignerError.installationFailed(
+                "Device pairing is currently in progress. Finish or cancel pairing before sideloading an IPA."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isBusy else {
+            let error = LCSelfSignerError.installationFailed(
+                "Another Self-Signer operation is already in progress. Wait for it to finish before sideloading an IPA."
+            )
+            handleOperationError(error)
+            throw error
+        }
         guard var account = activeAccount else {
             throw LCSelfSignerError.notSignedIn
         }
@@ -1028,6 +1194,27 @@ final class LCSelfSignerManager {
     }
 
     func uninstallSideloadedApp(bundleID: String) async throws {
+        guard !isSecondaryLiveContainer else {
+            let error = LCSelfSignerError.securityPolicyBlocked(
+                "Self-Signer app management is only available in primary LiveContainer."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isPairingInProgress else {
+            let error = LCSelfSignerError.installationFailed(
+                "Device pairing is currently in progress. Finish or cancel pairing before uninstalling an app."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isBusy else {
+            let error = LCSelfSignerError.installationFailed(
+                "Another Self-Signer operation is already in progress. Wait for it to finish before uninstalling an app."
+            )
+            handleOperationError(error)
+            throw error
+        }
         let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw LCSelfSignerError.invalidIPA("Bundle identifier is required.")
@@ -1082,6 +1269,7 @@ final class LCSelfSignerManager {
     // MARK: - Device Tools (DDI & Location Simulation)
 
     func refreshDeviceToolsStatus() async {
+        guard !isSecondaryLiveContainer else { return }
         let rpData = LCSelfSignerKeychain.loadRPPairingData()
         let status = await LCSelfSignerDeviceToolsService.shared.refreshStatus(
             rpPairingData: rpData,
@@ -1091,6 +1279,27 @@ final class LCSelfSignerManager {
     }
 
     func mountDDI() async throws -> String {
+        guard !isSecondaryLiveContainer else {
+            let error = LCSelfSignerError.securityPolicyBlocked(
+                "Developer Disk Image mounting is only available in primary LiveContainer."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isPairingInProgress else {
+            let error = LCSelfSignerError.ddiFailed(
+                "Device pairing is currently in progress. Finish or cancel pairing before mounting a Developer Disk Image."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isBusy else {
+            let error = LCSelfSignerError.ddiFailed(
+                "Another Self-Signer operation is already in progress. Wait for it to finish before mounting a Developer Disk Image."
+            )
+            handleOperationError(error)
+            throw error
+        }
         guard let rpData = LCSelfSignerKeychain.loadRPPairingData(), !rpData.isEmpty else {
             throw LCSelfSignerError.missingPairingFile
         }
@@ -1143,6 +1352,27 @@ final class LCSelfSignerManager {
         label: String?,
         progress: (@Sendable (String) -> Void)? = nil
     ) async throws {
+        guard !isSecondaryLiveContainer else {
+            let error = LCSelfSignerError.securityPolicyBlocked(
+                "Location Simulation is only available in primary LiveContainer."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isPairingInProgress else {
+            let error = LCSelfSignerError.locationFailed(
+                "Device pairing is currently in progress. Finish or cancel pairing before starting Location Simulation."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isBusy else {
+            let error = LCSelfSignerError.locationFailed(
+                "Another Self-Signer operation is already in progress. Wait for it to finish before updating Location Simulation."
+            )
+            handleOperationError(error)
+            throw error
+        }
         guard latitude.isFinite, longitude.isFinite,
               (-90.0...90.0).contains(latitude),
               (-180.0...180.0).contains(longitude) else {
@@ -1187,6 +1417,27 @@ final class LCSelfSignerManager {
     }
 
     func clearSimulatedLocation() async throws {
+        guard !isSecondaryLiveContainer else {
+            let error = LCSelfSignerError.securityPolicyBlocked(
+                "Location Simulation is only available in primary LiveContainer."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isPairingInProgress else {
+            let error = LCSelfSignerError.locationFailed(
+                "Device pairing is currently in progress. Finish or cancel pairing before clearing Location Simulation."
+            )
+            handleOperationError(error)
+            throw error
+        }
+        guard !isBusy else {
+            let error = LCSelfSignerError.locationFailed(
+                "Another Self-Signer operation is already in progress. Wait for it to finish before clearing Location Simulation."
+            )
+            handleOperationError(error)
+            throw error
+        }
         beginBusy("Clearing simulated location…", progress: 0.50)
         lastError = nil
         defer { endBusy() }
@@ -1623,6 +1874,7 @@ final class LCSelfSignerManager {
     }
 
     private func scheduleExpiryReminders() {
+        guard !isSecondaryLiveContainer else { return }
         let appsSnapshot = sideloadedApps
         let enabled = settings.autoRefreshRemindersEnabled
         let leadHours = max(1, min(168, settings.reminderLeadHours))

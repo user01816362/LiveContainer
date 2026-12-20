@@ -138,8 +138,43 @@ struct LCSelfSignerDDIView: View {
         tools: LCDeviceToolsStatus,
         pairing: LCPairingStatus
     ) -> some View {
-        Section {
+        let canMount = signerManager.canRunDeviceTunnelOperation && !isMountingDDI && !isClearingCache
+        return Section {
             VStack(spacing: 12) {
+                if !signerManager.canRunDeviceTunnelOperation && !isMountingDDI {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.orange)
+                            .padding(.top, 1)
+                            .accessibilityHidden(true)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(
+                                signerManager.deviceTunnelBlockingReason
+                                    ?? "Pair this device and connect Loopback VPN on Wi-Fi before mounting the Developer Disk Image."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                            if !signerManager.isBusy && !signerManager.isPairingInProgress {
+                                NavigationLink {
+                                    LCSelfSignerPairingVPNView()
+                                } label: {
+                                    Label("Open Pairing & Loopback", systemImage: "network.badge.shield.half.filled")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.glass)
+                                .tint(.orange)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+
                 if isMountingDDI || (signerManager.isBusy && !signerManager.busyMessage.isEmpty) {
                     VStack(alignment: .leading, spacing: 6) {
                         if signerManager.busyProgress > 0 {
@@ -182,7 +217,7 @@ struct LCSelfSignerDDIView: View {
                     .buttonStyle(.glassProminent)
                     .tint(.blue)
                     .controlSize(.large)
-                    .disabled(isMountingDDI || isClearingCache || signerManager.isBusy || !pairing.isPaired)
+                    .disabled(!canMount)
                 }
             }
             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
@@ -211,7 +246,7 @@ struct LCSelfSignerDDIView: View {
                     }
                 }
             }
-            .disabled(!hasCache || isClearingCache || isMountingDDI || signerManager.isBusy)
+            .disabled(!hasCache || isClearingCache || isMountingDDI || signerManager.isBusy || signerManager.isPairingInProgress)
         } header: {
             Text("Storage")
         } footer: {

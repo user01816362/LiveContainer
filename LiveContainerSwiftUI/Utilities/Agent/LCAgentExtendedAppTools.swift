@@ -188,6 +188,47 @@ enum LCAgentExtendedAppTools {
                     ],
                     required: ["action"]
                 )
+            ),
+            LCAgentToolDefinition(
+                name: "jit_status",
+                description: "Inspect Built-In Standalone JIT status: active session state, PID/bundle/mode, selected JIT enabler, TXM requirement, pairing/loopback readiness, last error, and recent JIT logs.",
+                inputSchema: schema(
+                    properties: [
+                        "tail": prop("integer", "Maximum number of recent JIT log lines to include (default 20, max 100).")
+                    ],
+                    required: []
+                )
+            ),
+            LCAgentToolDefinition(
+                name: "jit_list_external_apps",
+                description: "List external sideloaded/installed apps on this device available for Built-In Standalone JIT launch via RemotePairing.",
+                inputSchema: schema(
+                    properties: [
+                        "cached_only": prop("boolean", "Return the already-loaded list without querying the device (default false)."),
+                        "include_system": prop("boolean", "Include Apple system apps in the output (default false)."),
+                        "query": prop("string", "Optional case-insensitive filter matching display name or bundle ID.")
+                    ],
+                    required: []
+                )
+            ),
+            LCAgentToolDefinition(
+                name: "jit_launch_external_app",
+                description: "Launch an external installed app suspended and enable Built-In Standalone JIT (TXM brk #0xf00d or CS_DEBUGGED) over RemotePairing. Blocks self-attaching to LiveContainer's own bundle ID.",
+                inputSchema: schema(
+                    properties: [
+                        "bundle_id": prop("string", "Bundle identifier of the external installed app to launch with JIT."),
+                        "display_name": prop("string", "Optional display name shown in status/logs.")
+                    ],
+                    required: ["bundle_id"]
+                )
+            ),
+            LCAgentToolDefinition(
+                name: "jit_detach",
+                description: "Detach the active Built-In Standalone JIT debug session and stop background keep-alive.",
+                inputSchema: schema(
+                    properties: [:],
+                    required: []
+                )
             )
         ]
     }
@@ -209,6 +250,14 @@ enum LCAgentExtendedAppTools {
             return await executeAppQuerySQLite(args: args)
         case "livecontainer_settings":
             return await executeLiveContainerSettings(args: args, progressHandler: progressHandler)
+        case "jit_status":
+            return await executeJITStatus(args: args)
+        case "jit_list_external_apps":
+            return await executeJITListExternalApps(args: args, progressHandler: progressHandler)
+        case "jit_launch_external_app":
+            return await executeJITLaunchExternalApp(args: args, progressHandler: progressHandler)
+        case "jit_detach":
+            return await executeJITDetach()
         default:
             return nil
         }
@@ -691,8 +740,11 @@ enum LCAgentExtendedAppTools {
             if app.uiIsShared {
                 return LCAgentToolExecutionOutcome(content: "'\(app.displayName)' is already in shared App Group storage.")
             }
-            guard LCUtils.isAppGroupAltStoreLike() || LCUtils.store() == .ADP else {
-                return errorOutcome("Moving apps to App Group requires AltStore/SideStore App Group support or ADP.")
+            let supportsSharedAppGroup = LCUtils.isAppGroupAltStoreLike()
+                || LCUtils.store() == .ADP
+                || (LCUtils.store() == .SelfSigner && LCSharedUtils.appGroupPath() != nil)
+            guard supportsSharedAppGroup else {
+                return errorOutcome("Moving apps to App Group requires AltStore/SideStore App Group support, ADP, or Self-Signer with an active App Group.")
             }
         } else if !app.uiIsShared {
             return LCAgentToolExecutionOutcome(content: "'\(app.displayName)' is already in private storage.")
@@ -2645,7 +2697,7 @@ enum LCAgentExtendedAppTools {
                 if let parsed = parseJITEnabler(trimmed) {
                     pendingWrites.append((desc, .int(parsed.rawValue)))
                 } else {
-                    errors.append("\(desc.key): expected 0...6 or JITEnablerType name (SideJITServer, StikJIT, JITStreamerEBLegacy, StikJITLC, SideStore, StosDebug, StosDebugLC).")
+                    errors.append("\(desc.key): expected 0...7 or JITEnablerType name (BuiltIn, SideJITServer, StikJIT, JITStreamerEBLegacy, StikJITLC, SideStore, StosDebug, StosDebugLC).")
                 }
             }
         }
@@ -2796,8 +2848,10 @@ enum LCAgentExtendedAppTools {
         guard DataManager.shared.model.multiLCStatus != 2 else {
             return errorOutcome("Secondary LiveContainer IPAs can only be built from the primary LiveContainer.")
         }
-        guard LCUtils.isAppGroupAltStoreLike() else {
-            return errorOutcome("Building a secondary LiveContainer IPA requires an AltStore/SideStore-compatible App Group.")
+        let supportsMultiLCAppGroup = LCUtils.isAppGroupAltStoreLike()
+            || (LCUtils.store() == .SelfSigner && LCSharedUtils.appGroupPath() != nil)
+        guard supportsMultiLCAppGroup else {
+            return errorOutcome("Building a secondary LiveContainer IPA requires an AltStore/SideStore-compatible App Group or Self-Signer with an active App Group.")
         }
         let rawName = trimmedArg(args, "lc_name")
         let lcName = rawName.isEmpty ? "LiveContainer2" : rawName
@@ -3124,7 +3178,7 @@ enum LCAgentExtendedAppTools {
             let mode = MultitaskMode(rawValue: d.integer(forKey: desc.key)) ?? .virtualWindow
             return mode == .nativeWindow ? "nativeWindow (1)" : "virtualWindow (0)"
         case .jitEnabler:
-            let enabler = JITEnablerType(rawValue: d.integer(forKey: desc.key)) ?? .SideJITServer
+            let enabler = JITEnablerType.resolved(from: d)
             return "\(enabler.displayName) (\(enabler.rawValue))"
         }
     }
@@ -3142,6 +3196,7 @@ enum LCAgentExtendedAppTools {
             return JITEnablerType(rawValue: n)
         }
         switch canonicalKey(raw) {
+        case "builtin", "builtinjit", "standalone": return .builtIn
         case "sidejitserver": return .SideJITServer
         case "stikjit", "stikdebug": return .StikJIT
         case "jitstreamereblegacy", "jitstreamereb": return .JITStreamerEBLegacy
@@ -3151,6 +3206,139 @@ enum LCAgentExtendedAppTools {
         case "stosdebuglc": return .StosDebugLC
         default: return nil
         }
+    }
+
+    // MARK: - 5. Built-In Standalone JIT Tools
+
+    @MainActor
+    private static func executeJITStatus(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let jit = LCBuiltInJITService.shared
+        let signer = LCSelfSignerManager.shared
+        let enabler = JITEnablerType.resolved(from: LCUtils.appGroupUserDefault)
+        let txmRequired = LCBuiltInJITScriptEngine.isTXMRequired
+
+        let stateDescription: String
+        switch jit.state {
+        case .idle:
+            stateDescription = "idle"
+        case .connecting(let msg):
+            stateDescription = "connecting (\(msg))"
+        case .attaching(let msg):
+            stateDescription = "attaching (\(msg))"
+        case .active(let pid, let bundleID, let appName, let mode):
+            stateDescription = "active (app=\(appName), bundle_id=\(bundleID), pid=\(pid), mode=\(mode))"
+        case .failed(let reason):
+            stateDescription = "failed (\(reason))"
+        }
+
+        let requestedTail = Int(exactInt64(args["tail"] ?? .int(20)) ?? 20)
+        let tailCount = max(0, min(100, requestedTail))
+        let recentLogs = tailCount > 0 ? Array(jit.logs.suffix(tailCount)) : []
+
+        var lines: [String] = [
+            "Built-In JIT Status:",
+            "- state: \(stateDescription)",
+            "- is_busy: \(jit.isBusy)",
+            "- configured_enabler: \(enabler.displayName) (\(enabler.rawValue))",
+            "- txm_required: \(txmRequired)",
+            "- pairing_ready: \(signer.pairingStatus.isPaired) (record=\(signer.pairingStatus.recordKind.rawValue))",
+            "- loopback_active: \(signer.pairingStatus.loopbackActive) (backend=\(signer.pairingStatus.loopbackBackend.rawValue))",
+            "- cached_external_apps: \(jit.installedExternalApps.count)"
+        ]
+        if let err = jit.lastError, !err.isEmpty {
+            lines.append("- last_error: \(err)")
+        }
+        if !recentLogs.isEmpty {
+            lines.append("- recent_logs (\(recentLogs.count)):")
+            for entry in recentLogs {
+                lines.append("  \(entry)")
+            }
+        }
+        return LCAgentToolExecutionOutcome(content: lines.joined(separator: "\n"))
+    }
+
+    @MainActor
+    private static func executeJITListExternalApps(
+        args: [String: LCJSONValue],
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)?
+    ) async -> LCAgentToolExecutionOutcome {
+        let jit = LCBuiltInJITService.shared
+        let cachedOnly = args["cached_only"]?.boolValue ?? false
+        let includeSystem = args["include_system"]?.boolValue ?? false
+        let query = trimmedArg(args, "query")
+
+        if !cachedOnly {
+            progressHandler?("Listing External Apps", "Querying installed apps over RemotePairing…")
+            await jit.refreshInstalledExternalApps()
+            if jit.installedExternalApps.isEmpty, let err = jit.lastError, !err.isEmpty {
+                return errorOutcome("Failed to list external apps: \(err)")
+            }
+        }
+
+        let filtered = jit.installedExternalApps.filter { app in
+            if !includeSystem && app.isSystemApp {
+                return false
+            }
+            if !query.isEmpty {
+                return app.displayName.localizedCaseInsensitiveContains(query)
+                    || app.bundleID.localizedCaseInsensitiveContains(query)
+            }
+            return true
+        }
+
+        if filtered.isEmpty {
+            return LCAgentToolExecutionOutcome(
+                content: "No external installed apps matched (total cached: \(jit.installedExternalApps.count), include_system=\(includeSystem))."
+            )
+        }
+
+        var lines = ["External Installed Apps (\(filtered.count)):"]
+        for app in filtered {
+            let kind = app.isSystemApp ? "system" : "user"
+            lines.append("- \(app.displayName) | \(app.bundleID) | v\(app.version) | \(kind)")
+        }
+        return LCAgentToolExecutionOutcome(content: lines.joined(separator: "\n"))
+    }
+
+    @MainActor
+    private static func executeJITLaunchExternalApp(
+        args: [String: LCJSONValue],
+        progressHandler: (@MainActor @Sendable (String, String) -> Void)?
+    ) async -> LCAgentToolExecutionOutcome {
+        let bundleID = trimmedArg(args, "bundle_id")
+        let displayName = trimmedArg(args, "display_name")
+        guard !bundleID.isEmpty else {
+            return errorOutcome("jit_launch_external_app requires a non-empty 'bundle_id'.")
+        }
+
+        progressHandler?("Launching with Built-In JIT", "Launching \(displayName.isEmpty ? bundleID : displayName)…")
+        let jit = LCBuiltInJITService.shared
+        await jit.launchExternalAppWithJIT(
+            bundleID: bundleID,
+            displayName: displayName.isEmpty ? nil : displayName
+        )
+
+        switch jit.state {
+        case .active(let pid, let bid, let name, let mode):
+            return LCAgentToolExecutionOutcome(
+                content: "Built-In JIT active for \(name) (\(bid)), PID \(pid), mode: \(mode)."
+            )
+        case .idle:
+            return LCAgentToolExecutionOutcome(
+                content: "Built-In JIT attached and detached cleanly for \(displayName.isEmpty ? bundleID : displayName) (\(bundleID))."
+            )
+        case .failed(let reason):
+            return errorOutcome("Built-In JIT launch failed: \(reason)")
+        case .connecting(let msg), .attaching(let msg):
+            return LCAgentToolExecutionOutcome(content: "Built-In JIT in progress: \(msg)")
+        }
+    }
+
+    @MainActor
+    private static func executeJITDetach() async -> LCAgentToolExecutionOutcome {
+        let jit = LCBuiltInJITService.shared
+        await jit.detach()
+        return LCAgentToolExecutionOutcome(content: "Built-In JIT session detached (state: idle).")
     }
 
     // MARK: - Shared Helpers

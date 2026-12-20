@@ -634,6 +634,86 @@ static void LCEnsureLegacyTweakLoaderCompatSymlinkAtBasePath(NSString *basePath)
     }
 }
 
+static BOOL LCShouldWaitForJIT(NSString *selectedApp, NSString *selectedContainer, NSDictionary *guestInfo) {
+    if (isLiveProcess) {
+        Class handlerClass = NSClassFromString(@"LiveProcessHandler");
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wundeclared-selector"
+        SEL infoSelector = @selector(retrievedAppInfo);
+#pragma clang diagnostic pop
+        if (handlerClass && [handlerClass respondsToSelector:infoSelector]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            id rawInfo = [handlerClass performSelector:infoSelector];
+#pragma clang diagnostic pop
+            if ([rawInfo isKindOfClass:NSDictionary.class] && [((NSDictionary *)rawInfo)[@"waitForJIT"] boolValue]) {
+                return YES;
+            }
+        }
+    }
+
+    if ([lcUserDefaults boolForKey:@"LCWaitForJIT"]) {
+        [lcUserDefaults removeObjectForKey:@"LCWaitForJIT"];
+        return YES;
+    }
+
+    NSDictionary *waitRequest = [lcSharedDefaults dictionaryForKey:@"LCBuiltInJITWaitRequest"];
+    if ([waitRequest isKindOfClass:NSDictionary.class]) {
+        double ts = [waitRequest[@"timestamp"] respondsToSelector:@selector(doubleValue)]
+            ? [waitRequest[@"timestamp"] doubleValue]
+            : 0.0;
+        double age = NSDate.date.timeIntervalSince1970 - ts;
+        if (age >= -5.0 && age <= 20.0) {
+            NSString *reqBundle = [waitRequest[@"bundle"] isKindOfClass:NSString.class] ? waitRequest[@"bundle"] : nil;
+            NSString *reqContainer = [waitRequest[@"container"] isKindOfClass:NSString.class] ? waitRequest[@"container"] : nil;
+            BOOL bundleMatches = (reqBundle.length > 0 && selectedApp.length > 0 && [reqBundle isEqualToString:selectedApp]);
+            BOOL containerMatches = (reqContainer.length > 0 && selectedContainer.length > 0 && [reqContainer isEqualToString:selectedContainer]);
+            if (bundleMatches || containerMatches || (reqBundle.length == 0 && reqContainer.length == 0)) {
+                [lcSharedDefaults removeObjectForKey:@"LCBuiltInJITWaitRequest"];
+                return YES;
+            }
+        } else {
+            [lcSharedDefaults removeObjectForKey:@"LCBuiltInJITWaitRequest"];
+        }
+    }
+
+    if (isLiveProcess && [guestInfo isKindOfClass:NSDictionary.class]) {
+        BOOL requiresJIT = [guestInfo[@"isJITNeeded"] boolValue]
+            || [guestInfo[@"is32bit"] boolValue]
+            || [guestInfo[@"dontSign"] boolValue];
+        if (requiresJIT) {
+            id rawEnabler = [lcSharedDefaults objectForKey:@"LCJITEnablerType"];
+            BOOL isBuiltInEnabler = (rawEnabler == nil) || ([lcSharedDefaults integerForKey:@"LCJITEnablerType"] == 7);
+            if (isBuiltInEnabler) {
+                return YES;
+            }
+        }
+    }
+
+    return NO;
+}
+
+static BOOL LCWaitForJITIfNeeded(BOOL shouldWait) {
+    if (checkJITEnabled()) {
+        return YES;
+    }
+    if (!shouldWait) {
+        return NO;
+    }
+    NSLog(@"[LCBootstrap] Waiting up to 15s for Built-In JIT attach on PID %d…", getpid());
+    const int maxIterations = 300; // 300 * 50ms = 15 seconds
+    for (int i = 0; i < maxIterations; i++) {
+        if (checkJITEnabled()) {
+            NSLog(@"[LCBootstrap] JIT enabled on PID %d after %d ms.", getpid(), i * 50);
+            return YES;
+        }
+        usleep(50 * 1000);
+    }
+    BOOL enabled = checkJITEnabled();
+    NSLog(@"[LCBootstrap] JIT wait finished on PID %d (enabled=%d).", getpid(), enabled ? 1 : 0);
+    return enabled;
+}
+
 static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContainer, int argc, char *argv[]) {
     NSString *appError = nil;
     if([[lcUserDefaults objectForKey:@"LCWaitForDebugger"] boolValue]) {
@@ -641,7 +721,10 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     }
     if (!LCSharedUtils.isJITLessConfigured && !isSideStore) {
 #if !TARGET_OS_SIMULATOR
-        return @"JITLess mode is required since iOS 26. Please set it up in settings. \nPlease go to LiveContainer settings -> tap \"Import Certificate from SideStore\" / \"Import Certificate\"";
+        BOOL earlyWaitForJIT = isLiveProcess && LCShouldWaitForJIT(selectedApp, selectedContainer, nil);
+        if (!LCWaitForJITIfNeeded(earlyWaitForJIT)) {
+            return @"JITLess mode is required since iOS 26. Please set it up in settings. \nPlease go to LiveContainer settings -> tap \"Import Certificate from SideStore\" / \"Import Certificate\"";
+        }
 #else
         // First of all, let's check if we have JIT
         for (int i = 0; i < 10 && !checkJITEnabled(); i++) {
@@ -764,8 +847,10 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     // so already-installed pre-rev8 apps launched directly from shortcuts/URL schemes still dlopen cleanly.
     LCEnsureLegacyTweakLoaderCompatSymlinkAtBasePath(moduleFolder.stringByDeletingLastPathComponent);
 
-    // If JIT is enabled, bypass library validation so we can load arbitrary binaries
-    bool isJitEnabled = checkJITEnabled();
+    // If JIT is requested (via waitForJIT userInfo or Built-In JIT handoff), poll for up to 15s
+    // before evaluating library validation bypass and 32-bit requirements.
+    BOOL shouldWaitForJIT = LCShouldWaitForJIT(selectedApp, dataUUID, guestAppInfo);
+    bool isJitEnabled = LCWaitForJITIfNeeded(shouldWaitForJIT);
     if (isJitEnabled) {
         init_bypassDyldLibValidation();
     }

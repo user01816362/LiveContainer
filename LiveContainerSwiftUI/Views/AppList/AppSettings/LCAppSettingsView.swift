@@ -48,17 +48,83 @@ struct LCAppSettingsView: View {
     @State private var reclaimableCacheBytes: Int64?
     @State private var isStorageLoading = false
     @State private var isClearingCacheAndTemp = false
-    
+
+    @AppStorage("LCLaunchInMultitaskMode") private var globalLaunchInMultitaskMode = false
+    @AppStorage("LCIgnoreJITOnLaunch") private var globalIgnoreJITOnLaunch = false
+
+    private enum ModeSwitchConfirmation: Identifiable {
+        case toClassicMode
+        case toMultitaskMode
+
+        var id: Int {
+            switch self {
+            case .toClassicMode: 0
+            case .toMultitaskMode: 1
+            }
+        }
+    }
+
+    private enum StealthConflictAction: Identifiable {
+        case enableGlobalExport
+        case enableHideLiveContainer
+
+        var id: Int {
+            switch self {
+            case .enableGlobalExport: 0
+            case .enableHideLiveContainer: 1
+            }
+        }
+    }
+
+    @State private var pendingModeSwitch: ModeSwitchConfirmation?
+    @State private var pendingStealthConflict: StealthConflictAction?
+
     @EnvironmentObject private var sharedModel : SharedModel
 
     private var isAppOrContainerRunning: Bool {
-        if model.isAppRunning {
+        if model.isAppRunning || sharedModel.activeDebugApp == model {
             return true
         }
         return model.uiContainers.contains { container in
             MultitaskManager.isUsing(container: container.folderName)
                 || LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) != nil
         }
+    }
+
+    private var isModuleLoaderDisabled: Bool {
+        model.uiDontInjectModuleLoader || model.uiDontLoadModuleLoader
+    }
+
+    private var isEffectiveMultitaskActive: Bool {
+        guard !model.uiClassicMode && !model.uiIs32bit else { return false }
+        return model.uiIsMultitaskModeSpecificed == .yes
+            || (model.uiIsMultitaskModeSpecificed == .default && globalLaunchInMultitaskMode)
+    }
+
+    private var exportModuleSymbolsGloballyBinding: Binding<Bool> {
+        Binding(
+            get: { model.uiExportModuleSymbolsGlobally },
+            set: { newValue in
+                if newValue && model.uiHideLiveContainer && !model.uiDontInjectModuleLoader {
+                    pendingStealthConflict = .enableGlobalExport
+                } else {
+                    model.uiExportModuleSymbolsGlobally = newValue
+                }
+            }
+        )
+    }
+
+    private var hideLiveContainerBinding: Binding<Bool> {
+        Binding(
+            get: { model.uiHideLiveContainer },
+            set: { newValue in
+                if newValue && model.uiExportModuleSymbolsGlobally && !model.uiDontInjectModuleLoader {
+                    pendingStealthConflict = .enableHideLiveContainer
+                } else {
+                    model.uiHideLiveContainer = newValue
+                }
+            }
+        )
     }
     
     init(model: LCAppModel) {
@@ -68,6 +134,26 @@ struct LCAppSettingsView: View {
     
     var body: some View {
         Form {
+            if isAppOrContainerRunning {
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.subheadline)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("App Currently Running")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Close this app in Multitask or other LiveContainer instances before re-signing, moving between Shared/Private storage, or clearing caches.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .listRowBackground(Color.orange.opacity(0.12))
+                }
+            }
+
             Section {
                 let _ = model.metadataRevision
                 HStack {
@@ -135,23 +221,28 @@ struct LCAppSettingsView: View {
                     } label: {
                         HStack {
                             Text("lc.appSettings.moduleFolder".loc)
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(isModuleLoaderDisabled ? .secondary : .primary)
                             Spacer()
                             Text(model.uiModuleFolder == nil ? "lc.common.none".loc : model.uiModuleFolder!)
+                                .foregroundStyle(isModuleLoaderDisabled ? .secondary : .primary)
                                 .multilineTextAlignment(.trailing)
                         }
                     }
-                    
-                    
+                    .disabled(isModuleLoaderDisabled)
                 } else {
                     HStack {
                         Text("lc.appSettings.moduleFolder".loc)
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(isModuleLoaderDisabled ? .secondary : .primary)
                         Spacer()
                         Text(model.uiModuleFolder == nil ? "lc.common.none".loc : model.uiModuleFolder!)
                             .foregroundStyle(.gray)
                             .multilineTextAlignment(.trailing)
                     }
+                }
+                if isModuleLoaderDisabled {
+                    Text("Module folder requires ModuleLoader to be enabled.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 
                 if let bundlePath = appInfo.bundlePath() {
@@ -180,15 +271,19 @@ struct LCAppSettingsView: View {
                 }
 
                 if !model.uiIsShared {
-                    if LCUtils.isAppGroupAltStoreLike() || LCUtils.store() == .ADP {
+                    if LCUtils.isAppGroupAltStoreLike()
+                        || LCUtils.store() == .ADP
+                        || (LCUtils.store() == .SelfSigner && LCSharedUtils.appGroupPath() != nil) {
                         Button("lc.appSettings.toSharedApp".loc) {
-                            Task { await moveToAppGroup()}
+                            Task { await moveToAppGroup() }
                         }
+                        .disabled(isAppOrContainerRunning)
                     }
                 } else if sharedModel.multiLCStatus != 2 {
                     Button("lc.appSettings.toPrivateApp".loc) {
                         Task { await movePrivateDoc() }
                     }
+                    .disabled(isAppOrContainerRunning)
                 }
             } header: {
                 Text("lc.common.data".loc)
@@ -228,6 +323,10 @@ struct LCAppSettingsView: View {
             
             
             Section {
+                if globalIgnoreJITOnLaunch {
+                    inlineWarningRow("Global \"Ignore JIT on Launching App\" is enabled in Developer Settings. Automatic JIT requests are skipped on launch.")
+                }
+
                 Toggle(isOn: $model.uiHelperProcessesSupport) {
                     Text("lc.appSettings.helperProcessesSupport".loc)
                 }
@@ -281,6 +380,9 @@ struct LCAppSettingsView: View {
                     }
                 }
                 if model.uiIs32bit {
+                    if sharedModel.arm32EmuApps.isEmpty {
+                        inlineWarningRow("No 32-bit emulator is installed. Install a compatible 32-bit emulator app before launching this 32-bit app.")
+                    }
                     Picker(selection: $model.uiSelected32BitEmulator) {
                         Text("lc.common.default".loc).tag("")
                         ForEach(sharedModel.arm32EmuApps, id: \.self) { app in
@@ -329,6 +431,20 @@ struct LCAppSettingsView: View {
                     Text("lc.common.yes".loc).tag(MultitaskSpecified.yes)
                 } label: {
                     Text("lc.appBanner.multitask".loc)
+                }
+                .disabled(model.uiClassicMode || model.uiIs32bit)
+
+                if model.uiClassicMode && !model.uiIs32bit {
+                    Button("Switch to Multitask Mode…") {
+                        pendingModeSwitch = .toMultitaskMode
+                    }
+                    .font(.subheadline)
+                }
+            } footer: {
+                if model.uiIs32bit {
+                    Text("32-bit apps run under emulation and cannot use Multitask mode.")
+                } else if model.uiClassicMode {
+                    Text("Multitask is disabled while Classic Mode is enabled. Classic Mode and Multitask are mutually exclusive.")
                 }
             }
             
@@ -383,19 +499,26 @@ struct LCAppSettingsView: View {
                 Toggle(isOn: $model.uiFixFilePickerNew) {
                     Text("lc.appSettings.fixFilePickerNew".loc)
                 }
+                .disabled(isModuleLoaderDisabled)
                 Toggle(isOn: $model.uiFixLocalNotification) {
                     Text("lc.appSettings.fixLocalNotification".loc)
                 }
+                .disabled(isModuleLoaderDisabled)
                 Toggle(isOn: $model.uiFixBackgroundTaskIdentifiers) {
                     Text("lc.appSettings.fixBackgroundTaskIdentifiers".loc)
                 }
+                .disabled(isModuleLoaderDisabled)
                 Toggle(isOn: $model.uiUseLCBundleId) {
                     Text("lc.appSettings.useLCBundleId".loc)
                 }
             } header: {
                 Text("lc.appSettings.fixes".loc)
             } footer: {
-                Text("lc.appSettings.useLCBundleIdDesc".loc)
+                if isModuleLoaderDisabled {
+                    Text("File Picker, Local Notification, and Background Task fixes require ModuleLoader to be enabled.\n\n\("lc.appSettings.useLCBundleIdDesc".loc)")
+                } else {
+                    Text("lc.appSettings.useLCBundleIdDesc".loc)
+                }
             }
             
             if SharedModel.isPhone {
@@ -406,6 +529,15 @@ struct LCAppSettingsView: View {
                         Text("lc.apppSettings.orientationLock.portrait".loc).tag(LCOrientationLock.Portrait)
                     } label: {
                         Text("lc.apppSettings.orientationLock".loc)
+                    }
+                    .disabled(isModuleLoaderDisabled || isEffectiveMultitaskActive)
+                } footer: {
+                    if isModuleLoaderDisabled && isEffectiveMultitaskActive {
+                        Text("Orientation Lock requires ModuleLoader and is unavailable while Multitask mode is active.")
+                    } else if isModuleLoaderDisabled {
+                        Text("Orientation Lock requires ModuleLoader to be enabled.")
+                    } else if isEffectiveMultitaskActive {
+                        Text("Orientation Lock is disabled while Multitask mode is active.")
                     }
                 }
             }
@@ -433,16 +565,35 @@ struct LCAppSettingsView: View {
                 Toggle(isOn: $model.uiClassicMode) {
                     Text("lc.appSettings.classicMode".loc)
                 }
+                .disabled(model.uiIs32bit || model.uiIsMultitaskModeSpecificed == .yes)
+
+                if model.uiIsMultitaskModeSpecificed == .yes && !model.uiIs32bit {
+                    Button("Switch to Classic Mode…") {
+                        pendingModeSwitch = .toClassicMode
+                    }
+                    .font(.subheadline)
+                }
             } footer: {
-                Text("lc.appSettings.classicModeDesc".loc)
+                if model.uiIs32bit {
+                    Text("32-bit apps run under emulation and cannot use Classic Mode.")
+                } else if model.uiIsMultitaskModeSpecificed == .yes {
+                    Text("Classic Mode is disabled while Multitask override is set to Yes. Classic Mode and Multitask are mutually exclusive.")
+                } else {
+                    Text("lc.appSettings.classicModeDesc".loc)
+                }
             }
             
             Section {
                 Toggle(isOn: $model.uiSpoofSDKVersion) {
                     Text("lc.appSettings.spoofSDKVersion".loc)
                 }
+                .disabled(model.uiIs32bit)
             } footer: {
-                Text("lc.appSettings.fspoofSDKVersionDesc".loc)
+                if model.uiIs32bit {
+                    Text("SDK version spoofing is unavailable for 32-bit emulated apps.")
+                } else {
+                    Text("lc.appSettings.fspoofSDKVersionDesc".loc)
+                }
             }
 
             
@@ -450,17 +601,32 @@ struct LCAppSettingsView: View {
                 Toggle(isOn: $model.uiDoSymlinkInbox) {
                     Text("lc.appSettings.fixFilePicker".loc)
                 }
+                .disabled(isModuleLoaderDisabled)
             } footer: {
-                Text("lc.appSettings.fixFilePickerDesc".loc)
+                if isModuleLoaderDisabled {
+                    Text("Requires ModuleLoader to be enabled.\n\n\("lc.appSettings.fixFilePickerDesc".loc)")
+                } else {
+                    Text("lc.appSettings.fixFilePickerDesc".loc)
+                }
             }
             
             Section {
+                if model.uiDontSign {
+                    inlineWarningRow("Signing is currently skipped for this app (Don't Sign). Tap Force Re-sign below to clear Don't Sign and sign the bundle with your certificate.")
+                }
+
                 Button("lc.appSettings.forceSign".loc) {
                     Task { await forceResign() }
                 }
-                .disabled(model.isAppRunning)
+                .disabled(isAppOrContainerRunning || model.uiIs32bit)
+            } header: {
+                Text("Signing")
             } footer: {
-                Text("lc.appSettings.forceSignDesc".loc)
+                if model.uiIs32bit {
+                    Text("32-bit apps run under emulation and are not signed.")
+                } else {
+                    Text("lc.appSettings.forceSignDesc".loc)
+                }
             }
 
             Section {
@@ -612,6 +778,51 @@ struct LCAppSettingsView: View {
         } message: {
             Text("lc.appSettings.addExternalNonLocalContainerWarningAlert".loc)
         }
+        .alert(
+            pendingModeSwitch == .toClassicMode ? "Switch to Classic Mode?" : "Switch to Multitask Mode?",
+            item: $pendingModeSwitch
+        ) { target in
+            Button(target == .toClassicMode ? "Use Classic Mode" : "Use Multitask Mode") {
+                switch target {
+                case .toClassicMode:
+                    model.uiIsMultitaskModeSpecificed = .default
+                    model.uiClassicMode = true
+                case .toMultitaskMode:
+                    model.uiClassicMode = false
+                    model.uiIsMultitaskModeSpecificed = .yes
+                }
+            }
+            Button("lc.common.cancel".loc, role: .cancel) {}
+        } message: { target in
+            if target == .toClassicMode {
+                Text("This clears the Multitask override for \(model.displayName) and enables Classic Mode.")
+            } else {
+                Text("This disables Classic Mode for \(model.displayName) and sets Multitask mode to Yes.")
+            }
+        }
+        .alert(
+            "Reduced Dyld Stealth",
+            item: $pendingStealthConflict
+        ) { action in
+            switch action {
+            case .enableGlobalExport:
+                Button("Enable Anyway") {
+                    model.uiExportModuleSymbolsGlobally = true
+                }
+                Button("lc.common.cancel".loc, role: .cancel) {}
+            case .enableHideLiveContainer:
+                Button("Enable & Disable Global Export") {
+                    model.uiExportModuleSymbolsGlobally = false
+                    model.uiHideLiveContainer = true
+                }
+                Button("Enable Both Anyway") {
+                    model.uiHideLiveContainer = true
+                }
+                Button("lc.common.cancel".loc, role: .cancel) {}
+            }
+        } message: { _ in
+            Text("Exporting module symbols globally (RTLD_GLOBAL) exposes module symbols in the global dyld namespace and reduces dyld stealth while Hide LiveContainer is enabled.")
+        }
         .sheet(isPresented: $selectUnusedContainerSheetShow) {
             LCSelectContainerView(isPresent: $selectUnusedContainerSheetShow, delegate: self)
         }
@@ -675,7 +886,7 @@ struct LCAppSettingsView: View {
                 }
                 .padding(.vertical, 2)
             } else {
-                Toggle(isOn: $model.uiExportModuleSymbolsGlobally) {
+                Toggle(isOn: exportModuleSymbolsGloballyBinding) {
                     Text("lc.appSettings.exportModuleSymbolsGlobally".loc)
                 }
             }
@@ -693,7 +904,7 @@ struct LCAppSettingsView: View {
     @ViewBuilder
     private var containerIsolationSection: some View {
         Section {
-            Toggle(isOn: $model.uiHideLiveContainer) {
+            Toggle(isOn: hideLiveContainerBinding) {
                 Text("lc.appSettings.hideLiveContainer".loc)
             }
 
@@ -940,6 +1151,11 @@ struct LCAppSettingsView: View {
     }
 
     func moveToAppGroup() async {
+        guard !isAppOrContainerRunning else {
+            errorInfo = "Stop the running app in Multitask before moving it to Shared Apps."
+            errorShow = true
+            return
+        }
         for container in appInfo.containers {
             if let runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
                 errorInfo = "lc.appSettings.appOpenInOtherLc %@ %@".localizeWithFormat(runningLC, runningLC)
@@ -1017,6 +1233,11 @@ struct LCAppSettingsView: View {
     }
     
     func movePrivateDoc() async {
+        guard !isAppOrContainerRunning else {
+            errorInfo = "Stop the running app in Multitask before moving it to Private Apps."
+            errorShow = true
+            return
+        }
         for container in appInfo.containers {
             if let runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {                
                 errorInfo = "lc.appSettings.appOpenInOtherLc %@ %@".localizeWithFormat(runningLC, runningLC)

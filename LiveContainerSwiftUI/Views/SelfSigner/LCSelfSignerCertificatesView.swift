@@ -210,17 +210,40 @@ struct LCSelfSignerCertificatesView: View {
     // MARK: - Smart Anisette
 
     private var smartAnisetteSection: some View {
-        Section {
+        let customURLError = signerManager.validateCustomAnisetteURL(signerManager.settings.customAnisetteURL)
+        return Section {
             Picker("Anisette Mode", selection: anisetteStrategyBinding) {
                 ForEach(LCAnisetteStrategy.allCases) { strategy in
                     Text(strategy.displayName).tag(strategy)
                 }
             }
 
-            TextField("Custom Anisette URL (optional)", text: customAnisetteURLBinding)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
+            if signerManager.settings.anisetteStrategy == .remoteOnly {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                    Text("Remote Only disables On-Device Anisette (ODA) fallback. Refreshing or signing will fail if all remote Anisette v3 servers are offline or unreachable.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("Custom Anisette URL (optional)", text: customAnisetteURLBinding)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                if let customURLError {
+                    Label(customURLError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
 
             if let source = signerManager.lastAnisetteSource ?? signerManager.settings.lastWorkingAnisetteURL,
                !source.isEmpty {
@@ -250,6 +273,20 @@ struct LCSelfSignerCertificatesView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            if signerManager.hasMismatchedCertSerialForProfileOnlyRefresh {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                    Text("One or more sideloaded apps were signed with a different certificate serial than your active certificate. Those apps will automatically perform a full re-sign on the next refresh.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                .padding(.vertical, 2)
             }
 
             Toggle(isOn: stripWatchAppsOnSignBinding) {

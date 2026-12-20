@@ -29,7 +29,9 @@ struct LCTabView: View {
     let pub = NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)
 
     private var isAgentBottomAccessoryEnabled: Bool {
-        !overlayManager.isPresented && (agentManager.statusSummary.isRunning || agentManager.statusSummary.hasPendingQuestions)
+        sharedModel.multiLCStatus != 2
+            && !overlayManager.isPresented
+            && (agentManager.statusSummary.isRunning || agentManager.statusSummary.hasPendingQuestions)
     }
 
     private var availableStudioDetents: Set<PresentationDetent> {
@@ -269,6 +271,15 @@ struct LCTabView: View {
 
         guard let host = url.host?.lowercased() else {
             return
+        }
+
+        if sharedModel.multiLCStatus == 2 {
+            switch host {
+            case "certificate", "source", "builder", "linux", "cli", "terminal", "agent", "studio", "selfsigner":
+                return
+            default:
+                break
+            }
         }
 
         switch host {

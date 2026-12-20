@@ -874,7 +874,14 @@
     if (self.is32bit && LCUtils.isTXMScriptRequired) {
         return LCUtils.base64EncodedUniversalJITScript;
     }
-    return _info[@"jitLaunchScriptJs"];
+    NSString *customScript = _info[@"jitLaunchScriptJs"];
+    if ([customScript isKindOfClass:NSString.class] && customScript.length > 0) {
+        return customScript;
+    }
+    if ((self.isJITNeeded || self.dontSign) && LCUtils.isTXMScriptRequired) {
+        return LCUtils.base64EncodedUniversalJITScript;
+    }
+    return nil;
 }
 
 - (void)setJitLaunchScriptJs:(NSString *)jitLaunchScriptJs {

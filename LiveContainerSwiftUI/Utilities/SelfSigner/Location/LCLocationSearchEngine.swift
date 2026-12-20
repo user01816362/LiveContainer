@@ -251,14 +251,13 @@ final class LCLocationSearchEngine {
 
 // MARK: - Private Completer Delegate Proxy
 
-private final class CompleterDelegateProxy: NSObject, MKLocalSearchCompleterDelegate {
-    var onUpdateResults: (@MainActor ([MKLocalSearchCompletion]) -> Void)?
-    var onFail: (@MainActor (String?) -> Void)?
+@MainActor
+private final class CompleterDelegateProxy: NSObject, @preconcurrency MKLocalSearchCompleterDelegate {
+    var onUpdateResults: (([MKLocalSearchCompletion]) -> Void)?
+    var onFail: ((String?) -> Void)?
 
     func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
-        MainActor.assumeIsolated {
-            onUpdateResults?(completer.results)
-        }
+        onUpdateResults?(completer.results)
     }
 
     func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: any Error) {
@@ -267,8 +266,6 @@ private final class CompleterDelegateProxy: NSObject, MKLocalSearchCompleterDele
         let message: String? = (nsError.code == MKError.Code.placemarkNotFound.rawValue)
             ? nil
             : error.localizedDescription
-        MainActor.assumeIsolated {
-            onFail?(message)
-        }
+        onFail?(message)
     }
 }

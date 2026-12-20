@@ -24,6 +24,30 @@ struct LCMultitaskSettingView: View {
     @AppStorage("LCMultitaskEmulateSpoofViewport", store: LCUtils.appGroupUserDefault) var emulateSpoofViewport = false
     @AppStorage("LCKeepMinimizedAppsActive", store: LCUtils.appGroupUserDefault) var keepMinimizedAppsActive = false
     
+    private var hideCollapsedDockBinding: Binding<Bool> {
+        Binding(
+            get: { hideCollapsedDock },
+            set: { newValue in
+                hideCollapsedDock = newValue
+                if newValue && autoHideDock {
+                    autoHideDock = false
+                }
+            }
+        )
+    }
+
+    private var autoHideDockBinding: Binding<Bool> {
+        Binding(
+            get: { autoHideDock },
+            set: { newValue in
+                autoHideDock = newValue
+                if newValue && hideCollapsedDock {
+                    hideCollapsedDock = false
+                }
+            }
+        )
+    }
+
     var body: some View {
         List {
             Section {
@@ -50,6 +74,11 @@ struct LCMultitaskSettingView: View {
                 if multitaskMode == .virtualWindow {
                     Toggle(isOn: $launchMultitaskMaximized) {
                         Text("lc.settings.launchMultitaskMaximized".loc)
+                    }
+                    .onChange(of: launchMultitaskMaximized) { _, isMaximized in
+                        if !isMaximized && onlyOneAppOnStage {
+                            onlyOneAppOnStage = false
+                        }
                     }
                     if launchMultitaskMaximized {
                         Toggle(isOn: $onlyOneAppOnStage) {
@@ -85,55 +114,75 @@ struct LCMultitaskSettingView: View {
                 } footer: {
                     Text("When off, minimized virtual windows pause rendering to save battery (Picture in Picture stays active).")
                 }
-            }
-            
-            Section {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("lc.settings.dockWidth".loc)
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Text("\(Int(dockWidth))px")
-                            .foregroundStyle(.secondary)
-                            .font(.caption)
-                    }
-                    Slider(value: $dockWidth, in: 20...120) {
-                        Text("lc.settings.dockWidth".loc)
-                    }
-                    .tint(.accentColor)
-                }
-                .padding(.vertical, 4)
-                Toggle(isOn: $hideCollapsedDock) {
-                    Text("lc.settings.hideCollapsedDock".loc)
-                }
-                Toggle(isOn: $autoHideDock) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("lc.settings.autoHideDock".loc)
-                        Text("lc.settings.autoHideDockDesc".loc)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if autoHideDock {
+
+                Section {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Text("lc.settings.autoHideDockDelay".loc)
+                            Text("lc.settings.dockWidth".loc)
                                 .foregroundStyle(.primary)
                             Spacer()
-                            Text("\(Int(autoHideDockDelay))s")
+                            Text("\(Int(dockWidth))px")
                                 .foregroundStyle(.secondary)
                                 .font(.caption)
                         }
-                        Slider(value: $autoHideDockDelay, in: 1...10, step: 1) {
-                            Text("lc.settings.autoHideDockDelay".loc)
+                        Slider(value: $dockWidth, in: 20...120) {
+                            Text("lc.settings.dockWidth".loc)
                         }
                         .tint(.accentColor)
                     }
                     .padding(.vertical, 4)
+                    Toggle(isOn: hideCollapsedDockBinding) {
+                        Text("lc.settings.hideCollapsedDock".loc)
+                    }
+                    Toggle(isOn: autoHideDockBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("lc.settings.autoHideDock".loc)
+                            Text("lc.settings.autoHideDockDesc".loc)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if autoHideDock {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                Text("lc.settings.autoHideDockDelay".loc)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text("\(Int(autoHideDockDelay))s")
+                                    .foregroundStyle(.secondary)
+                                    .font(.caption)
+                            }
+                            Slider(value: $autoHideDockDelay, in: 1...10, step: 1) {
+                                Text("lc.settings.autoHideDockDelay".loc)
+                            }
+                            .tint(.accentColor)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                } header: {
+                    Text("Floating Dock")
+                } footer: {
+                    Text("Hide Collapsed Dock and Auto-Hide Dock are mutually exclusive — enabling one automatically turns off the other.")
                 }
             }
         }
         .navigationTitle("lc.appBanner.multitask".loc)
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: multitaskMode) { _, newMode in
+            if newMode == .nativeWindow && redirectURLToHost {
+                redirectURLToHost = false
+            }
+        }
+        .onAppear {
+            if !launchMultitaskMaximized && onlyOneAppOnStage {
+                onlyOneAppOnStage = false
+            }
+            if multitaskMode == .nativeWindow && redirectURLToHost {
+                redirectURLToHost = false
+            }
+            if hideCollapsedDock && autoHideDock {
+                autoHideDock = false
+            }
+        }
     }
 }

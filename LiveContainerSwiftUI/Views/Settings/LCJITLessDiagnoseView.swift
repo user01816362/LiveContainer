@@ -165,7 +165,7 @@ struct LCJITLessDiagnoseView : View {
     @State var loaded = false
     @State var appGroupId = "Unknown"
     @State var appGroupIdColor : Color = .gray
-    @State var store : Store = .SideStore
+    @State var store : Store = .Unknown
     @State var certificateDataFound = false
     @State var certificatePasswordFound = false
     @State var appGroupAccessible = false
@@ -365,7 +365,7 @@ struct LCJITLessDiagnoseView : View {
         store = LCUtils.store()
         if let fetchedAppGroupId = LCSharedUtils.appGroupID(), !fetchedAppGroupId.isEmpty, fetchedAppGroupId != "Unknown" {
             appGroupId = fetchedAppGroupId
-            if UserDefaults.sideStoreExist() {
+            if store == .SideStore && UserDefaults.sideStoreExist() {
                 if fetchedAppGroupId == "group.com.SideStore.SideStore." + teamId {
                     appGroupIdColor = .green
                 } else {
@@ -410,6 +410,7 @@ struct LCJITLessDiagnoseView : View {
         }
 
         isJITLessTestInProgress = true
+        let currentStore = LCUtils.store()
         let currentStoreName = LCUtils.getStoreName()
         Task { @MainActor in
             let (success, errorMessage): (Bool, String?) = await withCheckedContinuation { continuation in
@@ -421,7 +422,12 @@ struct LCJITLessDiagnoseView : View {
                 successInfo = "lc.jitlessSetup.success".loc
                 successShow = true
             } else {
-                errorInfo = "lc.jitlessSetup.error.testLibLoadFailed %@ %@ %@".localizeWithFormat(currentStoreName, currentStoreName, currentStoreName) + "\n" + (errorMessage ?? "")
+                let detailSuffix = (errorMessage?.isEmpty == false) ? "\n\(errorMessage!)" : ""
+                if currentStore == .SelfSigner {
+                    errorInfo = "The test library failed to load, which indicates a signing certificate issue. Open Self-Signer Account Hub and try: 1. Syncing or regenerating your signing certificate; 2. Refreshing LiveContainer (a full re-sign is required if the certificate changed); 3. Verifying device pairing and the local loopback VPN are active." + detailSuffix
+                } else {
+                    errorInfo = "lc.jitlessSetup.error.testLibLoadFailed %@ %@ %@".localizeWithFormat(currentStoreName, currentStoreName, currentStoreName) + detailSuffix
+                }
                 errorShow = true
             }
             isJITLessTestInProgress = false

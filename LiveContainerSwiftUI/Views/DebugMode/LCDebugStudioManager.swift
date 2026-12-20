@@ -2445,12 +2445,31 @@ final class LCDebugStudioManager {
         }
 
         let groupDefaults = UserDefaults.lcShared() ?? LCUtils.appGroupUserDefault
-        let enabler = JITEnablerType(rawValue: groupDefaults.integer(forKey: "LCJITEnablerType")) ?? .SideJITServer
+        let enabler = JITEnablerType.resolved(from: groupDefaults)
         let bundleId = Bundle.main.bundleIdentifier ?? ""
         let rawScript = appModel.jitLaunchScriptJs?.trimmingCharacters(in: .whitespacesAndNewlines)
         let nonEmptyScript = (rawScript?.isEmpty == false) ? rawScript : nil
 
         switch enabler {
+        case .builtIn:
+            jitStatusBanner = "Attaching Built-In JIT to PID \(pid)…"
+            await LCBuiltInJITService.shared.attachToLiveProcessWithScript(
+                pid: pid,
+                bundleID: appModel.bundleIdentifier,
+                appName: appModel.displayName,
+                script: nonEmptyScript
+            )
+            switch LCBuiltInJITService.shared.state {
+            case .active(let activePID, _, _, let mode):
+                jitStatusBanner = "Built-In JIT active on PID \(activePID) (\(mode))."
+            case .failed(let reason):
+                jitStatusBanner = "Built-In JIT failed: \(reason)"
+            case .idle:
+                jitStatusBanner = "Built-In JIT enabled on PID \(pid)."
+            case .connecting(let msg), .attaching(let msg):
+                jitStatusBanner = msg
+            }
+
         case .StosDebug, .StosDebugLC:
             var queryItems: [(String, String)] = [
                 ("bundleId", bundleId),
@@ -2543,7 +2562,7 @@ final class LCDebugStudioManager {
             }
 
         case .JITStreamerEBLegacy:
-            jitStatusBanner = "JitStreamer-EB Legacy only supports relaunch JIT. Switch to StikDebug, StosDebug, SideStore, or SideJITServer to attach to live PID \(pid)."
+            jitStatusBanner = "JitStreamer-EB Legacy only supports relaunch JIT. Switch to Built-In JIT, StikDebug, StosDebug, SideStore, or SideJITServer to attach to live PID \(pid)."
         }
     }
 

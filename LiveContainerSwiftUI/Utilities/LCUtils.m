@@ -211,23 +211,6 @@ static UIWindow * _Nullable LCPrimaryHostWindowInScene(UIWindowScene * _Nullable
 
 #pragma mark Code signing
 
-
-+ (NSURL *)storeBundlePath {
-    if ([self store] == SideStore) {
-        return [LCSharedUtils.appGroupPath URLByAppendingPathComponent:@"Apps/com.SideStore.SideStore/App.app"];
-    } else {
-        return [LCSharedUtils.appGroupPath URLByAppendingPathComponent:@"Apps/com.rileytestut.AltStore/App.app"];
-    }
-}
-
-+ (NSString *)storeInstallURLScheme {
-    if ([self store] == SideStore) {
-        return @"sidestore://install?url=%@";
-    } else {
-        return @"altstore://install?url=%@";
-    }
-}
-
 + (nullable NSProgress *)signAppBundleWithURL:(nonnull NSURL *)url forceSign:(BOOL)forceSign completionHandler:(void (^)(BOOL success, NSError * _Nullable error))completionHandler {
     return [SecuritySigner signWithAppURL:url key:self.certificateData pass:LCSharedUtils.certificatePassword forceSign:forceSign completionHandler:completionHandler];
 }
@@ -326,15 +309,6 @@ static UIWindow * _Nullable LCPrimaryHostWindowInScene(UIWindowScene * _Nullable
 
 + (BOOL)isAppGroupAltStoreLike {
     return [LCSharedUtils.appGroupID containsString:@"SideStore"] || [LCSharedUtils.appGroupID containsString:@"AltStore"];
-}
-
-+ (void)changeMainExecutableTo:(NSString *)exec error:(NSError **)error {
-    NSURL *infoPath = [LCSharedUtils.appGroupPath URLByAppendingPathComponent:@"Apps/com.kdt.livecontainer/App.app/Info.plist"];
-    NSMutableDictionary *infoDict = [NSMutableDictionary dictionaryWithContentsOfURL:infoPath];
-    if (!infoDict) return;
-
-    infoDict[@"CFBundleExecutable"] = exec;
-    [infoDict writeToURL:infoPath error:error];
 }
 
 + (void)validateJITLessSetupWithCompletionHandler:(void (^)(BOOL success, NSError * _Nullable error))completionHandler {
@@ -493,11 +467,12 @@ static UIWindow * _Nullable LCPrimaryHostWindowInScene(UIWindowScene * _Nullable
     }
     
     // we don't care about errors when removing unnecessary files. errors occur probably because the file does not exist
-    // we remove the extension and all sidestore stuff
+    // we remove the extension, embedded store frameworks, and primary-only compiler toolchain
     [manager removeItemAtURL:[appBundlePath URLByAppendingPathComponent:@"PlugIns"] error:nil];
     [manager removeItemAtURL:[appBundlePath URLByAppendingPathComponent:@"Frameworks/SideStoreSupport.framework"] error:nil];
     [manager removeItemAtURL:[appBundlePath URLByAppendingPathComponent:@"Frameworks/SideStore.framework"] error:nil];
     [manager removeItemAtURL:[appBundlePath URLByAppendingPathComponent:@"Frameworks/SideStoreApp.framework"] error:nil];
+    [manager removeItemAtURL:[appBundlePath URLByAppendingPathComponent:@"Frameworks/LCToolchain.framework"] error:nil];
     [manager removeItemAtURL:[appBundlePath URLByAppendingPathComponent:@"Intents.intentdefinition"] error:nil];
     [manager removeItemAtURL:[appBundlePath URLByAppendingPathComponent:@"ViewApp.intentdefinition"] error:nil];
     [manager removeItemAtURL:[appBundlePath URLByAppendingPathComponent:@"Metadata.appintents"] error:nil];

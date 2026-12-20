@@ -60,6 +60,7 @@ struct LCLocationSimulationView: View {
     @State private var isImportingGPX = false
     @State private var isSaveRouteAlertPresented = false
     @State private var saveRouteName = ""
+    @State private var showSwitchRouteToPinAlert = false
     @State private var pendingDestination: RouteDestination?
 
     @FocusState private var isSearchFocused: Bool
@@ -102,7 +103,7 @@ struct LCLocationSimulationView: View {
                 Task {
                     await selectPin(at: coord.clCoordinate, title: nil, subtitle: nil, focusCamera: true)
                     if simulateNow {
-                        await simulateSelectedPin()
+                        requestSimulateSelectedPin()
                     }
                 }
             }
@@ -144,6 +145,14 @@ struct LCLocationSimulationView: View {
             }
         } message: {
             Text("Save this multi-waypoint route so you can replay or export it anytime.")
+        }
+        .alert("Stop Active Route?", isPresented: $showSwitchRouteToPinAlert) {
+            Button("Stop Route & Simulate Pin", role: .destructive) {
+                Task { await simulateSelectedPin() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Stop active route and switch to static pin?")
         }
         .task {
             activeMapStyle = locationStore.settings.defaultMapStyle
@@ -779,12 +788,13 @@ struct LCLocationSimulationView: View {
     @ViewBuilder
     private var pinPrimaryActionButtons: some View {
         let isBusy = isUpdatingLocation || signerManager.isBusy
+        let canSimulate = signerManager.canRunDeviceTunnelOperation && !isBusy
         let hasTarget = selectedCoordinate != nil
 
         GlassEffectContainer(spacing: 10) {
             if !isSimulatingActive {
                 Button {
-                    Task { await simulateSelectedPin() }
+                    requestSimulateSelectedPin()
                 } label: {
                     Label(
                         isUpdatingLocation ? "Simulating…" : "Simulate Location",
@@ -796,7 +806,7 @@ struct LCLocationSimulationView: View {
                 .buttonStyle(.glassProminent)
                 .tint(.blue)
                 .controlSize(.large)
-                .disabled(!hasTarget || isBusy)
+                .disabled(!hasTarget || !canSimulate)
             } else if isSelectedPinMatchingActive || !hasTarget {
                 Button {
                     Task { await stopAllSimulation() }
@@ -815,7 +825,7 @@ struct LCLocationSimulationView: View {
             } else {
                 HStack(spacing: 10) {
                     Button {
-                        Task { await simulateSelectedPin() }
+                        requestSimulateSelectedPin()
                     } label: {
                         Label("Move Here", systemImage: "location.north.circle.fill")
                             .font(.subheadline.weight(.semibold))
@@ -824,7 +834,7 @@ struct LCLocationSimulationView: View {
                     .buttonStyle(.glassProminent)
                     .tint(.blue)
                     .controlSize(.large)
-                    .disabled(isBusy)
+                    .disabled(!canSimulate)
 
                     Button {
                         Task { await stopAllSimulation() }
@@ -1089,7 +1099,12 @@ struct LCLocationSimulationView: View {
                 .buttonStyle(.glassProminent)
                 .tint(.blue)
                 .controlSize(.large)
-                .disabled(!routeEngine.hasRoute || routeEngine.isCalculatingRoute || isStartingRoute || signerManager.isBusy)
+                .disabled(
+                    !routeEngine.hasRoute
+                        || routeEngine.isCalculatingRoute
+                        || isStartingRoute
+                        || !signerManager.canRunDeviceTunnelOperation
+                )
             }
         }
     }
@@ -1121,8 +1136,8 @@ struct LCLocationSimulationView: View {
                     .foregroundStyle(.red)
                     .lineLimit(3)
                 Spacer(minLength: 4)
-                if !signerManager.pairingStatus.isPaired {
-                    Button("Pair") {
+                if !signerManager.canRunDeviceTunnelOperation {
+                    Button("Pairing") {
                         pendingDestination = .pairing
                     }
                     .font(.caption.weight(.semibold))
@@ -1141,24 +1156,30 @@ struct LCLocationSimulationView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        } else if !signerManager.pairingStatus.isPaired {
-            HStack(spacing: 8) {
-                Image(systemName: "link.badge.plus")
+        } else if !signerManager.canRunDeviceTunnelOperation {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.orange)
-                Text("Device not paired yet.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .padding(.top, 1)
+                Text(
+                    signerManager.deviceTunnelBlockingReason
+                        ?? "Pair this device and connect Loopback VPN on Wi-Fi to simulate locations."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
                 Spacer(minLength: 4)
-                Button("Set Up Pairing") {
+                Button("Pairing & Loopback") {
                     pendingDestination = .pairing
                 }
                 .font(.caption.weight(.semibold))
-                .buttonStyle(.borderless)
+                .buttonStyle(.glass)
+                .controlSize(.mini)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.vertical, 8)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
     }
 
@@ -1352,6 +1373,15 @@ struct LCLocationSimulationView: View {
     }
 
     // MARK: - Simulation & Route Execution
+
+    private func requestSimulateSelectedPin() {
+        guard selectedCoordinate != nil, !isUpdatingLocation, signerManager.canRunDeviceTunnelOperation else { return }
+        if routeEngine.isPlaying || routeEngine.isPaused {
+            showSwitchRouteToPinAlert = true
+            return
+        }
+        Task { await simulateSelectedPin() }
+    }
 
     private func simulateSelectedPin() async {
         guard let target = selectedCoordinate, !isUpdatingLocation else { return }

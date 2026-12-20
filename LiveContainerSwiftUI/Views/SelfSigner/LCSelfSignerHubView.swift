@@ -177,6 +177,40 @@ struct LCSelfSignerHubView: View {
                     .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
 
+                if !signerManager.canRunDeviceTunnelOperation && !signerManager.isBusy {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.orange)
+                            .padding(.top, 1)
+                            .accessibilityHidden(true)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(
+                                signerManager.deviceTunnelBlockingReason
+                                    ?? "Pair this device and connect Loopback VPN on Wi-Fi to run device operations."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                            if !signerManager.isPairingInProgress {
+                                Button {
+                                    navigationPath = [.pairing]
+                                } label: {
+                                    Label("Pairing & Diagnostics", systemImage: "network.badge.shield.half.filled")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.glass)
+                                .tint(.orange)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
                 GlassEffectContainer(spacing: 10) {
                     HStack(spacing: 10) {
                         Button {
@@ -191,7 +225,7 @@ struct LCSelfSignerHubView: View {
                         .buttonStyle(.glassProminent)
                         .tint(.blue)
                         .controlSize(.large)
-                        .disabled(signerManager.isBusy || signerManager.activeAccount == nil)
+                        .disabled(!signerManager.canRunDeviceTunnelOperation || signerManager.activeAccount == nil)
 
                         Button {
                             isChoosingIPA = true
@@ -205,7 +239,7 @@ struct LCSelfSignerHubView: View {
                         .buttonStyle(.glass)
                         .tint(.blue)
                         .controlSize(.large)
-                        .disabled(signerManager.isBusy || signerManager.activeAccount == nil)
+                        .disabled(!signerManager.canRunDeviceTunnelOperation || signerManager.activeAccount == nil)
                     }
                 }
             }
@@ -229,7 +263,7 @@ struct LCSelfSignerHubView: View {
                     SideloadedAppRow(
                         app: app,
                         isRefreshing: refreshingAppID == app.signedBundleID,
-                        isGlobalBusy: signerManager.isBusy,
+                        isRefreshDisabled: !signerManager.canRunDeviceTunnelOperation || signerManager.activeAccount == nil,
                         onRefresh: { Task { await performRefresh(app: app) } }
                     )
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -237,7 +271,7 @@ struct LCSelfSignerHubView: View {
                             Button(role: .destructive) { appToUninstall = app } label: {
                                 Label("Uninstall", systemImage: "trash")
                             }
-                            .disabled(signerManager.isBusy)
+                            .disabled(!signerManager.canRunDeviceTunnelOperation)
                         }
                     }
                 }
@@ -247,6 +281,16 @@ struct LCSelfSignerHubView: View {
 
     private var managementLinksSection: some View {
         let tools = signerManager.deviceToolsStatus
+        let tunnelReady = signerManager.canRunDeviceTunnelOperation
+        let jitState = LCBuiltInJITService.shared.state
+        let jitDetail: String? = {
+            if case .active = jitState { return "Active" }
+            return tunnelReady ? nil : "Tunnel Needed"
+        }()
+        let jitDetailColor: Color = {
+            if case .active = jitState { return .green }
+            return tunnelReady ? .secondary : .orange
+        }()
         return Section("Configuration & Tools") {
             NavigationLink(value: LCSelfSignerManager.HubSection.accounts) {
                 hubLinkRow("person.2.fill", .blue, "Accounts & Teams", signerManager.accounts.isEmpty ? "Sign in" : "\(signerManager.accounts.count)")
@@ -260,13 +304,24 @@ struct LCSelfSignerHubView: View {
             NavigationLink(value: LCSelfSignerManager.HubSection.pairing) {
                 hubLinkRow("network.badge.shield.half.filled", .orange, "Pairing, WireGuard & Shortcuts", signerManager.pairingStatus.isPaired ? "Paired" : "Setup")
             }
+            NavigationLink {
+                LCSelfSignerJITLauncherView()
+            } label: {
+                hubLinkRow(
+                    "bolt.circle.fill",
+                    .yellow,
+                    "Standalone JIT Launcher",
+                    jitDetail,
+                    detailColor: jitDetailColor
+                )
+            }
             NavigationLink(value: LCSelfSignerManager.HubSection.locationSimulation) {
                 hubLinkRow(
                     "location.fill",
                     .teal,
                     "Location Simulation",
-                    tools.isSimulatingLocation ? "Simulating" : nil,
-                    detailColor: tools.isSimulatingLocation ? .green : .secondary
+                    tools.isSimulatingLocation ? "Simulating" : (tunnelReady ? nil : "Tunnel Needed"),
+                    detailColor: tools.isSimulatingLocation ? .green : (tunnelReady ? .secondary : .orange)
                 )
             }
             NavigationLink(value: LCSelfSignerManager.HubSection.developerDiskImage) {
@@ -274,8 +329,8 @@ struct LCSelfSignerHubView: View {
                     "externaldrive.badge.checkmark",
                     .purple,
                     "Developer Disk Image (DDI)",
-                    tools.ddiMounted ? "Mounted" : "Not Mounted",
-                    detailColor: tools.ddiMounted ? .green : .secondary
+                    tools.ddiMounted ? "Mounted" : (tunnelReady ? "Not Mounted" : "Tunnel Needed"),
+                    detailColor: tools.ddiMounted ? .green : (tunnelReady ? .secondary : .orange)
                 )
             }
         }
@@ -411,7 +466,7 @@ struct LCSelfSignerHubView: View {
 private struct SideloadedAppRow: View {
     let app: LCSideloadedAppRecord
     let isRefreshing: Bool
-    let isGlobalBusy: Bool
+    let isRefreshDisabled: Bool
     let onRefresh: () -> Void
 
     var body: some View {
@@ -448,7 +503,7 @@ private struct SideloadedAppRow: View {
             .buttonStyle(.glass)
             .buttonBorderShape(.circle)
             .controlSize(.small)
-            .disabled(isGlobalBusy || isRefreshing)
+            .disabled(isRefreshDisabled || isRefreshing)
             .accessibilityLabel("Refresh \(app.displayName)")
         }
         .padding(.vertical, 3)

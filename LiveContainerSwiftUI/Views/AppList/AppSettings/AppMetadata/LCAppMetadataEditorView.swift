@@ -38,6 +38,20 @@ struct LCAppMetadataEditorView: View {
         sharedModel.multiLCStatus == 2
     }
 
+    private var isAppRunningInMultitask: Bool {
+        if model.isAppRunning || sharedModel.activeDebugApp == model {
+            return true
+        }
+        return model.uiContainers.contains { container in
+            MultitaskManager.isUsing(container: container.folderName)
+                || LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) != nil
+        }
+    }
+
+    private var isReadOnly: Bool {
+        isSecondaryLC || isAppRunningInMultitask
+    }
+
     private var canResign: Bool {
         !model.uiDontSign &&
         !model.uiIs32bit &&
@@ -138,19 +152,57 @@ struct LCAppMetadataEditorView: View {
                         .font(.footnote)
                         .foregroundStyle(Color.orange)
                 }
+            } else if isAppRunningInMultitask {
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.subheadline)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("App Currently Running (Read-Only)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Close \(model.displayName) in Multitask or Debug Studio before editing metadata or re-signing.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .listRowBackground(Color.orange.opacity(0.12))
+                }
+            }
+
+            if model.uiUseLCBundleId {
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.subheadline)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("LiveContainer Bundle ID Override Active")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Use LiveContainer Bundle ID is enabled for this app. LiveContainer overrides CFBundleIdentifier with its host bundle ID at runtime, so Bundle ID edits are stored in LCOrignalBundleIdentifier instead.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .listRowBackground(Color.orange.opacity(0.10))
+                }
             }
 
             Section {
                 TextField("Display Name", text: $displayName)
                     .textInputAutocapitalization(.words)
-                    .disabled(isSecondaryLC || isSaving)
+                    .disabled(isReadOnly || isSaving)
 
                 TextField("Bundle Name (fallback)", text: $bundleName)
                     .textInputAutocapitalization(.words)
-                    .disabled(isSecondaryLC || isSaving)
+                    .disabled(isReadOnly || isSaving)
 
                 Toggle("Update Localized Names", isOn: $updateLocalizedNames)
-                    .disabled(isSecondaryLC || isSaving)
+                    .disabled(isReadOnly || isSaving)
             } header: {
                 Text("App Name")
             } footer: {
@@ -164,7 +216,7 @@ struct LCAppMetadataEditorView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.asciiCapable)
-                        .disabled(isSecondaryLC || isSaving)
+                        .disabled(isReadOnly || isSaving)
 
                     if let validationError = bundleIdValidationError {
                         Text(validationError)
@@ -198,7 +250,7 @@ struct LCAppMetadataEditorView: View {
                     }
                     .buttonStyle(.glass)
                     .controlSize(.small)
-                    .disabled(isSecondaryLC || isSaving || trimmedBundleId.isEmpty)
+                    .disabled(isReadOnly || isSaving || trimmedBundleId.isEmpty)
 
                     if let originalBundleId, !originalBundleId.isEmpty, originalBundleId != trimmedBundleId {
                         Button {
@@ -211,22 +263,22 @@ struct LCAppMetadataEditorView: View {
                         }
                         .buttonStyle(.glass)
                         .controlSize(.small)
-                        .disabled(isSecondaryLC || isSaving)
+                        .disabled(isReadOnly || isSaving)
                     }
                 }
 
                 if model.uiUseLCBundleId {
                     Label(
-                        "Use LiveContainer Bundle ID is enabled: changes update LCOrignalBundleIdentifier while keeping LiveContainer's host bundle ID active in Info.plist.",
-                        systemImage: "info.circle"
+                        "Use LiveContainer Bundle ID is enabled: changes update LCOrignalBundleIdentifier while LiveContainer overrides CFBundleIdentifier at runtime.",
+                        systemImage: "exclamationmark.triangle.fill"
                     )
                     .font(.caption)
-                    .foregroundStyle(Color.secondary)
+                    .foregroundStyle(.orange)
                 }
 
                 if !extensionNames.isEmpty {
                     Toggle("Update App Extensions (\(extensionNames.count))", isOn: $updateExtensionBundleIds)
-                        .disabled(isSecondaryLC || isSaving)
+                        .disabled(isReadOnly || isSaving)
                 }
             } header: {
                 Text("Bundle Identifier")
@@ -241,7 +293,7 @@ struct LCAppMetadataEditorView: View {
                         .font(.system(.body, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .disabled(isSecondaryLC || isSaving)
+                        .disabled(isReadOnly || isSaving)
                 }
 
                 LabeledContent("Build") {
@@ -250,7 +302,7 @@ struct LCAppMetadataEditorView: View {
                         .font(.system(.body, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .disabled(isSecondaryLC || isSaving)
+                        .disabled(isReadOnly || isSaving)
                 }
 
                 LabeledContent("Min iOS") {
@@ -259,7 +311,7 @@ struct LCAppMetadataEditorView: View {
                         .font(.system(.body, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .disabled(isSecondaryLC || isSaving)
+                        .disabled(isReadOnly || isSaving)
                 }
             } header: {
                 Text("Version & Compatibility")
@@ -269,7 +321,7 @@ struct LCAppMetadataEditorView: View {
 
             Section {
                 Toggle("Re-sign App After Saving", isOn: $resignAfterSave)
-                    .disabled(!canResign || isSecondaryLC || isSaving)
+                    .disabled(!canResign || isReadOnly || isSaving)
 
                 if !canResign {
                     Text(resignUnavailableReason)
@@ -294,7 +346,7 @@ struct LCAppMetadataEditorView: View {
                     .font(.body.weight(.semibold))
                 }
                 .buttonStyle(.glassProminent)
-                .disabled(isSecondaryLC || isSaving || model.isAppRunning || !hasValidInputs || !hasUnsavedChanges)
+                .disabled(isReadOnly || isSaving || !hasValidInputs || !hasUnsavedChanges)
 
                 if model.isSigningInProgress {
                     ProgressView(value: min(max(model.signProgress, 0), 1))
@@ -307,7 +359,7 @@ struct LCAppMetadataEditorView: View {
                     } label: {
                         Label("Re-sign App Bundle Now", systemImage: "signature")
                     }
-                    .disabled(isSaving || model.isAppRunning || model.isSigningInProgress)
+                    .disabled(isSaving || isAppRunningInMultitask || model.isSigningInProgress)
                 }
             } header: {
                 Text("Save & Signing")
@@ -326,7 +378,7 @@ struct LCAppMetadataEditorView: View {
                     } label: {
                         Label("Restore Original Metadata & Info.plist", systemImage: "arrow.uturn.backward.circle")
                     }
-                    .disabled(isSaving || model.isAppRunning)
+                    .disabled(isSaving || isAppRunningInMultitask)
                 }
             } header: {
                 Text("Advanced & Backup")
@@ -418,9 +470,9 @@ struct LCAppMetadataEditorView: View {
             return "32-bit apps run under emulation and are not re-signed."
         }
         if model.uiDontSign {
-            return "Signing is disabled in app settings (Don't Sign)."
+            return "This app was installed unsigned (Don't Sign). Use Force Re-sign in App Settings to sign it."
         }
-        return "Import a JIT-less certificate in Settings to enable automatic re-signing."
+        return "Sync or import a JIT-less signing certificate in Settings to enable automatic re-signing."
     }
 
     private func loadFromAppInfo() {

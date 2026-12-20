@@ -579,6 +579,14 @@ struct LCLinuxSettingsTab: View {
 
 // MARK: - Ghostty Theme Picker with Color Swatches
 
+private enum LCLinuxThemeBrightnessFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case dark = "Dark"
+    case light = "Light"
+
+    var id: String { rawValue }
+}
+
 private struct LCLinuxThemePickerView: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -587,49 +595,89 @@ private struct LCLinuxThemePickerView: View {
     @Binding var selectedThemeName: String
 
     @State private var searchText = ""
-    @State private var filterMatchingBrightness = true
+    @State private var brightnessFilter: LCLinuxThemeBrightnessFilter
+
+    init(
+        title: String,
+        preferDark: Bool,
+        selectedThemeName: Binding<String>
+    ) {
+        self.title = title
+        self.preferDark = preferDark
+        _selectedThemeName = selectedThemeName
+        _brightnessFilter = State(initialValue: preferDark ? .dark : .light)
+    }
 
     private var themes: [GhosttyThemeDefinition] {
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = trimmed.isEmpty
             ? GhosttyThemeCatalog.allThemes
             : GhosttyThemeCatalog.search(trimmed)
-        if filterMatchingBrightness && trimmed.isEmpty {
-            return base.filter { $0.isDark == preferDark }
+        switch brightnessFilter {
+        case .all:
+            return base
+        case .dark:
+            return base.filter { $0.isDark }
+        case .light:
+            return base.filter { !$0.isDark }
         }
-        return base
     }
 
     var body: some View {
         List {
             Section {
-                Toggle(preferDark ? "Dark Themes Only" : "Light Themes Only", isOn: $filterMatchingBrightness)
+                Picker("Theme Brightness", selection: $brightnessFilter) {
+                    ForEach(LCLinuxThemeBrightnessFilter.allCases) { option in
+                        Text(option.rawValue).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
             }
 
             Section {
-                ForEach(themes) { theme in
-                    Button {
-                        selectedThemeName = theme.name
-                        dismiss()
-                    } label: {
-                        HStack(spacing: 12) {
-                            LCLinuxThemeSwatchPreview(theme: theme)
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(theme.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                Text("#\(theme.background.uppercased()) · #\(theme.foreground.uppercased())")
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .foregroundStyle(.secondary)
+                if themes.isEmpty {
+                    ContentUnavailableView {
+                        Label("No Matching Themes", systemImage: "paintpalette")
+                    } description: {
+                        Text(
+                            brightnessFilter == .all
+                                ? "No Ghostty themes match \"\(searchText)\"."
+                                : "No \(brightnessFilter.rawValue.lowercased()) Ghostty themes match your current filter."
+                        )
+                    } actions: {
+                        if brightnessFilter != .all {
+                            Button("Show All Themes") {
+                                brightnessFilter = .all
                             }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .listRowBackground(Color.clear)
+                } else {
+                    ForEach(themes) { theme in
+                        Button {
+                            selectedThemeName = theme.name
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 12) {
+                                LCLinuxThemeSwatchPreview(theme: theme)
 
-                            Spacer()
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(theme.name)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Text("#\(theme.background.uppercased()) · #\(theme.foreground.uppercased())")
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
 
-                            if theme.name == selectedThemeName {
-                                Image(systemName: "checkmark")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color.accentColor)
+                                Spacer()
+
+                                if theme.name == selectedThemeName {
+                                    Image(systemName: "checkmark")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
                             }
                         }
                     }

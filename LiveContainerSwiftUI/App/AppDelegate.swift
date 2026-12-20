@@ -33,17 +33,23 @@ import Intents
             LCUtils.appGroupUserDefault.setValue(UIDevice.current.buildVersion, forKey: "LCLastIOSBuildVersion")
         }
 
-        // Reconnect persistent background URLSession downloads synchronously on launch
-        // so cold background-wake session events always see hydrated task metadata.
-        _ = LCDownloadManager.shared
-        Task { @MainActor in
-            AltStoreSourcesViewModel.shared.loadSourcesIfNeeded()
+        if DataManager.shared.model.multiLCStatus != 2 {
+            // Reconnect persistent background URLSession downloads synchronously on launch
+            // so cold background-wake session events always see hydrated task metadata.
+            _ = LCDownloadManager.shared
+            Task { @MainActor in
+                AltStoreSourcesViewModel.shared.loadSourcesIfNeeded()
+            }
         }
         
         return true
     }
 
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+        guard DataManager.shared.model.multiLCStatus != 2 else {
+            completionHandler()
+            return
+        }
         LCDownloadManager.shared.handleEventsForBackgroundSession(identifier: identifier, completionHandler: completionHandler)
     }
     

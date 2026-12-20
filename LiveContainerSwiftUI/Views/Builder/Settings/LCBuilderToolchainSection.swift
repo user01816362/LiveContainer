@@ -22,6 +22,7 @@ struct LCBuilderToolchainSection: View {
 
     private let buildManager = LCStudioBuildManager.shared
     private let toolchainManager = LCToolchainManager.shared
+    private let sdkManager = LCSDKManager.shared
     private let prefs = LCBuilderGlobalPreferences.shared
 
     // On-Device Toolchain UI State
@@ -52,6 +53,12 @@ struct LCBuilderToolchainSection: View {
 
     private var trimmedRemoteURL: String { settings.remoteBuilderURL.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var urlValidationError: String? { trimmedRemoteURL.isEmpty ? nil : LCAgentEndpointValidator.validationMessage(for: trimmedRemoteURL) }
+    private var trimmedCustomToolchainInput: String { prefs.customToolchainURL.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isCustomLocalPath: Bool { trimmedCustomToolchainInput.hasPrefix("/") }
+    private var customURLValidationError: String? {
+        guard !trimmedCustomToolchainInput.isEmpty, !isCustomLocalPath else { return nil }
+        return LCAgentEndpointValidator.validationMessage(for: trimmedCustomToolchainInput)
+    }
     private var sanitizedTokenInput: String { LCAgentKeychain.sanitizeSecret(remoteTokenInput) }
     private var customToolchainURLBinding: Binding<String> { Binding(get: { prefs.customToolchainURL }, set: { prefs.customToolchainURL = $0 }) }
     private var isToolchainTransferActive: Bool { toolchainManager.isDownloading || toolchainManager.isDownloadPaused }
@@ -471,15 +478,12 @@ struct LCBuilderToolchainSection: View {
                 }
             }
 
+            if settings.preferredBackend == .onDevice {
+                onDevicePrerequisiteNotice
+            }
+
             if settings.preferredBackend == .custom {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Custom Toolchain URL or Path").font(.subheadline)
-                    TextField("https://builder.example.com or /path/to/LCToolchain.framework", text: customToolchainURLBinding)
-                        .font(.caption.monospaced())
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
+                customToolchainControls
             }
 
             if settings.preferredBackend == .auto || settings.preferredBackend == .remoteBuilder {
@@ -508,12 +512,189 @@ struct LCBuilderToolchainSection: View {
         }
         .onChange(of: settings.preferredBackend) { _, _ in
             toolchainManager.refreshInspection(customPath: customToolchainPathForInspection)
+            testResult = nil
+            testErrorMessage = nil
+        }
+        .onChange(of: prefs.customToolchainURL) { _, _ in
+            testResult = nil
+            testErrorMessage = nil
         }
         .task(id: copiedCompanion) {
             guard copiedCompanion else { return }
             try? await Task.sleep(for: .seconds(2.2))
             copiedCompanion = false
         }
+    }
+
+    @ViewBuilder
+    private var onDevicePrerequisiteNotice: some View {
+        let info = toolchainManager.inspection
+        let installedSDKs = sdkManager.installedSDKs
+        let hasInstalledSDK = !installedSDKs.isEmpty
+        let hasSelectedSDK = installedSDKs.contains(where: { $0.version == settings.sdkVersion })
+        let missingToolchain = info.location == .notInstalled || info.binaryPath == nil
+        let needsSigning = !missingToolchain && info.signatureState == .unsignedOrInvalid
+        let missingComponents = !missingToolchain && (!info.hasSwiftFrontend || !info.hasLinker)
+
+        if missingToolchain || needsSigning || missingComponents || !hasInstalledSDK || !hasSelectedSDK {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("On-Device Prerequisites Missing", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+
+                if missingToolchain {
+                    Text("• LCToolchain.framework is not installed. Download a release or import a local archive to build on-device.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if needsSigning {
+                    Text(
+                        toolchainManager.hasP12SigningCertificate()
+                            ? "• LCToolchain is installed but must be signed with your P12 certificate before building."
+                            : "• LCToolchain needs P12 code signing. Import a P12 certificate in LiveContainer Settings first."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                } else if missingComponents {
+                    let missingList = [
+                        info.hasSwiftFrontend ? nil : "Swift frontend",
+                        info.hasLinker ? nil : "LLD linker"
+                    ].compactMap { $0 }.joined(separator: " & ")
+                    Text("• Installed LCToolchain is missing required components: \(missingList).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if !hasInstalledSDK {
+                    Text("• No iOS SDK is installed. Download or import an iOS SDK from the SDKs tab.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if !hasSelectedSDK {
+                    Text("• Selected iOS \(settings.sdkVersion) SDK is not installed on this device.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 8) {
+                    if missingToolchain {
+                        Button(action: checkReleases) {
+                            Label("Check Releases", systemImage: "arrow.down.circle.fill")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(toolchainManager.isFetchingReleases || isToolchainTransferActive)
+
+                        Button {
+                            showArchiveImporter = true
+                        } label: {
+                            Label("Import", systemImage: "doc.zipper")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isToolchainTransferActive)
+                    } else if needsSigning && hasManagedToolchainOnDisk && toolchainManager.hasP12SigningCertificate() {
+                        Button(action: resignToolchain) {
+                            Label("Re-Sign with P12", systemImage: "signature")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isResigning || isToolchainTransferActive)
+                    } else if missingComponents {
+                        Button(action: verifyToolchain) {
+                            Label("Verify Toolchain", systemImage: "checkmark.shield")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isToolchainTransferActive || isResigning)
+                    }
+
+                    if hasInstalledSDK && !hasSelectedSDK, let installed = installedSDKs.first {
+                        Button {
+                            settings.sdkVersion = installed.version
+                            onPersistSettings()
+                        } label: {
+                            Label("Use iOS \(installed.version) SDK", systemImage: "shippingbox.fill")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private var customToolchainControls: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Custom Toolchain URL or Path").font(.subheadline)
+            TextField("https://builder.example.com or /path/to/LCToolchain.framework", text: customToolchainURLBinding)
+                .font(.caption.monospaced())
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+        }
+
+        if let customURLValidationError {
+            Label(customURLValidationError, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
+
+        if isCustomLocalPath {
+            let exists = FileManager.default.fileExists(atPath: trimmedCustomToolchainInput)
+            Label(
+                exists
+                    ? "Local toolchain path exists on disk."
+                    : "Local toolchain path was not found on disk.",
+                systemImage: exists ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+            )
+            .font(.caption)
+            .foregroundStyle(exists ? Color.green : Color.orange)
+
+            Button(action: verifyToolchain) {
+                Label("Verify Local Toolchain", systemImage: "checkmark.shield")
+            }
+            .disabled(isToolchainTransferActive || isResigning)
+        } else {
+            remoteAuthAndTokenControls
+
+            Button(action: testConnection) {
+                HStack(spacing: 8) {
+                    if isTesting {
+                        ProgressView().controlSize(.small)
+                        Text("Testing Connection…")
+                    } else {
+                        Label("Test Connection", systemImage: "bolt.horizontal.circle.fill").fontWeight(.semibold)
+                    }
+                }
+            }
+            .disabled(isTesting || trimmedCustomToolchainInput.isEmpty || customURLValidationError != nil || projectId == nil)
+
+            testBannerView
+        }
+    }
+
+    @ViewBuilder
+    private var remoteAuthAndTokenControls: some View {
+        Picker("Authentication", selection: $settings.remoteBuilderAuthMode) {
+            ForEach(LCAgentAuthMode.remoteBuilderCases) { mode in
+                Text(mode.displayName).tag(mode)
+            }
+        }
+
+        if settings.remoteBuilderAuthMode == .customHeader {
+            TextField("Header Name (e.g. X-API-Key)", text: $settings.remoteBuilderAuthHeaderName)
+                .font(.caption.monospaced())
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+        }
+
+        if settings.remoteBuilderAuthMode != .none { tokenEditorRows }
     }
 
     @ViewBuilder
@@ -531,20 +712,7 @@ struct LCBuilderToolchainSection: View {
             Label(urlValidationError, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
         }
 
-        Picker("Authentication", selection: $settings.remoteBuilderAuthMode) {
-            ForEach(LCAgentAuthMode.remoteBuilderCases) { mode in
-                Text(mode.displayName).tag(mode)
-            }
-        }
-
-        if settings.remoteBuilderAuthMode == .customHeader {
-            TextField("Header Name (e.g. X-API-Key)", text: $settings.remoteBuilderAuthHeaderName)
-                .font(.caption.monospaced())
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-        }
-
-        if settings.remoteBuilderAuthMode != .none { tokenEditorRows }
+        remoteAuthAndTokenControls
 
         Button(action: testConnection) {
             HStack(spacing: 8) {
@@ -766,6 +934,10 @@ struct LCBuilderToolchainSection: View {
     private func testConnection() {
         guard let projectId else { return }
         onPersistSettings()
+        var effectiveSettings = settings
+        if settings.preferredBackend == .custom {
+            effectiveSettings.remoteBuilderURL = trimmedCustomToolchainInput
+        }
         let tokenOverride = sanitizedTokenInput.isEmpty ? nil : sanitizedTokenInput
         isTesting = true
         testResult = nil
@@ -773,7 +945,7 @@ struct LCBuilderToolchainSection: View {
         Task {
             defer { isTesting = false }
             do {
-                let res = try await buildManager.testRemoteBuilderConnection(settings: settings, projectId: projectId, tokenOverride: tokenOverride)
+                let res = try await buildManager.testRemoteBuilderConnection(settings: effectiveSettings, projectId: projectId, tokenOverride: tokenOverride)
                 if res.ok, let tokenOverride {
                     try? LCAgentKeychain.saveRemoteBuilderToken(tokenOverride, for: projectId)
                     remoteTokenInput = ""

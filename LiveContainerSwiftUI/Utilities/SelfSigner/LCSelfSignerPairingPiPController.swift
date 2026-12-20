@@ -25,14 +25,14 @@ import UIKit
 final class LCSelfSignerPairingPiPController: NSObject {
     static let shared = LCSelfSignerPairingPiPController()
 
-    private enum DisplayState: Equatable {
+    private enum DisplayState: Equatable, Sendable {
         case waiting
         case pin(String)
         case paired
     }
 
-    private static let frameWidth = 640
-    private static let frameHeight = 240
+    nonisolated private static let frameWidth = 640
+    nonisolated private static let frameHeight = 240
 
     private(set) var isPiPSupported: Bool = AVPictureInPictureController.isPictureInPictureSupported()
     private(set) var isPiPActive: Bool = false
@@ -250,7 +250,7 @@ final class LCSelfSignerPairingPiPController: NSObject {
         pipController?.invalidatePlaybackState()
     }
 
-    private static func makeReadySampleBuffer(
+    nonisolated private static func makeReadySampleBuffer(
         for state: DisplayState,
         presentationTime: CMTime
     ) -> CMReadySampleBuffer<CMSampleBuffer.DynamicContent>? {
@@ -342,7 +342,7 @@ final class LCSelfSignerPairingPiPController: NSObject {
     }
 
     #if canImport(UIKit)
-    private static func drawCard(in ctx: CGContext, size: CGSize, state: DisplayState) {
+    nonisolated private static func drawCard(in ctx: CGContext, size: CGSize, state: DisplayState) {
         let rect = CGRect(origin: .zero, size: size)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
 
@@ -518,7 +518,7 @@ final class LCSelfSignerPairingPiPController: NSObject {
         }
     }
 
-    private static func drawBadge(
+    nonisolated private static func drawBadge(
         text: String,
         centerY: CGFloat,
         width: CGFloat,
@@ -557,7 +557,7 @@ final class LCSelfSignerPairingPiPController: NSObject {
         )
     }
 
-    private static func formattedPINDisplay(_ raw: String) -> String {
+    nonisolated private static func formattedPINDisplay(_ raw: String) -> String {
         let digits = raw.filter(\.isNumber)
         if digits.count == 6 {
             return "\(digits.prefix(3))  \(digits.suffix(3))"
@@ -607,9 +607,7 @@ extension LCSelfSignerPairingPiPController: AVPictureInPictureControllerDelegate
         _ pictureInPictureController: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
-        MainActor.assumeIsolated {
-            completionHandler(true)
-        }
+        completionHandler(true)
     }
 }
 

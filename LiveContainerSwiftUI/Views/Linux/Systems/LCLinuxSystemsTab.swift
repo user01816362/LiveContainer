@@ -693,6 +693,10 @@ private struct LCLinuxContainerConfigSheet: View {
         _draft = State(initialValue: container)
     }
 
+    private var isCurrentlyRunning: Bool {
+        linuxManager.activeContainerId == draft.id && linuxManager.isRunning
+    }
+
     private var parsedForwardPort: UInt16? {
         let trimmed = newPortText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let value = Int(trimmed), (1...65535).contains(value) else {
@@ -704,6 +708,17 @@ private struct LCLinuxContainerConfigSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                if isCurrentlyRunning {
+                    Section {
+                        Label(
+                            "This Linux system is currently running. Changes to VM specs (RAM, vCPU, default shell, and mounts) take effect after restarting the VM.",
+                            systemImage: "arrow.clockwise.circle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
+                }
+
                 Section("General") {
                     TextField("Name", text: $draft.name)
                     TextField("Default Shell", text: $draft.defaultShell)
@@ -712,9 +727,15 @@ private struct LCLinuxContainerConfigSheet: View {
                         .autocorrectionDisabled()
                 }
 
-                Section("Resources") {
+                Section {
                     Stepper("Memory: \(draft.memoryLimitMB) MB", value: $draft.memoryLimitMB, in: 256...4096, step: 256)
                     Stepper("CPU Cores: \(draft.cpuCount)", value: $draft.cpuCount, in: 1...8)
+                } header: {
+                    Text("Resources")
+                } footer: {
+                    if isCurrentlyRunning {
+                        Text("This VM is currently running. RAM and vCPU changes take effect after restarting the VM.")
+                    }
                 }
 
                 Section {
@@ -771,6 +792,10 @@ private struct LCLinuxContainerConfigSheet: View {
                     }
                 } header: {
                     Text("Host Mounts")
+                } footer: {
+                    if isCurrentlyRunning {
+                        Text("Host mount changes for a running VM take effect after restarting the VM.")
+                    }
                 }
 
                 Section {

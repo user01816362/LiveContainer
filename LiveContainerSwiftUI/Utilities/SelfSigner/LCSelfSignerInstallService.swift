@@ -115,7 +115,10 @@ actor LCSelfSignerInstallService {
             onProgress?(phase1Fraction, "Fetching provisioning profiles for \(app.displayName)…")
 
             do {
-                let appGroups = Self.appGroupsForApp(isLiveContainer: app.isSelfLiveContainer, teamID: team.identifier)
+                let isLiveContainerApp = app.isSelfLiveContainer
+                    || Self.isSecondaryLiveContainerBundleID(app.signedBundleID, teamID: team.identifier)
+                    || app.originalBundleID.lowercased().contains("livecontainer")
+                let appGroups = Self.appGroupsForApp(isLiveContainer: isLiveContainerApp, teamID: team.identifier)
                 let mainProfile = try await LCSelfSignerPortalService.shared.ensureProvisioningProfile(
                     bundleID: app.signedBundleID,
                     appName: app.displayName,

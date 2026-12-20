@@ -275,10 +275,21 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         }
         let currentDataFolder = containerFolderName ?? uiSelectedContainer?.folderName
 
-        let classicMode = appInfo.defaultClassicMode
-        let multitask = classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false
+        let jitEnabler = JITEnablerType.resolved(from: LCUtils.appGroupUserDefault)
+        var jitNeeded = appInfo.isJITNeeded || appInfo.is32bit || (jitEnabler == .builtIn && appInfo.dontSign)
+        if let forceJIT {
+            jitNeeded = forceJIT
+        }
+#if targetEnvironment(simulator)
+        jitNeeded = false
+#endif
 
-        if MultitaskManager.isMultitasking() || multitask,
+        let classicMode = appInfo.defaultClassicMode
+        let explicitMultitask = classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false
+        let routeToBuiltInLiveProcess = jitNeeded && jitEnabler == .builtIn
+        let effectiveMultitask = routeToBuiltInLiveProcess ? true : explicitMultitask
+
+        if MultitaskManager.isMultitasking() || effectiveMultitask,
            let currentDataFolder {
             if await bringExistingMultitaskWindowIfNeeded(dataUUID: currentDataFolder, urlScheme: urlStr) {
                 return
@@ -312,7 +323,7 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         }
 
         // find a free lc to run non-multitasking shared app. If none, ask user if they want to terminate all multitasking apps
-        if MultitaskManager.isMultitasking() && !multitask {
+        if MultitaskManager.isMultitasking() && !effectiveMultitask {
             if self.uiIsShared {
                 var freeScheme: String? = nil
                 LCUtils.forEachInstalledLC(isFree: true) { scheme, shouldBreak in
@@ -370,15 +381,69 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         }
         UserDefaults.standard.set(uiSelectedContainer?.folderName, forKey: "selectedContainer")
 
-        var jitNeeded = appInfo.isJITNeeded || appInfo.is32bit
-        if let forceJIT {
-            jitNeeded = forceJIT
-        }
-#if targetEnvironment(simulator)
-        jitNeeded = false
-#endif
         if jitNeeded {
-            if multitask {
+            if routeToBuiltInLiveProcess {
+                let targetBundle = bundleIdOverride ?? self.appInfo.relativeBundlePath ?? ""
+                let targetContainer = currentDataFolder ?? uiSelectedContainer?.folderName ?? ""
+                let displayName = appInfo.displayName() ?? self.displayName
+                // Clear host UserDefaults handoff keys since launchMultitaskGuestApp passes them explicitly.
+                UserDefaults.standard.removeObject(forKey: "selected")
+                UserDefaults.standard.removeObject(forKey: "selectedContainer")
+
+                // Signal LCBootstrap inside the child LiveProcess to poll checkJITEnabled() up to 15s.
+                LCUtils.appGroupUserDefault.set(
+                    [
+                        "bundle": targetBundle,
+                        "container": targetContainer,
+                        "waitForJIT": true,
+                        "timestamp": Date().timeIntervalSince1970
+                    ] as [String: Any],
+                    forKey: "LCBuiltInJITWaitRequest"
+                )
+
+                let startMaximized = !explicitMultitask || UserDefaults.standard.bool(forKey: "LCLaunchMultitaskMaximized")
+                let collapseDock = !explicitMultitask
+                let pid: Int = try await withCheckedThrowingContinuation { continuation in
+                    let resumed = OSAllocatedUnfairLock(initialState: false)
+                    LCUtils.launchMultitaskGuestApp(
+                        targetBundle,
+                        displayName: displayName,
+                        dataUUID: targetContainer,
+                        debugMode: appInfo.debugModeEnabled,
+                        startMaximized: startMaximized,
+                        collapseDock: collapseDock
+                    ) { pidNumber, error in
+                        let shouldResume = resumed.withLock { alreadyResumed -> Bool in
+                            if alreadyResumed {
+                                return false
+                            }
+                            alreadyResumed = true
+                            return true
+                        }
+                        guard shouldResume else { return }
+                        if let error {
+                            continuation.resume(throwing: error)
+                            return
+                        }
+                        guard let pidNumber, pidNumber.intValue > 0 else {
+                            continuation.resume(throwing: "Failed to obtain PID from LiveProcess")
+                            return
+                        }
+                        continuation.resume(returning: pidNumber.intValue)
+                    }
+                }
+
+                let scriptData = (self.jitLaunchScriptJs?.isEmpty == false) ? self.jitLaunchScriptJs : nil
+                await LCBuiltInJITService.shared.attachToLiveProcessWithScript(
+                    pid: pid,
+                    bundleID: self.bundleIdentifier,
+                    appName: displayName,
+                    script: scriptData
+                )
+                if case .failed(let reason) = LCBuiltInJITService.shared.state {
+                    throw reason
+                }
+            } else if effectiveMultitask {
                 let displayName = appInfo.displayName() ?? ""
                 let pid: Int = try await withCheckedThrowingContinuation { continuation in
                     let resumed = OSAllocatedUnfairLock(initialState: false)
@@ -416,7 +481,7 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
                     await delegate?.jitLaunch(appName: self.appInfo.displayName(), classicMode: classicMode)
                 }
             }
-        } else if multitask {
+        } else if effectiveMultitask {
             try await LCUtils.launchMultitaskGuestApp(appInfo.displayName())
         } else {
             if FileManager.default.fileExists(atPath: "\(appInfo.bundlePath()!)/Frameworks/MetalANGLE.framework/MetalANGLE") {

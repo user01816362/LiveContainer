@@ -2749,9 +2749,10 @@ final class LCAgentSessionManager {
                 }
 
                 for (_, call, outcome) in mergedOutcomes {
-                    let finalContent = await LCAgentToolSpilloverStore.shared.spillIfNeeded(
+                    let finalContent = await resolveToolOutputContent(
                         toolName: call.name,
-                        content: outcome.content
+                        content: outcome.content,
+                        isIncognito: incognitoActive
                     )
                     let payload = LCAgentToolResultPayload(
                         toolUseId: call.id,
@@ -2799,7 +2800,8 @@ final class LCAgentSessionManager {
                     )
                 } else {
                     // Take a lazy automatic APFS snapshot right before the first mutating project edit in this run.
-                    if config.autoCheckpoint && !didAutoCheckpointThisRun && Self.isMutatingProjectTool(call.name) {
+                    // Never write automatic checkpoints to disk while Incognito Mode is active.
+                    if config.autoCheckpoint && !isIncognito && !didAutoCheckpointThisRun && Self.isMutatingProjectTool(call.name) {
                         let targetProjectId = call.decodedArguments()?["project_id"]?.stringValue ?? activeRunProjectId
                         if let targetProjectId, !targetProjectId.isEmpty {
                             let projectDir = LCStudioProjectStore.projectDirectory(id: targetProjectId)
@@ -2889,9 +2891,10 @@ final class LCAgentSessionManager {
                     return true
                 }
 
-                let finalContent = await LCAgentToolSpilloverStore.shared.spillIfNeeded(
+                let finalContent = await resolveToolOutputContent(
                     toolName: call.name,
-                    content: outcome.content
+                    content: outcome.content,
+                    isIncognito: isIncognito
                 )
                 let payload = LCAgentToolResultPayload(
                     toolUseId: call.id,
@@ -2909,6 +2912,26 @@ final class LCAgentSessionManager {
     }
 
     // MARK: - System Prompt & Helpers
+
+    private func resolveToolOutputContent(
+        toolName: String,
+        content: String,
+        isIncognito: Bool
+    ) async -> String {
+        guard isIncognito else {
+            return await LCAgentToolSpilloverStore.shared.spillIfNeeded(
+                toolName: toolName,
+                content: content
+            )
+        }
+        guard toolName != "read_tool_output",
+              content.count > LCAgentToolSpilloverStore.spillThresholdChars else {
+            return content
+        }
+        let head = String(content.prefix(LCAgentToolSpilloverStore.headPreviewChars))
+        let tail = String(content.suffix(LCAgentToolSpilloverStore.tailPreviewChars))
+        return "\(head)\n\n… [Output truncated in memory (\(content.count) chars); disk spillover is disabled in Incognito Mode] …\n\n\(tail)"
+    }
 
     private var isAppleOnDeviceMode: Bool {
         config.activeWireFormat == .appleOnDevice || config.activeProvider == .appleFoundationModels

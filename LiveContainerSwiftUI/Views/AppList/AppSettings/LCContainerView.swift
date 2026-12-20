@@ -69,6 +69,13 @@ struct LCContainerView: View {
     @State private var errorInfo = ""
     @State private var successShow = false
     @State private var successInfo = ""
+    @State private var showSpoofBlockedConflictAlert = false
+
+    private var isContainerRunning: Bool {
+        inUse
+            || MultitaskManager.isUsing(container: container.folderName)
+            || LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) != nil
+    }
 
     private var moduleLoaderRuntimeMode: LCModuleLoaderRuntimeMode {
         LCModuleLoaderRuntimeMode(
@@ -79,6 +86,23 @@ struct LCContainerView: View {
 
     private var moduleLoaderDependentControlsEnabled: Bool {
         moduleLoaderRuntimeMode != .disabled
+    }
+
+    private var spoofProfileEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { container.spoofProfileEnabled },
+            set: { newValue in
+                if newValue && (container.blockDeviceInfoReads || container.strictTestMode) {
+                    showSpoofBlockedConflictAlert = true
+                } else {
+                    container.spoofProfileEnabled = newValue
+                    if newValue && !hasConfiguredSpoofTemplate() {
+                        applyRandomDeviceProfileValues()
+                    }
+                    _ = saveSpoofProfile()
+                }
+            }
+        )
     }
 
     init(container: LCContainer, uiDefaultDataFolder: Binding<String?>, delegate: LCContainerViewDelegate) {
@@ -112,6 +136,9 @@ struct LCContainerView: View {
     var body: some View {
         Form {
             if !(container.storageBookMark != nil && container.resolvedContainerURL == nil) {
+                if isContainerRunning {
+                    containerRunningBannerSection
+                }
                 if moduleLoaderRuntimeMode == .lateLoaded {
                     moduleLoaderLateLoadedBannerSection
                 }
@@ -134,6 +161,7 @@ struct LCContainerView: View {
                         successShow = true
                     }
                 }
+                .disabled(isContainerRunning)
             }
         }
         .sheet(isPresented: $showLocalePickerSheet) {
@@ -178,6 +206,29 @@ struct LCContainerView: View {
         } message: {
             Text("lc.container.removeKeychainDesc".loc)
         }
+        .alert(
+            container.strictTestMode ? "Strict Test Mode Active" : "Device Info Reads Blocked",
+            isPresented: $showSpoofBlockedConflictAlert
+        ) {
+            Button("Switch to Spoof Profile") {
+                if container.strictTestMode {
+                    container.strictTestMode = false
+                }
+                container.blockDeviceInfoReads = false
+                container.spoofProfileEnabled = true
+                if !hasConfiguredSpoofTemplate() {
+                    applyRandomDeviceProfileValues()
+                }
+                _ = saveSpoofProfile()
+            }
+            Button("lc.common.cancel".loc, role: .cancel) {}
+        } message: {
+            if container.strictTestMode {
+                Text("Strict Test Mode forces Block Device Info Reads, which prevents Advanced Spoof Profile values from taking effect. Disable Strict Test Mode and Block Device Info Reads to enable Advanced Spoof Profile?")
+            } else {
+                Text("Block Device Info Reads overrides Advanced Spoof Profile values. Turn off Block Device Info Reads and enable Advanced Spoof Profile?")
+            }
+        }
         .onAppear {
             handleAppear()
         }
@@ -187,6 +238,27 @@ struct LCContainerView: View {
     }
 
     // MARK: - Top-Level Sections
+
+    @ViewBuilder
+    private var containerRunningBannerSection: some View {
+        Section {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.subheadline)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Container Currently Running (Read-Only)")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Close this app in Multitask or \(runningLC ?? "other LiveContainer instances") before changing container settings, spoof profiles, or deleting container data.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 2)
+            .listRowBackground(Color.orange.opacity(0.12))
+        }
+    }
 
     @ViewBuilder
     private var moduleLoaderLateLoadedBannerSection: some View {
@@ -213,6 +285,7 @@ struct LCContainerView: View {
                 Spacer()
                 TextField("lc.container.containerName".loc, text: $typingContainerName)
                     .multilineTextAlignment(.trailing)
+                    .disabled(isContainerRunning)
                     .onSubmit {
                         commitContainerNameIfChanged()
                         saveContainer()
@@ -227,13 +300,13 @@ struct LCContainerView: View {
             Toggle(isOn: $container.isolateAppGroup) {
                 Text("lc.container.isolateAppGroup".loc)
             }
-            .disabled(container.strictTestMode)
+            .disabled(container.strictTestMode || isContainerRunning)
             .onChange(of: container.isolateAppGroup) { _, _ in
                 saveContainer()
             }
 
             Toggle("Isolate WebView Data", isOn: $container.isolateWebViewData)
-                .disabled(container.strictTestMode || !moduleLoaderDependentControlsEnabled)
+                .disabled(container.strictTestMode || !moduleLoaderDependentControlsEnabled || isContainerRunning)
                 .onChange(of: container.isolateWebViewData) { _, _ in
                     saveContainer()
                 }
@@ -274,14 +347,14 @@ struct LCContainerView: View {
     private var strictModeSection: some View {
         Section {
             Toggle("Strict Test Mode", isOn: $container.strictTestMode)
-                .disabled(!moduleLoaderDependentControlsEnabled)
+                .disabled(!moduleLoaderDependentControlsEnabled || isContainerRunning)
                 .onChange(of: container.strictTestMode) { _, _ in
                     saveStrictModeSettings()
                 }
 
             if container.strictTestMode {
                 Toggle("Auto-Wipe Container on App Exit", isOn: $container.strictAutoWipeOnExit)
-                    .disabled(!moduleLoaderDependentControlsEnabled)
+                    .disabled(!moduleLoaderDependentControlsEnabled || isContainerRunning)
                     .onChange(of: container.strictAutoWipeOnExit) { _, _ in
                         saveContainer()
                     }
@@ -301,19 +374,26 @@ struct LCContainerView: View {
     private var spoofProfileSection: some View {
         Section {
             Toggle("Block Device Info Reads", isOn: $container.blockDeviceInfoReads)
-                .disabled(container.strictTestMode || !moduleLoaderDependentControlsEnabled)
+                .disabled(container.strictTestMode || !moduleLoaderDependentControlsEnabled || isContainerRunning)
                 .onChange(of: container.blockDeviceInfoReads) { _, _ in
                     saveContainer()
                 }
 
-            Toggle("Advanced Spoof Profile", isOn: $container.spoofProfileEnabled)
-                .disabled(!moduleLoaderDependentControlsEnabled)
-                .onChange(of: container.spoofProfileEnabled) { _, _ in
-                    if container.spoofProfileEnabled && !hasConfiguredSpoofTemplate() {
-                        applyRandomDeviceProfileValues()
-                    }
-                    _ = saveSpoofProfile()
+            Toggle("Advanced Spoof Profile", isOn: spoofProfileEnabledBinding)
+                .disabled(!moduleLoaderDependentControlsEnabled || isContainerRunning)
+
+            if container.spoofProfileEnabled && (container.blockDeviceInfoReads || container.strictTestMode) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                        .padding(.top, 2)
+                    Text("Spoof Profile controls are overridden while \(container.strictTestMode ? "Strict Test Mode" : "Block Device Info Reads") is active.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
+                .padding(.vertical, 2)
+            }
 
             LCProfileLeakInspectorCard(
                 report: LCProfileLeakAnalyzer.analyze(
@@ -329,7 +409,7 @@ struct LCContainerView: View {
                     successShow = true
                 }
             )
-            .disabled(!moduleLoaderDependentControlsEnabled)
+            .disabled(!moduleLoaderDependentControlsEnabled || isContainerRunning)
 
             if container.spoofProfileEnabled {
                 spoofProfileControlsGroup
@@ -424,7 +504,7 @@ struct LCContainerView: View {
             LCContainerAppPrivacySection(container: container, onSave: { saveSpoofProfile() })
             LCContainerSensorsSection(container: container, onSave: { saveSpoofProfile() })
         }
-        .disabled(container.blockDeviceInfoReads || !moduleLoaderDependentControlsEnabled)
+        .disabled(container.blockDeviceInfoReads || !moduleLoaderDependentControlsEnabled || isContainerRunning)
     }
 
     // MARK: - Container Management & Unavailable Bookmark Sections
@@ -438,15 +518,15 @@ struct LCContainerView: View {
                         title: container.name,
                         rootURL: delegate.getContainerURL(container: container),
                         needsSecurityScope: container.storageBookMark != nil,
-                        isReadOnly: inUse,
-                        readOnlyReason: inUse ? "Container is Running" : nil
+                        isReadOnly: isContainerRunning,
+                        readOnlyReason: isContainerRunning ? "Container is Running" : nil
                     )
                 )
             } label: {
                 Label("Browse Container Files", systemImage: "folder.fill")
             }
 
-            if inUse {
+            if isContainerRunning {
                 Text("lc.container.inUse".loc)
                     .foregroundStyle(.gray)
             } else {
@@ -509,7 +589,7 @@ struct LCContainerView: View {
         syncDraftStateFromContainer()
         settingsBundle = delegate.getSettingsBundle()
         runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName)
-        inUse = runningLC != nil
+        inUse = runningLC != nil || MultitaskManager.isUsing(container: container.folderName)
     }
 
     private func syncDraftStateFromContainer() {
@@ -722,7 +802,7 @@ struct LCContainerView: View {
                 container.spoofTimeZoneIdentifier = rawTZ.isEmpty ? "" : (normalizedTimeZoneIdentifier(rawTZ) ?? rawTZ)
             }
         }
-        if LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) == nil {
+        if !isContainerRunning {
             delegate.saveContainer(container: container)
         }
     }
@@ -939,6 +1019,11 @@ struct LCContainerView: View {
     }
 
     func saveContainer() {
+        if MultitaskManager.isUsing(container: container.folderName) {
+            errorInfo = "This container is currently running in Multitask. Close it before saving changes."
+            errorShow = true
+            return
+        }
         if let usingLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
             errorInfo = "lc.container.inUseBy %@".localizeWithFormat(usingLC)
             errorShow = true
@@ -967,6 +1052,11 @@ struct LCContainerView: View {
     }
 
     func removeContainer() async {
+        if MultitaskManager.isUsing(container: container.folderName) {
+            errorInfo = "This container is currently running in Multitask. Close it first."
+            errorShow = true
+            return
+        }
         if let usingLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
             errorInfo = "lc.container.inUseBy %@".localizeWithFormat(usingLC)
             errorShow = true
@@ -996,6 +1086,11 @@ struct LCContainerView: View {
     }
 
     func unbindContainer() {
+        if MultitaskManager.isUsing(container: container.folderName) {
+            errorInfo = "This container is currently running in Multitask. Close it first."
+            errorShow = true
+            return
+        }
         if let usingLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
             errorInfo = "lc.container.inUseBy %@".localizeWithFormat(usingLC)
             errorShow = true
@@ -1006,6 +1101,11 @@ struct LCContainerView: View {
     }
 
     func cleanUpKeychain() async {
+        if MultitaskManager.isUsing(container: container.folderName) {
+            errorInfo = "This container is currently running in Multitask. Close it first."
+            errorShow = true
+            return
+        }
         if let usingLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
             errorInfo = "lc.container.inUseBy %@".localizeWithFormat(usingLC)
             errorShow = true
@@ -1021,6 +1121,11 @@ struct LCContainerView: View {
     }
 
     func deleteData() async {
+        if MultitaskManager.isUsing(container: container.folderName) {
+            errorInfo = "This container is currently running in Multitask. Close it first."
+            errorShow = true
+            return
+        }
         if let usingLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
             errorInfo = "lc.container.inUseBy %@".localizeWithFormat(usingLC)
             errorShow = true

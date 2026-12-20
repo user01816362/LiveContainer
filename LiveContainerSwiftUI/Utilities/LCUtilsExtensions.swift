@@ -205,8 +205,11 @@ extension LCUtils {
             return true
         }
         
-        guard let groupUserDefaults = UserDefaults(suiteName: LCSharedUtils.appGroupID()),
-              let jitEnabler = JITEnablerType(rawValue: groupUserDefaults.integer(forKey: "LCJITEnablerType")) else {
+        let groupUserDefaults = LCUtils.appGroupUserDefault
+        let jitEnabler = JITEnablerType.resolved(from: groupUserDefaults)
+
+        if jitEnabler == .builtIn {
+            onServerMessage?("Built-In JIT runs guest apps inside an isolated LiveProcess child PID (self-attaching to LiveContainer's own PID would deadlock XNU). Launch the app normally to auto-attach Built-In JIT.")
             return false
         }
         

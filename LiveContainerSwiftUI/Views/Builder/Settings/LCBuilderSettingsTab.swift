@@ -28,6 +28,21 @@ struct LCBuilderSettingsTab: View {
     @State private var linuxDevPortText = ""
     @State private var linuxEntryCommandText = ""
     @State private var saveDebounceTask: Task<Void, Never>?
+    @State private var deploymentTargetClampedNote: String?
+
+    private var isSwift6LanguageMode: Bool {
+        settings.swiftLanguageVersion == "6"
+    }
+
+    private var strictConcurrencyBinding: Binding<String> {
+        Binding(
+            get: { isSwift6LanguageMode ? "complete" : settings.strictConcurrency },
+            set: { newValue in
+                guard !isSwift6LanguageMode else { return }
+                settings.strictConcurrency = newValue
+            }
+        )
+    }
 
     private var activeProject: LCStudioProjectInfo? {
         if let id = selectedProjectId, let project = LCStudioProjectStore.loadProject(id: id) {
@@ -54,7 +69,15 @@ struct LCBuilderSettingsTab: View {
     private var validDeploymentTargets: [String] {
         var targets = sdkManager.validDeploymentTargets(for: settings.sdkVersion)
         if targets.isEmpty { targets = ["16.0", "17.0", "18.0", "26.0", "27.0"] }
-        if !settings.minimumIOSVersion.isEmpty && !targets.contains(settings.minimumIOSVersion) {
+        targets = targets.filter {
+            LCSDKManager.compareVersions($0, settings.sdkVersion) != .orderedDescending
+        }
+        if targets.isEmpty && !settings.sdkVersion.isEmpty {
+            targets = [settings.sdkVersion]
+        }
+        if !settings.minimumIOSVersion.isEmpty
+            && LCSDKManager.compareVersions(settings.minimumIOSVersion, settings.sdkVersion) != .orderedDescending
+            && !targets.contains(settings.minimumIOSVersion) {
             targets.insert(settings.minimumIOSVersion, at: 0)
         }
         return targets
@@ -120,10 +143,29 @@ struct LCBuilderSettingsTab: View {
             .onChange(of: selectedProjectId) { _, _ in flushPendingSave(); loadSettingsForActiveProject() }
             .onChange(of: settings.targetType) { _, _ in persistImmediately() }
             .onChange(of: settings.buildNumber) { _, _ in persistImmediately() }
-            .onChange(of: settings.sdkVersion) { _, _ in persistImmediately() }
-            .onChange(of: settings.minimumIOSVersion) { _, _ in persistImmediately() }
-            .onChange(of: settings.swiftLanguageVersion) { _, _ in persistImmediately() }
-            .onChange(of: settings.strictConcurrency) { _, _ in persistImmediately() }
+            .onChange(of: settings.sdkVersion) { _, _ in
+                clampDeploymentTargetIfNeeded(recordNote: true)
+                persistImmediately()
+            }
+            .onChange(of: settings.minimumIOSVersion) { _, newValue in
+                let clamped = clampDeploymentTargetIfNeeded(recordNote: true)
+                if !clamped && LCSDKManager.compareVersions(newValue, settings.sdkVersion) != .orderedDescending {
+                    deploymentTargetClampedNote = nil
+                }
+                persistImmediately()
+            }
+            .onChange(of: settings.swiftLanguageVersion) { _, newVersion in
+                if newVersion == "6" && settings.strictConcurrency != "complete" {
+                    settings.strictConcurrency = "complete"
+                }
+                persistImmediately()
+            }
+            .onChange(of: settings.strictConcurrency) { _, _ in
+                if settings.swiftLanguageVersion == "6" && settings.strictConcurrency != "complete" {
+                    settings.strictConcurrency = "complete"
+                }
+                persistImmediately()
+            }
             .onChange(of: settings.preferredBackend) { _, _ in persistImmediately() }
             .onChange(of: settings.remoteBuilderAuthMode) { _, _ in persistImmediately() }
             .onChange(of: settings.marketingVersion) { _, _ in scheduleDebouncedSave() }
@@ -223,6 +265,11 @@ struct LCBuilderSettingsTab: View {
                     Text("iOS \(target)").tag(target)
                 }
             }
+            if let note = deploymentTargetClampedNote {
+                Label(note, systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -231,8 +278,14 @@ struct LCBuilderSettingsTab: View {
             Picker("Swift Language", selection: $settings.swiftLanguageVersion) {
                 Text("Swift 6").tag("6"); Text("Swift 5").tag("5")
             }
-            Picker("Strict Concurrency", selection: $settings.strictConcurrency) {
+            Picker("Strict Concurrency", selection: strictConcurrencyBinding) {
                 Text("Minimal").tag("minimal"); Text("Targeted").tag("targeted"); Text("Complete").tag("complete")
+            }
+            .disabled(isSwift6LanguageMode)
+            if isSwift6LanguageMode {
+                Text("Swift 6 language mode enforces Complete strict concurrency checking.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             Picker("Optimization", selection: optimizationBinding) {
                 ForEach(LCStudioOptimizationLevel.allCases) { level in Text(level.displayName).tag(level) }
@@ -286,8 +339,13 @@ struct LCBuilderSettingsTab: View {
         sdkManager.reloadSDKs()
         linuxManager.ensureLoaded()
         guard let project = activeProject else { loadedProjectId = nil; return }
-        let loaded = buildManager.loadSettings(for: project.id)
+        var loaded = buildManager.loadSettings(for: project.id)
+        if loaded.swiftLanguageVersion == "6" {
+            loaded.strictConcurrency = "complete"
+        }
+        deploymentTargetClampedNote = nil
         settings = loaded
+        let didClamp = clampDeploymentTargetIfNeeded(recordNote: true)
         swiftFlagsText = loaded.swiftFlags.joined(separator: " ")
         cFlagsText = loaded.cFlags.joined(separator: " ")
         bridgingHeaderText = loaded.bridgingHeaderPath ?? ""
@@ -296,6 +354,31 @@ struct LCBuilderSettingsTab: View {
         linuxDevPortText = loaded.linuxDevPort.map(String.init) ?? ""
         linuxEntryCommandText = loaded.linuxEntryCommand ?? ""
         loadedProjectId = project.id
+        if didClamp {
+            persistImmediately()
+        }
+    }
+
+    @discardableResult
+    private func clampDeploymentTargetIfNeeded(recordNote: Bool) -> Bool {
+        let sdkVer = settings.sdkVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let minVer = settings.minimumIOSVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sdkVer.isEmpty, !minVer.isEmpty else { return false }
+        guard LCSDKManager.compareVersions(minVer, sdkVer) == .orderedDescending else {
+            return false
+        }
+
+        let eligibleTargets = sdkManager
+            .validDeploymentTargets(for: sdkVer)
+            .filter { LCSDKManager.compareVersions($0, sdkVer) != .orderedDescending }
+        let clamped = eligibleTargets.last ?? sdkVer
+        guard clamped != settings.minimumIOSVersion else { return false }
+
+        settings.minimumIOSVersion = clamped
+        if recordNote {
+            deploymentTargetClampedNote = "Adjusted Minimum iOS from \(minVer) to \(clamped) to stay within iOS \(sdkVer) SDK."
+        }
+        return true
     }
 
     private func addFramework() {
@@ -325,6 +408,17 @@ struct LCBuilderSettingsTab: View {
     private func persistImmediately() {
         guard let projectId = loadedProjectId else { return }
         var final = settings
+        if final.swiftLanguageVersion == "6" {
+            final.strictConcurrency = "complete"
+        }
+        if !final.sdkVersion.isEmpty,
+           !final.minimumIOSVersion.isEmpty,
+           LCSDKManager.compareVersions(final.minimumIOSVersion, final.sdkVersion) == .orderedDescending {
+            let eligible = sdkManager
+                .validDeploymentTargets(for: final.sdkVersion)
+                .filter { LCSDKManager.compareVersions($0, final.sdkVersion) != .orderedDescending }
+            final.minimumIOSVersion = eligible.last ?? final.sdkVersion
+        }
         final.swiftFlags = Self.splitTokens(swiftFlagsText)
         final.cFlags = Self.splitTokens(cFlagsText)
         let header = bridgingHeaderText.trimmingCharacters(in: .whitespacesAndNewlines)

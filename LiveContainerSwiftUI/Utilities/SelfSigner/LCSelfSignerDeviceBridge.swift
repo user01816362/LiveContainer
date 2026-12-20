@@ -61,7 +61,7 @@ private final class LCRsdHandshakeBox: @unchecked Sendable {
 
 /// Retains both RSD handshake and its backing adapter, guaranteeing
 /// `rsd_handshake_free` executes before `adapter_free`.
-private final class LCTunnelSessionBox: @unchecked Sendable {
+internal final class LCTunnelSessionBox: @unchecked Sendable {
     let resolvedPort: UInt16
     private var handshakeBox: LCRsdHandshakeBox?
     private var adapterBox: LCAdapterBox?
@@ -1513,6 +1513,45 @@ actor LCSelfSignerDeviceBridge {
                 mapAsLocationError: true
             )
         }
+    }
+
+    // MARK: - Reusable RPPairing Tunnel Entrypoints
+
+    /// Opens an authenticated RemotePairing + RSD tunnel after verifying the loopback transport.
+    /// Caller owns closing the returned `LCTunnelSessionBox` once long-lived services (e.g. JIT debug proxy) finish.
+    internal func openRPPairingTunnel(
+        rpPairingData: Data,
+        cachedPort: UInt16? = nil,
+        host: String = "10.7.0.1"
+    ) async throws -> LCTunnelSessionBox {
+        guard !rpPairingData.isEmpty else {
+            throw LCSelfSignerError.missingPairingFile
+        }
+        try await LCSelfSignerWireGuardServer.ensureLoopbackReady()
+        return try await openTunnel(rpPairingData: rpPairingData, cachedPort: cachedPort, host: host)
+    }
+
+    /// Executes a blocking IDevice FFI closure over a fresh RemotePairing + RSD tunnel and closes it automatically.
+    internal func withRPPairingTunnel<T: Sendable>(
+        rpPairingData: Data,
+        cachedPort: UInt16? = nil,
+        host: String = "10.7.0.1",
+        _ body: @escaping @Sendable (_ adapter: OpaquePointer, _ handshake: OpaquePointer, _ resolvedPort: UInt16) throws -> T
+    ) async throws -> (value: T, resolvedPort: UInt16) {
+        let tunnel = try await openRPPairingTunnel(
+            rpPairingData: rpPairingData,
+            cachedPort: cachedPort,
+            host: host
+        )
+        let resolvedPort = tunnel.resolvedPort
+        let value: T = try await runBlockingFFI {
+            defer { tunnel.close() }
+            guard let adapter = tunnel.adapter, let handshake = tunnel.handshake else {
+                throw LCSelfSignerError.tunnelFailed("Tunnel session closed unexpectedly.")
+            }
+            return try body(adapter, handshake, resolvedPort)
+        }
+        return (value, resolvedPort)
     }
 
     // MARK: - Tunnel Creation (tunnel_create_rppairing)

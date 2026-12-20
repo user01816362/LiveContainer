@@ -72,6 +72,9 @@ final class LCLocationRouteEngine {
     @ObservationIgnored private var staticDriftTask: Task<Void, Never>?
     @ObservationIgnored private var activeRPPairingData: Data?
     @ObservationIgnored private var activeCachedPort: UInt16?
+    @ObservationIgnored private var staticDriftBaseCoordinate: LCCoordinatePair?
+    @ObservationIgnored private var staticDriftRPPairingData: Data?
+    @ObservationIgnored private var staticDriftCachedPort: UInt16?
     @ObservationIgnored private var isReversingDirection: Bool = false
 
     @ObservationIgnored private var driftOffsetNorthMeters: Double = 0
@@ -366,6 +369,9 @@ final class LCLocationRouteEngine {
         staticDriftTask?.cancel()
         staticDriftTask = nil
 
+        staticDriftBaseCoordinate = coordinate
+        staticDriftRPPairingData = rpPairingData
+        staticDriftCachedPort = cachedPort
         isStaticDriftActive = true
         resetDriftOffsets()
         updateKeepAliveState()
@@ -407,9 +413,56 @@ final class LCLocationRouteEngine {
     func stopStaticDrift() {
         staticDriftTask?.cancel()
         staticDriftTask = nil
+        staticDriftBaseCoordinate = nil
+        staticDriftRPPairingData = nil
+        staticDriftCachedPort = nil
         guard isStaticDriftActive else { return }
         isStaticDriftActive = false
         resetDriftOffsets()
+        updateKeepAliveState()
+    }
+
+    /// Applies live changes to `naturalGPSDriftEnabled` and `backgroundKeepAliveForRoutes`
+    /// without restarting an active route or static pin simulation.
+    func syncSettingsChange() {
+        let settings = LCLocationStore.shared.settings
+
+        if !settings.naturalGPSDriftEnabled {
+            let baseCoord = staticDriftBaseCoordinate
+            let rpData = staticDriftRPPairingData
+            let port = staticDriftCachedPort
+            resetDriftOffsets()
+            if isStaticDriftActive {
+                stopStaticDrift()
+                if let baseCoord, baseCoord.isValid, let rpData, !rpData.isEmpty {
+                    Task {
+                        try? await LCSelfSignerDeviceToolsService.shared.streamLocation(
+                            latitude: baseCoord.latitude,
+                            longitude: baseCoord.longitude,
+                            rpPairingData: rpData,
+                            cachedPort: port
+                        )
+                    }
+                }
+            }
+        } else if !isPlaying && !isPaused && !isStaticDriftActive {
+            let tools = LCSelfSignerManager.shared.deviceToolsStatus
+            if tools.isSimulatingLocation,
+               let lat = tools.simulatedLatitude,
+               let lon = tools.simulatedLongitude,
+               let rpData = LCSelfSignerKeychain.loadRPPairingData(),
+               !rpData.isEmpty {
+                let coord = LCCoordinatePair(latitude: lat, longitude: lon)
+                if coord.isValid {
+                    startStaticDrift(
+                        around: coord,
+                        rpPairingData: rpData,
+                        cachedPort: LCSelfSignerManager.shared.pairingStatus.cachedRPPairingPort
+                    )
+                }
+            }
+        }
+
         updateKeepAliveState()
     }
 

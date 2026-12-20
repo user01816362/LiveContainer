@@ -137,6 +137,17 @@ struct LCSelfSignerPairingVPNView: View {
 
     private var inAppPairingSection: some View {
         Section {
+            if signerManager.isBusy && !signerManager.isPairingInProgress {
+                warningRow(
+                    icon: "hourglass.circle.fill",
+                    color: .orange,
+                    title: "Self-Signer Operation In Progress",
+                    detail: signerManager.busyMessage.isEmpty
+                        ? "Wait for the current Self-Signer operation to complete before starting pairing or modifying pairing files."
+                        : "\(signerManager.busyMessage) Wait for it to finish before starting pairing."
+                )
+            }
+
             if signerManager.isPairingInProgress {
                 activePairingCard
                     .listRowBackground(Color.clear)
@@ -152,6 +163,7 @@ struct LCSelfSignerPairingVPNView: View {
                 .buttonStyle(.glassProminent)
                 .tint(.blue)
                 .controlSize(.large)
+                .disabled(signerManager.isBusy)
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
             }
@@ -336,6 +348,7 @@ struct LCSelfSignerPairingVPNView: View {
                     Image(systemName: "doc.badge.plus")
                 }
             }
+            .disabled(signerManager.isBusy || signerManager.isPairingInProgress)
 
             if status.isPaired {
                 Button(role: .destructive) {
@@ -343,6 +356,7 @@ struct LCSelfSignerPairingVPNView: View {
                 } label: {
                     Label("Remove Pairing Files", systemImage: "trash")
                 }
+                .disabled(signerManager.isBusy || signerManager.isPairingInProgress)
             }
         } header: {
             Text("Loopback VPN & Pairing Files")

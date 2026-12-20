@@ -18,9 +18,24 @@ enum JITEnablerType : Int, CaseIterable, Identifiable, Sendable {
     case SideStore = 4
     case StosDebug = 5
     case StosDebugLC = 6
+    case builtIn = 7
+
+    static var defaultEnabler: JITEnablerType { .builtIn }
+
+    static var externalCases: [JITEnablerType] {
+        allCases.filter { $0 != .builtIn }
+    }
+
+    static func resolved(from defaults: UserDefaults = LCUtils.appGroupUserDefault) -> JITEnablerType {
+        guard defaults.object(forKey: "LCJITEnablerType") != nil else {
+            return defaultEnabler
+        }
+        return JITEnablerType(rawValue: defaults.integer(forKey: "LCJITEnablerType")) ?? defaultEnabler
+    }
 
     var displayName: String {
         switch self {
+        case .builtIn: "Built-In (Standalone)"
         case .StikJIT: "StikDebug"
         case .StikJITLC: "StikDebug (Another LiveContainer/Multitask)"
         case .StosDebug: "StosDebug"
@@ -58,7 +73,7 @@ struct LCSettingsView: View {
 
     @AppStorage("LCSideJITServerAddress", store: LCUtils.appGroupUserDefault) var sideJITServerAddress : String = ""
     @AppStorage("LCDeviceUDID", store: LCUtils.appGroupUserDefault) var deviceUDID: String = ""
-    @AppStorage("LCJITEnablerType", store: LCUtils.appGroupUserDefault) var JITEnabler: JITEnablerType = .SideJITServer
+    @AppStorage("LCJITEnablerType", store: LCUtils.appGroupUserDefault) var JITEnabler: JITEnablerType = .defaultEnabler
 
     @State var store : Store
 
@@ -77,6 +92,46 @@ struct LCSettingsView: View {
     @State private var isViewAppeared = false
     @State private var helpPresent = false
     @State private var isSyncingCertFromSelfSigner = false
+    @State private var showExternalJITEnablers = false
+    @State private var lastExternalJITEnabler: JITEnablerType = .StikJIT
+
+    private var builtInJITBinding: Binding<Bool> {
+        Binding(
+            get: { JITEnabler == .builtIn },
+            set: { useBuiltIn in
+                if useBuiltIn {
+                    JITEnabler = .builtIn
+                } else {
+                    JITEnabler = lastExternalJITEnabler
+                    showExternalJITEnablers = true
+                }
+            }
+        )
+    }
+
+    private var externalJITEnablerBinding: Binding<JITEnablerType> {
+        Binding(
+            get: { JITEnabler == .builtIn ? lastExternalJITEnabler : JITEnabler },
+            set: { newValue in
+                lastExternalJITEnabler = newValue
+                JITEnabler = newValue
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func settingsWarningBanner(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .font(.caption)
+                .padding(.top, 2)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
+        .padding(.vertical, 2)
+    }
 
     let storeName = LCUtils.getStoreName()
 
@@ -129,7 +184,7 @@ struct LCSettingsView: View {
                         }
                     )
 
-                    Section{
+                    Section {
                         if signerManager.activeAccount != nil {
                             Button {
                                 Task { await syncCertificateFromSelfSigner() }
@@ -145,30 +200,29 @@ struct LCSettingsView: View {
                                 }
                             }
                             .disabled(isSyncingCertFromSelfSigner || signerManager.isBusy)
-                        }
-
-                        if !certificateDataFound {
+                        } else if store == .AltStore || store == .SideStore {
                             Button {
-                                Task{ await importCertificate() }
-                            } label: {
-                                Text("lc.settings.importCertificate".loc)
-                            }
-                        } else {
-                            Button {
-                                Task{ await removeCertificate() }
-                            } label: {
-                                Text("lc.settings.removeCertificate".loc)
-                            }
-                        }
-                        if signerManager.activeAccount == nil && (store == .AltStore || store == .SideStore) {
-                            Button {
-                                Task{ await importCertificateFromSideStore() }
+                                Task { await importCertificateFromSideStore() }
                             } label: {
                                 if certificateDataFound {
                                     Text("lc.settings.refreshCertificateFromStore %@".localizeWithFormat(storeName))
                                 } else {
                                     Text("lc.settings.importCertificateFromStore %@".localizeWithFormat(storeName))
                                 }
+                            }
+                        } else if !certificateDataFound {
+                            Button {
+                                Task { await importCertificate() }
+                            } label: {
+                                Text("lc.settings.importCertificate".loc)
+                            }
+                        }
+
+                        if certificateDataFound {
+                            Button(role: .destructive) {
+                                Task { await removeCertificate() }
+                            } label: {
+                                Text("lc.settings.removeCertificate".loc)
                             }
                         }
 
@@ -179,7 +233,7 @@ struct LCSettingsView: View {
                         }
 
                     } header: {
-                        Text("Advanced & Manual Certificate")
+                        Text("JIT-less Certificate")
                     } footer: {
                         Text("lc.settings.jitLessDesc".loc)
                     }
@@ -223,34 +277,68 @@ struct LCSettingsView: View {
                 defaultProfileSection
 
                 Section {
-                    if JITEnabler == .SideJITServer || JITEnabler == .JITStreamerEBLegacy {
-                        HStack {
-                            Text("lc.settings.JitAddress".loc)
-                            Spacer()
-                            TextField(JITEnabler == .SideJITServer ? "http://x.x.x.x:8080" : "http://[fd00::]:9172", text: $sideJITServerAddress)
-                                .multilineTextAlignment(.trailing)
+                    Toggle(isOn: builtInJITBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Built-In (Standalone)")
+                            Text("Enables JIT directly on-device over the Loopback tunnel — no external JIT app needed.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
-                    }
-                    if JITEnabler == .SideJITServer {
-                        HStack {
-                            Text("lc.settings.JitUDID".loc)
-                            Spacer()
-                            TextField("", text: $deviceUDID)
-                                .multilineTextAlignment(.trailing)
-                        }
-                    }
-                    Picker(selection: $JITEnabler) {
-                        ForEach(JITEnablerType.allCases) { enablerType in
-                            Text(enablerType.displayName).tag(enablerType)
-                        }
-                    } label: {
-                        Text("lc.settings.jitEnabler".loc)
                     }
 
+                    if sharedModel.multiLCStatus != 2 {
+                        NavigationLink {
+                            LCSelfSignerJITLauncherView()
+                        } label: {
+                            Label("Standalone JIT Launcher", systemImage: "bolt.circle.fill")
+                        }
+                    }
+
+                    DisclosureGroup(isExpanded: $showExternalJITEnablers) {
+                        Picker(selection: externalJITEnablerBinding) {
+                            ForEach(JITEnablerType.externalCases) { enablerType in
+                                Text(enablerType.displayName).tag(enablerType)
+                            }
+                        } label: {
+                            Text("lc.settings.jitEnabler".loc)
+                        }
+
+                        if JITEnabler == .SideJITServer || JITEnabler == .JITStreamerEBLegacy {
+                            HStack {
+                                Text("lc.settings.JitAddress".loc)
+                                Spacer()
+                                TextField(JITEnabler == .SideJITServer ? "http://x.x.x.x:8080" : "http://[fd00::]:9172", text: $sideJITServerAddress)
+                                    .multilineTextAlignment(.trailing)
+                            }
+                        }
+                        if JITEnabler == .SideJITServer {
+                            HStack {
+                                Text("lc.settings.JitUDID".loc)
+                                Spacer()
+                                TextField("", text: $deviceUDID)
+                                    .multilineTextAlignment(.trailing)
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text("External / Advanced")
+                            Spacer()
+                            if JITEnabler != .builtIn {
+                                Text(JITEnabler.displayName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
                 } header: {
                     Text("JIT")
                 } footer: {
-                    Text("lc.settings.JitDesc".loc)
+                    if JITEnabler == .builtIn {
+                        Text("Built-In Standalone JIT uses your paired Loopback tunnel to attach JIT to guest apps and external apps automatically.")
+                    } else {
+                        Text("lc.settings.JitDesc".loc)
+                    }
                 }
 
                 Section {
@@ -282,6 +370,9 @@ struct LCSettingsView: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
+                    }
+                    if dontSignApp {
+                        settingsWarningBanner("On iOS 26+, unsigned apps cannot launch JIT-less and require JIT on every launch.")
                     }
                     Toggle(isOn: $editBeforeInstall) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -408,11 +499,17 @@ struct LCSettingsView: View {
                         Toggle(isOn: $ignoreJITOnLaunch) {
                             Text("Ignore JIT on Launching App")
                         }
+                        if ignoreJITOnLaunch {
+                            settingsWarningBanner("Skipping JIT on launch breaks 32-bit apps and unsigned binaries that require JIT.")
+                        }
                         Toggle(isOn: $keepSelectedWhenQuit) {
                             Text("Keep Selected App when Quit")
                         }
                         Toggle(isOn: $waitForDebugger) {
                             Text("Wait For Debugger")
+                        }
+                        if waitForDebugger {
+                            settingsWarningBanner("Pauses app startup for up to 100s waiting for a debugger. iOS watchdog may terminate the app if no debugger attaches.")
                         }
                         Toggle(isOn: $sharePrivateDataWithLiveProcess) {
                             Text("Allow Private Data access from LiveProcess")
@@ -430,10 +527,12 @@ struct LCSettingsView: View {
                         } label: {
                             Text("Export Dyld")
                         }
-                        Button {
-                            Task { await nukeSideStore() }
-                        } label: {
-                            Text("Nuke SideStore")
+                        if UserDefaults.sideStoreExist() {
+                            Button {
+                                Task { await nukeSideStore() }
+                            } label: {
+                                Text("Nuke SideStore")
+                            }
                         }
                         Button {
                             exportMainBundle()
@@ -550,6 +649,10 @@ struct LCSettingsView: View {
         }
         .onAppear() {
             refreshCertificateDataFound()
+            if JITEnabler != .builtIn {
+                lastExternalJITEnabler = JITEnabler
+                showExternalJITEnablers = true
+            }
             if !isViewAppeared {
                 guard sharedModel.selectedTab == .settings, let link = sharedModel.deepLink else { return }
                 sharedModel.deepLink = nil
