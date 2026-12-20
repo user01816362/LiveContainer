@@ -1155,38 +1155,6 @@ enum AltStoreSourceLoader {
     }
 }
 
-private extension Color {
-    init?(hexString: String) {
-        var cleaned = hexString.trimmingCharacters(in: .whitespacesAndNewlines)
-        cleaned = cleaned.replacingOccurrences(of: "#", with: "")
-
-        if cleaned.count == 3 {
-            var expanded = ""
-            for character in cleaned {
-                expanded.append(character)
-                expanded.append(character)
-            }
-            cleaned = expanded
-        }
-
-        if cleaned.count == 6 {
-            cleaned.append("FF")
-        }
-
-        guard cleaned.count == 8,
-              let value = UInt64(cleaned, radix: 16) else {
-            return nil
-        }
-
-        let red = Double((value & 0xFF00_0000) >> 24) / 255.0
-        let green = Double((value & 0x00FF_0000) >> 16) / 255.0
-        let blue = Double((value & 0x0000_FF00) >> 8) / 255.0
-        let alpha = Double(value & 0x0000_00FF) / 255.0
-
-        self = Color(red: red, green: green, blue: blue, opacity: alpha)
-    }
-}
-
 struct LCSourcesView: View {
     @ObservedObject private var viewModel = AltStoreSourcesViewModel.shared
     @State private var errorMessage: String?

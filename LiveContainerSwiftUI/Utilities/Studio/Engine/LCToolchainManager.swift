@@ -11,7 +11,6 @@
 //
 
 import Compression
-import CryptoKit
 import Darwin
 import Foundation
 import MachO
@@ -143,7 +142,7 @@ final class LCToolchainManager {
     private(set) var availableReleases: [LCToolchainReleaseAsset] = []
     private(set) var isFetchingReleases: Bool = false
 
-    @ObservationIgnored private var activeDownloadController: LCToolchainDownloadController?
+    @ObservationIgnored private var activeDownloadController: LCResumableDownloadController?
     @ObservationIgnored private var activeCancelHandler: (@Sendable () -> Void)?
 
     private init() {
@@ -296,7 +295,7 @@ final class LCToolchainManager {
         )
         let filename = validatedURL.lastPathComponent.isEmpty ? "LCToolchain.zip" : validatedURL.lastPathComponent
         let downloadedArchiveURL = workDir.appendingPathComponent(filename)
-        let progressBox = LCToolchainProgressBox()
+        let progressBox = LCResumableProgressBox()
 
         defer {
             isDownloading = false
@@ -309,9 +308,11 @@ final class LCToolchainManager {
         do {
             try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
 
-            let controller = LCToolchainDownloadController(
+            let controller = LCResumableDownloadController(
                 url: validatedURL,
                 destinationURL: downloadedArchiveURL,
+                fallbackExpectedBytes: 150 * 1024 * 1024,
+                artifactLabel: "toolchain",
                 onProgress: { [weak self] fraction, written, expected in
                     Task { @MainActor [weak self] in
                         guard let self, self.isDownloading, !self.isDownloadPaused else { return }
@@ -333,10 +334,20 @@ final class LCToolchainManager {
                 controller.cancel()
             }
 
-            let localArchiveURL = try await withTaskCancellationHandler {
-                try await controller.start()
-            } onCancel: {
-                controller.cancel()
+            let localArchiveURL: URL
+            do {
+                localArchiveURL = try await withTaskCancellationHandler {
+                    try await controller.start()
+                } onCancel: {
+                    controller.cancel()
+                }
+            } catch let downloadError as LCResumableDownloadError {
+                switch downloadError {
+                case .saveFailed:
+                    throw LCToolchainManagerError.extractionFailed(downloadError.localizedDescription)
+                case .httpError, .networkError:
+                    throw LCToolchainManagerError.networkError(downloadError.localizedDescription)
+                }
             }
             activeDownloadController = nil
             isDownloadPaused = false
@@ -355,7 +366,7 @@ final class LCToolchainManager {
                 downloadProgress = 0.62
                 statusMessage = "Verifying SHA-256 checksum…"
                 let actualHex = try await Task.detached(priority: .userInitiated) {
-                    try Self.computeSHA256Hex(ofFileAt: localArchiveURL)
+                    try LCSharedFormatters.sha256Hex(ofFileAt: localArchiveURL)
                 }.value
                 guard actualHex.lowercased() == expectedHex.lowercased() else {
                     throw LCToolchainManagerError.sha256Mismatch(expected: expectedHex, actual: actualHex)
@@ -401,7 +412,7 @@ final class LCToolchainManager {
         statusMessage = "Preparing \(sourceURL.lastPathComponent)…"
         lastError = nil
 
-        let progressBox = LCToolchainProgressBox()
+        let progressBox = LCResumableProgressBox()
         defer {
             isDownloading = false
             isDownloadPaused = false
@@ -585,7 +596,7 @@ final class LCToolchainManager {
 
     private func installFromArchiveOrDirectory(
         sourceURL: URL,
-        progressBox: LCToolchainProgressBox,
+        progressBox: LCResumableProgressBox,
         progressBase: Double,
         progressSpan: Double
     ) async throws -> LCToolchainInspection {
@@ -1427,18 +1438,6 @@ final class LCToolchainManager {
         return "\(url.path)|\(size)|\(Int64(mtime))"
     }
 
-    private nonisolated static func computeSHA256Hex(ofFileAt url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            let chunk = try handle.read(upToCount: 256 * 1024) ?? Data()
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-
     private nonisolated static func extractSHA256Hex(from raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1539,253 +1538,5 @@ private struct GitHubAssetPayload: Decodable, Sendable {
         case name
         case size
         case browserDownloadURL = "browser_download_url"
-    }
-}
-
-// MARK: - Thread-Safe Extraction Progress Box
-
-private final class LCToolchainProgressBox: @unchecked Sendable {
-    let progress = Progress(totalUnitCount: 100)
-    private let lock = NSLock()
-    private var _isExtracting = false
-
-    var isExtracting: Bool {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return _isExtracting
-        }
-        set {
-            lock.lock()
-            _isExtracting = newValue
-            lock.unlock()
-        }
-    }
-
-    var fractionCompleted: Double {
-        progress.fractionCompleted
-    }
-
-    func cancel() {
-        progress.cancel()
-    }
-}
-
-// MARK: - Streaming Pause / Resume Download Controller
-
-private final class LCToolchainDownloadController: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private let lock = NSLock()
-    private let originalURL: URL
-    private let destinationURL: URL
-    private let onProgress: @Sendable (Double, Int64, Int64) -> Void
-
-    private var session: URLSession?
-    private var activeTask: URLSessionDownloadTask?
-    private var continuation: CheckedContinuation<URL, Error>?
-    private var resumeData: Data?
-    private var isPausing = false
-    private var isCancelled = false
-    private var isFinished = false
-
-    init(
-        url: URL,
-        destinationURL: URL,
-        onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void
-    ) {
-        self.originalURL = url
-        self.destinationURL = destinationURL
-        self.onProgress = onProgress
-        super.init()
-    }
-
-    func start() async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
-            let config = URLSessionConfiguration.ephemeral
-            config.waitsForConnectivity = true
-            config.timeoutIntervalForRequest = 60
-            config.timeoutIntervalForResource = 3600
-            config.httpAdditionalHeaders = [
-                "User-Agent": "LiveContainerStudio/1.0 (iOS; LiveContainer)"
-            ]
-
-            let queue = OperationQueue()
-            queue.maxConcurrentOperationCount = 1
-            let createdSession = URLSession(configuration: config, delegate: self, delegateQueue: queue)
-            let downloadTask = createdSession.downloadTask(with: originalURL)
-
-            lock.lock()
-            if isCancelled {
-                lock.unlock()
-                createdSession.invalidateAndCancel()
-                continuation.resume(throwing: CancellationError())
-                return
-            }
-            self.session = createdSession
-            self.activeTask = downloadTask
-            self.continuation = continuation
-            lock.unlock()
-
-            downloadTask.resume()
-        }
-    }
-
-    func pause() {
-        lock.lock()
-        guard !isFinished, !isCancelled, let task = activeTask else {
-            lock.unlock()
-            return
-        }
-        isPausing = true
-        activeTask = nil
-        lock.unlock()
-
-        task.cancel { [weak self] data in
-            guard let self else { return }
-            self.lock.lock()
-            if let data, !data.isEmpty {
-                self.resumeData = data
-            }
-            self.lock.unlock()
-        }
-    }
-
-    func resume() {
-        lock.lock()
-        guard !isFinished, !isCancelled, let session else {
-            lock.unlock()
-            return
-        }
-        isPausing = false
-        let saved = resumeData
-        resumeData = nil
-        let newTask: URLSessionDownloadTask
-        if let saved, !saved.isEmpty {
-            newTask = session.downloadTask(withResumeData: saved)
-        } else {
-            newTask = session.downloadTask(with: originalURL)
-        }
-        activeTask = newTask
-        lock.unlock()
-
-        newTask.resume()
-    }
-
-    func cancel() {
-        lock.lock()
-        isCancelled = true
-        isPausing = false
-        let task = activeTask
-        activeTask = nil
-        let sess = session
-        session = nil
-        resumeData = nil
-        let cont = finishLocked()
-        lock.unlock()
-
-        task?.cancel()
-        sess?.invalidateAndCancel()
-        cont?.resume(throwing: CancellationError())
-    }
-
-    private func finishLocked() -> CheckedContinuation<URL, Error>? {
-        guard !isFinished else { return nil }
-        isFinished = true
-        let cont = continuation
-        continuation = nil
-        return cont
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
-    ) {
-        let fraction: Double
-        if totalBytesExpectedToWrite > 0 {
-            fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
-        } else {
-            fraction = min(0.95, Double(totalBytesWritten) / Double(150 * 1024 * 1024))
-        }
-        onProgress(fraction, totalBytesWritten, totalBytesExpectedToWrite)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didFinishDownloadingTo location: URL
-    ) {
-        if let http = downloadTask.response as? HTTPURLResponse,
-           !(200...299).contains(http.statusCode) {
-            lock.lock()
-            let sess = self.session
-            self.session = nil
-            self.activeTask = nil
-            let cont = finishLocked()
-            lock.unlock()
-            sess?.invalidateAndCancel()
-            cont?.resume(throwing: LCToolchainManagerError.networkError(
-                "Server returned HTTP \(http.statusCode) for \(originalURL.lastPathComponent)."
-            ))
-            return
-        }
-
-        let fm = FileManager()
-        do {
-            if fm.fileExists(atPath: destinationURL.path) {
-                try fm.removeItem(at: destinationURL)
-            }
-            try fm.moveItem(at: location, to: destinationURL)
-
-            lock.lock()
-            let sess = self.session
-            self.session = nil
-            self.activeTask = nil
-            let cont = finishLocked()
-            lock.unlock()
-            sess?.finishTasksAndInvalidate()
-            cont?.resume(returning: destinationURL)
-        } catch {
-            lock.lock()
-            let sess = self.session
-            self.session = nil
-            self.activeTask = nil
-            let cont = finishLocked()
-            lock.unlock()
-            sess?.invalidateAndCancel()
-            cont?.resume(throwing: LCToolchainManagerError.extractionFailed(
-                "Failed to save downloaded toolchain: \(error.localizedDescription)"
-            ))
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error else { return }
-        let nsErr = error as NSError
-
-        lock.lock()
-        if isPausing && !isCancelled {
-            if resumeData == nil,
-               let fallbackData = nsErr.userInfo[NSURLSessionDownloadTaskResumeData] as? Data,
-               !fallbackData.isEmpty {
-                resumeData = fallbackData
-            }
-            lock.unlock()
-            return
-        }
-        let cancelled = isCancelled || (error as? URLError)?.code == .cancelled
-        let sess = self.session
-        self.session = nil
-        self.activeTask = nil
-        let cont = finishLocked()
-        lock.unlock()
-
-        sess?.invalidateAndCancel()
-        if cancelled {
-            cont?.resume(throwing: CancellationError())
-        } else {
-            cont?.resume(throwing: LCToolchainManagerError.networkError(error.localizedDescription))
-        }
     }
 }

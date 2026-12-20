@@ -12,75 +12,7 @@
 import Foundation
 import UIKit
 
-// MARK: - Redirect-Safe URLSession Delegates
-
-private final class LCAgentImageGenAPIRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private static let safeCrossHostHeaders: Set<String> = [
-        "accept",
-        "accept-encoding",
-        "accept-language",
-        "content-length",
-        "content-type",
-        "http-referer",
-        "user-agent",
-        "x-title"
-    ]
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        let original = task.originalRequest ?? task.currentRequest
-        let originalHost = original?.url?.host?.lowercased()
-        let newHost = request.url?.host?.lowercased()
-        let originalScheme = original?.url?.scheme?.lowercased()
-        let newScheme = request.url?.scheme?.lowercased()
-
-        let sameHost = (originalHost != nil && originalHost == newHost)
-        let isHTTPSUpgrade = (originalScheme == "http" && newScheme == "https")
-        let isHTTPSDowngrade = (originalScheme == "https" && newScheme == "http")
-
-        var redirected = request
-        if let original,
-           original.httpMethod?.uppercased() == "POST",
-           (response.statusCode == 307
-            || response.statusCode == 308
-            || ((response.statusCode == 301 || response.statusCode == 302) && sameHost && isHTTPSUpgrade)) {
-            redirected.httpMethod = "POST"
-            if redirected.httpBody == nil {
-                redirected.httpBody = original.httpBody
-            }
-            if redirected.value(forHTTPHeaderField: "Content-Type") == nil,
-               let contentType = original.value(forHTTPHeaderField: "Content-Type") {
-                redirected.setValue(contentType, forHTTPHeaderField: "Content-Type")
-            }
-        }
-
-        if sameHost && !isHTTPSDowngrade {
-            if let originalHeaders = original?.allHTTPHeaderFields {
-                for (name, value) in originalHeaders where redirected.value(forHTTPHeaderField: name) == nil {
-                    redirected.setValue(value, forHTTPHeaderField: name)
-                }
-            }
-        } else {
-            if let currentHeaders = redirected.allHTTPHeaderFields {
-                for name in currentHeaders.keys where !Self.safeCrossHostHeaders.contains(name.lowercased()) {
-                    redirected.setValue(nil, forHTTPHeaderField: name)
-                }
-            }
-            redirected.setValue(nil, forHTTPHeaderField: "Authorization")
-            redirected.setValue(nil, forHTTPHeaderField: "x-api-key")
-            redirected.setValue(nil, forHTTPHeaderField: "x-goog-api-key")
-            redirected.setValue(nil, forHTTPHeaderField: "api-key")
-            redirected.setValue(nil, forHTTPHeaderField: "Cookie")
-        }
-
-        completionHandler(redirected)
-    }
-}
+// MARK: - Redirect-Safe URLSession Delegate
 
 private final class LCAgentImageGenDownloadRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(
@@ -96,11 +28,10 @@ private final class LCAgentImageGenDownloadRedirectDelegate: NSObject, URLSessio
             return
         }
         var cleaned = request
-        cleaned.setValue(nil, forHTTPHeaderField: "Authorization")
-        cleaned.setValue(nil, forHTTPHeaderField: "x-api-key")
-        cleaned.setValue(nil, forHTTPHeaderField: "x-goog-api-key")
-        cleaned.setValue(nil, forHTTPHeaderField: "api-key")
-        cleaned.setValue(nil, forHTTPHeaderField: "Cookie")
+        LCAgentSafeHTTPHelpers.stripSensitiveHeaders(from: &cleaned)
+        if cleaned.value(forHTTPHeaderField: "User-Agent") == nil {
+            cleaned.setValue(LCAgentSafeHTTPHelpers.defaultUserAgent, forHTTPHeaderField: "User-Agent")
+        }
         completionHandler(cleaned)
     }
 }
@@ -114,7 +45,7 @@ enum LCAgentImageGenTool {
     private static let maxChatImageBinaryBytes = 1_100_000
     private static let requestTimeout: TimeInterval = 120
 
-    private static let apiRedirectDelegate = LCAgentImageGenAPIRedirectDelegate()
+    private static let apiRedirectDelegate = LCAgentRedirectDelegate()
     private static let downloadRedirectDelegate = LCAgentImageGenDownloadRedirectDelegate()
 
     private static let apiSession: URLSession = {
