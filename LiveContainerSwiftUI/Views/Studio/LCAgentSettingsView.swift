@@ -2285,7 +2285,7 @@ private struct LCAgentFallbackModelSection: View {
     }
 
     private var isMissingFallbackCredentials: Bool {
-        guard let targetProvider = effectiveFallbackProvider else { return false }
+        guard effectiveFallbackProvider != nil else { return false }
         guard !trimmedModelID.isEmpty || fallbackProvider != nil else { return false }
         return !fallbackProviderHasCredentials
     }

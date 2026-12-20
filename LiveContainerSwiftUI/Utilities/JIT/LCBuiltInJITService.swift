@@ -383,7 +383,8 @@ final class LCBuiltInJITService {
                 attachContinuation.resume(with: result)
             }
 
-            debugQueue.async { [weak self] in
+            let service = self
+            debugQueue.async {
                 do {
                     let outcome = try LCBuiltInJITScriptEngine.attachAndServe(
                         pid: pid,
@@ -392,23 +393,23 @@ final class LCBuiltInJITService {
                         customJS: customJS,
                         stopToken: stopToken,
                         onAttached: {
-                            Task { @MainActor [weak self] in
-                                guard let self, self.activeSessionID == sessionID else { return }
-                                self.state = .active(
+                            _ = Task { @MainActor in
+                                guard service.activeSessionID == sessionID else { return }
+                                service.state = .active(
                                     pid: pid,
                                     bundleID: bundleID,
                                     appName: appName,
                                     mode: mode.rawValue
                                 )
-                                self.isBusy = false
-                                self.appendLog("JIT active on \(appName) (PID \(pid), mode: \(mode.rawValue)).")
+                                service.isBusy = false
+                                service.appendLog("JIT active on \(appName) (PID \(pid), mode: \(mode.rawValue)).")
                             }
                             completeAttach(.success(()))
                         },
                         onPreparedRegion: { _ in },
                         log: { message in
-                            Task { @MainActor [weak self] in
-                                self?.appendLog(message)
+                            _ = Task { @MainActor in
+                                service.appendLog(message)
                             }
                         }
                     )
@@ -416,12 +417,12 @@ final class LCBuiltInJITService {
                     // Ensure attach continuation always completes (e.g. immediate CS_DEBUGGED detach).
                     completeAttach(.success(()))
 
-                    Task { @MainActor [weak self] in
-                        guard let self, self.activeSessionID == sessionID else {
+                    _ = Task { @MainActor in
+                        guard service.activeSessionID == sessionID else {
                             debugSession.close()
                             return
                         }
-                        self.handleServeFinished(
+                        service.handleServeFinished(
                             sessionID: sessionID,
                             appName: appName,
                             pid: pid,
@@ -431,19 +432,19 @@ final class LCBuiltInJITService {
                     }
                 } catch {
                     completeAttach(.failure(error))
-                    Task { @MainActor [weak self] in
-                        guard let self, self.activeSessionID == sessionID else {
+                    _ = Task { @MainActor in
+                        guard service.activeSessionID == sessionID else {
                             debugSession.close()
                             return
                         }
                         if stopToken.isStopped {
-                            self.teardownSession(sessionID: sessionID)
-                            self.state = .idle
-                            self.isBusy = false
+                            service.teardownSession(sessionID: sessionID)
+                            service.state = .idle
+                            service.isBusy = false
                         } else {
-                            let msg = self.formatError(error)
-                            self.teardownSession(sessionID: sessionID)
-                            self.failSession(msg)
+                            let msg = service.formatError(error)
+                            service.teardownSession(sessionID: sessionID)
+                            service.failSession(msg)
                         }
                     }
                 }
