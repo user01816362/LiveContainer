@@ -2477,12 +2477,36 @@ private struct LCAgentMessageHistorySection: View {
                 onOpenFileDiff: onOpenFileDiff,
                 onDeleteTurn: onDeleteTurn
             )
+
+            if message.role == .user,
+               !isRunning,
+               !turnMetadata.turnsWithVisibleAssistant.contains(message.id),
+               let emptyTurnVariant = turnVariantInfo(message.id),
+               emptyTurnVariant.count > 1 {
+                HStack(spacing: 8) {
+                    LCAgentVersionPagerPill(
+                        activeIndex: emptyTurnVariant.activeIndex,
+                        count: emptyTurnVariant.count,
+                        isDisabled: isRunning
+                    ) { newIndex in
+                        onSelectTurnVariant(message.id, newIndex)
+                    }
+
+                    Text("No reply on this attempt")
+                        .font(.caption2)
+                        .foregroundStyle(Color.secondary)
+
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, -2)
+            }
         }
     }
 
     private struct TurnMetadata {
         let turnUserIDByMessageID: [UUID: UUID]
         let finalAssistantIDs: Set<UUID>
+        let turnsWithVisibleAssistant: Set<UUID>
     }
 
     private func buildTurnMetadata(visibleMessages: [LCAgentMessage]) -> TurnMetadata {
@@ -2510,7 +2534,8 @@ private struct LCAgentMessageHistorySection: View {
 
         return TurnMetadata(
             turnUserIDByMessageID: turnUserIDByMessageID,
-            finalAssistantIDs: Set(lastVisibleAssistantByTurn.values)
+            finalAssistantIDs: Set(lastVisibleAssistantByTurn.values),
+            turnsWithVisibleAssistant: Set(lastVisibleAssistantByTurn.keys)
         )
     }
 
@@ -3105,6 +3130,10 @@ private struct LCAgentAssistantActionFooter: View {
                 }
             }
         }
+        .popover(isPresented: $showDetailsPopover, arrowEdge: .bottom) {
+            LCAgentTurnDetailsPopover(message: message)
+                .presentationCompactAdaptation(.popover)
+        }
     }
 
     private var leadingGroup: some View {
@@ -3139,10 +3168,6 @@ private struct LCAgentAssistantActionFooter: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Turn details, \(LCAgentDisplayHelpers.formatTimeOnly(message.createdAt))")
-            .popover(isPresented: $showDetailsPopover, arrowEdge: .bottom) {
-                LCAgentTurnDetailsPopover(message: message)
-                    .presentationCompactAdaptation(.popover)
-            }
         }
     }
 
@@ -3514,322 +3539,7 @@ private struct LCAgentComposerBar: View {
                     }
                 }
 
-                let dumpAttachments = attachments.filter { $0.id.hasPrefix("context.dump.") }
-                ScrollView(.horizontal) {
-                    HStack(spacing: 6) {
-                        // 1. Model Picker Pill
-                        Button(action: onOpenModelSwitcher) {
-                            HStack(spacing: 5) {
-                                Image(systemName: needsConfiguration ? "key.fill" : "sparkles")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(needsConfiguration ? Color.orange : Color.accentColor)
-                                    .accessibilityHidden(true)
-
-                                Text(modelDisplayName)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityHidden(true)
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background {
-                                ZStack {
-                                    Capsule()
-                                        .fill(Color(uiColor: .secondarySystemGroupedBackground))
-                                    Capsule()
-                                        .fill(needsConfiguration ? Color.orange.opacity(0.12) : Color.accentColor.opacity(0.06))
-                                }
-                            }
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(
-                                        needsConfiguration ? Color.orange.opacity(0.38) : Color.primary.opacity(0.10),
-                                        lineWidth: 0.75
-                                    )
-                            }
-                            .frame(minHeight: 44)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .accessibilityLabel("Active model \(modelDisplayName) on \(providerName)")
-                        .accessibilityHint("Opens quick model and provider switcher.")
-                        .accessibilityShowsLargeContentViewer {
-                            Label(modelDisplayName, systemImage: needsConfiguration ? "key.fill" : "sparkles")
-                        }
-
-                        // 1b. Quick Reasoning Effort Pill (Menu)
-                        Menu {
-                            Section("Thinking & Reasoning Effort") {
-                                ForEach(LCAgentReasoningEffort.allCases) { effort in
-                                    Button {
-                                        onSelectReasoningEffort(effort)
-                                    } label: {
-                                        if effort == reasoningEffort {
-                                            Label {
-                                                Text(effort.displayName)
-                                                Text(effort.subtitle)
-                                            } icon: {
-                                                Image(systemName: "checkmark")
-                                            }
-                                        } else {
-                                            Text(effort.displayName)
-                                            Text(effort.subtitle)
-                                        }
-                                    }
-                                }
-                            }
-                        } label: {
-                            let isDisabled = reasoningEffort.isDisabled
-                            let isAuto = reasoningEffort == .auto
-                            HStack(spacing: 5) {
-                                ZStack {
-                                    Image(systemName: "brain")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(isDisabled ? Color.secondary.opacity(0.65) : Color.purple)
-                                    if isDisabled {
-                                        Rectangle()
-                                            .fill(Color.secondary)
-                                            .frame(width: 14, height: 1.3)
-                                            .rotationEffect(.degrees(-35))
-                                    }
-                                }
-                                .accessibilityHidden(true)
-
-                                Text(reasoningEffort.shortLabel)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(isDisabled ? Color.secondary : Color.primary)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityHidden(true)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background {
-                                ZStack {
-                                    Capsule()
-                                        .fill(Color(uiColor: .secondarySystemGroupedBackground))
-                                    if !isDisabled {
-                                        Capsule()
-                                            .fill(Color.purple.opacity(isAuto ? 0.11 : 0.08))
-                                    }
-                                }
-                            }
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(
-                                        isDisabled
-                                            ? Color.primary.opacity(0.08)
-                                            : Color.purple.opacity(isAuto ? 0.34 : 0.24),
-                                        lineWidth: 0.75
-                                    )
-                            }
-                            .frame(minHeight: 44)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .contentShape(Capsule())
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        .accessibilityLabel("Thinking effort \(reasoningEffort.displayName), \(reasoningEffort.subtitle)")
-                        .accessibilityHint("Changes reasoning and thinking effort level.")
-                        .accessibilityShowsLargeContentViewer {
-                            Label("Thinking: \(reasoningEffort.displayName)", systemImage: "brain")
-                        }
-
-                        // 2. Context Window Pill & Upward Popover
-                        Button {
-                            showContextPopover = true
-                        } label: {
-                            let ringDiameter = min(contextRingSize, 22)
-                            HStack(spacing: 5) {
-                                ZStack {
-                                    Circle()
-                                        .stroke(Color.primary.opacity(0.14), lineWidth: 2.2)
-                                    Circle()
-                                        .trim(from: 0, to: max(usageRatio, activeContextTokens > 0 ? 0.04 : 0))
-                                        .stroke(usageTint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                                        .rotationEffect(.degrees(-90))
-                                }
-                                .frame(width: ringDiameter, height: ringDiameter)
-                                .accessibilityHidden(true)
-
-                                Text(compactContextLabel)
-                                    .font(.caption.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(usageRatio >= 0.75 ? usageTint : Color.primary)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-
-                                if lastTurnCacheHitPercent > 0 {
-                                    Text("· \(lastTurnCacheHitPercent)%")
-                                        .font(.caption2.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(.green)
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .accessibilityHidden(true)
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background {
-                                ZStack {
-                                    Capsule()
-                                        .fill(Color(uiColor: .secondarySystemGroupedBackground))
-                                    if usageRatio >= 0.75 {
-                                        Capsule()
-                                            .fill(usageTint.opacity(0.12))
-                                    }
-                                }
-                            }
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(
-                                        usageRatio >= 0.75 ? usageTint.opacity(0.38) : Color.primary.opacity(0.10),
-                                        lineWidth: 0.75
-                                    )
-                            }
-                            .frame(minHeight: 44)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .accessibilityLabel(
-                            lastTurnCacheHitPercent > 0
-                                ? "Active context \(usagePercent) percent, \(activeContextTokens) of \(contextWindow) tokens, \(lastTurnCacheHitPercent) percent cached"
-                                : "Active context \(usagePercent) percent, \(activeContextTokens) of \(contextWindow) tokens"
-                        )
-                        .accessibilityHint("Shows active context window, prompt cache savings, and session totals.")
-                        .accessibilityShowsLargeContentViewer {
-                            Label("Context \(usagePercent)%", systemImage: "gauge.with.dots.needle.67percent")
-                        }
-                        .popover(isPresented: $showContextPopover, arrowEdge: .bottom) {
-                            LCAgentContextUsagePopover(
-                                modelDisplayName: modelDisplayName,
-                                activeContextTokens: activeContextTokens,
-                                isActiveContextEstimated: isActiveContextEstimated,
-                                lastTurnCacheReadTokens: lastTurnCacheReadTokens,
-                                lastTurnCacheHitPercent: lastTurnCacheHitPercent,
-                                inputTokens: inputTokens,
-                                outputTokens: outputTokens,
-                                cacheReadTokens: cacheReadTokens,
-                                cacheWriteTokens: cacheWriteTokens,
-                                reasoningTokens: reasoningTokens,
-                                estimatedCostUSD: estimatedCostUSD,
-                                contextWindow: contextWindow,
-                                usageRatio: usageRatio,
-                                usageTint: usageTint,
-                                onStartFreshSession: {
-                                    showContextPopover = false
-                                    onNewSession()
-                                }
-                            )
-                            .presentationCompactAdaptation(.popover)
-                        }
-
-                        // 2b. Session Changes Pill (works in both full-sheet & floating overlay)
-                        if uniqueEditedFileCount > 0 {
-                            Button(action: onOpenSessionChanges) {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "doc.badge.gearshape")
-                                        .font(.caption.weight(.semibold))
-                                        .accessibilityHidden(true)
-                                    Text("Changes (\(uniqueEditedFileCount))")
-                                        .font(.caption.weight(.semibold).monospacedDigit())
-                                        .lineLimit(1)
-                                }
-                                .foregroundStyle(Color.accentColor)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background {
-                                    Capsule()
-                                        .fill(Color.accentColor.opacity(0.14))
-                                }
-                                .overlay {
-                                    Capsule()
-                                        .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.75)
-                                }
-                                .frame(minHeight: 44)
-                                .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .accessibilityLabel("Session changes, \(uniqueEditedFileCount) edited files")
-                            .accessibilityHint("Opens all edited files for this session.")
-                        }
-
-                        // 3. Pick Dump Pill
-                        LCAgentQuickContextPill(
-                            title: "Pick Dump",
-                            systemImage: "cpu.fill",
-                            isSelected: !dumpAttachments.isEmpty,
-                            action: onPickDump
-                        )
-
-                        // 4. Active Debug App Pill
-                        if hasActiveDebugApp {
-                            let isAttached = attachments.contains { $0.id == "context.debug.active" }
-                            LCAgentQuickContextPill(
-                                title: activeDebugAppName ?? "Active Debug App",
-                                systemImage: "ladybug.fill",
-                                isSelected: isAttached,
-                                action: onToggleDebugContext
-                            )
-                        }
-
-                        // 5. Active Project Pill
-                        if let activeProject {
-                            let isAttached = attachments.contains { $0.id == "context.project.\(activeProject.id)" }
-                            LCAgentQuickContextPill(
-                                title: activeProject.name,
-                                systemImage: "folder.fill",
-                                isSelected: isAttached,
-                                action: onToggleProjectContext
-                            )
-                        }
-
-                        // 6. Removable Attached Dump Chips
-                        ForEach(dumpAttachments) { attachment in
-                            HStack(spacing: 2) {
-                                Image(systemName: attachment.systemImage)
-                                    .font(.caption.weight(.semibold))
-                                    .accessibilityHidden(true)
-                                Text(attachment.label)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                Button {
-                                    onRemoveAttachment(attachment.id)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
-                                        .frame(minWidth: 44, minHeight: 44)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Remove \(attachment.label) context")
-                            }
-                            .foregroundStyle(.tint)
-                            .padding(.leading, 10)
-                            .background {
-                                Capsule()
-                                    .fill(Color.accentColor.opacity(0.14))
-                                    .padding(.vertical, 6)
-                            }
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                }
-                .scrollIndicators(.hidden)
+                contextPillsStrip
 
                 // Real-time Hz Voice Waveform strip while dictating
                 if isRecordingVoice && !isStartingVoice {
@@ -3864,175 +3574,500 @@ private struct LCAgentComposerBar: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
-                // Floating Liquid Glass Input Capsule
-                HStack(alignment: .bottom, spacing: 6) {
-                    // Leading + Multimodal & Context Attachment Menu (44x44 target)
+                inputCapsule
+            }
+        }
+        .padding(.top, 6)
+    }
+
+    private var contextPillsStrip: some View {
+        let dumpAttachments = attachments.filter { $0.id.hasPrefix("context.dump.") }
+        return Group {
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    // 1. Model Picker Pill
+                    Button(action: onOpenModelSwitcher) {
+                        HStack(spacing: 5) {
+                            Image(systemName: needsConfiguration ? "key.fill" : "sparkles")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(needsConfiguration ? Color.orange : Color.accentColor)
+                                .accessibilityHidden(true)
+    
+                            Text(modelDisplayName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+    
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background {
+                            ZStack {
+                                Capsule()
+                                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                                Capsule()
+                                    .fill(needsConfiguration ? Color.orange.opacity(0.12) : Color.accentColor.opacity(0.06))
+                            }
+                        }
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    needsConfiguration ? Color.orange.opacity(0.38) : Color.primary.opacity(0.10),
+                                    lineWidth: 0.75
+                                )
+                        }
+                        .frame(minHeight: 44)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel("Active model \(modelDisplayName) on \(providerName)")
+                    .accessibilityHint("Opens quick model and provider switcher.")
+                    .accessibilityShowsLargeContentViewer {
+                        Label(modelDisplayName, systemImage: needsConfiguration ? "key.fill" : "sparkles")
+                    }
+    
+                    // 1b. Quick Reasoning Effort Pill (Menu)
                     Menu {
-                        Button {
-                            onCaptureDebugScreenshot()
-                        } label: {
-                            Label("Capture Debug App Screenshot", systemImage: "camera.viewfinder")
-                        }
-
-                        Button {
-                            onPickPhotos()
-                        } label: {
-                            Label("Photo Library", systemImage: "photo.on.rectangle")
-                        }
-
-                        Button {
-                            onPasteClipboardImage()
-                        } label: {
-                            Label("Paste Image from Clipboard", systemImage: "doc.on.clipboard")
-                        }
-
-                        Divider()
-
-                        if hasActiveDebugApp {
-                            let isAttached = attachments.contains { $0.id == "context.debug.active" }
-                            Button {
-                                onToggleDebugContext()
-                            } label: {
-                                Label(
-                                    isAttached ? "Detach Debug Session" : "Attach Debug Session",
-                                    systemImage: "ladybug.fill"
-                                )
+                        Section("Thinking & Reasoning Effort") {
+                            ForEach(LCAgentReasoningEffort.allCases) { effort in
+                                Button {
+                                    onSelectReasoningEffort(effort)
+                                } label: {
+                                    if effort == reasoningEffort {
+                                        Label {
+                                            Text(effort.displayName)
+                                            Text(effort.subtitle)
+                                        } icon: {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    } else {
+                                        Text(effort.displayName)
+                                        Text(effort.subtitle)
+                                    }
+                                }
                             }
-                        }
-
-                        if let activeProject {
-                            let isAttached = attachments.contains { $0.id == "context.project.\(activeProject.id)" }
-                            Button {
-                                onToggleProjectContext()
-                            } label: {
-                                Label(
-                                    isAttached ? "Detach \(activeProject.name)" : "Attach \(activeProject.name)",
-                                    systemImage: "folder.fill"
-                                )
-                            }
-                        }
-
-                        Button {
-                            onPickDump()
-                        } label: {
-                            Label("Attach Binary Dump…", systemImage: "cpu.fill")
-                        }
-
-                        Divider()
-
-                        Button {
-                            onOpenSkillsAndMemory()
-                        } label: {
-                            Label("Skills & Memory…", systemImage: "wand.and.stars")
                         }
                     } label: {
-                        Group {
-                            if isCapturingScreenshot {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "plus")
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(.primary)
+                        let isDisabled = reasoningEffort.isDisabled
+                        let isAuto = reasoningEffort == .auto
+                        HStack(spacing: 5) {
+                            ZStack {
+                                Image(systemName: "brain")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(isDisabled ? Color.secondary.opacity(0.65) : Color.purple)
+                                if isDisabled {
+                                    Rectangle()
+                                        .fill(Color.secondary)
+                                        .frame(width: 14, height: 1.3)
+                                        .rotationEffect(.degrees(-35))
+                                }
+                            }
+                            .accessibilityHidden(true)
+    
+                            Text(reasoningEffort.shortLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(isDisabled ? Color.secondary : Color.primary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+    
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background {
+                            ZStack {
+                                Capsule()
+                                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                                if !isDisabled {
+                                    Capsule()
+                                        .fill(Color.purple.opacity(isAuto ? 0.11 : 0.08))
+                                }
                             }
                         }
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    isDisabled
+                                        ? Color.primary.opacity(0.08)
+                                        : Color.purple.opacity(isAuto ? 0.34 : 0.24),
+                                    lineWidth: 0.75
+                                )
+                        }
+                        .frame(minHeight: 44)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .contentShape(Capsule())
                     }
-                    .disabled(isCapturingScreenshot)
-                    .accessibilityLabel("Attach image or workspace context")
-
-                    TextField(
-                        isStartingVoice
-                            ? "Starting voice input…"
-                            : (isRecordingVoice
-                                ? "Listening…"
-                                : (isRunning ? "Queue steering note for active run…" : "Ask Studio Agent… (/ or @)")),
-                        text: $text,
-                        axis: .vertical
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel("Thinking effort \(reasoningEffort.displayName), \(reasoningEffort.subtitle)")
+                    .accessibilityHint("Changes reasoning and thinking effort level.")
+                    .accessibilityShowsLargeContentViewer {
+                        Label("Thinking: \(reasoningEffort.displayName)", systemImage: "brain")
+                    }
+    
+                    // 2. Context Window Pill & Upward Popover
+                    Button {
+                        showContextPopover = true
+                    } label: {
+                        let ringDiameter = min(contextRingSize, 22)
+                        HStack(spacing: 5) {
+                            ZStack {
+                                Circle()
+                                    .stroke(Color.primary.opacity(0.14), lineWidth: 2.2)
+                                Circle()
+                                    .trim(from: 0, to: max(usageRatio, activeContextTokens > 0 ? 0.04 : 0))
+                                    .stroke(usageTint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                                    .rotationEffect(.degrees(-90))
+                            }
+                            .frame(width: ringDiameter, height: ringDiameter)
+                            .accessibilityHidden(true)
+    
+                            Text(compactContextLabel)
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(usageRatio >= 0.75 ? usageTint : Color.primary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+    
+                            if lastTurnCacheHitPercent > 0 {
+                                Text("· \(lastTurnCacheHitPercent)%")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.green)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background {
+                            ZStack {
+                                Capsule()
+                                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                                if usageRatio >= 0.75 {
+                                    Capsule()
+                                        .fill(usageTint.opacity(0.12))
+                                }
+                            }
+                        }
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    usageRatio >= 0.75 ? usageTint.opacity(0.38) : Color.primary.opacity(0.10),
+                                    lineWidth: 0.75
+                                )
+                        }
+                        .frame(minHeight: 44)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel(
+                        lastTurnCacheHitPercent > 0
+                            ? "Active context \(usagePercent) percent, \(activeContextTokens) of \(contextWindow) tokens, \(lastTurnCacheHitPercent) percent cached"
+                            : "Active context \(usagePercent) percent, \(activeContextTokens) of \(contextWindow) tokens"
                     )
-                    .textFieldStyle(.plain)
-                    .font(.body)
-                    .lineLimit(1...5)
-                    .focused(isFocused)
-                    .submitLabel(.return)
-                    .padding(.vertical, 10)
+                    .accessibilityHint("Shows active context window, prompt cache savings, and session totals.")
+                    .accessibilityShowsLargeContentViewer {
+                        Label("Context \(usagePercent)%", systemImage: "gauge.with.dots.needle.67percent")
+                    }
+                    .popover(isPresented: $showContextPopover, arrowEdge: .bottom) {
+                        LCAgentContextUsagePopover(
+                            modelDisplayName: modelDisplayName,
+                            activeContextTokens: activeContextTokens,
+                            isActiveContextEstimated: isActiveContextEstimated,
+                            lastTurnCacheReadTokens: lastTurnCacheReadTokens,
+                            lastTurnCacheHitPercent: lastTurnCacheHitPercent,
+                            inputTokens: inputTokens,
+                            outputTokens: outputTokens,
+                            cacheReadTokens: cacheReadTokens,
+                            cacheWriteTokens: cacheWriteTokens,
+                            reasoningTokens: reasoningTokens,
+                            estimatedCostUSD: estimatedCostUSD,
+                            contextWindow: contextWindow,
+                            usageRatio: usageRatio,
+                            usageTint: usageTint,
+                            onStartFreshSession: {
+                                showContextPopover = false
+                                onNewSession()
+                            }
+                        )
+                        .presentationCompactAdaptation(.popover)
+                    }
+    
+                    // 2b. Session Changes Pill (works in both full-sheet & floating overlay)
+                    if uniqueEditedFileCount > 0 {
+                        Button(action: onOpenSessionChanges) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "doc.badge.gearshape")
+                                    .font(.caption.weight(.semibold))
+                                    .accessibilityHidden(true)
+                                Text("Changes (\(uniqueEditedFileCount))")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background {
+                                Capsule()
+                                    .fill(Color.accentColor.opacity(0.14))
+                            }
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.75)
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityLabel("Session changes, \(uniqueEditedFileCount) edited files")
+                        .accessibilityHint("Opens all edited files for this session.")
+                    }
+    
+                    // 3. Pick Dump Pill
+                    LCAgentQuickContextPill(
+                        title: "Pick Dump",
+                        systemImage: "cpu.fill",
+                        isSelected: !dumpAttachments.isEmpty,
+                        action: onPickDump
+                    )
+    
+                    // 4. Active Debug App Pill
+                    if hasActiveDebugApp {
+                        let isAttached = attachments.contains { $0.id == "context.debug.active" }
+                        LCAgentQuickContextPill(
+                            title: activeDebugAppName ?? "Active Debug App",
+                            systemImage: "ladybug.fill",
+                            isSelected: isAttached,
+                            action: onToggleDebugContext
+                        )
+                    }
+    
+                    // 5. Active Project Pill
+                    if let activeProject {
+                        let isAttached = attachments.contains { $0.id == "context.project.\(activeProject.id)" }
+                        LCAgentQuickContextPill(
+                            title: activeProject.name,
+                            systemImage: "folder.fill",
+                            isSelected: isAttached,
+                            action: onToggleProjectContext
+                        )
+                    }
+    
+                    // 6. Removable Attached Dump Chips
+                    ForEach(dumpAttachments) { attachment in
+                        HStack(spacing: 2) {
+                            Image(systemName: attachment.systemImage)
+                                .font(.caption.weight(.semibold))
+                                .accessibilityHidden(true)
+                            Text(attachment.label)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            Button {
+                                onRemoveAttachment(attachment.id)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove \(attachment.label) context")
+                        }
+                        .foregroundStyle(.tint)
+                        .padding(.leading, 10)
+                        .background {
+                            Capsule()
+                                .fill(Color.accentColor.opacity(0.14))
+                                .padding(.vertical, 6)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+            .scrollIndicators(.hidden)
+        }
+    }
 
-                    HStack(spacing: 0) {
-                        Button(action: onToggleVoiceInput) {
-                            Image(systemName: isRecordingVoice ? "stop.circle.fill" : "mic")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(isRecordingVoice ? Color.red : Color.secondary)
+    private var inputCapsule: some View {
+        // Floating Liquid Glass Input Capsule
+        HStack(alignment: .bottom, spacing: 6) {
+            // Leading + Multimodal & Context Attachment Menu (44x44 target)
+            Menu {
+                Button {
+                    onCaptureDebugScreenshot()
+                } label: {
+                    Label("Capture Debug App Screenshot", systemImage: "camera.viewfinder")
+                }
+
+                Button {
+                    onPickPhotos()
+                } label: {
+                    Label("Photo Library", systemImage: "photo.on.rectangle")
+                }
+
+                Button {
+                    onPasteClipboardImage()
+                } label: {
+                    Label("Paste Image from Clipboard", systemImage: "doc.on.clipboard")
+                }
+
+                Divider()
+
+                if hasActiveDebugApp {
+                    let isAttached = attachments.contains { $0.id == "context.debug.active" }
+                    Button {
+                        onToggleDebugContext()
+                    } label: {
+                        Label(
+                            isAttached ? "Detach Debug Session" : "Attach Debug Session",
+                            systemImage: "ladybug.fill"
+                        )
+                    }
+                }
+
+                if let activeProject {
+                    let isAttached = attachments.contains { $0.id == "context.project.\(activeProject.id)" }
+                    Button {
+                        onToggleProjectContext()
+                    } label: {
+                        Label(
+                            isAttached ? "Detach \(activeProject.name)" : "Attach \(activeProject.name)",
+                            systemImage: "folder.fill"
+                        )
+                    }
+                }
+
+                Button {
+                    onPickDump()
+                } label: {
+                    Label("Attach Binary Dump…", systemImage: "cpu.fill")
+                }
+
+                Divider()
+
+                Button {
+                    onOpenSkillsAndMemory()
+                } label: {
+                    Label("Skills & Memory…", systemImage: "wand.and.stars")
+                }
+            } label: {
+                Group {
+                    if isCapturingScreenshot {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "plus")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+            }
+            .disabled(isCapturingScreenshot)
+            .accessibilityLabel("Attach image or workspace context")
+
+            TextField(
+                isStartingVoice
+                    ? "Starting voice input…"
+                    : (isRecordingVoice
+                        ? "Listening…"
+                        : (isRunning ? "Queue steering note for active run…" : "Ask Studio Agent… (/ or @)")),
+                text: $text,
+                axis: .vertical
+            )
+            .textFieldStyle(.plain)
+            .font(.body)
+            .lineLimit(1...5)
+            .focused(isFocused)
+            .submitLabel(.return)
+            .padding(.vertical, 10)
+
+            HStack(spacing: 0) {
+                Button(action: onToggleVoiceInput) {
+                    Image(systemName: isRecordingVoice ? "stop.circle.fill" : "mic")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(isRecordingVoice ? Color.red : Color.secondary)
+                        .frame(width: 38, height: 38)
+                        .background {
+                            Circle()
+                                .fill(isRecordingVoice ? Color.red.opacity(0.14) : Color.clear)
+                        }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isRecordingVoice ? "Stop Dictation" : "Voice Input")
+
+                if isRunning {
+                    if canSend {
+                        Button(action: onSend) {
+                            Image(systemName: "arrow.turn.down.right")
+                                .font(.body.weight(.bold))
+                                .foregroundStyle(.white)
                                 .frame(width: 38, height: 38)
                                 .background {
                                     Circle()
-                                        .fill(isRecordingVoice ? Color.red.opacity(0.14) : Color.clear)
+                                        .fill(Color.accentColor)
                                 }
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(isRecordingVoice ? "Stop Dictation" : "Voice Input")
-
-                        if isRunning {
-                            if canSend {
-                                Button(action: onSend) {
-                                    Image(systemName: "arrow.turn.down.right")
-                                        .font(.body.weight(.bold))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 38, height: 38)
-                                        .background {
-                                            Circle()
-                                                .fill(Color.accentColor)
-                                        }
-                                        .frame(minWidth: 44, minHeight: 44)
-                                        .contentShape(Circle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Queue Steering Message")
-                            }
-
-                            Button(action: onCancel) {
-                                Image(systemName: "stop.fill")
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 38, height: 38)
-                                    .background {
-                                        Circle()
-                                            .fill(Color.red)
-                                    }
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Stop Agent Run")
-                        } else {
-                            Button(action: onSend) {
-                                Image(systemName: "arrow.up")
-                                    .font(.body.weight(.bold))
-                                    .foregroundStyle(canSend ? Color.white : Color.secondary)
-                                    .frame(width: 38, height: 38)
-                                    .background {
-                                        Circle()
-                                            .fill(canSend ? Color.accentColor : Color.primary.opacity(0.12))
-                                    }
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!canSend)
-                            .accessibilityLabel("Send Message")
-                        }
+                        .accessibilityLabel("Queue Steering Message")
                     }
+
+                    Button(action: onCancel) {
+                        Image(systemName: "stop.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background {
+                                Circle()
+                                    .fill(Color.red)
+                            }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Stop Agent Run")
+                } else {
+                    Button(action: onSend) {
+                        Image(systemName: "arrow.up")
+                            .font(.body.weight(.bold))
+                            .foregroundStyle(canSend ? Color.white : Color.secondary)
+                            .frame(width: 38, height: 38)
+                            .background {
+                                Circle()
+                                    .fill(canSend ? Color.accentColor : Color.primary.opacity(0.12))
+                            }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .accessibilityLabel("Send Message")
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
             }
         }
-        .padding(.top, 6)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
     }
 }
 
