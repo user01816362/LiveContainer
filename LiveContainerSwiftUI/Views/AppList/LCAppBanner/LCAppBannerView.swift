@@ -20,7 +20,7 @@ final class LCAppBannerRootView: UIView {
         let selectedContainerName: String?
         let containersCount: Int
         let isShared: Bool
-        let isJITNeeded: Bool
+        let showJITBadge: Bool
         let isLocked: Bool
         let isHidden: Bool
         let is32bit: Bool
@@ -309,6 +309,10 @@ final class LCAppBannerRootView: UIView {
     ) {
         let modelKey = appInfo.relativeBundlePath ?? model.bundleIdentifier
         let isSecondaryLC = DataManager.shared.model.multiLCStatus == 2
+        let showJITBadge = !model.uiIs32bit && (
+            model.uiIsJITNeeded
+                || (JITEnablerType.resolved(from: LCUtils.appGroupUserDefault) == .builtIn && model.appInfo.dontSign)
+        )
         let signature = RenderSignature(
             relativeBundlePath: modelKey,
             metadataRevision: model.metadataRevision,
@@ -320,7 +324,7 @@ final class LCAppBannerRootView: UIView {
             selectedContainerName: model.uiSelectedContainer?.name,
             containersCount: model.uiContainers.count,
             isShared: model.uiIsShared,
-            isJITNeeded: model.uiIsJITNeeded,
+            showJITBadge: showJITBadge,
             isLocked: model.uiIsLocked,
             isHidden: model.uiIsHidden,
             is32bit: model.uiIs32bit,
@@ -377,7 +381,7 @@ final class LCAppBannerRootView: UIView {
 
         sharedBadge.isHidden = !model.uiIsShared
         sharedBadge.backgroundColor = UIColor(named: "BadgeColor") ?? .systemOrange
-        jitBadge.isHidden = !model.uiIsJITNeeded || model.uiIs32bit
+        jitBadge.isHidden = !showJITBadge
         jitBadge.backgroundColor = UIColor(named: "JITBadgeColor") ?? .systemPurple
         lockBadge.isHidden = !model.uiIsLocked || model.uiIsHidden
         lockBadge.backgroundColor = UIColor(named: "BadgeColor") ?? .systemOrange

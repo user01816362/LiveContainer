@@ -90,7 +90,15 @@ extension LCSelfSignerManager {
             startWireGuardIfNeeded()
             persistSnapshot()
             await refreshDiagnostics()
-            lastNotice = "Device paired successfully\(updated.deviceName.map { " (\($0))" } ?? "")."
+            let pairedNotice = "Device paired successfully\(updated.deviceName.map { " (\($0))" } ?? "")."
+            lastNotice = pairedNotice
+            activeResultBanner = LCResultBannerPayload(
+                style: .success,
+                title: "Device Paired",
+                detail: updated.deviceName.map { "Paired \($0) over the Loopback tunnel." }
+                    ?? "Paired this device over the Loopback tunnel.",
+                autoDismissAfter: .seconds(4.5)
+            )
         } catch {
             LCSelfSignerPairingPiPController.shared.stopPiP()
             clearPairingPINNotifications()
@@ -154,7 +162,19 @@ extension LCSelfSignerManager {
         startWireGuardIfNeeded()
         persistSnapshot()
         lastError = nil
-        lastNotice = "Imported pairing file (\(pairingStatus.recordKind.rawValue))."
+        let recordLabel: String = switch pairingStatus.recordKind {
+        case .rpPairing: "RemotePairing"
+        case .lockdown: "Lockdown"
+        case .both: "RemotePairing & Lockdown"
+        case .none: "pairing"
+        }
+        lastNotice = "Imported \(recordLabel) file."
+        activeResultBanner = LCResultBannerPayload(
+            style: .success,
+            title: "Pairing File Imported",
+            detail: "Stored \(recordLabel) credentials in host Keychain.",
+            autoDismissAfter: .seconds(4.5)
+        )
         return pairingStatus.recordKind
     }
 
@@ -174,6 +194,12 @@ extension LCSelfSignerManager {
         persistSnapshot()
         lastError = nil
         lastNotice = "Removed stored pairing files."
+        activeResultBanner = LCResultBannerPayload(
+            style: .success,
+            title: "Pairing Files Removed",
+            detail: "Pair this device again before refreshing or sideloading apps.",
+            autoDismissAfter: .seconds(4.5)
+        )
     }
 
     func exportLoopbackConfigFile() throws -> URL {
@@ -246,7 +272,10 @@ extension LCSelfSignerManager {
         }
         let (rpData, udid, deviceName, deviceModel) = try await requireRPPairingContext()
 
-        beginBusy("Refreshing \(targets.count) app(s)…", progress: 0.02)
+        let busyTitle = targets.count == 1
+            ? "Refreshing \(targets[0].displayName)…"
+            : "Refreshing \(targets.count) apps…"
+        beginBusy(busyTitle, progress: 0.02)
         lastError = nil
 
         let accountID = account.id
@@ -325,16 +354,25 @@ extension LCSelfSignerManager {
             persistSnapshot()
             scheduleExpiryReminders()
 
-            let refreshedCount = result.summary.refreshedBundleIDs.count
-            let failedCount = result.summary.failedItems.count
-            if failedCount == 0 {
-                lastNotice = "Refreshed \(refreshedCount) app(s) successfully."
-            } else {
-                lastNotice = "Refreshed \(refreshedCount) app(s) with \(failedCount) failure(s)."
-            }
+            let banner = Self.makeRefreshResultBanner(
+                summary: result.summary,
+                targets: targets,
+                updatedApps: result.updatedApps,
+                isPaidTeam: account.isPaidTeam
+            )
+            activeResultBanner = banner
+            lastNotice = "\(banner.title) — \(banner.detail)"
             return result.summary
         } catch {
             handleOperationError(error)
+            if !(error is CancellationError) {
+                activeResultBanner = LCResultBannerPayload(
+                    style: .failure,
+                    title: "Refresh Failed",
+                    detail: LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
+                    autoDismissAfter: nil
+                )
+            }
             throw error
         }
     }
@@ -429,9 +467,23 @@ extension LCSelfSignerManager {
             persistSnapshot()
             scheduleExpiryReminders()
             lastNotice = "Installed \(result.record.displayName) (\(result.record.signedBundleID))."
+            activeResultBanner = LCResultBannerPayload(
+                style: .success,
+                title: "App Installed",
+                detail: "\(result.record.displayName) (\(result.record.signedBundleID))",
+                autoDismissAfter: .seconds(4.5)
+            )
             return result.record
         } catch {
             handleOperationError(error)
+            if !(error is CancellationError) {
+                activeResultBanner = LCResultBannerPayload(
+                    style: .failure,
+                    title: "Sideload Failed",
+                    detail: LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
+                    autoDismissAfter: nil
+                )
+            }
             throw error
         }
     }
@@ -503,8 +555,22 @@ extension LCSelfSignerManager {
             )
             persistSnapshot()
             lastNotice = "Uninstalled \(trimmed)."
+            activeResultBanner = LCResultBannerPayload(
+                style: .success,
+                title: "App Uninstalled",
+                detail: "Removed \(trimmed) from this device.",
+                autoDismissAfter: .seconds(4.5)
+            )
         } catch {
             handleOperationError(error)
+            if !(error is CancellationError) {
+                activeResultBanner = LCResultBannerPayload(
+                    style: .failure,
+                    title: "Uninstall Failed",
+                    detail: LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
+                    autoDismissAfter: nil
+                )
+            }
             throw error
         }
     }
@@ -614,5 +680,82 @@ extension LCSelfSignerManager {
             return try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
         }
         return nil
+    }
+
+    // MARK: - Result Banner Formatting Helpers
+
+    private static func makeRefreshResultBanner(
+        summary: LCRefreshSummary,
+        targets: [LCSideloadedAppRecord],
+        updatedApps: [LCSideloadedAppRecord],
+        isPaidTeam: Bool
+    ) -> LCResultBannerPayload {
+        let refreshedCount = summary.refreshedBundleIDs.count
+        let failedCount = summary.failedItems.count
+        let durationText = summary.formattedDuration
+        let methodText = summary.methodDescription
+        let certSuffix = summary.syncedJITLessCert ? " · Cert synced" : ""
+        let defaultDays = isPaidTeam ? 365 : 7
+
+        if failedCount > 0 {
+            let firstFailure = summary.failedItems.values
+                .first
+                .map { LCSelfSignerKeychain.scrubSensitiveTokens($0) }
+
+            if refreshedCount > 0 {
+                let appWord = refreshedCount == 1 ? "App" : "Apps"
+                let detail = firstFailure
+                    ?? "Finished in \(durationText) with \(failedCount) \(failedCount == 1 ? "error" : "errors")."
+                return LCResultBannerPayload(
+                    style: .partial,
+                    title: "\(refreshedCount) \(appWord) Refreshed, \(failedCount) Failed",
+                    detail: detail,
+                    autoDismissAfter: nil
+                )
+            }
+
+            let detail = firstFailure
+                ?? "Unable to refresh \(failedCount == 1 ? "1 app" : "\(failedCount) apps")."
+            return LCResultBannerPayload(
+                style: .failure,
+                title: "Refresh Failed",
+                detail: detail,
+                autoDismissAfter: nil
+            )
+        }
+
+        let isSingleLiveContainer = refreshedCount == 1
+            && targets.count == 1
+            && targets[0].isSelfLiveContainer
+
+        if isSingleLiveContainer {
+            let days = max(1, updatedApps.first?.daysRemaining ?? defaultDays)
+            let dayUnit = days == 1 ? "day" : "days"
+            return LCResultBannerPayload(
+                style: .success,
+                title: "LiveContainer Refreshed",
+                detail: "Valid for \(days) \(dayUnit) · \(methodText) in \(durationText)\(certSuffix)",
+                autoDismissAfter: .seconds(4.5)
+            )
+        }
+
+        let minDays = max(1, updatedApps.map(\.daysRemaining).min() ?? defaultDays)
+        let dayUnit = minDays == 1 ? "day" : "days"
+        if refreshedCount == 1 {
+            let appName = updatedApps.first?.displayName ?? targets.first?.displayName ?? "App"
+            return LCResultBannerPayload(
+                style: .success,
+                title: "1 App Refreshed",
+                detail: "\(appName) valid for \(minDays) \(dayUnit) · \(methodText) in \(durationText)\(certSuffix)",
+                autoDismissAfter: .seconds(4.5)
+            )
+        }
+
+        return LCResultBannerPayload(
+            style: .success,
+            title: "\(refreshedCount) Apps Refreshed",
+            detail: "All signed for \(minDays) \(dayUnit) · Finished in \(durationText)\(certSuffix)",
+            autoDismissAfter: .seconds(4.5)
+        )
     }
 }

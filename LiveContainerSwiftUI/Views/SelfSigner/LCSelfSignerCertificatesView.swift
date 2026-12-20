@@ -135,36 +135,15 @@ struct LCSelfSignerCertificatesView: View {
             .padding(.vertical, 4)
 
             GlassEffectContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    Button {
-                        Task { await syncCertificate(forceRegenerate: false) }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isSyncingCert {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
-                            Text("Sync Cert")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .frame(maxWidth: .infinity)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        syncCertButton
+                        regenerateCertButton
                     }
-                    .buttonStyle(.glassProminent)
-                    .tint(.blue)
-                    .controlSize(.regular)
-                    .disabled(isSyncingCert || signerManager.activeAccount == nil)
-
-                    Button {
-                        Task { await syncCertificate(forceRegenerate: true) }
-                    } label: {
-                        Text("Regenerate")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
+                    VStack(spacing: 10) {
+                        syncCertButton
+                        regenerateCertButton
                     }
-                    .buttonStyle(.glass)
-                    .tint(.blue)
-                    .controlSize(.regular)
-                    .disabled(isSyncingCert || signerManager.activeAccount == nil)
                 }
             }
             .listRowBackground(Color.clear)
@@ -173,6 +152,41 @@ struct LCSelfSignerCertificatesView: View {
         } header: {
             Text("LiveContainer Host Keychain")
         }
+    }
+
+    private var syncCertButton: some View {
+        Button {
+            Task { await syncCertificate(forceRegenerate: false) }
+        } label: {
+            LCGlassButtonLabel(
+                title: "Sync Cert",
+                systemImage: "arrow.triangle.2.circlepath",
+                prominent: true,
+                fillsWidth: true,
+                isBusy: isSyncingCert
+            )
+        }
+        .buttonStyle(.glassProminent)
+        .tint(.blue)
+        .controlSize(.regular)
+        .disabled(isSyncingCert || signerManager.activeAccount == nil)
+    }
+
+    private var regenerateCertButton: some View {
+        Button {
+            Task { await syncCertificate(forceRegenerate: true) }
+        } label: {
+            LCGlassButtonLabel(
+                title: "Regenerate",
+                systemImage: "key.radiowaves.forward",
+                prominent: false,
+                fillsWidth: true
+            )
+        }
+        .buttonStyle(.glass)
+        .tint(.blue)
+        .controlSize(.regular)
+        .disabled(isSyncingCert || signerManager.activeAccount == nil)
     }
 
     // MARK: - Portal Certificates

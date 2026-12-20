@@ -185,8 +185,8 @@ public struct LCDownloadQueueSheet: View {
         downloadManager.items.contains { $0.state.failedMessage != nil }
     }
 
-    private var hasFinishedItems: Bool {
-        downloadManager.items.contains { $0.state.isFinished }
+    private var hasCompletedItems: Bool {
+        downloadManager.items.contains { $0.state == .completed }
     }
 
     public var body: some View {
@@ -217,8 +217,8 @@ public struct LCDownloadQueueSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
-                    if hasFinishedItems {
-                        Button("Clear Finished") {
+                    if hasCompletedItems {
+                        Button("Clear Completed") {
                             downloadManager.clearCompleted()
                         }
                     }

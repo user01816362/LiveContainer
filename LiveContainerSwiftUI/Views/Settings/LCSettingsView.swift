@@ -35,7 +35,7 @@ enum JITEnablerType : Int, CaseIterable, Identifiable, Sendable {
 
     var displayName: String {
         switch self {
-        case .builtIn: "Built-In (Standalone)"
+        case .builtIn: "Built-In JIT"
         case .StikJIT: "StikDebug"
         case .StikJITLC: "StikDebug (Another LiveContainer/Multitask)"
         case .StosDebug: "StosDebug"
@@ -54,6 +54,7 @@ struct LCSettingsView: View {
     @State var successInfo = ""
 
     @State private var certificateDataFound: Bool
+    @State private var isSelfSignerHubPresented = false
 
     @StateObject private var certificateImportAlert = YesNoHelper()
     @StateObject private var certificateImportFromBuiltInSideStoreAlert = YesNoHelper()
@@ -164,6 +165,23 @@ struct LCSettingsView: View {
         }
     }
 
+    private var selfSignerResultBannerBinding: Binding<LCResultBannerPayload?> {
+        Binding(
+            get: {
+                guard sharedModel.multiLCStatus != 2,
+                      sharedModel.selectedTab == .settings,
+                      !isSelfSignerHubPresented,
+                      !signerManager.isHubPresented else {
+                    return nil
+                }
+                return signerManager.activeResultBanner
+            },
+            set: { newValue in
+                signerManager.activeResultBanner = newValue
+            }
+        )
+    }
+
     init() {
         _certificateDataFound = State(initialValue: LCUtils.certificateData() != nil && LCSharedUtils.certificatePassword() != nil)
         _store = State(initialValue: LCUtils.store())
@@ -174,10 +192,7 @@ struct LCSettingsView: View {
             Form {
                 if sharedModel.multiLCStatus != 2 {
                     LCSelfSignerSettingsSection(
-                        onSuccess: { message in
-                            successInfo = message
-                            successShow = true
-                        },
+                        isHubSheetPresented: $isSelfSignerHubPresented,
                         onError: { message in
                             errorInfo = message
                             errorShow = true
@@ -279,7 +294,7 @@ struct LCSettingsView: View {
                 Section {
                     Toggle(isOn: builtInJITBinding) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Built-In (Standalone)")
+                            Text("Built-In JIT")
                             Text("Enables JIT directly on-device over the Loopback tunnel — no external JIT app needed.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
@@ -290,7 +305,7 @@ struct LCSettingsView: View {
                         NavigationLink {
                             LCSelfSignerJITLauncherView()
                         } label: {
-                            Label("Standalone JIT Launcher", systemImage: "bolt.circle.fill")
+                            Label("JIT Debugger", systemImage: "bolt.circle.fill")
                         }
                     }
 
@@ -335,7 +350,7 @@ struct LCSettingsView: View {
                     Text("JIT")
                 } footer: {
                     if JITEnabler == .builtIn {
-                        Text("Built-In Standalone JIT uses your paired Loopback tunnel to attach JIT to guest apps and external apps automatically.")
+                        Text("Built-In JIT uses your paired Loopback tunnel to attach JIT to LiveContainer and sideloaded device apps automatically.")
                     } else {
                         Text("lc.settings.JitDesc".loc)
                     }
@@ -647,6 +662,7 @@ struct LCSettingsView: View {
                 LCHelpView(isPresent: $helpPresent)
             }
         }
+        .lcResultToast(payload: selfSignerResultBannerBinding)
         .onAppear() {
             refreshCertificateDataFound()
             if JITEnabler != .builtIn {
@@ -791,8 +807,12 @@ struct LCSettingsView: View {
         do {
             let message = try await signerManager.syncJITLessCertificateNow(forceRegenerate: false)
             refreshCertificateDataFound()
-            successInfo = message
-            successShow = true
+            signerManager.activeResultBanner = LCResultBannerPayload(
+                style: .success,
+                title: "Certificate Synced",
+                detail: message,
+                autoDismissAfter: .seconds(4.5)
+            )
         } catch {
             refreshCertificateDataFound()
             errorInfo = error.localizedDescription
@@ -932,10 +952,9 @@ struct LCSettingsView: View {
 
 private struct LCSelfSignerSettingsSection: View {
     private let signerManager = LCSelfSignerManager.shared
-    let onSuccess: (String) -> Void
+    @Binding var isHubSheetPresented: Bool
     let onError: (String) -> Void
 
-    @State private var isHubSheetPresented = false
     @State private var isRefreshingSelf = false
 
     var body: some View {
@@ -1058,11 +1077,11 @@ private struct LCSelfSignerSettingsSection: View {
         isRefreshingSelf = true
         defer { isRefreshingSelf = false }
         do {
-            let summary = try await signerManager.refreshSelf()
-            let count = summary.refreshedBundleIDs.count
-            onSuccess("Refreshed LiveContainer (\(count) target\(count == 1 ? "" : "s")) in \(String(format: "%.1fs", summary.durationSeconds)).")
+            _ = try await signerManager.refreshSelf()
         } catch {
-            onError(error.localizedDescription)
+            if signerManager.activeResultBanner?.style != .failure {
+                onError(error.localizedDescription)
+            }
         }
     }
 }

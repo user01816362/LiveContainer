@@ -10,11 +10,10 @@ struct LCSelfSignerDDIView: View {
     private let signerManager = LCSelfSignerManager.shared
 
     @State private var isMountingDDI = false
+    @State private var isUpdatingDDI = false
     @State private var isClearingCache = false
     @State private var isConfirmingClearCache = false
     @State private var cacheSizeBytes: Int64 = 0
-    @State private var statusMessage: String?
-    @State private var errorMessage: String?
 
     var body: some View {
         let tools = signerManager.deviceToolsStatus
@@ -22,22 +21,6 @@ struct LCSelfSignerDDIView: View {
         let hasCache = tools.ddiCachedLocally || cacheSizeBytes > 0
 
         List {
-            if let statusMessage {
-                Section {
-                    Label(statusMessage, systemImage: "checkmark.circle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.green)
-                }
-            }
-
-            if let errorMessage {
-                Section {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-            }
-
             statusSection(tools: tools, pairing: pairing, hasCache: hasCache)
             mountActionSection(tools: tools, pairing: pairing)
             cacheManagementSection(hasCache: hasCache)
@@ -138,10 +121,13 @@ struct LCSelfSignerDDIView: View {
         tools: LCDeviceToolsStatus,
         pairing: LCPairingStatus
     ) -> some View {
-        let canMount = signerManager.canRunDeviceTunnelOperation && !isMountingDDI && !isClearingCache
+        let canRunDDIAction = signerManager.canRunDeviceTunnelOperation
+            && !isMountingDDI
+            && !isUpdatingDDI
+            && !isClearingCache
         return Section {
             VStack(spacing: 12) {
-                if !signerManager.canRunDeviceTunnelOperation && !isMountingDDI {
+                if !signerManager.canRunDeviceTunnelOperation && !isMountingDDI && !isUpdatingDDI {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.subheadline)
@@ -161,8 +147,11 @@ struct LCSelfSignerDDIView: View {
                                 NavigationLink {
                                     LCSelfSignerPairingVPNView()
                                 } label: {
-                                    Label("Open Pairing & Loopback", systemImage: "network.badge.shield.half.filled")
-                                        .font(.caption.weight(.semibold))
+                                    LCGlassButtonLabel(
+                                        title: "Open Pairing & Loopback",
+                                        systemImage: "network.badge.shield.half.filled",
+                                        font: .caption.weight(.semibold)
+                                    )
                                 }
                                 .buttonStyle(.glass)
                                 .tint(.orange)
@@ -175,7 +164,7 @@ struct LCSelfSignerDDIView: View {
                     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
 
-                if isMountingDDI || (signerManager.isBusy && !signerManager.busyMessage.isEmpty) {
+                if isMountingDDI || isUpdatingDDI || (signerManager.isBusy && !signerManager.busyMessage.isEmpty) {
                     VStack(alignment: .leading, spacing: 6) {
                         if signerManager.busyProgress > 0 {
                             ProgressView(value: min(max(signerManager.busyProgress, 0), 1))
@@ -187,37 +176,51 @@ struct LCSelfSignerDDIView: View {
                         Text(signerManager.busyMessage.isEmpty ? "Preparing Developer Disk Image…" : signerManager.busyMessage)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
                     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
 
-                GlassEffectContainer {
-                    Button {
-                        Task { await mountDDI() }
-                    } label: {
-                        HStack(spacing: 8) {
-                            if isMountingDDI {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: tools.ddiMounted ? "arrow.triangle.2.circlepath.circle.fill" : "externaldrive.badge.checkmark")
-                            }
-                            Text(
-                                isMountingDDI
+                GlassEffectContainer(spacing: 10) {
+                    VStack(spacing: 10) {
+                        Button {
+                            Task { await mountDDI() }
+                        } label: {
+                            LCGlassButtonLabel(
+                                title: isMountingDDI
                                     ? "Mounting DDI…"
-                                    : (tools.ddiMounted ? "Verify & Mount DDI" : "Download & Mount DDI")
+                                    : (tools.ddiMounted ? "Verify & Mount DDI" : "Download & Mount DDI"),
+                                systemImage: tools.ddiMounted
+                                    ? "arrow.triangle.2.circlepath.circle.fill"
+                                    : "externaldrive.badge.checkmark",
+                                prominent: true,
+                                fillsWidth: true,
+                                isBusy: isMountingDDI
                             )
-                            .font(.subheadline.weight(.semibold))
                         }
-                        .frame(maxWidth: .infinity)
+                        .buttonStyle(.glassProminent)
+                        .tint(.blue)
+                        .controlSize(.regular)
+                        .disabled(!canRunDDIAction)
+
+                        Button {
+                            Task { await updateCachedDDI() }
+                        } label: {
+                            LCGlassButtonLabel(
+                                title: isUpdatingDDI ? "Updating Cached DDI…" : "Update Cached DDI",
+                                systemImage: "arrow.down.circle.fill",
+                                prominent: false,
+                                fillsWidth: true,
+                                isBusy: isUpdatingDDI
+                            )
+                        }
+                        .buttonStyle(.glass)
+                        .tint(.blue)
+                        .controlSize(.regular)
+                        .disabled(!canRunDDIAction)
                     }
-                    .buttonStyle(.glassProminent)
-                    .tint(.blue)
-                    .controlSize(.large)
-                    .disabled(!canMount)
                 }
             }
             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
@@ -246,7 +249,7 @@ struct LCSelfSignerDDIView: View {
                     }
                 }
             }
-            .disabled(!hasCache || isClearingCache || isMountingDDI || signerManager.isBusy || signerManager.isPairingInProgress)
+            .disabled(!hasCache || isClearingCache || isMountingDDI || isUpdatingDDI || signerManager.isBusy || signerManager.isPairingInProgress)
         } header: {
             Text("Storage")
         } footer: {
@@ -289,32 +292,47 @@ struct LCSelfSignerDDIView: View {
     private func mountDDI() async {
         guard !isMountingDDI else { return }
         isMountingDDI = true
-        errorMessage = nil
-        statusMessage = nil
         defer { isMountingDDI = false }
 
         do {
-            statusMessage = try await signerManager.mountDDI()
+            _ = try await signerManager.mountDDI()
             cacheSizeBytes = await LCSelfSignerDeviceToolsService.shared.ddiCacheSizeBytes()
         } catch {
-            errorMessage = error.localizedDescription
+            // Failure banner is published by signerManager.mountDDI().
         }
+    }
+
+    private func updateCachedDDI() async {
+        guard !isUpdatingDDI else { return }
+        isUpdatingDDI = true
+        defer { isUpdatingDDI = false }
+
+        await signerManager.updateAndRemountDDI()
+        cacheSizeBytes = await LCSelfSignerDeviceToolsService.shared.ddiCacheSizeBytes()
     }
 
     private func clearLocalCache() async {
         guard !isClearingCache else { return }
         isClearingCache = true
-        errorMessage = nil
-        statusMessage = nil
         defer { isClearingCache = false }
 
         do {
             try await LCSelfSignerDeviceToolsService.shared.clearLocalDDICache()
             await signerManager.refreshDeviceToolsStatus()
             cacheSizeBytes = await LCSelfSignerDeviceToolsService.shared.ddiCacheSizeBytes()
-            statusMessage = "Cleared local Developer Disk Image cache."
+            signerManager.activeResultBanner = LCResultBannerPayload(
+                style: .success,
+                title: "DDI Cache Cleared",
+                detail: "Removed downloaded Cryptex1 restore assets from on-device storage.",
+                autoDismissAfter: .seconds(4.5)
+            )
         } catch {
-            errorMessage = error.localizedDescription
+            signerManager.activeResultBanner = LCResultBannerPayload(
+                style: .failure,
+                title: "Clear Cache Failed",
+                detail: error.localizedDescription,
+                autoDismissAfter: nil
+            )
         }
     }
 }

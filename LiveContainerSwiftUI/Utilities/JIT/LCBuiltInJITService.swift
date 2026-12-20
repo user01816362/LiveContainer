@@ -27,6 +27,26 @@ final class LCBuiltInJITService {
         let displayName: String
         let version: String
         let isSystemApp: Bool
+        let isDeveloperApp: Bool
+        let path: String?
+
+        init(
+            id: String,
+            bundleID: String,
+            displayName: String,
+            version: String,
+            isSystemApp: Bool,
+            isDeveloperApp: Bool = false,
+            path: String? = nil
+        ) {
+            self.id = id
+            self.bundleID = bundleID
+            self.displayName = displayName
+            self.version = version
+            self.isSystemApp = isSystemApp
+            self.isDeveloperApp = isDeveloperApp
+            self.path = path
+        }
     }
 
     enum SessionState: Equatable, Sendable {
@@ -44,6 +64,16 @@ final class LCBuiltInJITService {
     private(set) var logs: [String] = []
     private(set) var lastError: String? = nil
 
+    // Live TXM / Session Telemetry
+    private(set) var sessionStartedAt: Date? = nil
+    private(set) var preparedRegionCount: Int = 0
+    private(set) var preparedPageCount: Int = 0
+    private(set) var preparedBytes: UInt64 = 0
+
+    // External App Process & SpringBoard Icon Caches
+    private(set) var runningExternalPIDByBundleID: [String: Int] = [:]
+    private(set) var externalAppIconDataByBundleID: [String: Data] = [:]
+
     // MARK: - Private Runtime State
 
     @ObservationIgnored private let debugQueue = DispatchQueue(
@@ -59,13 +89,29 @@ final class LCBuiltInJITService {
     @ObservationIgnored private var activeStopToken: LCJITStopToken?
     @ObservationIgnored private var activeSessionID: UUID?
     @ObservationIgnored private var usesBackgroundKeepAlive = false
+    @ObservationIgnored private var metadataRefreshTask: Task<Void, Never>?
     #if canImport(UIKit)
     @ObservationIgnored private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var decodedIconCache: [String: UIImage] = [:]
     #endif
 
     private static let maxLogEntries = 400
 
     private init() {}
+
+    #if canImport(UIKit)
+    func icon(forExternalBundleID bundleID: String) -> UIImage? {
+        if let cached = decodedIconCache[bundleID] {
+            return cached
+        }
+        guard let data = externalAppIconDataByBundleID[bundleID],
+              let image = UIImage(data: data) else {
+            return nil
+        }
+        decodedIconCache[bundleID] = image
+        return image
+    }
+    #endif
 
     // MARK: - Frozen Public API
 
@@ -97,17 +143,152 @@ final class LCBuiltInJITService {
                         bundleID: entry.bundleID,
                         displayName: entry.displayName,
                         version: entry.version,
-                        isSystemApp: entry.isSystemApp
+                        isSystemApp: entry.isSystemApp,
+                        isDeveloperApp: entry.isDeveloperApp,
+                        path: entry.path
                     )
                 }
 
             installedExternalApps = mapped
-            appendLog("Found \(mapped.count) external app(s) on device.")
+            let devCount = mapped.filter { $0.isDeveloperApp && !$0.isSystemApp }.count
+            appendLog("Found \(mapped.count) device app(s) (\(devCount) developer-signed).")
+
+            scheduleExternalMetadataRefresh(
+                apps: mapped,
+                rpPairingData: rpData,
+                resolvedPort: resolvedPort
+            )
         } catch {
             let msg = formatError(error)
             lastError = msg
             appendLog("Failed to list installed apps: \(msg)")
         }
+    }
+
+    private func scheduleExternalMetadataRefresh(
+        apps: [ExternalInstalledApp],
+        rpPairingData: Data,
+        resolvedPort: UInt16
+    ) {
+        metadataRefreshTask?.cancel()
+        metadataRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var currentPort: UInt16? = resolvedPort > 0 ? resolvedPort : nil
+
+            // 1. Match running processes by executableURL prefix against each app's bundle path.
+            if !Task.isCancelled,
+               let (processes, procPort) = try? await LCBuiltInJITBridge.listRunningProcesses(
+                   rpPairingData: rpPairingData,
+                   cachedPort: currentPort
+               ) {
+                if procPort > 0 {
+                    currentPort = procPort
+                    self.updateCachedPort(procPort)
+                }
+                if !Task.isCancelled {
+                    self.runningExternalPIDByBundleID = Self.matchRunningPIDs(
+                        apps: apps,
+                        processes: processes
+                    )
+                }
+            }
+
+            // 2. Lazily fetch SpringBoard PNG icons, prioritizing developer-signed apps first.
+            let devUncached = apps
+                .filter { $0.isDeveloperApp && !$0.isSystemApp && self.externalAppIconDataByBundleID[$0.bundleID] == nil }
+                .map(\.bundleID)
+
+            if !Task.isCancelled, !devUncached.isEmpty {
+                let (devIcons, iconPort) = await LCBuiltInJITBridge.fetchAppIconsPNG(
+                    bundleIDs: devUncached,
+                    rpPairingData: rpPairingData,
+                    cachedPort: currentPort
+                )
+                if iconPort > 0 {
+                    currentPort = iconPort
+                    self.updateCachedPort(iconPort)
+                }
+                if !Task.isCancelled && !devIcons.isEmpty {
+                    self.mergeFetchedIcons(devIcons)
+                }
+            }
+
+            let remainingUncached = apps
+                .filter { !($0.isDeveloperApp && !$0.isSystemApp) && self.externalAppIconDataByBundleID[$0.bundleID] == nil }
+                .sorted { lhs, rhs in
+                    if lhs.isSystemApp != rhs.isSystemApp {
+                        return !lhs.isSystemApp
+                    }
+                    return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+                }
+                .prefix(80)
+                .map(\.bundleID)
+
+            if !Task.isCancelled, !remainingUncached.isEmpty {
+                let (moreIcons, iconPort) = await LCBuiltInJITBridge.fetchAppIconsPNG(
+                    bundleIDs: Array(remainingUncached),
+                    rpPairingData: rpPairingData,
+                    cachedPort: currentPort
+                )
+                if iconPort > 0 {
+                    self.updateCachedPort(iconPort)
+                }
+                if !Task.isCancelled && !moreIcons.isEmpty {
+                    self.mergeFetchedIcons(moreIcons)
+                }
+            }
+        }
+    }
+
+    private func mergeFetchedIcons(_ icons: [String: Data]) {
+        for (bundleID, pngData) in icons {
+            #if canImport(UIKit)
+            decodedIconCache.removeValue(forKey: bundleID)
+            #endif
+            externalAppIconDataByBundleID[bundleID] = pngData
+        }
+    }
+
+    private static func normalizeDevicePath(_ raw: String) -> String {
+        var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if path.hasPrefix("file://"), let url = URL(string: path) {
+            path = url.path
+        }
+        if path.hasPrefix("/private/") {
+            path = String(path.dropFirst("/private".count))
+        }
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
+    private static func matchRunningPIDs(
+        apps: [ExternalInstalledApp],
+        processes: [LCBuiltInJITProcessToken]
+    ) -> [String: Int] {
+        let hostPID = Int(getpid())
+        let normalizedProcs: [(pid: Int, execPath: String)] = processes.compactMap { proc in
+            guard proc.pid > 0, proc.pid != hostPID, !proc.executableURL.isEmpty else {
+                return nil
+            }
+            let norm = normalizeDevicePath(proc.executableURL)
+            guard !norm.isEmpty else { return nil }
+            return (proc.pid, norm)
+        }
+        guard !normalizedProcs.isEmpty else { return [:] }
+
+        var matched: [String: Int] = [:]
+        for app in apps {
+            guard let rawPath = app.path, !rawPath.isEmpty else { continue }
+            let appPath = normalizeDevicePath(rawPath)
+            guard !appPath.isEmpty else { continue }
+            let appPrefix = appPath + "/"
+            if let hit = normalizedProcs.first(where: { $0.execPath == appPath || $0.execPath.hasPrefix(appPrefix) }) {
+                matched[app.bundleID] = hit.pid
+            }
+        }
+        return matched
     }
 
     func launchExternalAppWithJIT(_ app: ExternalInstalledApp) async {
@@ -142,6 +323,7 @@ final class LCBuiltInJITService {
         }
 
         await detach()
+        resetSessionTelemetry()
 
         isBusy = true
         lastError = nil
@@ -232,6 +414,88 @@ final class LCBuiltInJITService {
         }
     }
 
+    func attachToExternalProcess(pid: Int, bundleID: String, appName: String) async {
+        let trimmedBundleID = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? trimmedBundleID : appName
+
+        guard pid > 0 else {
+            failSession("Invalid target PID (\(pid)).")
+            return
+        }
+        if pid == Int(getpid()) {
+            failSession(
+                "Self-attach blocked: PID \(pid) is LiveContainer's own PID. Attaching debugserver to the calling process deadlocks XNU."
+            )
+            return
+        }
+        if let selfBundleID = Bundle.main.bundleIdentifier,
+           !selfBundleID.isEmpty,
+           trimmedBundleID.caseInsensitiveCompare(selfBundleID) == .orderedSame {
+            failSession(
+                "Self-attach blocked: Built-In JIT cannot attach debugserver to LiveContainer's own bundle ID (\(selfBundleID))."
+            )
+            return
+        }
+
+        await detach()
+        resetSessionTelemetry()
+
+        isBusy = true
+        lastError = nil
+        state = .connecting("Preparing Built-In JIT for \(displayName) (PID \(pid))…")
+        appendLog("Attaching Built-In JIT to running external app \(displayName) (PID \(pid))…")
+
+        let sessionID = UUID()
+        activeSessionID = sessionID
+
+        do {
+            let (rpData, cachedPort) = try await prepareTransport(
+                ensureDDI: true,
+                statusPrefix: "Connecting to \(displayName)",
+                updateSessionState: true
+            )
+            guard activeSessionID == sessionID else { return }
+
+            state = .attaching("Connecting debugserver to PID \(pid)…")
+            let debugSession = try await LCBuiltInJITBridge.openDebugSession(
+                rpPairingData: rpData,
+                cachedPort: cachedPort,
+                includeProcessControl: false,
+                includeHeartbeat: true
+            )
+            updateCachedPort(debugSession.resolvedPort)
+
+            guard activeSessionID == sessionID else {
+                debugSession.close()
+                return
+            }
+
+            let stopToken = LCJITStopToken()
+            activeSession = debugSession
+            activeStopToken = stopToken
+
+            beginExternalBackgroundKeepAlive()
+
+            let (mode, decodedJS) = LCBuiltInJITScriptEngine.resolveMode(customScript: nil)
+            try await startServeLoop(
+                sessionID: sessionID,
+                debugSession: debugSession,
+                stopToken: stopToken,
+                pid: pid,
+                bundleID: trimmedBundleID,
+                appName: displayName,
+                mode: mode,
+                customJS: decodedJS,
+                keepAliveInBackground: true
+            )
+        } catch {
+            if activeSessionID == sessionID {
+                teardownSession(sessionID: sessionID)
+                failSession(formatError(error))
+            }
+        }
+    }
+
     func attachToLiveProcess(pid: Int, bundleID: String, appName: String) async {
         await attachToLiveProcessWithScript(pid: pid, bundleID: bundleID, appName: appName, script: nil)
     }
@@ -259,6 +523,7 @@ final class LCBuiltInJITService {
         }
 
         await detach()
+        resetSessionTelemetry()
 
         isBusy = true
         lastError = nil
@@ -336,6 +601,7 @@ final class LCBuiltInJITService {
         }
 
         stopExternalBackgroundKeepAlive()
+        resetSessionTelemetry()
         isBusy = false
         if prevSessionID != nil || state != .idle {
             state = .idle
@@ -344,6 +610,13 @@ final class LCBuiltInJITService {
 
     func clearLogs() {
         logs.removeAll()
+    }
+
+    private func resetSessionTelemetry() {
+        sessionStartedAt = nil
+        preparedRegionCount = 0
+        preparedPageCount = 0
+        preparedBytes = 0
     }
 
     // MARK: - Internal Serve Loop & Heartbeat
@@ -393,8 +666,10 @@ final class LCBuiltInJITService {
                         customJS: customJS,
                         stopToken: stopToken,
                         onAttached: {
+                            let attachedAt = Date()
                             _ = Task { @MainActor in
                                 guard service.activeSessionID == sessionID else { return }
+                                service.sessionStartedAt = attachedAt
                                 service.state = .active(
                                     pid: pid,
                                     bundleID: bundleID,
@@ -406,7 +681,15 @@ final class LCBuiltInJITService {
                             }
                             completeAttach(.success(()))
                         },
-                        onPreparedRegion: { _ in },
+                        onPreparedRegion: { size in
+                            let pages = LCGDBRemote.pageCount(for: size)
+                            _ = Task { @MainActor in
+                                guard service.activeSessionID == sessionID else { return }
+                                service.preparedRegionCount += 1
+                                service.preparedPageCount += pages
+                                service.preparedBytes &+= size
+                            }
+                        },
                         log: { message in
                             _ = Task { @MainActor in
                                 service.appendLog(message)
@@ -477,6 +760,7 @@ final class LCBuiltInJITService {
         if keepAliveInBackground {
             stopExternalBackgroundKeepAlive()
         }
+        resetSessionTelemetry()
         isBusy = false
         state = .idle
     }

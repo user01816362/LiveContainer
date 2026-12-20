@@ -28,13 +28,6 @@ struct LCSelfSignerHubView: View {
                         }
                     }
                 }
-                if let notice = signerManager.lastNotice, !notice.isEmpty {
-                    Section {
-                        dismissibleBanner(icon: "checkmark.circle.fill", color: .green, message: notice) {
-                            signerManager.lastNotice = nil
-                        }
-                    }
-                }
 
                 healthHeaderSection
                 sideloadedAppsSection
@@ -59,6 +52,7 @@ struct LCSelfSignerHubView: View {
                 }
             }
         }
+        .lcResultToast(payload: $signerManager.activeResultBanner)
         .tint(.blue)
         .sheet(isPresented: $signerManager.isSignInSheetPresented) {
             LCSelfSignerSignInSheet()
@@ -132,10 +126,16 @@ struct LCSelfSignerHubView: View {
                     Spacer(minLength: 4)
 
                     if signerManager.activeAccount == nil {
-                        Button("Sign In") { signerManager.isSignInSheetPresented = true }
-                            .buttonStyle(.glassProminent)
-                            .tint(.blue)
-                            .controlSize(.small)
+                        Button {
+                            signerManager.isSignInSheetPresented = true
+                        } label: {
+                            Text("Sign In")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.white)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(.blue)
+                        .controlSize(.small)
                     }
                 }
 
@@ -197,8 +197,11 @@ struct LCSelfSignerHubView: View {
                                 Button {
                                     navigationPath = [.pairing]
                                 } label: {
-                                    Label("Pairing & Diagnostics", systemImage: "network.badge.shield.half.filled")
-                                        .font(.caption.weight(.semibold))
+                                    LCGlassButtonLabel(
+                                        title: "Pairing & Diagnostics",
+                                        systemImage: "network.badge.shield.half.filled",
+                                        font: .caption.weight(.semibold)
+                                    )
                                 }
                                 .buttonStyle(.glass)
                                 .tint(.orange)
@@ -212,34 +215,15 @@ struct LCSelfSignerHubView: View {
                 }
 
                 GlassEffectContainer(spacing: 10) {
-                    HStack(spacing: 10) {
-                        Button {
-                            Task { await performRefreshAll() }
-                        } label: {
-                            Label("Refresh All", systemImage: "arrow.triangle.2.circlepath")
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                                .frame(maxWidth: .infinity)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            refreshAllButton
+                            sideloadIPAButton
                         }
-                        .buttonStyle(.glassProminent)
-                        .tint(.blue)
-                        .controlSize(.large)
-                        .disabled(!signerManager.canRunDeviceTunnelOperation || signerManager.activeAccount == nil)
-
-                        Button {
-                            isChoosingIPA = true
-                        } label: {
-                            Label("Sideload IPA", systemImage: "plus.app")
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                                .frame(maxWidth: .infinity)
+                        VStack(spacing: 10) {
+                            refreshAllButton
+                            sideloadIPAButton
                         }
-                        .buttonStyle(.glass)
-                        .tint(.blue)
-                        .controlSize(.large)
-                        .disabled(!signerManager.canRunDeviceTunnelOperation || signerManager.activeAccount == nil)
                     }
                 }
             }
@@ -248,6 +232,40 @@ struct LCSelfSignerHubView: View {
             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
             .listRowBackground(Color.clear)
         }
+    }
+
+    private var refreshAllButton: some View {
+        Button {
+            Task { await performRefreshAll() }
+        } label: {
+            LCGlassButtonLabel(
+                title: "Refresh All",
+                systemImage: "arrow.triangle.2.circlepath",
+                prominent: true,
+                fillsWidth: true
+            )
+        }
+        .buttonStyle(.glassProminent)
+        .tint(.blue)
+        .controlSize(.regular)
+        .disabled(!signerManager.canRunDeviceTunnelOperation || signerManager.activeAccount == nil)
+    }
+
+    private var sideloadIPAButton: some View {
+        Button {
+            isChoosingIPA = true
+        } label: {
+            LCGlassButtonLabel(
+                title: "Sideload IPA",
+                systemImage: "plus.app",
+                prominent: false,
+                fillsWidth: true
+            )
+        }
+        .buttonStyle(.glass)
+        .tint(.blue)
+        .controlSize(.regular)
+        .disabled(!signerManager.canRunDeviceTunnelOperation || signerManager.activeAccount == nil)
     }
 
     // MARK: - Sideloaded Apps & Links
@@ -310,7 +328,7 @@ struct LCSelfSignerHubView: View {
                 hubLinkRow(
                     "bolt.circle.fill",
                     .yellow,
-                    "Standalone JIT Launcher",
+                    "JIT Debugger",
                     jitDetail,
                     detailColor: jitDetailColor
                 )

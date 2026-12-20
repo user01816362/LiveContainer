@@ -52,6 +52,7 @@ final class LCSelfSignerManager {
     var busyProgress: Double = 0
     var lastError: String?
     var lastNotice: String?
+    var activeResultBanner: LCResultBannerPayload? = nil
     var lastAnisetteSource: String?
 
     var pendingTwoFactorPrompt: LCTwoFactorPromptKind?

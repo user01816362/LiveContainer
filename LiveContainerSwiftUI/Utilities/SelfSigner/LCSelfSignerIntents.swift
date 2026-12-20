@@ -2,243 +2,113 @@
 //  LCSelfSignerIntents.swift
 //  LiveContainerSwiftUI
 //
-//  iOS 27 App Intents and App Shortcuts for background/long-running self-signing
-//  refresh and Developer Disk Image Location Simulation.
+//  Runtime bridge invoked via C trampoline from LiveContainer's main-target
+//  App Intents so background refresh and Location Simulation execute headlessly
+//  without registering duplicate App Intents inside LiveContainerSwiftUI.
 //
 
-import AppIntents
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
-// MARK: - App Intents Package Registration
+@objc(LCSelfSignerIntentBridge)
+@MainActor
+public final class LCSelfSignerIntentBridge: NSObject {
+    private static var activeTasks: [UUID: Task<Void, Never>] = [:]
 
-public struct LiveContainerSwiftUIAppIntentsPackage: AppIntentsPackage {}
-
-// MARK: - Localized Intent Error Wrapper
-
-struct LCSelfSignerIntentError: LocalizedError, CustomLocalizedStringResourceConvertible, Sendable {
-    let message: String
-
-    init(message: String) {
-        self.message = LCSelfSignerKeychain.scrubSensitiveTokens(message)
-    }
-
-    var errorDescription: String? {
-        message
-    }
-
-    var localizedStringResource: LocalizedStringResource {
-        LocalizedStringResource("\(message)")
-    }
-
-    static func mapped(from error: Error) -> any Error {
-        if let signerError = error as? LCSelfSignerError {
-            switch signerError {
-            case .notSignedIn:
-                return AppIntentError.UserActionRequired.signin
-            default:
-                return LCSelfSignerIntentError(message: signerError.localizedDescription)
+    @objc(executeAction:latitude:longitude:label:onProgress:onComplete:)
+    public static func executeAction(
+        _ action: String,
+        latitude: Double,
+        longitude: Double,
+        label: String?,
+        onProgress: @escaping @Sendable (Double, String) -> Void,
+        onComplete: @escaping @Sendable (Bool, Int, Int, Double, String?, String?) -> Void
+    ) {
+        let taskID = UUID()
+        let task = Task { @MainActor in
+            let startedAt = Date()
+            defer {
+                activeTasks.removeValue(forKey: taskID)
+                #if canImport(UIKit)
+                if UIApplication.shared.applicationState == .background {
+                    LCSelfSignerManager.shared.handleAppDidEnterBackground()
+                }
+                #endif
             }
-        }
-        if error is CancellationError {
-            return error
-        }
-        return LCSelfSignerIntentError(message: error.localizedDescription)
-    }
-}
 
-// MARK: - Refresh LiveContainer Intent
-
-struct RefreshLiveContainerIntent: AppIntent, LongRunningIntent, CancellableIntent {
-    static let title: LocalizedStringResource = "Refresh LiveContainer"
-    static let description = IntentDescription(
-        "Refreshes LiveContainer's signing profile and certificate over the local loopback tunnel."
-    )
-    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
-    static var allowedExecutionTargets: IntentExecutionTargets { .main }
-
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        progress.totalUnitCount = 100
-        progress.completedUnitCount = 0
-        progress.localizedDescription = String(localized: "Refreshing LiveContainer…")
-
-        do {
-            let summary = try await performBackgroundTask(options: []) {
+            do {
                 await LCSelfSignerManager.shared.ensureInitializedForBackgroundIntent()
-                return try await LCSelfSignerManager.shared.refreshSelf { fraction, status in
-                    let clamped = max(0, min(100, Int64((fraction * 100.0).rounded())))
-                    self.progress.completedUnitCount = clamped
-                    self.progress.localizedAdditionalDescription = status
+                try Task.checkCancellation()
+
+                switch action {
+                case "refresh-all":
+                    let summary = try await LCSelfSignerManager.shared.refreshAll { fraction, status in
+                        onProgress(fraction, status)
+                    }
+                    let refreshedCount = summary.refreshedBundleIDs.count
+                    let failedCount = summary.failedItems.count
+                    if refreshedCount == 0, let firstFailure = summary.failedItems.values.first {
+                        let scrubbed = LCSelfSignerKeychain.scrubSensitiveTokens(firstFailure)
+                        onComplete(false, 0, failedCount, summary.durationSeconds, "error", scrubbed)
+                    } else {
+                        onComplete(true, refreshedCount, failedCount, summary.durationSeconds, nil, nil)
+                    }
+
+                case "set-location":
+                    let cleanLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolvedLabel = (cleanLabel?.isEmpty == false) ? cleanLabel : nil
+                    try await LCSelfSignerManager.shared.setSimulatedLocation(
+                        latitude: latitude,
+                        longitude: longitude,
+                        label: resolvedLabel
+                    )
+                    let elapsed = Date().timeIntervalSince(startedAt)
+                    onComplete(true, 0, 0, elapsed, nil, nil)
+
+                case "clear-location":
+                    try await LCSelfSignerManager.shared.clearSimulatedLocation()
+                    let elapsed = Date().timeIntervalSince(startedAt)
+                    onComplete(true, 0, 0, elapsed, nil, nil)
+
+                default:
+                    let elapsed = Date().timeIntervalSince(startedAt)
+                    let scrubbed = LCSelfSignerKeychain.scrubSensitiveTokens(
+                        "Unsupported Self-Signer shortcut action: \(action)"
+                    )
+                    onComplete(false, 0, 0, elapsed, "error", scrubbed)
                 }
-            } onCancel: { _ in
-                Task { @MainActor in
-                    await LCSelfSignerManager.shared.cancelActiveRefreshAndStopLoopback()
+            } catch {
+                let elapsed = Date().timeIntervalSince(startedAt)
+                if let signerError = error as? LCSelfSignerError {
+                    switch signerError {
+                    case .notSignedIn:
+                        onComplete(false, 0, 0, elapsed, "signin", nil)
+                    default:
+                        let scrubbed = LCSelfSignerKeychain.scrubSensitiveTokens(signerError.localizedDescription)
+                        onComplete(false, 0, 0, elapsed, "error", scrubbed)
+                    }
+                } else if error is CancellationError {
+                    onComplete(false, 0, 0, elapsed, "cancelled", nil)
+                } else {
+                    let scrubbed = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+                    onComplete(false, 0, 0, elapsed, "error", scrubbed)
                 }
             }
-
-            progress.completedUnitCount = 100
-            if let firstFailure = summary.failedItems.values.first, summary.refreshedBundleIDs.isEmpty {
-                throw LCSelfSignerIntentError(message: firstFailure)
-            }
-
-            let durationSeconds = Int(summary.durationSeconds.rounded())
-            return .result(
-                dialog: "Refreshed LiveContainer in \(durationSeconds) seconds."
-            )
-        } catch {
-            throw LCSelfSignerIntentError.mapped(from: error)
         }
-    }
-}
-
-// MARK: - Refresh All Sideloaded Apps Intent
-
-struct RefreshAllSideloadedAppsIntent: AppIntent, LongRunningIntent, CancellableIntent {
-    static let title: LocalizedStringResource = "Refresh All Sideloaded Apps"
-    static let description = IntentDescription(
-        "Refreshes LiveContainer and all tracked sideloaded apps over the local loopback tunnel."
-    )
-    static var supportedModes: IntentModes { [.background, .foreground(.dynamic)] }
-    static var allowedExecutionTargets: IntentExecutionTargets { .main }
-
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        progress.totalUnitCount = 100
-        progress.completedUnitCount = 0
-        progress.localizedDescription = String(localized: "Refreshing Sideloaded Apps…")
-
-        do {
-            let summary = try await performBackgroundTask(options: []) {
-                await LCSelfSignerManager.shared.ensureInitializedForBackgroundIntent()
-                return try await LCSelfSignerManager.shared.refreshAll { fraction, status in
-                    let clamped = max(0, min(100, Int64((fraction * 100.0).rounded())))
-                    self.progress.completedUnitCount = clamped
-                    self.progress.localizedAdditionalDescription = status
-                }
-            } onCancel: { _ in
-                Task { @MainActor in
-                    await LCSelfSignerManager.shared.cancelActiveRefreshAndStopLoopback()
-                }
-            }
-
-            progress.completedUnitCount = 100
-            let refreshedCount = summary.refreshedBundleIDs.count
-            let failedCount = summary.failedItems.count
-
-            if refreshedCount == 0, let firstFailure = summary.failedItems.values.first {
-                throw LCSelfSignerIntentError(message: firstFailure)
-            }
-            if failedCount > 0 {
-                return .result(
-                    dialog: "Refreshed \(refreshedCount) apps with \(failedCount) failures."
-                )
-            }
-            return .result(
-                dialog: "Refreshed \(refreshedCount) apps."
-            )
-        } catch {
-            throw LCSelfSignerIntentError.mapped(from: error)
-        }
-    }
-}
-
-// MARK: - Set Simulated Location Intent
-
-struct SetSimulatedLocationIntent: AppIntent {
-    static let title: LocalizedStringResource = "Set Simulated Location"
-    static let description = IntentDescription(
-        "Simulates GPS coordinates on this device using the mounted Developer Disk Image."
-    )
-    static var supportedModes: IntentModes { .background }
-    static var allowedExecutionTargets: IntentExecutionTargets { .main }
-
-    @Parameter(title: "Latitude")
-    var latitude: Double
-
-    @Parameter(title: "Longitude")
-    var longitude: Double
-
-    @Parameter(title: "Label")
-    var label: String?
-
-    static var parameterSummary: some ParameterSummary {
-        Summary("Simulate location at \(\.$latitude), \(\.$longitude)") {
-            \.$label
-        }
+        activeTasks[taskID] = task
     }
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        do {
-            await LCSelfSignerManager.shared.ensureInitializedForBackgroundIntent()
-            let cleanLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedLabel = (cleanLabel?.isEmpty == false) ? cleanLabel : nil
-
-            try await LCSelfSignerManager.shared.setSimulatedLocation(
-                latitude: latitude,
-                longitude: longitude,
-                label: resolvedLabel
-            )
-
-            let coordText = String(format: "%.4f, %.4f", latitude, longitude)
-            if let resolvedLabel {
-                return .result(dialog: "Simulating location at \(resolvedLabel) (\(coordText)).")
-            }
-            return .result(dialog: "Simulating location at \(coordText).")
-        } catch {
-            throw LCSelfSignerIntentError.mapped(from: error)
+    @objc(cancelActive)
+    public static func cancelActive() {
+        let tasks = Array(activeTasks.values)
+        activeTasks.removeAll()
+        for task in tasks {
+            task.cancel()
         }
-    }
-}
-
-// MARK: - Clear Simulated Location Intent
-
-struct ClearSimulatedLocationIntent: AppIntent {
-    static let title: LocalizedStringResource = "Clear Simulated Location"
-    static let description = IntentDescription(
-        "Stops GPS location simulation and restores the device's real location."
-    )
-    static var supportedModes: IntentModes { .background }
-    static var allowedExecutionTargets: IntentExecutionTargets { .main }
-
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        do {
-            await LCSelfSignerManager.shared.ensureInitializedForBackgroundIntent()
-            try await LCSelfSignerManager.shared.clearSimulatedLocation()
-            return .result(dialog: "Cleared simulated location.")
-        } catch {
-            throw LCSelfSignerIntentError.mapped(from: error)
+        Task { @MainActor in
+            await LCSelfSignerManager.shared.cancelActiveRefreshAndStopLoopback()
         }
-    }
-}
-
-// MARK: - App Shortcuts Provider
-
-struct LCSelfSignerAppShortcutsProvider: AppShortcutsProvider {
-    static var appShortcuts: [AppShortcut] {
-        AppShortcut(
-            intent: RefreshLiveContainerIntent(),
-            phrases: [
-                "Refresh \(.applicationName)",
-                "Resign \(.applicationName)"
-            ],
-            shortTitle: "Refresh LiveContainer",
-            systemImageName: "arrow.triangle.2.circlepath"
-        )
-        AppShortcut(
-            intent: RefreshAllSideloadedAppsIntent(),
-            phrases: [
-                "Refresh all apps in \(.applicationName)",
-                "Refresh sideloaded apps in \(.applicationName)"
-            ],
-            shortTitle: "Refresh All Apps",
-            systemImageName: "arrow.clockwise.circle"
-        )
-        AppShortcut(
-            intent: ClearSimulatedLocationIntent(),
-            phrases: [
-                "Clear simulated location in \(.applicationName)",
-                "Stop location simulation in \(.applicationName)"
-            ],
-            shortTitle: "Clear Location",
-            systemImageName: "location.slash"
-        )
     }
 }

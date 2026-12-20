@@ -142,6 +142,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 NavigationStack {
                     appListScrollView
                 }
+                .lcResultToast(payload: selfSignerResultBannerBinding)
             )
         )
     }
@@ -576,6 +577,22 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             return "\(name): v\(existing) → v\(incoming)\n\n\("lc.appList.installReplaceTip".loc)"
         }
         return "lc.appList.installReplaceTip".loc
+    }
+
+    private var selfSignerResultBannerBinding: Binding<LCResultBannerPayload?> {
+        Binding(
+            get: {
+                guard sharedModel.multiLCStatus != 2,
+                      !signerManager.isHubPresented,
+                      sharedModel.selectedTab == .apps else {
+                    return nil
+                }
+                return signerManager.activeResultBanner
+            },
+            set: { newValue in
+                signerManager.activeResultBanner = newValue
+            }
+        )
     }
 
     private var hubPresentedBinding: Binding<Bool> {

@@ -16,7 +16,6 @@ struct LCSelfSignerPairingVPNView: View {
     @State private var isImportingPairingFile = false
     @State private var isConfirmingRemovePairing = false
     @State private var exportedConfig: ExportedLoopbackFile?
-    @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var didCopyPIN = false
 
@@ -28,17 +27,6 @@ struct LCSelfSignerPairingVPNView: View {
     var body: some View {
         let status = signerManager.pairingStatus
         List {
-            if let statusMessage {
-                Section {
-                    dismissibleBanner(
-                        icon: "checkmark.circle.fill",
-                        color: .green,
-                        message: statusMessage
-                    ) {
-                        self.statusMessage = nil
-                    }
-                }
-            }
             if let errorMessage {
                 Section {
                     dismissibleBanner(
@@ -73,7 +61,6 @@ struct LCSelfSignerPairingVPNView: View {
         .confirmationDialog("Remove Pairing Files?", isPresented: $isConfirmingRemovePairing, titleVisibility: .visible) {
             Button("Remove Pairing Files", role: .destructive) {
                 signerManager.removePairingFiles()
-                statusMessage = "Pairing files removed."
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -156,9 +143,13 @@ struct LCSelfSignerPairingVPNView: View {
                 Button {
                     Task { await startPairing() }
                 } label: {
-                    Label("Pair This Device (iOS 27+)", systemImage: "iphone.gen3.radiowaves.left.and.right")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
+                    LCGlassButtonLabel(
+                        title: "Pair This Device (iOS 27+)",
+                        systemImage: "iphone.gen3.radiowaves.left.and.right",
+                        prominent: true,
+                        fillsWidth: true,
+                        font: .headline
+                    )
                 }
                 .buttonStyle(.glassProminent)
                 .tint(.blue)
@@ -229,12 +220,13 @@ struct LCSelfSignerPairingVPNView: View {
                     Button {
                         toggleFloatingPIN()
                     } label: {
-                        Label(
-                            pipController.isPiPActive ? "Hide Floating PIN" : "Float PIN Over Settings",
-                            systemImage: pipController.isPiPActive ? "pip.exit" : "pip.enter"
+                        LCGlassButtonLabel(
+                            title: pipController.isPiPActive ? "Hide Floating PIN" : "Float PIN Over Settings",
+                            systemImage: pipController.isPiPActive ? "pip.exit" : "pip.enter",
+                            prominent: true,
+                            fillsWidth: true,
+                            font: .headline
                         )
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.glassProminent)
                     .tint(.blue)
@@ -387,7 +379,11 @@ struct LCSelfSignerPairingVPNView: View {
             Section("Daily Shortcuts Automation") {
                 shortcutStepRow(number: 1, title: "Set VPN → Connect Loopback")
                 shortcutStepRow(number: 2, title: "Wait → 2 seconds")
-                shortcutStepRow(number: 3, title: "Refresh LiveContainer (App Intent)")
+                shortcutStepRow(
+                    number: 3,
+                    title: "Refresh All Apps",
+                    detail: "Runs silently in the background."
+                )
             }
         }
     }
@@ -411,8 +407,8 @@ struct LCSelfSignerPairingVPNView: View {
         .padding(.vertical, 2)
     }
 
-    private func shortcutStepRow(number: Int, title: String) -> some View {
-        HStack(spacing: 12) {
+    private func shortcutStepRow(number: Int, title: String, detail: String? = nil) -> some View {
+        HStack(alignment: detail == nil ? .center : .top, spacing: 12) {
             Text("\(number)")
                 .font(.caption.monospacedDigit().weight(.bold))
                 .foregroundStyle(.blue)
@@ -420,8 +416,15 @@ struct LCSelfSignerPairingVPNView: View {
                 .background(Color.blue.opacity(0.14), in: Circle())
                 .accessibilityHidden(true)
 
-            Text(title)
-                .font(.subheadline.monospaced())
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.monospaced())
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -486,7 +489,12 @@ struct LCSelfSignerPairingVPNView: View {
     private func copyPIN(_ pin: String) {
         UIPasteboard.general.string = pin
         didCopyPIN = true
-        statusMessage = "Copied pairing PIN."
+        signerManager.activeResultBanner = LCResultBannerPayload(
+            style: .success,
+            title: "Pairing PIN Copied",
+            detail: "Paste or enter the 6-digit PIN in Settings › Developer Mode.",
+            autoDismissAfter: .seconds(4.5)
+        )
         Task {
             try? await Task.sleep(for: .seconds(1.8))
             didCopyPIN = false
@@ -498,41 +506,52 @@ struct LCSelfSignerPairingVPNView: View {
         if pipController.isPiPSupported {
             if pipController.isPiPActive {
                 pipController.stopPiP()
-                statusMessage = "Stopped floating PIN."
+                signerManager.activeResultBanner = LCResultBannerPayload(
+                    style: .success,
+                    title: "Floating PIN Hidden",
+                    detail: "Tap Float PIN Over Settings to display it again.",
+                    autoDismissAfter: .seconds(4.5)
+                )
             } else {
                 pipController.startPiP()
-                statusMessage = "Floating PIN active. Switch to Settings › Privacy & Security › Developer Mode › Pair with LiveContainer."
+                signerManager.activeResultBanner = LCResultBannerPayload(
+                    style: .success,
+                    title: "Floating PIN Active",
+                    detail: "Switch to Settings › Privacy & Security › Developer Mode › Pair with LiveContainer.",
+                    autoDismissAfter: .seconds(4.5)
+                )
             }
         } else {
-            statusMessage = "Switch to Settings › Privacy & Security › Developer Mode › Pair with LiveContainer and enter the 6-digit PIN."
+            signerManager.activeResultBanner = LCResultBannerPayload(
+                style: .success,
+                title: "Ready to Pair",
+                detail: "Switch to Settings › Privacy & Security › Developer Mode › Pair with LiveContainer and enter the 6-digit PIN.",
+                autoDismissAfter: .seconds(4.5)
+            )
         }
     }
 
     private func startPairing() async {
         errorMessage = nil
-        statusMessage = nil
         do { try await signerManager.startInAppPairing() }
         catch { errorMessage = error.localizedDescription }
     }
 
     private func exportLoopbackConfig() {
         errorMessage = nil
-        statusMessage = nil
         do { exportedConfig = ExportedLoopbackFile(url: try signerManager.exportLoopbackConfigFile()) }
         catch { errorMessage = error.localizedDescription }
     }
 
     private func handlePairingImport(_ result: Result<[URL], any Error>) {
         errorMessage = nil
-        statusMessage = nil
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             do {
-                let kind = try signerManager.importPairingFile(from: url)
-                statusMessage = "Imported \(pairingLabel(for: kind)) pairing file."
+                _ = try signerManager.importPairingFile(from: url)
             } catch {
                 errorMessage = error.localizedDescription
             }

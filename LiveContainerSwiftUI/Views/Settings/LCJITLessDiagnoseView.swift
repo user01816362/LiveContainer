@@ -223,7 +223,7 @@ struct LCJITLessDiagnoseView : View {
                             Text("lc.common.ADP".loc)
                                 .foregroundStyle(.gray)
                         } else if store == .SelfSigner {
-                            Text("Self-Signer (Standalone)")
+                            Text("Self-Signer")
                                 .foregroundStyle(.gray)
                         } else {
                             Text("lc.common.unknown".loc)

@@ -78,11 +78,130 @@ extension LCSelfSignerManager {
             } else {
                 "Developer Disk Image mounted."
             }
+            let detail = if let version = result.version, !version.isEmpty {
+                "Mounted Cryptex1 DDI (version \(version))"
+            } else {
+                "Mounted Cryptex1 DDI"
+            }
             lastNotice = message
+            activeResultBanner = LCResultBannerPayload(
+                style: .success,
+                title: "Developer Disk Image Mounted",
+                detail: detail,
+                autoDismissAfter: .seconds(4.5)
+            )
             return message
         } catch {
             handleOperationError(error)
+            if !(error is CancellationError) {
+                activeResultBanner = LCResultBannerPayload(
+                    style: .failure,
+                    title: "DDI Mount Failed",
+                    detail: LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
+                    autoDismissAfter: nil
+                )
+            }
             throw error
+        }
+    }
+
+    func updateAndRemountDDI() async {
+        guard !isSecondaryLiveContainer else {
+            let error = LCSelfSignerError.securityPolicyBlocked(
+                "Developer Disk Image management is only available in primary LiveContainer."
+            )
+            handleOperationError(error)
+            activeResultBanner = LCResultBannerPayload(
+                style: .failure,
+                title: "DDI Update Unavailable",
+                detail: LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
+                autoDismissAfter: nil
+            )
+            return
+        }
+        guard !isPairingInProgress else {
+            let error = LCSelfSignerError.ddiFailed(
+                "Device pairing is currently in progress. Finish or cancel pairing before updating the Developer Disk Image."
+            )
+            handleOperationError(error)
+            activeResultBanner = LCResultBannerPayload(
+                style: .failure,
+                title: "DDI Update Unavailable",
+                detail: LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
+                autoDismissAfter: nil
+            )
+            return
+        }
+        guard !isBusy else {
+            let error = LCSelfSignerError.ddiFailed(
+                "Another Self-Signer operation is already in progress. Wait for it to finish before updating the Developer Disk Image."
+            )
+            handleOperationError(error)
+            activeResultBanner = LCResultBannerPayload(
+                style: .failure,
+                title: "DDI Update Unavailable",
+                detail: LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
+                autoDismissAfter: nil
+            )
+            return
+        }
+        guard let rpData = LCSelfSignerKeychain.loadRPPairingData(), !rpData.isEmpty else {
+            let error = LCSelfSignerError.missingPairingFile
+            handleOperationError(error)
+            activeResultBanner = LCResultBannerPayload(
+                style: .failure,
+                title: "DDI Update Failed",
+                detail: LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
+                autoDismissAfter: nil
+            )
+            return
+        }
+
+        beginBusy("Clearing cached Developer Disk Image…", progress: 0.15)
+        lastError = nil
+        defer { endBusy() }
+
+        do {
+            try await LCSelfSignerDeviceToolsService.shared.clearLocalDDICache()
+            updateBusy("Downloading latest Cryptex1 Developer Disk Image…", progress: 0.35)
+
+            let result = try await LCSelfSignerDeviceToolsService.shared.ensureAndMountDDI(
+                rpPairingData: rpData,
+                cachedPort: pairingStatus.cachedRPPairingPort
+            ) { [weak self] message in
+                Task { @MainActor [weak self] in
+                    self?.updateBusy(message, progress: nil)
+                }
+            }
+
+            if result.resolvedPort > 0 {
+                pairingStatus.cachedRPPairingPort = result.resolvedPort
+            }
+            await refreshDeviceToolsStatus()
+            persistSnapshot()
+
+            let detail = if let version = result.version, !version.isEmpty {
+                "Mounted latest Cryptex1 DDI (version \(version))"
+            } else {
+                "Mounted latest Cryptex1 DDI"
+            }
+            lastNotice = "\(detail)."
+            activeResultBanner = LCResultBannerPayload(
+                style: .success,
+                title: "Developer Disk Image Updated",
+                detail: detail,
+                autoDismissAfter: .seconds(4.5)
+            )
+        } catch {
+            handleOperationError(error)
+            if !(error is CancellationError) {
+                activeResultBanner = LCResultBannerPayload(
+                    style: .failure,
+                    title: "DDI Update Failed",
+                    detail: LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
+                    autoDismissAfter: nil
+                )
+            }
         }
     }
 

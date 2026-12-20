@@ -300,6 +300,23 @@ struct LCRefreshSummary: Codable, Sendable {
     var failedItems: [String: String]
     var durationSeconds: Double
     var syncedJITLessCert: Bool
+
+    var formattedDuration: String {
+        String(format: "%.1fs", max(0.1, durationSeconds))
+    }
+
+    var methodDescription: String {
+        if profileOnlyCount > 0 && fullResignCount == 0 {
+            return "Fast profile refresh"
+        }
+        if fullResignCount > 0 && profileOnlyCount == 0 {
+            return "Full re-sign"
+        }
+        if profileOnlyCount > 0 && fullResignCount > 0 {
+            return "Fast & full refresh"
+        }
+        return "Signed"
+    }
 }
 
 enum LCSelfSignerError: LocalizedError, Sendable {

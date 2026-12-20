@@ -51,24 +51,17 @@ private struct SecondaryLCRow: View {
                     .foregroundStyle(isInstalled ? Color.green : Color.secondary)
                 }
 
-                HStack(spacing: 10) {
-                    Button {
-                        onInstallWithSelfSigner()
-                    } label: {
-                        Label("Install with Self-Signer", systemImage: "arrow.down.circle.fill")
+                GlassEffectContainer(spacing: 10) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            selfSignerInstallButton
+                            exportIPAButton
+                        }
+                        VStack(spacing: 8) {
+                            selfSignerInstallButton
+                            exportIPAButton
+                        }
                     }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.small)
-                    .disabled(isSelfSignerDisabled)
-
-                    Button {
-                        onExportOrInstall()
-                    } label: {
-                        Label("Export IPA", systemImage: "square.and.arrow.up")
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-                    .disabled(isExportDisabled)
                 }
             }
             .padding(.vertical, 4)
@@ -85,6 +78,42 @@ private struct SecondaryLCRow: View {
             }
             .disabled(isExportDisabled)
         }
+    }
+
+    private var selfSignerInstallButton: some View {
+        Button {
+            onInstallWithSelfSigner()
+        } label: {
+            LCGlassButtonLabel(
+                title: "Self-Signer",
+                systemImage: "arrow.down.circle.fill",
+                prominent: true,
+                fillsWidth: true
+            )
+        }
+        .buttonStyle(.glassProminent)
+        .tint(.blue)
+        .controlSize(.regular)
+        .disabled(isSelfSignerDisabled)
+        .accessibilityLabel("Install \(lcName) with Self-Signer")
+    }
+
+    private var exportIPAButton: some View {
+        Button {
+            onExportOrInstall()
+        } label: {
+            LCGlassButtonLabel(
+                title: "Export IPA",
+                systemImage: "square.and.arrow.up",
+                prominent: false,
+                fillsWidth: true
+            )
+        }
+        .buttonStyle(.glass)
+        .tint(.blue)
+        .controlSize(.regular)
+        .disabled(isExportDisabled)
+        .accessibilityLabel("Export \(lcName) IPA")
     }
 }
 

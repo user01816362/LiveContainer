@@ -669,13 +669,14 @@ public final class LCDownloadManager: NSObject, ObservableObject, @unchecked Sen
 
     @MainActor
     public func clearCompleted() {
-        let finishedIds = items.filter { $0.state.isFinished }.map(\.id)
-        for id in finishedIds {
+        let completedIds = items.filter { $0.state == .completed }.map(\.id)
+        guard !completedIds.isEmpty else { return }
+        for id in completedIds {
             removePersistedResumeData(for: id)
             latestByteCounts.removeValue(forKey: id)
             progressStore.clear(id: id)
         }
-        items.removeAll { $0.state.isFinished }
+        items.removeAll { $0.state == .completed }
         persistQueue()
     }
 

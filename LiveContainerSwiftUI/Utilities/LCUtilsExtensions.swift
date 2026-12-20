@@ -153,7 +153,7 @@ extension LCUtils {
         case .ADP:
             return "ADP"
         case .SelfSigner:
-            return "Self-Signer (Standalone)"
+            return "Self-Signer"
         default:
             return "Unknown Store"
         }

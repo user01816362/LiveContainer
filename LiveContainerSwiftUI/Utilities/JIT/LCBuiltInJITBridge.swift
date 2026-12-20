@@ -16,6 +16,7 @@ import IDevice
 enum LCBuiltInJITError: LocalizedError, Sendable {
     case missingPairingRecord
     case selfAttachBlocked(String)
+    case appNotDebuggable(bundleID: String)
     case invalidPID(Int)
     case ffiError(context: String, message: String)
     case launchFailed(String)
@@ -28,6 +29,8 @@ enum LCBuiltInJITError: LocalizedError, Sendable {
             return "No RemotePairing record found. Pair this device in Self-Signer (Settings › Pairing & Loopback) before using Built-In JIT."
         case .selfAttachBlocked(let reason):
             return reason
+        case .appNotDebuggable(let bundleID):
+            return "Cannot attach JIT to \(bundleID): this app is not signed for debugging (missing get-task-allow). App Store and system apps cannot be launched with JIT — only developer-signed / sideloaded apps or LiveContainer guest apps are supported."
         case .invalidPID(let pid):
             return "Invalid target PID (\(pid))."
         case .ffiError(let context, let message):
@@ -146,6 +149,25 @@ private final class LCJITHeartbeatBox: @unchecked Sendable {
         if let current = handle {
             handle = nil
             heartbeat_client_free(current)
+        }
+    }
+
+    deinit {
+        close()
+    }
+}
+
+private final class LCJITSpringBoardBox: @unchecked Sendable {
+    var handle: OpaquePointer?
+
+    init(_ handle: OpaquePointer) {
+        self.handle = handle
+    }
+
+    func close() {
+        if let current = handle {
+            handle = nil
+            springboard_services_free(current)
         }
     }
 
@@ -344,7 +366,25 @@ final class LCBuiltInDebugProxySession: @unchecked Sendable {
                 &pidOut
             )
         }
-        try LCBuiltInJITBridge.checkFFI(err, context: "process_control_launch_app")
+        do {
+            try LCBuiltInJITBridge.checkFFI(err, context: "process_control_launch_app")
+        } catch let jitError as LCBuiltInJITError {
+            if case .ffiError(_, let message) = jitError {
+                let lower = message.lowercased()
+                if lower.contains("expected integer pid")
+                    || lower.contains("get-task-allow")
+                    || lower.contains("not debuggable")
+                    || lower.contains("denied") {
+                    throw LCBuiltInJITError.appNotDebuggable(bundleID: bundleID)
+                }
+                if lower.contains("notfound") || lower.contains("not found") {
+                    throw LCBuiltInJITError.launchFailed(
+                        "App '\(bundleID)' is not installed on this device. Verify the bundle identifier and try again."
+                    )
+                }
+            }
+            throw jitError
+        }
         guard pidOut > 0, pidOut <= UInt64(Int.max) else {
             throw LCBuiltInJITError.launchFailed("Device returned invalid PID \(pidOut) for \(bundleID).")
         }
@@ -498,12 +538,7 @@ enum LCBuiltInJITBridge {
                     )
                 }
 
-                return entries.sorted { lhs, rhs in
-                    if lhs.isSystemApp != rhs.isSystemApp {
-                        return !lhs.isSystemApp
-                    }
-                    return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
-                }
+                return Self.sortedAppEntries(entries)
             }
             return (result.value, result.resolvedPort)
         } catch {
@@ -528,7 +563,8 @@ enum LCBuiltInJITBridge {
                     ?? dict["CFBundleVersion"]
                     ?? "—"
                 let isSystem = (dict["ApplicationType"]?.caseInsensitiveCompare("System") == .orderedSame)
-                let isDev = (dict["SignerIdentity"]?.localizedCaseInsensitiveContains("Development") == true)
+                let isDev = (dict["GetTaskAllow"] == "1")
+                    || (dict["SignerIdentity"]?.localizedCaseInsensitiveContains("Development") == true)
                 entries.append(
                     LCBuiltInJITAppEntry(
                         bundleID: bundleID,
@@ -540,8 +576,89 @@ enum LCBuiltInJITBridge {
                     )
                 )
             }
-            entries.sort { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
-            return (entries, resolvedPort)
+            return (Self.sortedAppEntries(entries), resolvedPort)
+        }
+    }
+
+    private static func sortedAppEntries(_ entries: [LCBuiltInJITAppEntry]) -> [LCBuiltInJITAppEntry] {
+        entries.sorted { lhs, rhs in
+            if lhs.isDeveloperApp != rhs.isDeveloperApp {
+                return lhs.isDeveloperApp
+            }
+            if lhs.isSystemApp != rhs.isSystemApp {
+                return !lhs.isSystemApp
+            }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+
+    // MARK: - Batched SpringBoard App Icons (SpringBoardServices over RSD)
+
+    static func fetchAppIconsPNG(
+        bundleIDs: [String],
+        rpPairingData: Data,
+        cachedPort: UInt16?
+    ) async -> (icons: [String: Data], resolvedPort: UInt16) {
+        guard !rpPairingData.isEmpty else {
+            return ([:], cachedPort ?? 0)
+        }
+
+        // Preserve caller priority order while deduplicating bundle identifiers.
+        var orderedBundleIDs: [String] = []
+        orderedBundleIDs.reserveCapacity(bundleIDs.count)
+        var seen = Set<String>()
+        for rawID in bundleIDs {
+            let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            orderedBundleIDs.append(trimmed)
+        }
+        guard !orderedBundleIDs.isEmpty else {
+            return ([:], cachedPort ?? 0)
+        }
+
+        let targetIDs = orderedBundleIDs
+        do {
+            let result = try await LCSelfSignerDeviceBridge.shared.withRPPairingTunnel(
+                rpPairingData: rpPairingData,
+                cachedPort: cachedPort
+            ) { adapter, handshake, _ -> [String: Data] in
+                var sbPtr: OpaquePointer?
+                if let connectErr = springboard_services_connect_rsd(adapter, handshake, &sbPtr) {
+                    idevice_error_free(connectErr)
+                    return [:]
+                }
+                guard let rawSB = sbPtr else {
+                    return [:]
+                }
+                let sbClient = LCJITSpringBoardBox(rawSB)
+                defer { sbClient.close() }
+
+                var icons: [String: Data] = [:]
+                icons.reserveCapacity(targetIDs.count)
+
+                for bundleID in targetIDs {
+                    var rawData: UnsafeMutableRawPointer?
+                    var rawLen: Int = 0
+                    let err = bundleID.withCString { bidPtr in
+                        springboard_services_get_icon(sbClient.handle, bidPtr, &rawData, &rawLen)
+                    }
+                    if let err {
+                        idevice_error_free(err)
+                        continue
+                    }
+                    if let rawData {
+                        let bytes = rawData.assumingMemoryBound(to: UInt8.self)
+                        defer { idevice_data_free(bytes, UInt(rawLen)) }
+                        if rawLen > 0 {
+                            icons[bundleID] = Data(bytes: bytes, count: rawLen)
+                        }
+                    }
+                }
+                return icons
+            }
+            return (result.value, result.resolvedPort)
+        } catch {
+            return ([:], cachedPort ?? 0)
         }
     }
 

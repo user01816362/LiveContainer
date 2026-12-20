@@ -344,6 +344,9 @@ extension LCSelfSignerDeviceBridge {
                         dict[key] = val
                     }
                 }
+                if Self.plistNestedBoolValue(appPlist, dictKey: "Entitlements", boolKey: "get-task-allow") {
+                    dict["GetTaskAllow"] = "1"
+                }
                 if !dict.isEmpty {
                     entries.append(dict)
                 }
@@ -540,5 +543,15 @@ extension LCSelfSignerDeviceBridge {
         guard let rawStr else { return nil }
         defer { plist_mem_free(rawStr) }
         return String(cString: rawStr)
+    }
+
+    private static func plistNestedBoolValue(_ node: plist_t, dictKey: String, boolKey: String) -> Bool {
+        guard let subDict = dictKey.withCString({ plist_dict_get_item(node, $0) }),
+              let item = boolKey.withCString({ plist_dict_get_item(subDict, $0) }) else {
+            return false
+        }
+        var boolVal: UInt8 = 0
+        plist_get_bool_val(item, &boolVal)
+        return boolVal != 0
     }
 }

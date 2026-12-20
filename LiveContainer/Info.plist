@@ -230,6 +230,8 @@
 	<array>
 		<string>com.kdt.livecontainer.bgtask.*</string>
 	</array>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>

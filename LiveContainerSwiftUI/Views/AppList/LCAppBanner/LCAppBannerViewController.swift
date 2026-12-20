@@ -190,7 +190,7 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
         }
     }
 
-    private func runApp(multitask: Bool? = nil) async {
+    private func runApp(multitask: Bool? = nil, forceJIT: Bool? = nil) async {
         if configuration.model.appInfo.isLocked && !DataManager.shared.model.isHiddenAppUnlocked {
             do {
                 if !(try await LCUtils.authenticateUser()) {
@@ -203,7 +203,7 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
         }
 
         do {
-            try await configuration.model.runApp(multitask: multitask)
+            try await configuration.model.runApp(multitask: multitask, forceJIT: forceJIT)
         } catch {
             showError(error.localizedDescription)
         }
@@ -284,6 +284,81 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
                 await self?.runApp(multitask: !shouldLaunchInMultitaskMode)
             }
         })
+
+        // Smart JIT Launch / LiveProcess Attach
+        let jitEnabler = JITEnablerType.resolved(from: LCUtils.appGroupUserDefault)
+        let appRequiresJIT = model.uiIsJITNeeded
+            || model.uiIs32bit
+            || (jitEnabler == .builtIn && model.appInfo.dontSign)
+        let runningLiveProcessPID: Int32 = {
+            guard let activeContainerUUID = model.uiSelectedContainer?.folderName,
+                  let dockApp = MultitaskDockManager.shared.apps.first(where: { $0.appUUID == activeContainerUUID }),
+                  let decoratedVC = dockApp.view?._viewDelegate() as? DecoratedAppSceneViewController,
+                  let pid = decoratedVC.appSceneVC?.pid,
+                  pid > 0 else {
+                return 0
+            }
+            return pid
+        }()
+
+        if runningLiveProcessPID > 0 && jitEnabler == .builtIn {
+            let targetPID = Int(runningLiveProcessPID)
+            sectionChildren.append(UIAction(
+                title: "Attach JIT (PID \(targetPID))",
+                subtitle: jitEnabler.displayName,
+                image: UIImage(systemName: "bolt.badge.checkmark.fill")
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let currentAppInfo = self.configuration.model.appInfo
+                    let hostBundleID = Bundle.main.bundleIdentifier ?? "com.kdt.livecontainer"
+                    let rawScript = currentAppInfo.jitLaunchScriptJs
+                    let script = (rawScript?.isEmpty == false) ? rawScript : nil
+                    await LCBuiltInJITService.shared.attachToLiveProcessWithScript(
+                        pid: targetPID,
+                        bundleID: hostBundleID,
+                        appName: currentAppInfo.displayName() ?? "",
+                        script: script
+                    )
+                    if let jitError = LCBuiltInJITService.shared.lastError, !jitError.isEmpty {
+                        self.showError(jitError)
+                    } else if case .failed(let reason) = LCBuiltInJITService.shared.state {
+                        self.showError(reason)
+                    }
+                }
+            })
+        } else if jitEnabler != .builtIn
+            || LCSelfSignerManager.shared.canRunDeviceTunnelOperation
+            || appRequiresJIT {
+            let needsBuiltInPairing = jitEnabler == .builtIn && !LCSelfSignerManager.shared.canRunDeviceTunnelOperation
+            let subtitle: String
+            if needsBuiltInPairing {
+                subtitle = "Requires Pairing & Loopback"
+            } else if appRequiresJIT {
+                subtitle = "Auto-enabled • \(jitEnabler.displayName)"
+            } else {
+                subtitle = "On-demand • \(jitEnabler.displayName)"
+            }
+            sectionChildren.append(UIAction(
+                title: "Run with JIT",
+                subtitle: subtitle,
+                image: UIImage(systemName: "bolt.fill")
+            ) { [weak self] _ in
+                guard let self else { return }
+                if jitEnabler == .builtIn && !LCSelfSignerManager.shared.canRunDeviceTunnelOperation {
+                    let signer = LCSelfSignerManager.shared
+                    if signer.isSecondaryLiveContainer || (signer.isBusy && !signer.isPairingInProgress) {
+                        self.showError(signer.deviceTunnelBlockingReason ?? "Built-In JIT requires Pairing & Loopback.")
+                    } else {
+                        self.openSelfSignerPairing()
+                    }
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    await self?.runApp(multitask: nil, forceJIT: true)
+                }
+            })
+        }
 
         sectionChildren.append(UIAction(
             title: "Launch in Debug Studio",
@@ -476,6 +551,10 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
 
     private func openSettings() {
         delegate.openNavigationView(view: AnyView(LCAppSettingsView(model: configuration.model)))
+    }
+
+    private func openSelfSignerPairing() {
+        delegate.openNavigationView(view: AnyView(LCSelfSignerPairingVPNView()))
     }
 
     private func openAppMetadataEditor() {

@@ -42,8 +42,14 @@ struct LCSelfSignerAccountsView: View {
                     } description: {
                         Text("Sign in with an Apple Account to sign LiveContainer, sync your JIT-less certificate, and sideload IPAs.")
                     } actions: {
-                        Button("Add Apple Account") {
+                        Button {
                             signerManager.isSignInSheetPresented = true
+                        } label: {
+                            LCGlassButtonLabel(
+                                title: "Add Apple Account",
+                                systemImage: "person.crop.circle.badge.plus",
+                                prominent: true
+                            )
                         }
                         .buttonStyle(.glassProminent)
                         .tint(.blue)

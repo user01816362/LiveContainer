@@ -245,9 +245,12 @@ struct LCSavedLocationEditorSheet: View {
                 Button {
                     saveLocation()
                 } label: {
-                    Label(existingLocation == nil ? "Save Place" : "Save Changes", systemImage: "checkmark")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
+                    LCGlassButtonLabel(
+                        title: existingLocation == nil ? "Save Place" : "Save Changes",
+                        systemImage: "checkmark",
+                        prominent: true,
+                        fillsWidth: true
+                    )
                 }
                 .buttonStyle(.glassProminent)
                 .tint(.blue)
@@ -445,9 +448,12 @@ struct LCManualCoordinateSheet: View {
                         onSelect(coord, false)
                         dismiss()
                     } label: {
-                        Label("Jump to Map Pin", systemImage: "mappin.and.ellipse")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
+                        LCGlassButtonLabel(
+                            title: "Jump to Map Pin",
+                            systemImage: "mappin.and.ellipse",
+                            prominent: true,
+                            fillsWidth: true
+                        )
                     }
                     .buttonStyle(.glassProminent)
                     .tint(.blue)
@@ -459,9 +465,12 @@ struct LCManualCoordinateSheet: View {
                         onSelect(coord, true)
                         dismiss()
                     } label: {
-                        Label("Jump & Simulate Now", systemImage: "location.north.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
+                        LCGlassButtonLabel(
+                            title: "Jump & Simulate Now",
+                            systemImage: "location.north.circle.fill",
+                            prominent: false,
+                            fillsWidth: true
+                        )
                     }
                     .buttonStyle(.glass)
                     .tint(.blue)

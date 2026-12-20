@@ -43,11 +43,11 @@ struct LCSelfSignerExpiryBanner: View {
                         Text(headline(for: soonestApp, totalCount: totalCount))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                         Text(expirySubtitle(for: soonestApp))
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Spacer(minLength: 4)
@@ -63,10 +63,12 @@ struct LCSelfSignerExpiryBanner: View {
                 if isRefreshing || signerManager.isBusy {
                     ProgressView()
                         .controlSize(.small)
+                        .tint(Color.white)
                         .frame(minWidth: 68)
                 } else {
                     Text("Refresh Now")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.white)
                 }
             }
             .buttonStyle(.glassProminent)
@@ -100,7 +102,7 @@ struct LCSelfSignerExpiryBanner: View {
                     Text(healthySummaryText(isPaired: isPaired))
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     Spacer(minLength: 4)
                 }
@@ -129,7 +131,7 @@ struct LCSelfSignerExpiryBanner: View {
         .padding(.leading, 14)
         .padding(.trailing, 6)
         .padding(.vertical, 6)
-        .glassEffect(.regular, in: Capsule())
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .padding(.horizontal)
         .padding(.top, 8)
     }

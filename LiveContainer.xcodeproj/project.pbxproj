@@ -38,6 +38,8 @@
 		B2C3D4E52F9100010070E560 /* IDevice in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100020070E560 /* IDevice */; };
 		B2C3D4E52F9100030070E560 /* SideSign in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100040070E560 /* SideSign */; };
 		B2C3D4E52F9100050070E560 /* AnisetteKit in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100060070E560 /* AnisetteKit */; };
+		C3D4E5F630A1000200731D42 /* SelfSignerAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3D4E5F630A1000100731D42 /* SelfSignerAppIntents.swift */; };
+		C3D4E5F630A1000400731D42 /* AppIntents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C3D4E5F630A1000300731D42 /* AppIntents.framework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -170,6 +172,8 @@
 		E16D95762E1CD49E0068EB63 /* LCMachOUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LCMachOUtils.h; sourceTree = "<group>"; };
 		E16D9BA02E1D48DE0068EB63 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 		E1946AD63041BFDD005CBEDD /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.0.sdk/System/Library/Frameworks/IOKit.framework; sourceTree = DEVELOPER_DIR; };
+		C3D4E5F630A1000100731D42 /* SelfSignerAppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelfSignerAppIntents.swift; sourceTree = "<group>"; };
+		C3D4E5F630A1000300731D42 /* AppIntents.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppIntents.framework; path = System/Library/Frameworks/AppIntents.framework; sourceTree = SDKROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -370,6 +374,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C3D4E5F630A1000400731D42 /* AppIntents.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -413,6 +418,7 @@
 				1768BBF030A9B61D0037D5C8 /* LivePlugInSupport */,
 				E16D95762E1CD49E0068EB63 /* LCMachOUtils.h */,
 				E1292C032DCA3C160065E12D /* main.c */,
+				C3D4E5F630A1000100731D42 /* SelfSignerAppIntents.swift */,
 				E1292C1A2DCA48F00065E12D /* Hooks */,
 				E11884B82EF7A15F009C6FA6 /* dyld_bypass_validation.h */,
 				172CA8542D9D721700CF6989 /* dyld_bypass_validation.m */,
@@ -434,6 +440,7 @@
 		174140B82D9C0F9100F3F928 /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
+				C3D4E5F630A1000300731D42 /* AppIntents.framework */,
 				E1946AD63041BFDD005CBEDD /* IOKit.framework */,
 				174140D52D9C176700F3F928 /* libarchive.tbd */,
 				E12928C92DCA38380065E12D /* UniformTypeIdentifiers.framework */,
@@ -963,6 +970,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E1292C132DCA46070065E12D /* main.c in Sources */,
+				C3D4E5F630A1000200731D42 /* SelfSignerAppIntents.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1538,6 +1546,7 @@
 				MARKETING_VERSION = 3.3.55;
 				NEW_SETTING = "";
 				OTHER_LDFLAGS = "";
+				OTHER_SWIFT_FLAGS = "-parse-as-library";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(PRODUCT_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = LiveContainer;
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -1584,6 +1593,7 @@
 					"-e",
 					_LiveContainerMainC,
 				);
+				OTHER_SWIFT_FLAGS = "-parse-as-library";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(PRODUCT_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = LiveContainer;
 				PROVISIONING_PROFILE_SPECIFIER = "";
