@@ -544,6 +544,14 @@ actor LCSelfSignerInstallService {
             await onBeforeSelfReinstall(record)
         }
 
+        let beforeUpgradeHook: (@Sendable () -> Void)? = isSelfUpgrade
+            ? {
+                _ = Task { @MainActor in
+                    Self.beginGracefulSelfSuspendForUpgrade()
+                }
+            }
+            : nil
+
         let resolvedPort = try await LCSelfSignerDeviceBridge.shared.sideloadIPA(
             at: tempSignedURL,
             bundleID: signedResult.mainBundleID,
@@ -554,11 +562,7 @@ actor LCSelfSignerInstallService {
                 let scaled = 0.70 + (0.29 * installFraction)
                 progress?(min(0.99, scaled), statusText)
             },
-            onBeforeInstallProxyUpgrade: isSelfUpgrade ? {
-                Task { @MainActor in
-                    Self.beginGracefulSelfSuspendForUpgrade()
-                }
-            } : nil
+            onBeforeInstallProxyUpgrade: beforeUpgradeHook
         )
 
         progress?(1.0, "Installed \(signedResult.displayName).")

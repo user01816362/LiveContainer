@@ -283,198 +283,14 @@ struct LCAgentFloatingOverlayView: View {
             HStack(spacing: 8) {
                 // Zone 1: Leading Mute/Status + Center Transcript/Waveform (fills full middle width — zero dead margins!)
                 if isPillVoiceInteractive {
-                    Button {
-                        togglePillVoiceMute()
-                    } label: {
-                        Image(systemName: voiceController.isMuted ? "mic.slash.fill" : "mic.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(voiceController.isMuted ? .secondary : .red)
-                            .contentTransition(.symbolEffect(.replace))
-                            .frame(width: 38, height: 38)
-                            .background(
-                                voiceController.isMuted
-                                    ? Color.secondary.opacity(0.16)
-                                    : Color.red.opacity(0.18),
-                                in: Circle()
-                            )
-                            .overlay {
-                                if !voiceController.isMuted {
-                                    Circle()
-                                        .stroke(Color.red.opacity(0.45), lineWidth: 1.5)
-                                        .scaleEffect(1.0 + CGFloat(voiceController.audioLevel) * 0.22)
-                                        .animation(.easeOut(duration: 0.08), value: voiceController.audioLevel)
-                                }
-                            }
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(voiceController.isMuted ? "Unmute Voice Input" : "Mute Voice Input")
-                    .accessibilityHint("Tap to toggle microphone silence")
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Button {
-                            expandPillToFloatingChat()
-                        } label: {
-                            Text(pillPrimaryLabel)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.head)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(agentManager.isIncognito ? "Expand Incognito AI Agent" : "Expand AI Agent Chat")
-
-                        Button {
-                            togglePillVoiceMute()
-                        } label: {
-                            LCAgentLiveVoiceWaveformView(
-                                bands: voiceController.frequencyBands,
-                                dominantHz: voiceController.dominantFrequencyHz,
-                                tint: voiceController.isMuted ? .secondary : .red,
-                                barWidth: 3.0,
-                                barSpacing: 2.5,
-                                maxBarHeight: 15,
-                                minBarHeight: 3.5,
-                                showHzLabel: true,
-                                isMuted: voiceController.isMuted
-                            )
-                            .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(voiceController.isMuted ? "Unmute Voice Input" : "Mute Voice Input")
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .layoutPriority(1)
+                    pillVoiceMuteButton
+                    pillVoiceTranscriptColumn
                 } else {
-                    Button {
-                        expandPillToFloatingChat()
-                    } label: {
-                        HStack(spacing: 8) {
-                            pillStatusIndicator
-
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(pillPrimaryLabel)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-
-                                if let subtitle = pillSecondaryLabel {
-                                    Text(subtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(pillSubtitleColor)
-                                        .lineLimit(pillSubtitleAllowsTwoLines ? 2 : 1)
-                                        .contentTransition(.opacity)
-                                }
-                            }
-                        }
-                        .frame(maxWidth: shouldHugWidth ? nil : .infinity, minHeight: 38, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .layoutPriority(1)
-                    .accessibilityLabel(agentManager.isIncognito ? "Expand Incognito AI Agent" : "Expand AI Agent Chat")
+                    pillIdleContent(shouldHugWidth: shouldHugWidth)
                 }
 
                 // Trailing Action Cluster (flush-trailing, concentric 36pt controls)
-                HStack(spacing: 6) {
-                    // Zone 2: Voice Action (Send/Finish when active, Mic when idle)
-                    if isPillVoiceActive {
-                        Button {
-                            voiceController.stop(ownerID: Self.pillVoiceOwnerID)
-                        } label: {
-                            Group {
-                                if isPillVoiceStarting || isPillVoiceFinishing {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .tint(.white)
-                                } else {
-                                    Image(systemName: "arrow.up")
-                                        .font(.subheadline.weight(.bold))
-                                        .foregroundStyle(.white)
-                                }
-                            }
-                            .frame(width: 36, height: 36)
-                            .background(Color.blue, in: Circle())
-                            .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isPillVoiceFinishing)
-                        .accessibilityLabel("Finish and Send Voice Prompt")
-                    } else {
-                        Button {
-                            startPillVoiceDictation()
-                        } label: {
-                            Image(systemName: "mic.fill")
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .frame(width: 36, height: 36)
-                                .background(Color.primary.opacity(0.10), in: Circle())
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Start Voice Command")
-                    }
-
-                    // Zone 3: Dedicated Expand-to-Chat button
-                    Button {
-                        expandPillToFloatingChat()
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 36, height: 36)
-                            .background(Color.primary.opacity(0.10), in: Circle())
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Expand to Floating Chat")
-
-                    // Zone 4: Stop Agent / Cancel Voice / Dismiss Pill button
-                    if status.isRunning {
-                        Button {
-                            agentManager.cancelRun()
-                        } label: {
-                            Image(systemName: "stop.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
-                                .background(Color.red.opacity(0.92), in: Circle())
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Stop Agent Run")
-                    } else if isPillVoiceActive {
-                        Button {
-                            voiceController.cancel(ownerID: Self.pillVoiceOwnerID)
-                            pillVoiceTranscript = ""
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 36, height: 36)
-                                .background(Color.primary.opacity(0.10), in: Circle())
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Cancel Voice Input")
-                    } else if overlayManager.isUserPinnedFloating {
-                        Button {
-                            closeFloatingModeCompletely()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 36, height: 36)
-                                .background(Color.primary.opacity(0.10), in: Circle())
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Dismiss Floating Pill")
-                    }
-                }
+                pillTrailingActions
             }
             .padding(.leading, isPillVoiceInteractive ? 8 : 14)
             .padding(.trailing, 8)
@@ -535,6 +351,202 @@ struct LCAgentFloatingOverlayView: View {
                 y: appearsActive ? 4 : 2
             )
             .animation(.easeInOut(duration: 0.2), value: appearsActive)
+        }
+    }
+
+    private var pillVoiceMuteButton: some View {
+        let isMuted = voiceController.isMuted
+        let pulseScale: CGFloat = 1.0 + CGFloat(voiceController.audioLevel) * 0.22
+        let bgColor: Color = isMuted ? Color.secondary.opacity(0.16) : Color.red.opacity(0.18)
+
+        return Button {
+            togglePillVoiceMute()
+        } label: {
+            Image(systemName: isMuted ? "mic.slash.fill" : "mic.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(isMuted ? .secondary : .red)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 38, height: 38)
+                .background(bgColor, in: Circle())
+                .overlay {
+                    if !isMuted {
+                        Circle()
+                            .stroke(Color.red.opacity(0.45), lineWidth: 1.5)
+                            .scaleEffect(pulseScale)
+                            .animation(.easeOut(duration: 0.08), value: voiceController.audioLevel)
+                    }
+                }
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isMuted ? "Unmute Voice Input" : "Mute Voice Input")
+        .accessibilityHint("Tap to toggle microphone silence")
+    }
+
+    private var pillVoiceTranscriptColumn: some View {
+        let isMuted = voiceController.isMuted
+        return VStack(alignment: .leading, spacing: 3) {
+            Button {
+                expandPillToFloatingChat()
+            } label: {
+                Text(pillPrimaryLabel)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(agentManager.isIncognito ? "Expand Incognito AI Agent" : "Expand AI Agent Chat")
+
+            Button {
+                togglePillVoiceMute()
+            } label: {
+                LCAgentLiveVoiceWaveformView(
+                    bands: voiceController.frequencyBands,
+                    dominantHz: voiceController.dominantFrequencyHz,
+                    tint: isMuted ? .secondary : .red,
+                    barWidth: 3.0,
+                    barSpacing: 2.5,
+                    maxBarHeight: 15,
+                    minBarHeight: 3.5,
+                    showHzLabel: true,
+                    isMuted: isMuted
+                )
+                .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isMuted ? "Unmute Voice Input" : "Mute Voice Input")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .layoutPriority(1)
+    }
+
+    private func pillIdleContent(shouldHugWidth: Bool) -> some View {
+        Button {
+            expandPillToFloatingChat()
+        } label: {
+            HStack(spacing: 8) {
+                pillStatusIndicator
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(pillPrimaryLabel)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if let subtitle = pillSecondaryLabel {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(pillSubtitleColor)
+                            .lineLimit(pillSubtitleAllowsTwoLines ? 2 : 1)
+                            .contentTransition(.opacity)
+                    }
+                }
+            }
+            .frame(maxWidth: shouldHugWidth ? nil : .infinity, minHeight: 38, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .layoutPriority(1)
+        .accessibilityLabel(agentManager.isIncognito ? "Expand Incognito AI Agent" : "Expand AI Agent Chat")
+    }
+
+    private var pillTrailingActions: some View {
+        HStack(spacing: 6) {
+            if isPillVoiceActive {
+                Button {
+                    voiceController.stop(ownerID: Self.pillVoiceOwnerID)
+                } label: {
+                    Group {
+                        if isPillVoiceStarting || isPillVoiceFinishing {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 36, height: 36)
+                    .background(Color.blue, in: Circle())
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isPillVoiceFinishing)
+                .accessibilityLabel("Finish and Send Voice Prompt")
+            } else {
+                Button {
+                    startPillVoiceDictation()
+                } label: {
+                    Image(systemName: "mic.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 36, height: 36)
+                        .background(Color.primary.opacity(0.10), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Start Voice Command")
+            }
+
+            Button {
+                expandPillToFloatingChat()
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 36, height: 36)
+                    .background(Color.primary.opacity(0.10), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Expand to Floating Chat")
+
+            if status.isRunning {
+                Button {
+                    agentManager.cancelRun()
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.red.opacity(0.92), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Stop Agent Run")
+            } else if isPillVoiceActive {
+                Button {
+                    voiceController.cancel(ownerID: Self.pillVoiceOwnerID)
+                    pillVoiceTranscript = ""
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, height: 36)
+                        .background(Color.primary.opacity(0.10), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cancel Voice Input")
+            } else if overlayManager.isUserPinnedFloating {
+                Button {
+                    closeFloatingModeCompletely()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, height: 36)
+                        .background(Color.primary.opacity(0.10), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Floating Pill")
+            }
         }
     }
 

@@ -866,7 +866,7 @@ final class LCSelfSignerManager {
         let currentSettings = settings
         let cachedPort = pairingStatus.cachedRPPairingPort
 
-        let refreshTask = Task {
+        let refreshTask = Task { [weak weakSelf = self] in
             try await LCSelfSignerInstallService.shared.refreshApps(
                 targets,
                 account: accountSnapshot,
@@ -876,15 +876,15 @@ final class LCSelfSignerManager {
                 deviceUDID: udid,
                 deviceName: deviceName,
                 deviceModel: deviceModel,
-                onProgress: { [weak self] frac, message in
+                onProgress: { frac, message in
                     progress?(frac, message)
-                    Task { @MainActor [weak self] in
-                        self?.updateBusy(message, progress: frac)
+                    _ = Task { @MainActor in
+                        weakSelf?.updateBusy(message, progress: frac)
                     }
                 },
-                onBeforeSelfReinstall: { [weak self] prospectiveApps in
+                onBeforeSelfReinstall: { prospectiveApps in
                     await MainActor.run {
-                        guard let self else { return }
+                        guard let self = weakSelf else { return }
                         self.mergeUpdatedApps(prospectiveApps)
                         if let idx = self.accounts.firstIndex(where: { $0.id == accountID }) {
                             self.accounts[idx].lastRefreshedAt = Date()
