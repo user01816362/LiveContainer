@@ -4,6 +4,6 @@ AppleAuth [v0.1.5](https://github.com/apple-auth/apple-auth/releases/tag/v0.1.5)
 
 `apple-auth-ios-login.patch` SHA-256 is `5acd8a8cd0642d84ddc99ca0d90e94a6695182fd1f42892b334a76ecb055505b`.
 
-`store-license-diagnostics.patch` SHA-256 is `1c82cded7d6b9673315257e82a686c74de963de84a476767df95e4e128bf1b1d`.
+`store-license-diagnostics.patch` SHA-256 is `822c5eab4304e428a2d9ec9f79cf926fd54d4b2b6ba4c4038b6891b8826d63db`.
 
 Local Swift changes cover ephemeral HTTP storage, CDN restrictions, transfer progress, cancellation, error mapping and bundled notices. The build probes the framework headers for each SDK.
