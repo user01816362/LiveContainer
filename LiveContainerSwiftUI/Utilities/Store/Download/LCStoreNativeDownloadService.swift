@@ -5,6 +5,7 @@ enum LCStoreDownloadError: LocalizedError, Sendable {
     case invalidApp
     case bundleMismatch
     case licenseRequired
+    case freeLicenseNotConfirmed(String)
     case unsafeNativeOutput
     case noAccount
 
@@ -16,6 +17,8 @@ enum LCStoreDownloadError: LocalizedError, Sendable {
             "The App Store offer does not match the selected app."
         case .licenseRequired:
             "Apple requires an App Store license before downloading this app."
+        case .freeLicenseNotConfirmed(let details):
+            "Apple did not confirm the free-app license. \(details)"
         case .unsafeNativeOutput:
             "The native Store client returned an invalid download location."
         case .noAccount:
@@ -23,9 +26,15 @@ enum LCStoreDownloadError: LocalizedError, Sendable {
         }
     }
 
-    var localizationKey: String? {
-        if case .licenseRequired = self { return "lc.store.download.licenseRequired" }
-        return nil
+    var localizedMessage: String {
+        switch self {
+        case .licenseRequired:
+            "lc.store.download.licenseRequired".loc
+        case .freeLicenseNotConfirmed(let details):
+            "lc.store.download.freeLicenseNotConfirmed %@".localizeWithFormat(details)
+        default:
+            localizedDescription
+        }
     }
 }
 
@@ -116,7 +125,6 @@ enum LCStoreNativeDownloadService {
         expectedBundle: String,
         appName: String,
         account: LCStoreAccountSession,
-        acquireFreeLicense: Bool,
         tracker: NativeDownloadTransfer = NativeDownloadTransfer(),
         onProgress: @escaping @Sendable (NativeDownloadTransferProgress) -> Void = { _ in },
         onStage: @escaping @Sendable (LCStoreDownloadStage) -> Void = { _ in }
@@ -129,16 +137,32 @@ enum LCStoreNativeDownloadService {
         try await LCStoreDownloadGate.shared.acquire()
         do {
             try Task.checkCancellation()
-            let result = try await performDownload(
-                appID: UInt64(appID),
-                expectedBundle: expectedBundle,
-                appName: appName,
-                account: account,
-                acquireFreeLicense: acquireFreeLicense,
-                tracker: tracker,
-                onProgress: onProgress,
-                onStage: onStage
-            )
+            let result: LCStoreDownloadResult
+            do {
+                result = try await performDownload(
+                    appID: UInt64(appID),
+                    expectedBundle: expectedBundle,
+                    appName: appName,
+                    account: account,
+                    acquireFreeLicense: false,
+                    tracker: tracker,
+                    onProgress: onProgress,
+                    onStage: onStage
+                )
+            } catch let error as LCStoreDownloadError {
+                guard case .licenseRequired = error else { throw error }
+                try Task.checkCancellation()
+                result = try await performDownload(
+                    appID: UInt64(appID),
+                    expectedBundle: expectedBundle,
+                    appName: appName,
+                    account: account,
+                    acquireFreeLicense: true,
+                    tracker: tracker,
+                    onProgress: onProgress,
+                    onStage: onStage
+                )
+            }
             await LCStoreDownloadGate.shared.release()
             return result
         } catch {
@@ -222,6 +246,13 @@ enum LCStoreNativeDownloadService {
             if let progressTask { await progressTask.value }
             try? await client.close()
             throw LCStoreDownloadError.licenseRequired
+        } catch let error as AppleAuthError where error.message.hasPrefix("Free-app acquisition was not confirmed") {
+            progressTask?.cancel()
+            if let progressTask { await progressTask.value }
+            try? await client.close()
+            let prefix = "Free-app acquisition was not confirmed"
+            let details = String(error.message.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw LCStoreDownloadError.freeLicenseNotConfirmed(details)
         } catch {
             progressTask?.cancel()
             if let progressTask { await progressTask.value }

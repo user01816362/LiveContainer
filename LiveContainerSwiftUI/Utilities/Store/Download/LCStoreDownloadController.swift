@@ -8,7 +8,6 @@ final class LCStoreDownloadController: ObservableObject {
     @Published private(set) var stage: LCStoreDownloadStage = .downloading
     @Published private(set) var errorText: String?
     @Published var result: LCStoreDownloadResult?
-    @Published private(set) var licenseRequiredApp: LCStoreCatalog.App?
 
     static let shared = LCStoreDownloadController()
     @Published private(set) var activeApp: LCStoreCatalog.App?
@@ -25,8 +24,7 @@ final class LCStoreDownloadController: ObservableObject {
 
     func start(
         app: LCStoreCatalog.App,
-        account: LCStoreAccountSession,
-        acquireFreeLicense: Bool
+        account: LCStoreAccountSession
     ) {
         guard !isDownloading else { return }
         let handle = NativeDownloadTransfer()
@@ -37,7 +35,6 @@ final class LCStoreDownloadController: ObservableObject {
         stage = .downloading
         errorText = nil
         result = nil
-        licenseRequiredApp = nil
 
         downloadTask = Task { [weak self] in
             guard let controller = self else { return }
@@ -47,7 +44,6 @@ final class LCStoreDownloadController: ObservableObject {
                     expectedBundle: app.bundleId,
                     appName: app.trackName,
                     account: account,
-                    acquireFreeLicense: acquireFreeLicense,
                     tracker: handle,
                     onProgress: { [weak self] transfer in
                         Task { @MainActor in
@@ -70,10 +66,7 @@ final class LCStoreDownloadController: ObservableObject {
                 if Task.isCancelled {
                     controller.errorText = nil
                 } else if let downloadError = error as? LCStoreDownloadError {
-                    controller.errorText = downloadError.localizationKey?.loc ?? downloadError.localizedDescription
-                    if case .licenseRequired = downloadError, !acquireFreeLicense {
-                        controller.licenseRequiredApp = app
-                    }
+                    controller.errorText = downloadError.localizedMessage
                 } else {
                     controller.errorText = error.localizedDescription
                 }
@@ -89,10 +82,5 @@ final class LCStoreDownloadController: ObservableObject {
 
     func cancel() {
         downloadTask?.cancel()
-        licenseRequiredApp = nil
-    }
-
-    func dismissLicensePrompt() {
-        licenseRequiredApp = nil
     }
 }

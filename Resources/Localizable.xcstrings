@@ -34299,38 +34299,6 @@
         }
       }
     },
-    "lc.store.download.confirm %@" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تنزيل %@ من App Store؟"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Download %@ from App Store?"
-          }
-        }
-      }
-    },
-    "lc.store.download.confirmMessage %@ %@" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "بلد المتجر: %1$@\nمعرّف الحزمة: %2$@\nيمكن تنزيل التطبيقات المتاحة لهذا الحساب فقط. يلزم تأكيد منفصل للحصول على ترخيص مجاني."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Store country: %@\nBundle ID: %@\nOnly apps available to this account can be downloaded. Free licenses require separate approval."
-          }
-        }
-      }
-    },
     "lc.store.beta.code" : {
       "localizations" : {
         "en" : {
@@ -34699,70 +34667,6 @@
         }
       }
     },
-    "lc.store.download.freeTitle %@" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Request a free license for %@?"
-          }
-        },
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "طلب ترخيص مجاني لتطبيق %@؟"
-          }
-        }
-      }
-    },
-    "lc.store.download.freeConfirm" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Confirm country and request license"
-          }
-        },
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تأكيد البلد وطلب الترخيص"
-          }
-        }
-      }
-    },
-    "lc.store.download.freeCountry %@" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Continue only if %@ is your Apple Account’s Store country. LiveContainer cannot verify the match. It checks the listed price and requests a license only at zero. Apple decides whether to grant it."
-          }
-        },
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تابع فقط إذا كان بلد متجر حساب Apple هو %@. لا يستطيع LiveContainer التحقق من التطابق. يتحقق من السعر المعروض ويطلب الترخيص فقط إذا كان السعر صفرًا. تقرر Apple منح الترخيص."
-          }
-        }
-      }
-    },
-    "lc.store.download.acquireFree" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "جرّب طلب الترخيص المجاني ثم التنزيل"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Try free-license acquisition and download"
-          }
-        }
-      }
-    },
       "lc.store.download.decrypting": {
         "localizations": {
           "en": {
@@ -35040,13 +34944,29 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "يتطلب Apple ترخيصًا لهذا التطبيق. يمكنك طلب ترخيص مجاني منفصل إذا أكدت Apple أن سعره صفر."
+            "value" : "ما زالت Apple تطلب ترخيصًا لهذا التطبيق. قد لا يكون الحساب مؤهلًا في بلد متجره."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apple requires a license for this app. You can make a separate free-license request if Apple confirms its price is zero."
+            "value" : "Apple still requires a license for this app. The account may not be eligible in its Store country."
+          }
+        }
+      }
+    },
+    "lc.store.download.freeLicenseNotConfirmed %@" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "لم تؤكد Apple ترخيص التطبيق المجاني. التفاصيل: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple did not confirm the free-app license. Details: %@"
           }
         }
       }

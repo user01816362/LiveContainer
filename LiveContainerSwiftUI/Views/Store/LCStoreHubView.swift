@@ -10,8 +10,6 @@ struct LCStoreHubView: View {
     @AppStorage("LCStoreBrowseCountry") private var country = LCStoreCatalog.defaultCountry
     @State private var pickingRegion = false
     @State private var showingAccount = false
-    @State private var downloadPromptApp: LCStoreCatalog.App?
-    @State private var freeLicenseApp: LCStoreCatalog.App?
     @State private var decryptIPA: URL?
     @State private var source: Source = .appStore
     @State private var query = ""
@@ -87,50 +85,6 @@ struct LCStoreHubView: View {
                     source = .decrypt
                 }
             }
-            .confirmationDialog(
-                "lc.store.download.confirm %@".localizeWithFormat(downloadPromptApp?.trackName ?? ""),
-                isPresented: Binding(
-                    get: { downloadPromptApp != nil },
-                    set: { if !$0 { downloadPromptApp = nil } }
-                ),
-                titleVisibility: .visible,
-                presenting: downloadPromptApp
-            ) { app in
-                Button("lc.store.download.action".loc) {
-                    startDownload(app, acquireFreeLicense: false)
-                }
-                Button("lc.store.download.acquireFree".loc) {
-                    freeLicenseApp = app
-                }
-                Button("lc.store.cancel".loc, role: .cancel) { downloadPromptApp = nil }
-            } message: { app in
-                Text("lc.store.download.confirmMessage %@ %@".localizeWithFormat(
-                    LCStoreRegionPicker.name(storeAccount.session?.requestCountryCode ?? country),
-                    app.bundleId
-                ))
-            }
-            .onChange(of: downloads.licenseRequiredApp?.trackId, initial: true) { _, _ in
-                guard let app = downloads.licenseRequiredApp else { return }
-                downloads.dismissLicensePrompt()
-                freeLicenseApp = app
-            }
-            .alert(
-                "lc.store.download.freeTitle %@".localizeWithFormat(freeLicenseApp?.trackName ?? ""),
-                isPresented: Binding(
-                    get: { freeLicenseApp != nil },
-                    set: { if !$0 { freeLicenseApp = nil } }
-                ),
-                presenting: freeLicenseApp
-            ) { app in
-                Button("lc.store.download.freeConfirm".loc) {
-                    startDownload(app, acquireFreeLicense: true)
-                }
-                Button("lc.store.cancel".loc, role: .cancel) {}
-            } message: { _ in
-                Text("lc.store.download.freeCountry %@".localizeWithFormat(
-                    LCStoreRegionPicker.name(storeAccount.session?.requestCountryCode ?? country)
-                ))
-            }
             .alert("lc.store.openError".loc, isPresented: $openFailed) {
                 Button("lc.common.ok".loc, role: .cancel) {}
             }
@@ -139,8 +93,6 @@ struct LCStoreHubView: View {
             .onChange(of: source) { _, _ in reset() }
             .onChange(of: storeAccount.session?.accountID) { oldValue, newValue in
                 if oldValue != newValue {
-                    freeLicenseApp = nil
-                    downloadPromptApp = nil
                     downloads.cancel()
                 }
             }
@@ -235,7 +187,7 @@ struct LCStoreHubView: View {
                             showingAccount = true
                             return
                         }
-                        downloadPromptApp = app
+                        startDownload(app)
                     }
                 )
             }
@@ -274,13 +226,12 @@ struct LCStoreHubView: View {
         openURL(url) { accepted in openFailed = !accepted }
     }
 
-    private func startDownload(_ app: LCStoreCatalog.App, acquireFreeLicense: Bool) {
-        downloadPromptApp = nil
+    private func startDownload(_ app: LCStoreCatalog.App) {
         guard let account = storeAccount.session else {
             showingAccount = true
             return
         }
-        downloads.start(app: app, account: account, acquireFreeLicense: acquireFreeLicense)
+        downloads.start(app: app, account: account)
     }
 
     private func reset(submit: Bool = false) {

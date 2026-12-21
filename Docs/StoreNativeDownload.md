@@ -4,8 +4,8 @@ Discover's App Store section keeps public search separate from authenticated
 download. Search uses the selected **browse region**. Downloads use a separate
 native Store session and derive the request country from the session storefront.
 Unknown IDs fall back to the saved request country or, on new sign-in, the device
-region (US if unavailable). Check the country shown before confirming a license.
-The setting does not change an Apple Account's region or purchase rights.
+region (US if unavailable). The request country does not change an Apple
+Account's region or purchase rights.
 
 ## Flow and boundaries
 
@@ -24,16 +24,14 @@ The setting does not change an Apple Account's region or purchase rights.
    iPad catalog. A selected app ID and bundle ID are checked again against the
    offer requested with the saved Store request country and the downloaded
    IPA's own metadata.
-3. A normal download uses the account's existing Store entitlement. The user
-   can separately request a free-app license. The native Store client checks the public
-   catalog price for the request country and sends an explicit
-   `price: "0"` request only if the price is exactly zero; LiveContainer does
-   not call the paid-purchase operation. The request country is not verified
-   against the authenticated session storefront, so the UI displays the request country for confirmation. The Agent
-   also requires `confirm_free: true` separately from download consent. Apple's response determines whether the license was
-   granted. Paid apps need an existing entitlement. If a normal download
-   reports that a license is required, the UI offers the same separately
-   confirmed free-license request.
+3. A download first uses the account's existing Store entitlement. If Apple
+   reports that a free-app license is required, LiveContainer checks the
+   current public price for the account's request country and sends one
+   explicit `price: "0"` license request only when that price is exactly zero.
+   The user's tap on Download authorizes this zero-price request. LiveContainer
+   never calls the paid-purchase operation. Apple's response must confirm the
+   license for the same account before the IPA download is retried. Paid apps
+   still need an existing entitlement.
 4. The native Store client downloads the current eligible iOS
    offer, inserts Apple's SINF record, and validates app ID, bundle, platform,
    metadata, digest, size and ZIP CRCs. The downloader uses URLSession with
@@ -117,8 +115,8 @@ device-verified, check the GitHub Actions archive on the target iOS 27 device:
 
 - Store sign-in, trusted-device 2FA, persistence after relaunch, sign-out and
   session expiry; confirm Self-Signer remains separate.
-- Search, already-owned paid app, already-owned free app, free-license request,
-  unowned paid app, selected request-country mismatch and region-limited listing.
+- Search, already-owned paid app, already-owned free app, automatic free-license
+  retry, unowned paid app, selected request-country mismatch and region-limited listing.
 - Progress, cancellation, retry, low storage, network failure and Store 2FA
   failure. Confirm failed downloads leave no `.appstore-*` metadata behind.
 - Automatic system FairPlay after download; authorized and unauthorized

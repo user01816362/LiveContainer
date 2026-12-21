@@ -1,0 +1,47 @@
+diff --git a/src/appstore/client.cpp b/src/appstore/client.cpp
+index a36be24..f1566e1 100644
+--- a/src/appstore/client.cpp
++++ b/src/appstore/client.cpp
+@@ -394,10 +394,38 @@ Bytes AppStoreIosClient::acquire_free(std::uint64_t app_id) {
+         impl_->transport({url, "POST", std::move(headers), encode_plist(payload)});
+     require(response.status == 200, "Free-app acquisition rejected");
+     const auto result = parse_plist(response.body);
+-    require(result.value("jingleDocType", "") == "purchaseSuccess" &&
+-                scalar(result.at("status")) == "0" &&
+-                scalar(result.at("dsPersonId")) == scalar(context.at("dsid")),
+-            "Free-app acquisition was not confirmed");
++    const auto response_type = result.contains("jingleDocType") &&
++                                       result.at("jingleDocType").is_string()
++                                   ? result.at("jingleDocType").get<std::string>()
++                                   : std::string();
++    const auto response_status = result.contains("status") &&
++                                         (result.at("status").is_string() ||
++                                          result.at("status").is_number_integer() ||
++                                          result.at("status").is_number_unsigned())
++                                     ? scalar(result.at("status"))
++                                     : std::string();
++    const auto expected_account = scalar(context.at("dsid"));
++    const bool account_matches = result.contains("dsPersonId") &&
++                                 (result.at("dsPersonId").is_string() ||
++                                  result.at("dsPersonId").is_number_integer() ||
++                                  result.at("dsPersonId").is_number_unsigned()) &&
++                                 scalar(result.at("dsPersonId")) == expected_account;
++    const bool status_ok = response_status == "0";
++    if (response_type != "purchaseSuccess" || !status_ok || !account_matches) {
++        const auto safe_value = [](const std::string& value) {
++            if (value.empty() || value.size() > 32 ||
++                !std::all_of(value.begin(), value.end(), [](unsigned char c) {
++                    return std::isalnum(c) || c == '_' || c == '-' || c == '.';
++                })) {
++                return std::string("other");
++            }
++            return value;
++        };
++        throw Error("Free-app acquisition was not confirmed (response_type=" +
++                    safe_value(response_type) + ", status_ok=" +
++                    (status_ok ? "true" : "false") + ", account_match=" +
++                    (account_matches ? "true" : "false") + ")");
++    }
+     return response.body;
+ }
+ 

@@ -17,7 +17,10 @@ UPSTREAM = ROOT / "Scripts/StoreNative/Upstream"
 APPLE_AUTH_REVISION = "e262cd68a79be35258e85d859918bbdb5cdfe745"
 LIBZIP_REVISION = "8e037534ccd62f444abbe4ce265443ee74bbfeb3"
 DEPLOYMENT_TARGET = "27.0"
-UPSTREAM_INPUT_SHA256 = {"apple-auth-ios-login.patch": "5acd8a8cd0642d84ddc99ca0d90e94a6695182fd1f42892b334a76ecb055505b"}
+UPSTREAM_INPUT_SHA256 = {
+    "apple-auth-ios-login.patch": "5acd8a8cd0642d84ddc99ca0d90e94a6695182fd1f42892b334a76ecb055505b",
+    "store-license-diagnostics.patch": "bc711ac61f5728ba77e34baf7394c05cc1949170d3ad6c9018b0df18934efa7d",
+}
 
 
 def run(*args: object, cwd: Path | None = None) -> None:
@@ -50,7 +53,8 @@ def build(work: Path) -> None:
 
     if (libzip / "LICENSE").read_bytes() != (PACKAGE / "Licenses/libzip.txt").read_bytes():
         raise RuntimeError("libzip license differs from the bundled notice")
-    run("git", "apply", "--check", UPSTREAM / "apple-auth-ios-login.patch", cwd=source)
+    for patch_name in UPSTREAM_INPUT_SHA256:
+        run("git", "apply", "--check", UPSTREAM / patch_name, cwd=source)
 
     # AppleAuth's pinned script fetches and SHA-256-verifies MbedTLS and
     # nlohmann/json, then builds the native C++ dependencies for both SDKs.
@@ -60,7 +64,8 @@ def build(work: Path) -> None:
         "--deployment-target", DEPLOYMENT_TARGET, "--output", stage,
     )
 
-    run("git", "apply", UPSTREAM / "apple-auth-ios-login.patch", cwd=source)
+    for patch_name in UPSTREAM_INPUT_SHA256:
+        run("git", "apply", UPSTREAM / patch_name, cwd=source)
 
     frameworks: list[Path] = []
     for sdk in ("iphoneos", "iphonesimulator"):

@@ -14,16 +14,14 @@ enum LCStoreAgentToolDownload {
         ),
         LCAgentToolDefinition(
             name: "store_download",
-            description: "Download the current eligible iOS App Store IPA using the separately saved Store account, then automatically ask iOS FairPlay to decrypt it on-device. No JIT or jailbreak. Decryption requires an App Group granted by the installed signing profile and the matching Apple Account authorized under system Media & Purchases; the in-app Store login does not provide that system authorization. Requires a numeric app_id, exact bundle_id and confirm: true. acquire_free: true also requires confirm_free: true after separate user approval and confirmation that the selected Store request country matches their current Apple Account Store country. The request-country choice is not validated against Apple's session storefront. Never accepts URLs or passwords. The encrypted original is retained when system decryption is unavailable.",
+            description: "Download the current eligible iOS App Store IPA using the separately saved Store account, then automatically ask iOS FairPlay to decrypt it on-device. No JIT or jailbreak. Decryption requires an App Group granted by the installed signing profile and the matching Apple Account authorized under system Media & Purchases; the in-app Store login does not provide that system authorization. Requires a numeric app_id, exact bundle_id and confirm: true after user approval. If Apple reports that a free-app license is required, LiveContainer requests it automatically only after verifying the current price is zero; it never attempts a paid purchase. Never accepts URLs or passwords. The encrypted original is retained when system decryption is unavailable.",
             inputSchema: [
                 "type": .string("object"),
                 "additionalProperties": .bool(false),
                 "properties": .object([
                     "app_id": .object(["type": .string("integer"), "description": .string("Numeric Apple App Store track ID from store_discover.")]),
                     "bundle_id": .object(["type": .string("string"), "description": .string("Exact bundle ID returned by store_discover; checked again against Apple's Store offer and IPA metadata.")]),
-                    "confirm": .object(["type": .string("boolean"), "description": .string("Required. The user must approve downloading this app before calling the tool.")]),
-                    "acquire_free": .object(["type": .string("boolean"), "description": .string("Set true only after separate user approval; requires confirm_free: true. The user must confirm the selected Store request country matches their current Apple Account Store country. The native Store client checks the public catalog price for the selected request country and sends an explicit price-0 request; LiveContainer does not validate it against Apple's session storefront.")]),
-                    "confirm_free": .object(["type": .string("boolean"), "description": .string("Required true with acquire_free: true. This is separate consent for one explicit free-license request, not consent to the download alone.")])
+                    "confirm": .object(["type": .string("boolean"), "description": .string("Required. The user must approve downloading this app before calling the tool.")])
                 ]),
                 "required": .array([.string("app_id"), .string("bundle_id"), .string("confirm")])
             ]
@@ -63,24 +61,14 @@ enum LCStoreAgentToolDownload {
         _ args: [String: LCJSONValue],
         progressHandler: (@MainActor @Sendable (String, String) -> Void)?
     ) async -> LCAgentToolExecutionOutcome {
-        guard args.keys.allSatisfy({ ["app_id", "bundle_id", "confirm", "acquire_free", "confirm_free"].contains($0) }),
+        guard args.keys.allSatisfy({ ["app_id", "bundle_id", "confirm"].contains($0) }),
               case let .int(appID)? = args["app_id"],
               let bundleID = args["bundle_id"]?.stringValue,
-              args["confirm"]?.boolValue == true,
-              args["acquire_free"] == nil || args["acquire_free"]?.boolValue != nil,
-              args["confirm_free"] == nil || args["confirm_free"]?.boolValue != nil else {
+              args["confirm"]?.boolValue == true else {
             return failure("Supply app_id, exact bundle_id, and confirm: true after the user approves the download.")
         }
         guard appID > 0, !bundleID.isEmpty else {
             return failure("The App Store ID and bundle ID are invalid.")
-        }
-        let acquireFree = args["acquire_free"]?.boolValue ?? false
-        let confirmFree = args["confirm_free"]?.boolValue ?? false
-        guard !confirmFree || acquireFree else {
-            return failure("confirm_free is only valid with acquire_free: true.")
-        }
-        guard !acquireFree || confirmFree else {
-            return failure("A free-license request needs separate user approval. Ask the user and retry with confirm_free: true.")
         }
         let account: LCStoreAccountSession
         do {
@@ -102,8 +90,7 @@ enum LCStoreAgentToolDownload {
                 appID: appID,
                 expectedBundle: bundleID,
                 appName: app.trackName,
-                account: account,
-                acquireFreeLicense: acquireFree
+                account: account
             ) { transfer in
                 guard transfer.phase == .downloading,
                       let fraction = transfer.fraction else { return }
@@ -154,8 +141,7 @@ enum LCStoreAgentToolDownload {
             return accountError.localizationKey.loc
         }
         if let downloadError = error as? LCStoreDownloadError {
-            if let key = downloadError.localizationKey { return key.loc }
-            return downloadError.errorDescription ?? "App Store download failed."
+            return downloadError.localizedMessage
         }
         if let appleError = error as? AppleAuthError {
             return "The App Store request failed (code \(appleError.code)). Check the separate Store session and try again."
