@@ -251,25 +251,16 @@ struct RefreshAllAppsIntent: AppIntent, LongRunningIntent, CancellableIntent {
 
         progress.completedUnitCount = 100
 
-        let refreshedCount = result.refreshedCount
-        let failedCount = result.failedCount
-        let seconds = max(1, Int(result.durationSeconds.rounded()))
-
-        if failedCount > 0 {
+        if result.failedCount > 0 {
             return .result(
                 dialog: IntentDialog(
-                    full: "Refreshed ^[\(refreshedCount) app](inflect: true), with ^[\(failedCount) failure](inflect: true).",
-                    supporting: "\(refreshedCount) refreshed, \(failedCount) failed"
+                    full: "Refresh finished with issues. Open LiveContainer to review.",
+                    supporting: "Refresh needs attention"
                 )
             )
         }
 
-        return .result(
-            dialog: IntentDialog(
-                full: "Refreshed ^[\(refreshedCount) app](inflect: true) in ^[\(seconds) second](inflect: true).",
-                supporting: "Refreshed ^[\(refreshedCount) app](inflect: true) (\(seconds)s)"
-            )
-        )
+        return .result(dialog: "All apps have been refreshed.")
     }
 }
 
