@@ -12,8 +12,7 @@ public struct TrustedPhoneNumber: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id
         case displayNumber = "display_number"
-        case smsDeliveryStatus = "sms_delivery_status"
-        case allowsTrustedDevice = "allows_trusted_device"
+        case smsDeliveryStatus = "sms_delivery_status", allowsTrustedDevice = "allows_trusted_device"
     }
 }
 
@@ -30,8 +29,8 @@ public struct Verification: Sendable {
                 code: @escaping @Sendable () async throws -> String) {
         self.method = method
         self.phoneNumberID = phoneNumberID
-        self.selectPhone = selectPhone
         self.recoverSMSDelivery = recoverSMSDelivery
+        self.selectPhone = selectPhone
         self.code = code
     }
 }

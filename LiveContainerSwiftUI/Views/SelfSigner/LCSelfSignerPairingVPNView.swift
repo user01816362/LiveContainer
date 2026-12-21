@@ -11,7 +11,6 @@ import UniformTypeIdentifiers
 /// WireGuard Loopback export, pairing file import, and Shortcuts automation guide.
 struct LCSelfSignerPairingVPNView: View {
     private let signerManager = LCSelfSignerManager.shared
-    private let pipController = LCSelfSignerPairingPiPController.shared
 
     @State private var isImportingPairingFile = false
     @State private var isConfirmingRemovePairing = false
@@ -94,8 +93,17 @@ struct LCSelfSignerPairingVPNView: View {
                     .foregroundStyle(.green)
             }
 
-            LabeledContent("Pairing") {
+            LabeledContent("Pairing Record") {
                 statusPill(pairingLabel(for: status.recordKind), color: status.isPaired ? .green : .orange)
+            }
+            LabeledContent("Last Device Verification") {
+                if let lastVerifiedAt = status.lastVerifiedAt {
+                    Text(lastVerifiedAt, style: .relative)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Not verified")
+                        .foregroundStyle(.secondary)
+                }
             }
             LabeledContent("Loopback") {
                 statusPill(loopbackLabel(for: status), color: status.loopbackActive ? .green : .secondary)
@@ -185,7 +193,7 @@ struct LCSelfSignerPairingVPNView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Device Pairing PIN")
                         .font(.headline)
-                    Text(pipController.isPiPActive ? "Floating PIN active over other apps" : "Enter this 6-digit PIN in Settings")
+                    Text(signerManager.pairingNotificationHint ?? "Use the pairing notification or enter this PIN in Settings.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -209,51 +217,23 @@ struct LCSelfSignerPairingVPNView: View {
 
             pinTilesView(signerManager.livePairingPIN)
                 .frame(maxWidth: .infinity)
-                .background {
-                    // Inline sample buffer host keeps AVPictureInPictureController ready on demand.
-                    LCSelfSignerPairingPiPHostView()
-                        .frame(width: 180, height: 72)
-                        .opacity(0.01)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
 
             VStack(alignment: .leading, spacing: 8) {
-                pairingStepRow(number: 1, text: "Tap below to float the PIN")
+                pairingStepRow(number: 1, text: "Use the notification PIN, or copy it from this screen")
                 pairingStepRow(number: 2, text: "Open Settings › Privacy & Security › Developer Mode")
-                pairingStepRow(number: 3, text: "Tap Pair with LiveContainer & enter the floating PIN")
+                pairingStepRow(number: 3, text: "Tap Pair with LiveContainer and enter the PIN")
             }
 
-            GlassEffectContainer(spacing: 10) {
-                VStack(spacing: 10) {
-                    Button {
-                        toggleFloatingPIN()
-                    } label: {
-                        LCGlassButtonLabel(
-                            title: pipController.isPiPActive ? "Hide Floating PIN" : "Float PIN Over Settings",
-                            systemImage: pipController.isPiPActive ? "pip.exit" : "pip.enter",
-                            prominent: true,
-                            fillsWidth: true,
-                            font: .headline
-                        )
-                    }
-                    .buttonStyle(.glassProminent)
-                    .tint(.blue)
-                    .controlSize(.large)
-
-                    Button(role: .destructive) {
-                        pipController.stopPiP()
-                        Task { await signerManager.cancelInAppPairing() }
-                    } label: {
-                        Text("Cancel Pairing")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.glass)
-                    .tint(.red)
-                    .controlSize(.large)
-                }
+            Button(role: .destructive) {
+                Task { await signerManager.cancelInAppPairing() }
+            } label: {
+                Text("Cancel Pairing")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
             }
+            .buttonStyle(.glass)
+            .tint(.red)
+            .controlSize(.large)
         }
         .padding(16)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -508,36 +488,6 @@ struct LCSelfSignerPairingVPNView: View {
         Task {
             try? await Task.sleep(for: .seconds(1.8))
             didCopyPIN = false
-        }
-    }
-
-    private func toggleFloatingPIN() {
-        errorMessage = nil
-        if pipController.isPiPSupported {
-            if pipController.isPiPActive {
-                pipController.stopPiP()
-                signerManager.activeResultBanner = LCResultBannerPayload(
-                    style: .success,
-                    title: "Floating PIN Hidden",
-                    detail: "Tap Float PIN Over Settings to display it again.",
-                    autoDismissAfter: .seconds(4.5)
-                )
-            } else {
-                pipController.startPiP()
-                signerManager.activeResultBanner = LCResultBannerPayload(
-                    style: .success,
-                    title: "Floating PIN Active",
-                    detail: "Switch to Settings › Privacy & Security › Developer Mode › Pair with LiveContainer.",
-                    autoDismissAfter: .seconds(4.5)
-                )
-            }
-        } else {
-            signerManager.activeResultBanner = LCResultBannerPayload(
-                style: .success,
-                title: "Ready to Pair",
-                detail: "Switch to Settings › Privacy & Security › Developer Mode › Pair with LiveContainer and enter the 6-digit PIN.",
-                autoDismissAfter: .seconds(4.5)
-            )
         }
     }
 

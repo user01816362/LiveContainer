@@ -11,6 +11,7 @@ struct LCStoreHubView: View {
     @State private var pickingRegion = false
     @State private var showingAccount = false
     @State private var downloadPromptApp: LCStoreCatalog.App?
+    @State private var freeLicenseApp: LCStoreCatalog.App?
     @State private var decryptIPA: URL?
     @State private var source: Source = .appStore
     @State private var query = ""
@@ -38,6 +39,7 @@ struct LCStoreHubView: View {
 
                 switch source {
                 case .testFlight:
+                    LCStoreTestFlightSection()
                     invitation
                 case .decrypt:
                     LCStoreDecryptView(installDecrypted: installDecrypted, initialIPA: decryptIPA)
@@ -92,13 +94,35 @@ struct LCStoreHubView: View {
                     startDownload(app, acquireFreeLicense: false)
                 }
                 Button("lc.store.download.acquireFree".loc) {
-                    startDownload(app, acquireFreeLicense: true)
+                    freeLicenseApp = app
                 }
                 Button("lc.store.cancel".loc, role: .cancel) { downloadPromptApp = nil }
             } message: { app in
                 Text("lc.store.download.confirmMessage %@ %@".localizeWithFormat(
-                    LCStoreRegionPicker.name(storeAccount.session?.countryCode ?? country),
+                    LCStoreRegionPicker.name(storeAccount.session?.requestCountryCode ?? country),
                     app.bundleId
+                ))
+            }
+            .onChange(of: downloads.licenseRequiredApp?.trackId) { _, _ in
+                guard let app = downloads.licenseRequiredApp else { return }
+                downloads.dismissLicensePrompt()
+                freeLicenseApp = app
+            }
+            .alert(
+                "lc.store.download.freeTitle %@".localizeWithFormat(freeLicenseApp?.trackName ?? ""),
+                isPresented: Binding(
+                    get: { freeLicenseApp != nil },
+                    set: { if !$0 { freeLicenseApp = nil } }
+                ),
+                presenting: freeLicenseApp
+            ) { app in
+                Button("lc.store.download.freeConfirm".loc) {
+                    startDownload(app, acquireFreeLicense: true)
+                }
+                Button("lc.store.cancel".loc, role: .cancel) {}
+            } message: { _ in
+                Text("lc.store.download.freeCountry %@".localizeWithFormat(
+                    LCStoreRegionPicker.name(storeAccount.session?.requestCountryCode ?? country)
                 ))
             }
             .alert("lc.store.openError".loc, isPresented: $openFailed) {
@@ -107,6 +131,13 @@ struct LCStoreHubView: View {
             .onChange(of: country) { _, _ in reset(submit: !query.isEmpty) }
             .onChange(of: query) { _, _ in reset() }
             .onChange(of: source) { _, _ in reset() }
+            .onChange(of: storeAccount.session?.accountID) { oldValue, newValue in
+                if oldValue != newValue {
+                    freeLicenseApp = nil
+                    downloadPromptApp = nil
+                    downloads.cancel()
+                }
+            }
             .task(id: searchID) { await load() }
         }
     }
@@ -142,6 +173,11 @@ struct LCStoreHubView: View {
                     Spacer()
                     Button("lc.store.cancel".loc, role: .cancel) { downloads.cancel() }
                         .font(.caption)
+                }
+                if downloads.stage == .validating {
+                    Text("lc.store.download.cancelAfterValidation".loc)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
         }

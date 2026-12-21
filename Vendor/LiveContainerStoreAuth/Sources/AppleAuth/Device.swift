@@ -2,6 +2,27 @@ import Foundation
 import Darwin
 import apple_auth
 
+private func createDeviceClient(_ config: inout aauth_client_config, state: Data?) throws -> OpaquePointer {
+    var native: OpaquePointer?
+    do {
+        if let state {
+            try state.withUnsafeBytes { bytes in
+                config.state = bytes.bindMemory(to: UInt8.self).baseAddress
+                config.state_size = bytes.count
+                defer { config.state = nil; config.state_size = 0 }
+                try checkClient(aauth_client_create(&config, &native))
+            }
+        } else {
+            try checkClient(aauth_client_create(&config, &native))
+        }
+        guard let native else { throw AppleAuthError("Device initialization returned no client") }
+        return native
+    } catch {
+        if let native { aauth_client_free(native) }
+        throw error
+    }
+}
+
 internal final class NativeStrings {
     private var values: [UnsafeMutablePointer<CChar>?] = []
     init(_ strings: [String?]) throws {
@@ -62,24 +83,32 @@ public final class Device: @unchecked Sendable {
         do {
             try withUnsafePointer(to: &options) { settings in
                 config.options = settings
-                try withUnsafePointer(to: &mac) { pointer in
-                    if macOSVersion != nil || macOSBuild != nil ||
-                       (platform != .iphone && (platform == .mac || model != nil)) {
-                        config.mac_device = pointer
+                try withUnsafePointer(to: &overrides) { headers in
+                    config.headers = headers
+                    var modelPlatform = platform
+                    let hasSavedIdentity = state != nil || directory.map {
+                        FileManager.default.fileExists(atPath: $0.appendingPathComponent("identity.json").path)
+                    } == true
+                    if platform == .automatic && model != nil && hasSavedIdentity {
+                        let probe = try createDeviceClient(&config, state: state)
+                        defer { aauth_client_free(probe) }
+                        var resolved = AAUTH_DEVICE_AUTOMATIC
+                        try checkClient(aauth_client_device_platform(probe, &resolved))
+                        guard let actual = DevicePlatform(rawValue: Int32(resolved.rawValue)) else {
+                            throw AppleAuthError("Invalid saved device platform")
+                        }
+                        modelPlatform = actual
                     }
-                    try withUnsafePointer(to: &iphone) { phone in
-                        config.iphone_device = phone
-                        try withUnsafePointer(to: &overrides) { headers in
-                            config.headers = headers
-                            if let state {
-                                try state.withUnsafeBytes { bytes in
-                                    config.state = bytes.bindMemory(to: UInt8.self).baseAddress
-                                    config.state_size = bytes.count
-                                    try checkClient(aauth_client_create(&config, &native))
-                                }
-                            } else {
-                                try checkClient(aauth_client_create(&config, &native))
-                            }
+                    mac.model = modelPlatform == .iphone ? nil : strings[1]
+                    iphone.model = modelPlatform == .iphone ? strings[1] : nil
+                    try withUnsafePointer(to: &mac) { pointer in
+                        if macOSVersion != nil || macOSBuild != nil ||
+                           (modelPlatform != .iphone && (platform == .mac || model != nil)) {
+                            config.mac_device = pointer
+                        }
+                        try withUnsafePointer(to: &iphone) { phone in
+                            config.iphone_device = phone
+                            native = try createDeviceClient(&config, state: state)
                         }
                     }
                 }
@@ -102,14 +131,19 @@ public final class Device: @unchecked Sendable {
         bridge.close()
     }
 
-    public static func open(directory: URL, transport: HTTPTransport? = nil,
+    public static func open(directory: URL, model: String? = nil,
+                            macOSVersion: String? = nil, macOSBuild: String? = nil,
+                            iOSVersion: String? = nil, iOSBuild: String? = nil,
+                            transport: HTTPTransport? = nil,
                             userAgent: String? = nil, clientInfo: String? = nil, headers: [String: String] = [:],
                             encryptionKey: Data? = nil,
                             clock: @escaping @Sendable () -> Date = { Date() }) throws -> Device {
         guard FileManager.default.fileExists(atPath: directory.appendingPathComponent("identity.json").path) else {
             throw AppleAuthError("No saved device in this directory")
         }
-        return try Device(directory: directory, platform: .automatic, transport: transport,
+        return try Device(directory: directory, platform: .automatic, model: model,
+                          macOSVersion: macOSVersion, macOSBuild: macOSBuild,
+                          iOSVersion: iOSVersion, iOSBuild: iOSBuild, transport: transport,
                           userAgent: userAgent, clientInfo: clientInfo, headers: headers,
                           encryptionKey: encryptionKey, clock: clock)
     }
@@ -171,10 +205,14 @@ public final class Device: @unchecked Sendable {
                 phone_number_id: verification?.phoneNumberID ?? 0,
                 code: verification == nil ? nil : codeCallback,
                 select_phone: verification?.selectPhone == nil ? nil : phoneCallback,
-                context: Unmanaged.passUnretained(self.bridge).toOpaque(),
-                recover_sms_delivery: verification?.recoverSMSDelivery == true ? 1 : 0)
+                context: Unmanaged.passUnretained(self.bridge).toOpaque())
             var session: OpaquePointer?
-            try checkClient(aauth_client_login(self.handle, email, password, &options, &session))
+            if verification?.recoverSMSDelivery == true {
+                try checkClient(aauth_client_login_ex(self.handle, email, password, &options,
+                    UInt32(AAUTH_LOGIN_RECOVER_SMS_DELIVERY), &session))
+            } else {
+                try checkClient(aauth_client_login(self.handle, email, password, &options, &session))
+            }
             guard let session else { throw AppleAuthError("Login returned no session") }
             defer { aauth_account_session_free(session) }
             try self.bridge.activeOperation().checkCancellation()

@@ -623,12 +623,17 @@ extension LCSelfSignerManager {
 
     // MARK: - Local Notifications (Expiry Reminders & Pairing PIN)
 
-    internal func requestNotificationPermissionBestEffort() async {
+    @discardableResult
+    internal func requestNotificationPermissionBestEffort() async -> Bool {
         let center = UNUserNotificationCenter.current()
-        let current = await center.notificationSettings()
+        var current = await center.notificationSettings()
         if current.authorizationStatus == .notDetermined {
             _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+            current = await center.notificationSettings()
         }
+        return current.authorizationStatus == .authorized
+            || current.authorizationStatus == .provisional
+            || current.authorizationStatus == .ephemeral
     }
 
     private static func formatPairingPIN(_ pin: String) -> String {
@@ -640,6 +645,10 @@ extension LCSelfSignerManager {
     }
 
     internal func postPairingPINNotification(pin: String) {
+        #if canImport(UIKit)
+        guard UIApplication.shared.applicationState == .background else { return }
+        #endif
+
         let formattedPIN = Self.formatPairingPIN(pin)
         let content = UNMutableNotificationContent()
         content.title = "Pairing Code"
@@ -653,7 +662,10 @@ extension LCSelfSignerManager {
             content: content,
             trigger: nil
         )
-        UNUserNotificationCenter.current().add(request)
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [Self.pairingPINNotificationID])
+        center.removeDeliveredNotifications(withIdentifiers: [Self.pairingPINNotificationID])
+        center.add(request)
     }
 
     internal func postPairingCompleteNotificationIfBackgrounded() {

@@ -33154,13 +33154,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "يفك تشفير ملف IPA محلي على هذا الجهاز باستخدام اعتماد FairPlay من 16 بايت تستورده. يمكنك تنزيل تطبيقات App Store من قسم App Store بحساب منفصل، لكن تسجيل الدخول لا يوفر اعتماد فك التشفير المطلوب. لا تحتاج هذه الخطوات إلى جيلبريك أو جهاز Mac."
+            "value" : "يفك تشفير ملف IPA محلي على هذا الجهاز باستخدام اعتماد FairPlay من 16 بايت تستورده. يستخدم تنزيل App Store حساباً منفصلاً، ولا يوفر تسجيل الدخول هذا الاعتماد. لا يستطيع LiveContainer إنشاءه، لكن فك تشفير الملف نفسه لا يحتاج إلى جيلبريك أو جهاز Mac."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Decrypts a local IPA on this device using an imported 16-byte FairPlay credential. App Store downloads are available in the App Store section through a separate account; Store sign-in does not provide the decryption credential. No jailbreak or Mac is required."
+            "value" : "Decrypts a local IPA on this device using an imported 16-byte FairPlay credential. App Store downloads use a separate account, and that sign-in does not provide the credential. LiveContainer cannot mint it; the file decryption itself needs no jailbreak or Mac."
           }
         }
       }
@@ -33495,6 +33495,134 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Sign in to Self-Signer, then choose the decrypted IPA from Documents/Decrypted to install it."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.queuedInstall" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تثبيت IPA معلّق"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Queued IPA install"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.queuedNeedsSignIn" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "سجّل الدخول إلى Self-Signer أولاً. سيبقى ملف IPA محفوظاً داخل LiveContainer."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign in to Self-Signer first. The IPA stays saved in LiveContainer."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.queuedNeedsDevice" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "أكمل اقتران الجهاز وتأكد من توفر الجهاز المقترن قبل متابعة التثبيت."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Complete device pairing and make sure the paired device is available before resuming."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.queuedReady" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "الملف جاهز. اضغط متابعة عندما تريد بدء التوقيع والتثبيت."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The IPA is ready. Resume when you want to start signing and installation."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.queuedInstalling" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "جارٍ توقيع التطبيق وتثبيته على الجهاز المقترن."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Signing the IPA and installing it on the paired device."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.resumeDeviceInstall" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "متابعة التوقيع والتثبيت"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resume signing and install"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.cancelQueuedInstall" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "مسح التثبيت المعلّق"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear queued install"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.queuedIPAUnavailable" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ملف IPA المعلّق لم يعد متاحاً. نزّل التطبيق أو فك تشفير الملف مرة أخرى."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The queued IPA is no longer available. Download the app or decrypt the IPA again."
           }
         }
       }
@@ -33920,13 +34048,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "فشل الحفظ في سلسلة المفاتيح (%@)."
+            "value" : "تعذّر حفظ بيانات اعتماد FairPlay في سلسلة المفاتيح."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keychain save failed (%@)."
+            "value" : "Could not save the FairPlay credential to Keychain."
           }
         }
       }
@@ -33936,13 +34064,29 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "فشلت القراءة من سلسلة المفاتيح (%@)."
+            "value" : "تعذّرت قراءة بيانات اعتماد FairPlay من سلسلة المفاتيح."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keychain read failed (%@)."
+            "value" : "Could not read the FairPlay credential from Keychain."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.keychainDelete" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تعذّرت إزالة بيانات اعتماد FairPlay من سلسلة المفاتيح."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Could not remove the FairPlay credential from Keychain."
           }
         }
       }
@@ -34096,13 +34240,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "اختر البلد المرتبط حاليًا بحساب App Store. لن يغيّر ذلك منطقة حساب Apple."
+            "value" : "اختر بلد طلبات المتجر. لا يستطيع LiveContainer التحقق من مطابقته لواجهة متجر حساب Apple المسجّل. ولا يغيّر ذلك منطقة حساب Apple."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Choose the country already used by this App Store account. This does not change your Apple Account region."
+            "value" : "Choose the Store request country. LiveContainer cannot verify that it matches the signed-in Apple Account storefront. This does not change your Apple Account region."
           }
         }
       }
@@ -34112,13 +34256,61 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "تُستخدم جلسة App Store المنفصلة هذه للتنزيلات المؤهلة. البلد إعداد للطلبات ولا يغيّر منطقة حساب Apple أو حقوق الشراء. تُستخدم كلمة المرور لتسجيل الدخول فقط ولا تُحفَظ."
+            "value" : "تُستخدم جلسة App Store المنفصلة هذه للتنزيلات المؤهلة. البلد إعداد للطلبات ولا يتحقق LiveContainer من مطابقته لواجهة المتجر في الجلسة. تحقّق من مطابقته لبلد متجر حساب Apple قبل طلب ترخيص مجاني. لا يغيّر ذلك منطقة الحساب أو حقوق الشراء. تُستخدم كلمة المرور لتسجيل الدخول فقط ولا تُحفَظ."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This separate App Store session is used for eligible downloads. The country is a request setting; it does not change your Apple Account region or purchase rights. Your password is used only for sign-in and is not saved."
+            "value" : "This separate App Store session is used for eligible downloads. The country is a request setting and LiveContainer does not verify it against the session storefront. Confirm it matches your Apple Account's current Store country before requesting a free license. It does not change your account region or purchase rights. Your password is used only for sign-in and is not saved."
+          }
+        }
+      }
+    },
+    "lc.store.account.legalHeader" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "التراخيص"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Licenses"
+          }
+        }
+      }
+    },
+    "lc.store.account.openSourceLicenses" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تراخيص البرامج مفتوحة المصدر"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open-source licenses"
+          }
+        }
+      }
+    },
+    "lc.store.account.licensesUnavailable" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تعذّر تحميل إشعارات التراخيص المضمّنة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The bundled license notices could not be loaded."
           }
         }
       }
@@ -34240,13 +34432,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "أدخل رمز التحقق المكوّن من ستة أرقام الذي أرسلته Apple إلى جهاز أو هاتف موثوق."
+            "value" : "أدخل رمز Apple المكوّن من ستة أرقام الذي تحصل عليه من جهاز أو هاتف موثوق. يتطلب اختيار رقم SMS أو استرداد الإرسال مسارًا غير متاح في تسجيل الدخول هذا."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enter the six-digit code Apple sent to a trusted device or phone."
+            "value" : "Enter the six-digit Apple code you receive on a trusted device or phone. This sign-in flow cannot select an SMS number or request SMS recovery."
           }
         }
       }
@@ -34416,13 +34608,285 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "سيستخدم ذلك جلسة المتجر المسجّل بها وبلد الطلبات %@ للتطبيق %@. لن يغيّر منطقة حساب Apple. ظهور التطبيق لا يؤكد حقوق الشراء. خيار الترخيص المجاني يتوقف إذا لم يكن السعر صفرًا ولا يحاول شراء تطبيق مدفوع."
+            "value" : "سيستخدم ذلك جلسة المتجر المسجّل بها وبلد الطلبات %@ للتطبيق %@. لن يغيّر منطقة حساب Apple. ظهور التطبيق لا يؤكد حقوق الشراء. قبل طلب ترخيص مجاني، تحقّق من أن بلد الطلبات يطابق بلد المتجر الحالي للحساب. يفحص LiveContainer السعر العام في بلد الطلبات ويرسل طلب ترخيص بسعر صفر فقط؛ ولا يستدعي مسار شراء مدفوع."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This uses the signed-in Store session and the %@ request country for %@. It does not change your Apple Account region. Catalog visibility does not confirm purchase rights. Free-license acquisition stops unless the current price is exactly zero; no paid purchase is attempted."
+            "value" : "This uses the signed-in Store session and the %@ request country for %@. It does not change your Apple Account region. Catalog visibility does not confirm purchase rights. Before requesting a free license, confirm the request country matches your account's current Store country. LiveContainer checks the public price for the selected request country and sends only a price-0 license request; it does not invoke the paid-purchase operation."
+          }
+        }
+      }
+    },
+    "lc.store.beta.code" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verification code"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "رمز التحقق"
+          }
+        }
+      }
+    },
+    "lc.store.beta.verify" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verify"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تحقق"
+          }
+        }
+      }
+    },
+    "lc.store.beta.refresh" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh joined betas"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تحديث التطبيقات التجريبية المشترك فيها"
+          }
+        }
+      }
+    },
+    "lc.store.beta.signOut" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign out of TestFlight"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تسجيل الخروج من TestFlight"
+          }
+        }
+      }
+    },
+    "lc.store.beta.apple" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple Account"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "حساب Apple"
+          }
+        }
+      }
+    },
+    "lc.store.beta.password" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Password"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "كلمة السر"
+          }
+        }
+      }
+    },
+    "lc.store.beta.login" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sign in to TestFlight"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تسجيل الدخول إلى TestFlight"
+          }
+        }
+      }
+    },
+    "lc.store.beta.account" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TestFlight account"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "حساب TestFlight"
+          }
+        }
+      }
+    },
+    "lc.store.beta.hint" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TestFlight uses a separate sign-in. After accepting an invitation in TestFlight, refresh your joined betas."
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يستخدم TestFlight تسجيل دخول منفصلًا. بعد قبول دعوة في TestFlight، حدّث قائمة التطبيقات التجريبية."
+          }
+        }
+      }
+    },
+    "lc.store.beta.saved" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved beta"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "النسخة التجريبية المحفوظة"
+          }
+        }
+      }
+    },
+    "lc.store.beta.path" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved in Documents/Store/TestFlight. The archive may be encrypted and contain account information."
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تم الحفظ في Documents/Store/TestFlight. قد يكون الملف مشفرًا ويحتوي على معلومات الحساب."
+          }
+        }
+      }
+    },
+    "lc.store.beta.joined" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Joined betas"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "التطبيقات التجريبية المشترك فيها"
+          }
+        }
+      }
+    },
+    "lc.store.beta.empty" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No joined apps were returned for this account."
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "لم تظهر تطبيقات تجريبية لهذا الحساب."
+          }
+        }
+      }
+    },
+    "lc.store.beta.download" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download the latest available beta"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تنزيل أحدث نسخة تجريبية متاحة"
+          }
+        }
+      }
+    },
+    "lc.store.download.freeTitle %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Request a free license for %@?"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "طلب ترخيص مجاني لتطبيق %@؟"
+          }
+        }
+      }
+    },
+    "lc.store.download.freeConfirm" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Confirm country and request license"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تأكيد البلد وطلب الترخيص"
+          }
+        }
+      }
+    },
+    "lc.store.download.freeCountry %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continue only if %@ is your Apple Account’s Store country. LiveContainer cannot verify the match. It checks the listed price and requests a license only at zero. Apple decides whether to grant it."
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تابع فقط إذا كان بلد متجر حساب Apple هو %@. لا يستطيع LiveContainer التحقق من التطابق. يتحقق من السعر المعروض ويطلب الترخيص فقط إذا كان السعر صفرًا. تقرر Apple منح الترخيص."
           }
         }
       }
@@ -34432,13 +34896,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "الحصول على ترخيص التطبيق المجاني وتنزيله"
+            "value" : "جرّب طلب الترخيص المجاني ثم التنزيل"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Acquire the free license and download"
+            "value" : "Try free-license acquisition and download"
           }
         }
       }
@@ -34471,6 +34935,22 @@
             "stringUnit": {
               "state": "translated",
               "value": "جارٍ التحقق من ملف IPA وتجهيزه…"
+            }
+          }
+        }
+      },
+      "lc.store.download.cancelAfterValidation": {
+        "localizations": {
+          "en": {
+            "stringUnit": {
+              "state": "translated",
+              "value": "Cancel is requested now, but AppleAuth finishes validating the received package before LiveContainer discards it."
+            }
+          },
+          "ar": {
+            "stringUnit": {
+              "state": "translated",
+              "value": "تم طلب الإلغاء، لكن AppleAuth يُكمل التحقق من الحزمة المستلمة قبل أن يتخلّص منها LiveContainer."
             }
           }
         }
@@ -34555,7 +35035,7 @@
         }
       }
     },
-    "lc.store.download.accountCountry" : {
+    "lc.store.download.requestCountry" : {
       "localizations" : {
         "ar" : {
           "stringUnit" : {
@@ -34711,6 +35191,102 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Open Decrypt"
+          }
+        }
+      }
+    },
+    "lc.store.download.result" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "نتيجة التنزيل"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download result"
+          }
+        }
+      }
+    },
+    "lc.store.download.decryptCancelled" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "أُلغي فك التشفير. ما زالت النسخة الأصلية المشفّرة محفوظة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Decryption was canceled. The encrypted original is still saved."
+          }
+        }
+      }
+    },
+    "lc.store.download.licenseRequired" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يتطلب Apple ترخيصًا لهذا التطبيق. يمكنك طلب ترخيص مجاني منفصل إذا أكدت Apple أن سعره صفر."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple requires a license for this app. You can make a separate free-license request if Apple confirms its price is zero."
+          }
+        }
+      }
+    },
+    "lc.store.download.licenseRequiredTitle %@" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يتطلب %@ ترخيص App Store"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ requires an App Store license"
+          }
+        }
+      }
+    },
+    "lc.store.download.acquireFreeRetry" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "طلب الترخيص المجاني وإعادة المحاولة"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Acquire free license and retry"
+          }
+        }
+      }
+    },
+    "lc.store.download.licenseRequiredMessage" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يتطلب هذا التطبيق ترخيصًا. يمكنك طلب ترخيص مجاني منفصل. يفحص LiveContainer السعر العام في بلد الطلبات المحدد ويرسل طلبًا بسعر صفر فقط؛ ولا يستدعي مسار شراء مدفوع. لا يستطيع التحقق من أن بلد الطلبات يطابق واجهة المتجر في الجلسة، لذا تابع فقط إذا أكدت أن البلد يطابق بلد متجر حساب Apple الحالي. Apple هي التي تحدد نتيجة الطلب."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple requires a license. You can make a separate free-license request. LiveContainer checks the public price in the selected request country and sends a price-0 request only; it does not invoke the paid-purchase operation. LiveContainer cannot verify that the request country matches the session storefront, so continue only if you confirm it matches your Apple Account's current Store country. Apple's response determines the result."
           }
         }
       }

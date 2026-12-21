@@ -35,7 +35,7 @@ extension LCSelfSignerManager {
         }
         guard !deviceToolsStatus.isSimulatingLocation else {
             let error = LCSelfSignerError.pairingFailed(
-                "Stop active Location Simulation before starting device pairing so the loopback tunnel and PiP session do not conflict."
+                "Stop active Location Simulation before starting device pairing so the loopback tunnel and pairing session do not conflict."
             )
             handleOperationError(error)
             throw error
@@ -50,9 +50,13 @@ extension LCSelfSignerManager {
             isPairingInProgress = false
             livePairingPIN = nil
             pairingStageMessage = nil
+            pairingNotificationHint = nil
         }
 
-        await requestNotificationPermissionBestEffort()
+        let notificationsEnabled = await requestNotificationPermissionBestEffort()
+        if !notificationsEnabled {
+            pairingNotificationHint = "Notifications are off. Copy the PIN before switching to Settings."
+        }
 
         do {
             let result = try await LCSelfSignerDeviceBridge.shared.startInAppPairing(
@@ -61,9 +65,6 @@ extension LCSelfSignerManager {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.pairingStageMessage = status
-                        if status.hasPrefix("Visible in Settings") {
-                            LCSelfSignerPairingPiPController.shared.prepareForPairing()
-                        }
                     }
                 }
             ) { [weak self] pin in
@@ -71,7 +72,6 @@ extension LCSelfSignerManager {
                     guard let self else { return }
                     self.livePairingPIN = pin
                     self.pairingStageMessage = "Enter PIN \(pin) in Settings"
-                    LCSelfSignerPairingPiPController.shared.showPIN(pin)
                     self.postPairingPINNotification(pin: pin)
                 }
             }
@@ -94,7 +94,7 @@ extension LCSelfSignerManager {
             updated.lastVerifiedAt = Date()
             pairingStatus = updated
 
-            LCSelfSignerPairingPiPController.shared.showPairedSuccess()
+            clearPairingPINNotifications()
             postPairingCompleteNotificationIfBackgrounded()
 
             startWireGuardIfNeeded()
@@ -110,7 +110,6 @@ extension LCSelfSignerManager {
                 autoDismissAfter: .seconds(4.5)
             )
         } catch {
-            LCSelfSignerPairingPiPController.shared.stopPiP()
             clearPairingPINNotifications()
             handleOperationError(error)
             throw error
@@ -119,11 +118,11 @@ extension LCSelfSignerManager {
 
     func cancelInAppPairing() async {
         await LCSelfSignerDeviceBridge.shared.cancelInAppPairing()
-        LCSelfSignerPairingPiPController.shared.stopPiP()
         clearPairingPINNotifications()
         isPairingInProgress = false
         livePairingPIN = nil
         pairingStageMessage = nil
+        pairingNotificationHint = nil
     }
 
     /// Non-destructive pairing file importer: validates the file before persisting
@@ -168,8 +167,18 @@ extension LCSelfSignerManager {
             }
         }
 
+        // A newly imported record may belong to a different device or advertise
+        // a different dynamic port. Discard cached identity/port hints and let
+        // the imported Keychain records repopulate what they can. Import checks
+        // structure only; it does not verify that the device is reachable.
+        var importedStatus = pairingStatus
+        importedStatus.deviceUDID = nil
+        importedStatus.deviceName = nil
+        importedStatus.deviceModel = nil
+        importedStatus.cachedRPPairingPort = nil
+        importedStatus.lastVerifiedAt = nil
+        pairingStatus = importedStatus
         reloadPairingStatusFromKeychain()
-        pairingStatus.lastVerifiedAt = Date()
         startWireGuardIfNeeded()
         persistSnapshot()
         lastError = nil

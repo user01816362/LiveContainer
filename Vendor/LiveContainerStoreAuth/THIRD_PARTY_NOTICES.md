@@ -1,7 +1,14 @@
 # Third-party notices
 
+The bundled copy of this file and the license texts are available in Discover
+→ App Store account → Open-source licenses.
+
 The GrandSlam SRP implementation was adapted from a C++ port of blacktop/ipsw
 and ipatool. Its upstream license is retained below.
+GrandSlam/SMS, Mac Store and TestFlight compatibility changes were adapted from
+Re13orn/IPA-Decrypt's MIT-licensed AppleAuth snapshot and `apple-auth-login.patch`
+at `fef2e6c` (upstream AppleAuth baseline `98c862f7`). The snapshot retains this
+project's MIT license. SMS recovery and the C ABI were adapted for this SDK.
 The ADI implementation includes recovered protocol formulas and fixed algorithm
 parameters. Upstream's optional host curl transport embeds Apple's public Root
 CA and Root CA G3 as supplemental trust anchors. That host transport is not
@@ -20,6 +27,12 @@ license texts are provided in `Licenses/`:
 
 The iOS build uses Apple's CoreFoundation property-list support and does not
 link libcurl or libplist. TestFlight networking is not exposed by LiveContainer.
+
+LiveContainer's app-local FairPlay decryptor is derived from Re13orn/IPA-Decrypt
+revision `036c51bbcfa12eca2f9b394339ed57fdc860085b`, which credits
+EthanArbuckle/fairplay-decrypt. Its GPL-3.0-only license text and adaptation
+notice are bundled under `Resources/OpenSourceLicenses/` and shown in Discover
+→ App Store account → Open-source licenses.
 
 ## ipsw / ipatool
 

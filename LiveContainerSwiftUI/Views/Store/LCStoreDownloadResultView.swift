@@ -12,8 +12,8 @@ struct LCStoreDownloadResultView: View {
                 Section {
                     LabeledContent("lc.store.download.app".loc, value: result.appName)
                     LabeledContent("lc.store.download.bundle".loc, value: result.bundleIdentifier)
-                    LabeledContent("lc.store.download.accountCountry".loc) {
-                        Text("\(LCStoreRegionPicker.flag(result.accountCountry)) \(LCStoreRegionPicker.name(result.accountCountry))")
+                    LabeledContent("lc.store.download.requestCountry".loc) {
+                        Text("\(LCStoreRegionPicker.flag(result.requestCountryCode)) \(LCStoreRegionPicker.name(result.requestCountryCode))")
                     }
                     LabeledContent("lc.store.download.size".loc, value: ByteCountFormatter.string(fromByteCount: Int64(clamping: result.byteCount), countStyle: .file))
                 }
@@ -53,6 +53,13 @@ struct LCStoreDownloadResultView: View {
                             openDecrypt(result.encryptedIPA)
                             dismiss()
                         }
+                    case .cancelled:
+                        Text("lc.store.download.decryptCancelled".loc)
+                            .foregroundStyle(.secondary)
+                        Button("lc.store.download.openDecrypt".loc, systemImage: "lock.open") {
+                            openDecrypt(result.encryptedIPA)
+                            dismiss()
+                        }
                     case .failed(let message):
                         Text("lc.store.download.decryptFailed %@".localizeWithFormat(
                             message.hasPrefix("lc.store.") ? message.loc : message
@@ -67,7 +74,7 @@ struct LCStoreDownloadResultView: View {
                     Text("lc.store.download.preservedOriginal".loc)
                 }
             }
-            .navigationTitle("lc.store.download.complete".loc)
+            .navigationTitle("lc.store.download.result".loc)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("lc.common.done".loc) { dismiss() }

@@ -53,11 +53,18 @@ struct AppReplaceOption : Hashable, Sendable {
     var isDowngrade: Bool = false
 }
 
+private enum LCStoreHandoff {
+    case importIPA(LCStoreHubView.Destination)
+    case decryptedIPA(URL, LCStoreHubView.Destination)
+}
+
 struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     @State var didAppear = false
     // ipa choosing stuff
     @State private var showingStore = false
-    @State private var storeDestination: LCStoreHubView.Destination?
+    @State private var storeHandoff: LCStoreHandoff?
+    @State private var queuedStoreDeviceIPAURL: URL?
+    @State private var isInstallingQueuedStoreIPA = false
     @State var choosingIPA = false
     @State var choosingIPAForEdit = false
     @State var choosingIPAForSideload = false
@@ -331,11 +338,52 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     }
 
     private func finishStoreSelection() {
-        defer { storeDestination = nil }
-        guard sharedModel.multiLCStatus != 2, let storeDestination else { return }
-        switch storeDestination {
-        case .guest: choosingIPA = true
-        case .device: startDeviceImport()
+        let handoff = storeHandoff
+        storeHandoff = nil
+        guard sharedModel.multiLCStatus != 2, let handoff else { return }
+        switch handoff {
+        case .importIPA(.guest):
+            choosingIPA = true
+        case .importIPA(.device):
+            startDeviceImport()
+        case .decryptedIPA(let url, .guest):
+            Task { await startInstallApp(url, forceEdit: false, deleteSourceOnFinish: false) }
+        case .decryptedIPA(let url, .device):
+            queuedStoreDeviceIPAURL = url
+            signerManager.activeHubSection = .overview
+            signerManager.isHubPresented = true
+            if signerManager.activeAccount != nil && signerManager.canRunDeviceTunnelOperation {
+                resumeQueuedStoreDeviceIPA()
+            }
+        }
+    }
+
+    @MainActor
+    private func resumeQueuedStoreDeviceIPA() {
+        guard signerManager.activeAccount != nil,
+              !isInstallingQueuedStoreIPA,
+              signerManager.canRunDeviceTunnelOperation,
+              let url = queuedStoreDeviceIPAURL else { return }
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values?.isRegularFile == true, values?.isSymbolicLink != true else {
+            queuedStoreDeviceIPAURL = nil
+            signerManager.lastError = "lc.store.decrypt.queuedIPAUnavailable".loc
+            return
+        }
+
+        signerManager.activeHubSection = .overview
+        signerManager.isHubPresented = true
+        isInstallingQueuedStoreIPA = true
+        Task { @MainActor in
+            defer { isInstallingQueuedStoreIPA = false }
+            do {
+                _ = try await signerManager.sideloadIPA(from: url)
+                if queuedStoreDeviceIPAURL == url {
+                    queuedStoreDeviceIPAURL = nil
+                }
+            } catch {
+                // Keep the queued file available for an explicit retry.
+            }
         }
     }
 
@@ -654,34 +702,21 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             }
             .sheet(isPresented: $showingStore, onDismiss: finishStoreSelection) {
                 LCStoreHubView { destination in
-                    storeDestination = destination
+                    storeHandoff = .importIPA(destination)
                     showingStore = false
                 } installDecrypted: { url, destination in
+                    storeHandoff = .decryptedIPA(url, destination)
                     showingStore = false
-                    switch destination {
-                    case .guest:
-                        Task { await startInstallApp(url, forceEdit: false) }
-                    case .device:
-                        if signerManager.activeAccount == nil {
-                            openSelfSignerHub()
-                            signerManager.lastError = "lc.store.decrypt.signInThenChoose".loc
-                        } else {
-                            Task {
-                                signerManager.activeHubSection = .overview
-                                signerManager.isHubPresented = true
-                                do {
-                                    _ = try await signerManager.sideloadIPA(from: url)
-                                } catch {
-                                    // Error is scrubbed and recorded by LCSelfSignerManager.handleOperationError(_:).
-                                }
-                            }
-                        }
-                    }
                 }
                 .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: hubPresentedBinding) {
-                LCSelfSignerHubView()
+                LCSelfSignerHubView(
+                    queuedStoreIPAURL: queuedStoreDeviceIPAURL,
+                    isInstallingQueuedStoreIPA: isInstallingQueuedStoreIPA,
+                    resumeQueuedStoreIPA: resumeQueuedStoreDeviceIPA,
+                    cancelQueuedStoreIPA: { queuedStoreDeviceIPAURL = nil }
+                )
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }

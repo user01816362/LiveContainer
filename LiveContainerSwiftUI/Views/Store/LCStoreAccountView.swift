@@ -179,7 +179,7 @@ struct LCStoreAccountView: View {
                     Section {
                         LabeledContent("lc.store.account.signedIn".loc, value: session.accountIdentifier)
                         LabeledContent("lc.store.account.country".loc) {
-                            Text("\(LCStoreRegionPicker.flag(session.countryCode)) \(LCStoreRegionPicker.name(session.countryCode))")
+                            Text("\(LCStoreRegionPicker.flag(session.requestCountryCode)) \(LCStoreRegionPicker.name(session.requestCountryCode))")
                         }
                         LabeledContent("lc.store.account.storefront".loc, value: session.storefront)
                     } footer: {
@@ -257,6 +257,12 @@ struct LCStoreAccountView: View {
                     }
                 }
 
+                Section("lc.store.account.legalHeader".loc) {
+                    NavigationLink("lc.store.account.openSourceLicenses".loc) {
+                        LCStoreLicenseNoticesView()
+                    }
+                }
+
                 if let error = controller.errorText {
                     Section { Text(error).foregroundStyle(.red) }
                 }
@@ -284,5 +290,37 @@ struct LCStoreAccountView: View {
                 controller.cancelSignIn()
             }
         }
+    }
+}
+
+private struct LCStoreLicenseNoticesView: View {
+    @State private var notices: String?
+    @State private var loaded = false
+
+    var body: some View {
+        ScrollView {
+            if let notices {
+                Text(notices)
+                    .font(.system(.footnote, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            } else if loaded {
+                Text("lc.store.account.licensesUnavailable".loc)
+                    .padding()
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 120)
+            }
+        }
+        .task {
+            guard !loaded else { return }
+            notices = await Task.detached(priority: .utility) {
+                AppleAuthLicenseNotices.bundledText()
+            }.value
+            loaded = true
+        }
+        .navigationTitle("lc.store.account.openSourceLicenses".loc)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

@@ -8,6 +8,7 @@ final class LCStoreDownloadController: ObservableObject {
     @Published private(set) var stage: LCStoreDownloadStage = .downloading
     @Published private(set) var errorText: String?
     @Published var result: LCStoreDownloadResult?
+    @Published private(set) var licenseRequiredApp: LCStoreCatalog.App?
 
     private var downloadTask: Task<Void, Never>?
 
@@ -22,6 +23,7 @@ final class LCStoreDownloadController: ObservableObject {
         stage = .downloading
         errorText = nil
         result = nil
+        licenseRequiredApp = nil
 
         downloadTask = Task { [weak self] in
             guard let controller = self else { return }
@@ -45,7 +47,16 @@ final class LCStoreDownloadController: ObservableObject {
             } catch is CancellationError {
                 controller.errorText = nil
             } catch {
-                controller.errorText = error.localizedDescription
+                if Task.isCancelled {
+                    controller.errorText = nil
+                } else if let downloadError = error as? LCStoreDownloadError {
+                    controller.errorText = downloadError.localizationKey?.loc ?? downloadError.localizedDescription
+                    if case .licenseRequired = downloadError, !acquireFreeLicense {
+                        controller.licenseRequiredApp = app
+                    }
+                } else {
+                    controller.errorText = error.localizedDescription
+                }
             }
             controller.isDownloading = false
             controller.downloadTask = nil
@@ -54,5 +65,10 @@ final class LCStoreDownloadController: ObservableObject {
 
     func cancel() {
         downloadTask?.cancel()
+        licenseRequiredApp = nil
+    }
+
+    func dismissLicensePrompt() {
+        licenseRequiredApp = nil
     }
 }

@@ -59,6 +59,7 @@ final class LCSelfSignerManager {
     var isPairingInProgress: Bool = false
     var livePairingPIN: String?
     var pairingStageMessage: String?
+    var pairingNotificationHint: String?
 
     // MARK: - Computed Properties
 
@@ -259,10 +260,7 @@ final class LCSelfSignerManager {
         bootstrapStateIfNeeded()
         autoSyncHostCertificateFromLocalKeychainIfNeeded()
         reloadPairingStatusFromKeychain()
-        if !isPairingInProgress {
-            clearPairingPINNotifications()
-            LCSelfSignerPairingPiPController.shared.stopPiP()
-        }
+        clearPairingPINNotifications()
         startWireGuardIfNeeded()
         await refreshDiagnostics()
     }
@@ -279,6 +277,9 @@ final class LCSelfSignerManager {
 
     func handleAppDidEnterBackground() {
         guard !isSecondaryLiveContainer else { return }
+        if isPairingInProgress, let pin = livePairingPIN {
+            postPairingPINNotification(pin: pin)
+        }
         let hasActiveSession = isBusy
             || isPairingInProgress
             || deviceToolsStatus.isSimulatingLocation

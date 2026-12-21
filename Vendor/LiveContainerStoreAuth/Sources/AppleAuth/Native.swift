@@ -1,9 +1,44 @@
 import Foundation
 import apple_auth
 
+public enum AppleAuthLicenseNotices {
+    private static let cachedText = loadBundledText()
+
+    public static func bundledText() -> String? {
+        cachedText
+    }
+
+    private static func loadBundledText() -> String? {
+        guard let root = Bundle.module.resourceURL?.appendingPathComponent(
+            "Resources/OpenSourceLicenses",
+            isDirectory: true
+        ),
+        let files = try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+        let sections = files
+            .filter { $0.pathExtension == "md" || $0.pathExtension == "txt" }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            .compactMap { url -> String? in
+                guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+                return "## \(url.deletingPathExtension().lastPathComponent)\n\n\(text)"
+            }
+        return sections.isEmpty ? nil : sections.joined(separator: "\n\n---\n\n")
+    }
+}
+
 public struct AppleAuthError: Error, LocalizedError, Sendable {
+    public enum Kind: Sendable, Equatable {
+        case storeLicenseRequired
+    }
+
     public let code: Int32
     public let message: String
+    public var kind: Kind? {
+        code == Int32(AAUTH_STORE_LICENSE_REQUIRED.rawValue) ? .storeLicenseRequired : nil
+    }
     public var errorDescription: String? { message }
 
     internal init(_ message: String, code: Int32 = -1) {

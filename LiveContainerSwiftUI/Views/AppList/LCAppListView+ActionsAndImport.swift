@@ -142,12 +142,16 @@ extension LCAppListView {
         webViewOpened = true
     }
 
-    func startInstallApp(_ fileUrl: URL, forceEdit: Bool = false) async {
+    func startInstallApp(
+        _ fileUrl: URL,
+        forceEdit: Bool = false,
+        deleteSourceOnFinish: Bool = true
+    ) async {
         let displayName = fileUrl.deletingPathExtension().lastPathComponent
         downloadManager.enqueueLocalIPAInstall(
             url: fileUrl,
             displayName: displayName.isEmpty ? fileUrl.lastPathComponent : displayName,
-            deleteSourceOnFinish: true,
+            deleteSourceOnFinish: deleteSourceOnFinish,
             forceEdit: forceEdit,
             chooseAppToReplace: { @MainActor options in
                 self.installOptions = options

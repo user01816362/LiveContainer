@@ -8,6 +8,11 @@ import UniformTypeIdentifiers
 
 /// Main Liquid Glass Account & Self-Signer Hub sheet.
 struct LCSelfSignerHubView: View {
+    var queuedStoreIPAURL: URL? = nil
+    var isInstallingQueuedStoreIPA = false
+    var resumeQueuedStoreIPA: (() -> Void)? = nil
+    var cancelQueuedStoreIPA: (() -> Void)? = nil
+
     @Bindable private var signerManager = LCSelfSignerManager.shared
     @Environment(\.dismiss) private var dismiss
 
@@ -27,6 +32,19 @@ struct LCSelfSignerHubView: View {
                             signerManager.lastError = nil
                         }
                     }
+                }
+
+                if let queuedStoreIPAURL,
+                   let resumeQueuedStoreIPA,
+                   let cancelQueuedStoreIPA {
+                    LCQueuedStoreInstallSection(
+                        ipaURL: queuedStoreIPAURL,
+                        hasAccount: signerManager.activeAccount != nil,
+                        canResume: signerManager.canRunDeviceTunnelOperation,
+                        isInstalling: isInstallingQueuedStoreIPA,
+                        onResume: resumeQueuedStoreIPA,
+                        onCancel: cancelQueuedStoreIPA
+                    )
                 }
 
                 healthHeaderSection

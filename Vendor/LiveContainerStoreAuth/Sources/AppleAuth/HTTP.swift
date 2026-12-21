@@ -1,6 +1,6 @@
 import Foundation
 
-private final class NetworkTicket: @unchecked Sendable {
+internal final class NetworkTicket: @unchecked Sendable {
     private let lock = NSLock()
     private var canceled = false
     private var task: URLSessionTask?

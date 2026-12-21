@@ -23,8 +23,8 @@ struct LCSelfSignerSignInSheet: View {
 
     private enum ActiveTwoFactorChannel: Equatable {
         case trustedDevice
-        case sms(phoneID: String)
-        case voice(phoneID: String)
+        case sms(phoneID: String?)
+        case voice(phoneID: String?)
     }
 
     var body: some View {
@@ -61,11 +61,11 @@ struct LCSelfSignerSignInSheet: View {
                     twoFactorInFlightMessage = nil
                     switch newPrompt {
                     case .chooseMethod(let phones):
-                        if !phones.isEmpty { knownTrustedPhones = phones }
+                        knownTrustedPhones = usablePhoneOptions(phones)
                     case .trustedDeviceCode:
                         focusedField = .twoFactorCode
                     case .smsCode(let phones, _, _), .voiceCode(let phones, _, _):
-                        if !phones.isEmpty { knownTrustedPhones = phones }
+                        if !phones.isEmpty { knownTrustedPhones = usablePhoneOptions(phones) }
                         focusedField = .twoFactorCode
                     }
                 }
@@ -75,6 +75,7 @@ struct LCSelfSignerSignInSheet: View {
                     signerManager.submitTwoFactorReply(.cancel)
                 }
                 twoFactorInFlightMessage = nil
+                knownTrustedPhones = []
                 signerManager.prefilledSignInAppleID = nil
             }
         }
@@ -182,7 +183,7 @@ struct LCSelfSignerSignInSheet: View {
     private func twoFactorContent(for prompt: LCTwoFactorPromptKind) -> some View {
         switch prompt {
         case .chooseMethod(let phones):
-            chooseMethodView(phones: phones.isEmpty ? knownTrustedPhones : phones)
+            chooseMethodView(phones: usablePhoneOptions(phones))
         case .trustedDeviceCode(let errorMessage):
             codeEntryView(
                 title: "Enter Verification Code",
@@ -195,32 +196,62 @@ struct LCSelfSignerSignInSheet: View {
                 }
             )
         case .smsCode(let phones, let activePhoneID, let errorMessage):
-            let resolvedPhones = phones.isEmpty ? knownTrustedPhones : phones
-            let number = resolvedPhones.first(where: { $0.id == activePhoneID })?.number ?? "your trusted phone"
+            let resolvedPhones = challengePhoneOptions(phones)
+            let activeID = usablePhoneID(activePhoneID)
+            let number = activeID.flatMap { phoneNumber(for: $0, in: resolvedPhones) }
             codeEntryView(
                 title: "Enter SMS Code",
-                subtitle: "Enter the 6-digit code sent via text message to \(number).",
+                subtitle: number.map { "Enter the 6-digit code sent via text message to \($0)." }
+                    ?? "Enter the 6-digit code sent via text message.",
                 errorMessage: errorMessage,
                 phones: resolvedPhones,
-                currentChannel: .sms(phoneID: activePhoneID),
-                resendAction: {
-                    submitTwoFactor(.useSMS(phoneID: activePhoneID), statusMessage: "Resending SMS code…")
+                currentChannel: .sms(phoneID: activeID),
+                resendAction: activeID.map { id in
+                    { submitTwoFactor(.useSMS(phoneID: id), statusMessage: "Resending SMS code…") }
                 }
             )
         case .voiceCode(let phones, let activePhoneID, let errorMessage):
-            let resolvedPhones = phones.isEmpty ? knownTrustedPhones : phones
-            let number = resolvedPhones.first(where: { $0.id == activePhoneID })?.number ?? "your trusted phone"
+            let resolvedPhones = challengePhoneOptions(phones)
+            let activeID = usablePhoneID(activePhoneID)
+            let number = activeID.flatMap { phoneNumber(for: $0, in: resolvedPhones) }
             codeEntryView(
                 title: "Enter Voice Call Code",
-                subtitle: "Enter the 6-digit code delivered by phone call to \(number).",
+                subtitle: number.map { "Enter the 6-digit code delivered by phone call to \($0)." }
+                    ?? "Enter the 6-digit code delivered by phone call.",
                 errorMessage: errorMessage,
                 phones: resolvedPhones,
-                currentChannel: .voice(phoneID: activePhoneID),
-                resendAction: {
-                    submitTwoFactor(.useVoice(phoneID: activePhoneID), statusMessage: "Requesting voice call code…")
+                currentChannel: .voice(phoneID: activeID),
+                resendAction: activeID.map { id in
+                    { submitTwoFactor(.useVoice(phoneID: id), statusMessage: "Requesting voice call code…") }
                 }
             )
         }
+    }
+
+    private func usablePhoneID(_ rawID: String) -> String? {
+        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return id.isEmpty ? nil : id
+    }
+
+    private func usablePhoneOptions(_ phones: [LCTwoFactorPhoneOption]) -> [LCTwoFactorPhoneOption] {
+        var seen = Set<String>()
+        return phones.compactMap { phone in
+            guard let id = usablePhoneID(phone.id), seen.insert(id).inserted else { return nil }
+            return LCTwoFactorPhoneOption(
+                id: id,
+                number: phone.number.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+    }
+
+    private func challengePhoneOptions(_ phones: [LCTwoFactorPhoneOption]) -> [LCTwoFactorPhoneOption] {
+        let supplied = usablePhoneOptions(phones)
+        return supplied.isEmpty ? knownTrustedPhones : supplied
+    }
+
+    private func phoneNumber(for id: String, in phones: [LCTwoFactorPhoneOption]) -> String? {
+        guard let number = phones.first(where: { $0.id == id })?.number, !number.isEmpty else { return nil }
+        return number
     }
 
     private func twoFactorProgressView(message: String) -> some View {
@@ -275,31 +306,10 @@ struct LCSelfSignerSignInSheet: View {
                     .controlSize(.large)
 
                     if phones.isEmpty {
-                        Button {
-                            submitTwoFactor(.useSMS(phoneID: "1"), statusMessage: "Sending SMS verification code…")
-                        } label: {
-                            LCGlassButtonLabel(
-                                title: "Send SMS Code",
-                                systemImage: "message.fill",
-                                fillsWidth: true,
-                                font: .headline
-                            )
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.large)
-
-                        Button {
-                            submitTwoFactor(.useVoice(phoneID: "1"), statusMessage: "Requesting voice call code…")
-                        } label: {
-                            LCGlassButtonLabel(
-                                title: "Voice Call Code",
-                                systemImage: "phone.fill",
-                                fillsWidth: true,
-                                font: .headline
-                            )
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.large)
+                        Text("Apple did not provide a trusted phone number. Use a trusted Apple device for verification.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                     } else {
                         ForEach(phones) { phone in
                             Button {
@@ -346,7 +356,7 @@ struct LCSelfSignerSignInSheet: View {
         errorMessage: String?,
         phones: [LCTwoFactorPhoneOption],
         currentChannel: ActiveTwoFactorChannel,
-        resendAction: @escaping () -> Void
+        resendAction: (() -> Void)?
     ) -> some View {
         VStack(spacing: 14) {
             Image(systemName: "key.horizontal.fill")
@@ -395,18 +405,20 @@ struct LCSelfSignerSignInSheet: View {
 
             GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
-                    Button {
-                        twoFactorCode = ""
-                        resendAction()
-                    } label: {
-                        LCGlassButtonLabel(
-                            title: "Resend Code",
-                            systemImage: "arrow.clockwise",
-                            fillsWidth: true
-                        )
+                    if let resendAction {
+                        Button {
+                            twoFactorCode = ""
+                            resendAction()
+                        } label: {
+                            LCGlassButtonLabel(
+                                title: "Resend Code",
+                                systemImage: "arrow.clockwise",
+                                fillsWidth: true
+                            )
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.regular)
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.regular)
 
                     Menu {
                         if currentChannel != .trustedDevice {
@@ -420,52 +432,30 @@ struct LCSelfSignerSignInSheet: View {
                             }
                         }
 
-                        if phones.isEmpty {
-                            if case .sms = currentChannel {
-                                // Already on SMS — user can tap Resend Code.
-                            } else {
-                                Button {
-                                    submitTwoFactor(
-                                        .useSMS(phoneID: "1"),
-                                        statusMessage: "Sending SMS verification code…"
-                                    )
-                                } label: {
-                                    Label("Send SMS Code", systemImage: "message.fill")
-                                }
-                            }
-
-                            if case .voice = currentChannel {
-                                // Already on Voice — user can tap Resend Code.
-                            } else {
-                                Button {
-                                    submitTwoFactor(
-                                        .useVoice(phoneID: "1"),
-                                        statusMessage: "Requesting voice call code…"
-                                    )
-                                } label: {
-                                    Label("Voice Call Code", systemImage: "phone.fill")
-                                }
-                            }
-                        } else {
+                        if !phones.isEmpty {
                             ForEach(phones) { phone in
                                 if currentChannel != .sms(phoneID: phone.id) {
                                     Button {
                                         submitTwoFactor(
                                             .useSMS(phoneID: phone.id),
-                                            statusMessage: "Sending SMS to \(phone.number)…"
+                                            statusMessage: phone.number.isEmpty
+                                                ? "Sending SMS verification code…"
+                                                : "Sending SMS to \(phone.number)…"
                                         )
                                     } label: {
-                                        Label("SMS to \(phone.number)", systemImage: "message.fill")
+                                        Label(phone.number.isEmpty ? "Send SMS Code" : "SMS to \(phone.number)", systemImage: "message.fill")
                                     }
                                 }
                                 if currentChannel != .voice(phoneID: phone.id) {
                                     Button {
                                         submitTwoFactor(
                                             .useVoice(phoneID: phone.id),
-                                            statusMessage: "Requesting call to \(phone.number)…"
+                                            statusMessage: phone.number.isEmpty
+                                                ? "Requesting voice call code…"
+                                                : "Requesting call to \(phone.number)…"
                                         )
                                     } label: {
-                                        Label("Voice Call to \(phone.number)", systemImage: "phone.fill")
+                                        Label(phone.number.isEmpty ? "Voice Call Code" : "Voice Call to \(phone.number)", systemImage: "phone.fill")
                                     }
                                 }
                             }

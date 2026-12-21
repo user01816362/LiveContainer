@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Build the pinned, native AppleAuth iOS framework used by Store downloads.
-
-This build contains AppleAuth's C++ account/Store client and Objective-C++
-URLSession downloader. It intentionally does not build ipatool, Go, Unicorn,
-TCI, or the separate TestFlight WebKit/WASM proof runtime.
-"""
+"""Build AppleAuth with the native Swift URLSession download transport."""
 
 from __future__ import annotations
 
@@ -19,15 +14,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "Vendor/LiveContainerStoreAuth"
 UPSTREAM = ROOT / "Scripts/StoreNative/Upstream"
-APPLE_AUTH_REVISION = "98c862f7bebc8283a9b87f1578e703f0765dc81d"
-LIBZIP_REVISION = "6f8a0cdd24a0dc6cce9dac4a7679da784ab124ea"
+APPLE_AUTH_REVISION = "e262cd68a79be35258e85d859918bbdb5cdfe745"
+LIBZIP_REVISION = "8e037534ccd62f444abbe4ce265443ee74bbfeb3"
 DEPLOYMENT_TARGET = "27.0"
-UPSTREAM_INPUT_SHA256 = {
-    "apple-auth-ios-login.patch": "6f268c5c5a6232ee67da3bcbf81928bedab0f1263915f88b7692bb7971a62315",
-    "download_apple.mm": "d45f671ef286e0b0c39a07ba918cb159a9f7c805a9dbb69c21ae86d5f47aa7d9",
-    "lc_store_native_download.h": "9a1a54af3b5e79f38f5045bed4d6c48aa834fcaaaef585ba7e1ec7243dbaa520",
-    "sms_challenge.hpp": "28791d3fa933e87f08d5b760d05fee6b4e1f7b48d56879827245180154e97a0f",
-}
+UPSTREAM_INPUT_SHA256 = {"apple-auth-ios-login.patch": "5acd8a8cd0642d84ddc99ca0d90e94a6695182fd1f42892b334a76ecb055505b"}
 
 
 def run(*args: object, cwd: Path | None = None) -> None:
@@ -44,13 +34,6 @@ def checkout(directory: Path, repository: str, revision: str) -> None:
         raise RuntimeError(f"Pinned source mismatch for {repository}: {actual}")
 
 
-def replace_once(text: str, old: str, new: str, label: str) -> str:
-    count = text.count(old)
-    if count != 1:
-        raise RuntimeError(f"Expected one {label} CMake insertion point; found {count}")
-    return text.replace(old, new, 1)
-
-
 def build(work: Path) -> None:
     for name, expected in UPSTREAM_INPUT_SHA256.items():
         actual = hashlib.sha256((UPSTREAM / name).read_bytes()).hexdigest()
@@ -65,6 +48,10 @@ def build(work: Path) -> None:
     libzip = work / "libzip"
     checkout(libzip, "https://github.com/nih-at/libzip.git", LIBZIP_REVISION)
 
+    if (libzip / "LICENSE").read_bytes() != (PACKAGE / "Licenses/libzip.txt").read_bytes():
+        raise RuntimeError("libzip license differs from the bundled notice")
+    run("git", "apply", "--check", UPSTREAM / "apple-auth-ios-login.patch", cwd=source)
+
     # AppleAuth's pinned script fetches and SHA-256-verifies MbedTLS and
     # nlohmann/json, then builds the native C++ dependencies for both SDKs.
     stage = work / "native-dependencies"
@@ -73,56 +60,7 @@ def build(work: Path) -> None:
         "--deployment-target", DEPLOYMENT_TARGET, "--output", stage,
     )
 
-    shutil.copyfile(UPSTREAM / "download_apple.mm", source / "src/client/download_apple.mm")
-    shutil.copyfile(UPSTREAM / "sms_challenge.hpp", source / "src/client/sms_challenge.hpp")
-    shutil.copyfile(UPSTREAM / "lc_store_native_download.h", source / "include/lc_store_native_download.h")
-    run(
-        "git", "restore", "--source=HEAD",
-        "src/client/apple_plist.cpp", "src/client/authentication.cpp",
-        "src/client/client.cpp", "src/client/store.cpp", "src/testflight/protocol.cpp",
-        "include/apple_auth/client.hpp", "include/apple_auth/client_c_api.h",
-        "src/api/client_api.cpp", "swift/AppleAuth/Sources/AppleAuth/Models.swift",
-        "swift/AppleAuth/Sources/AppleAuth/Device.swift", cwd=source,
-    )
     run("git", "apply", UPSTREAM / "apple-auth-ios-login.patch", cwd=source)
-
-    cmake_file = source / "CMakeLists.txt"
-    pristine = subprocess.check_output(
-        ["git", "show", "HEAD:CMakeLists.txt"], cwd=source, text=True
-    )
-    configured = replace_once(
-        pristine,
-        "project(apple_auth VERSION 0.1.3 LANGUAGES C CXX)",
-        "project(apple_auth VERSION 0.1.3 LANGUAGES C CXX)\nenable_language(OBJCXX)",
-        "Objective-C++ language",
-    )
-    configured = replace_once(
-        configured,
-        "AND (NOT APPLE_AUTH_WITH_CLIENT OR NOT APPLE_AUTH_WITH_CURL)",
-        "AND NOT APPLE_AUTH_WITH_CLIENT",
-        "iOS client dependency check",
-    )
-    configured = replace_once(
-        configured,
-        "if(WIN32)\n        find_package(libzip",
-        "if(APPLE OR WIN32)\n        find_package(libzip",
-        "Apple libzip dependency",
-    )
-    configured = replace_once(
-        configured,
-        "src/client/download.cpp",
-        "src/client/download_apple.mm",
-        "Apple URLSession downloader",
-    )
-    configured = replace_once(
-        configured,
-        "target_include_directories(apple_auth_client PRIVATE ${lzfse_SOURCE_DIR}/src)",
-        "set_source_files_properties(src/client/download_apple.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)\n"
-        "    set_target_properties(apple_auth_client PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED TRUE)\n"
-        "    target_include_directories(apple_auth_client PRIVATE ${lzfse_SOURCE_DIR}/src)",
-        "Objective-C++ downloader settings",
-    )
-    cmake_file.write_text(configured, encoding="utf-8")
 
     frameworks: list[Path] = []
     for sdk in ("iphoneos", "iphonesimulator"):
@@ -151,7 +89,7 @@ def build(work: Path) -> None:
             f"-DCMAKE_PREFIX_PATH={cmake_prefix}",
             f"-DCMAKE_FIND_ROOT_PATH={cmake_prefix}",
             "-DAPPLE_AUTH_WITH_CLIENT=ON", "-DAPPLE_AUTH_WITH_CURL=OFF",
-            "-DAPPLE_AUTH_WITH_TESTFLIGHT=ON", "-DAPPLE_AUTH_BUILD_EXAMPLES=OFF",
+            "-DAPPLE_AUTH_WITH_DOWNLOADS=ON", "-DAPPLE_AUTH_BUILD_EXAMPLES=OFF",
         )
         run("cmake", "--build", folder / "auth", "--parallel", "3")
         install = folder / "auth-install"
@@ -173,35 +111,39 @@ def build(work: Path) -> None:
         run("xcrun", "libtool", "-static", "-o", library, *archives)
 
         headers = install / "include"
-        shutil.copyfile(
-            source / "include/lc_store_native_download.h",
-            headers / "lc_store_native_download.h",
-        )
-        public_headers = (
-            "apple_auth/c_api.h",
-            "apple_auth/client_c_api.h",
-            "apple_auth/client_export.h",
-            "apple_auth/export.h",
-            "lc_store_native_download.h",
-        )
-        missing_headers = [name for name in public_headers if not (headers / name).is_file()]
-        if missing_headers:
-            raise RuntimeError(f"Missing AppleAuth framework headers: {', '.join(missing_headers)}")
+        public_headers = ("c_api.h", "client_c_api.h", "client_export.h", "export.h")
         framework = folder / "apple_auth.framework"
         (framework / "Headers").mkdir(parents=True)
         (framework / "Modules").mkdir(parents=True)
         shutil.copyfile(library, framework / "apple_auth")
-        shutil.copytree(headers, framework / "Headers", dirs_exist_ok=True)
+        for name in public_headers:
+            source_header = (headers / "apple_auth" / name)
+            shutil.copyfile(source_header, framework / "Headers" / name)
         (framework / "Modules/module.modulemap").write_text(
             'framework module apple_auth {\n'
-            '  header "apple_auth/c_api.h"\n'
-            '  header "apple_auth/client_c_api.h"\n'
-            '  header "apple_auth/client_export.h"\n'
-            '  header "apple_auth/export.h"\n'
-            '  header "lc_store_native_download.h"\n'
+            '  header "c_api.h"\n'
+            '  header "client_c_api.h"\n'
+            '  header "client_export.h"\n'
+            '  header "export.h"\n'
             '  export *\n'
             '}\n',
             encoding="utf-8",
+        )
+        header_probe = folder / "apple_auth_header_probe.m"
+        header_probe.write_text(
+            "#import <apple_auth/client_c_api.h>\n",
+            encoding="utf-8",
+        )
+        sdk_root = subprocess.check_output(
+            ["xcrun", "--sdk", sdk, "--show-sdk-path"], text=True
+        ).strip()
+        target = "arm64-apple-ios27.0" if sdk == "iphoneos" else "arm64-apple-ios27.0-simulator"
+        module_cache = folder / "clang-module-cache"
+        run(
+            "xcrun", "clang", "-fmodules", "-fsyntax-only", "-x", "objective-c",
+            "-target", target,
+            "-isysroot", sdk_root, "-F", folder, f"-fmodules-cache-path={module_cache}",
+            header_probe,
         )
         info = {
             "CFBundleExecutable": "apple_auth",
@@ -209,7 +151,7 @@ def build(work: Path) -> None:
             "CFBundleInfoDictionaryVersion": "6.0",
             "CFBundleName": "apple_auth",
             "CFBundlePackageType": "FMWK",
-            "CFBundleShortVersionString": "0.1.3",
+            "CFBundleShortVersionString": "0.1.5",
             "CFBundleVersion": "1",
         }
         with (framework / "Info.plist").open("wb") as plist:

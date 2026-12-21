@@ -4,6 +4,7 @@ import AppleAuth
 enum LCStoreDownloadError: LocalizedError, Sendable {
     case invalidApp
     case bundleMismatch
+    case licenseRequired
     case unsafeNativeOutput
     case noAccount
 
@@ -13,11 +14,18 @@ enum LCStoreDownloadError: LocalizedError, Sendable {
             "The App Store returned an invalid app identifier or offer."
         case .bundleMismatch:
             "The App Store offer does not match the selected app."
+        case .licenseRequired:
+            "Apple requires an App Store license before downloading this app."
         case .unsafeNativeOutput:
             "The native Store client returned an invalid download location."
         case .noAccount:
             "Sign in to the separate App Store account before downloading."
         }
+    }
+
+    var localizationKey: String? {
+        if case .licenseRequired = self { return "lc.store.download.licenseRequired" }
+        return nil
     }
 }
 
@@ -25,6 +33,7 @@ enum LCStoreDownloadedDecryption: Sendable {
     case decrypted(URL, bundleIdentifier: String?, version: String?)
     case missingCredential
     case credentialMismatch
+    case cancelled
     case failed(String)
 }
 
@@ -44,7 +53,7 @@ enum LCStoreDownloadStage: Sendable, Equatable {
     var agentDescription: String {
         switch self {
         case .downloading: "Downloading the encrypted IPA"
-        case .validating: "Validating the Store package"
+        case .validating: "Validating the package before publishing; cancellation may take a moment"
         case .decrypting: "Trying local FairPlay decryption"
         }
     }
@@ -54,7 +63,7 @@ struct LCStoreDownloadResult: Identifiable, Sendable {
     let id = UUID()
     let appName: String
     let bundleIdentifier: String
-    let accountCountry: String
+    let requestCountryCode: String
     let encryptedIPA: URL
     let byteCount: UInt64
     let sha256: String
@@ -64,22 +73,42 @@ struct LCStoreDownloadResult: Identifiable, Sendable {
 private actor LCStoreDownloadGate {
     static let shared = LCStoreDownloadGate()
     private var occupied = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waitOrder: [UUID] = []
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 
-    func acquire() async {
-        if !occupied {
-            occupied = true
-            return
+    func acquire() async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else if !occupied {
+                    occupied = true
+                    continuation.resume()
+                } else {
+                    waitOrder.append(id)
+                    waiters[id] = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
         }
-        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        guard let continuation = waiters.removeValue(forKey: id) else { return }
+        waitOrder.removeAll { $0 == id }
+        continuation.resume(throwing: CancellationError())
     }
 
     func release() {
-        if waiters.isEmpty {
-            occupied = false
-        } else {
-            waiters.removeFirst().resume()
+        while !waitOrder.isEmpty {
+            let id = waitOrder.removeFirst()
+            guard let continuation = waiters.removeValue(forKey: id) else { continue }
+            continuation.resume()
+            return
         }
+        occupied = false
     }
 }
 
@@ -94,11 +123,11 @@ enum LCStoreNativeDownloadService {
         onStage: @escaping @Sendable (LCStoreDownloadStage) -> Void = { _ in }
     ) async throws -> LCStoreDownloadResult {
         guard appID > 0, !expectedBundle.isEmpty,
-              LCStoreCatalog.countries.contains(account.countryCode) else {
+              LCStoreCatalog.countries.contains(account.requestCountryCode) else {
             throw LCStoreDownloadError.invalidApp
         }
 
-        await LCStoreDownloadGate.shared.acquire()
+        try await LCStoreDownloadGate.shared.acquire()
         do {
             try Task.checkCancellation()
             let result = try await performDownload(
@@ -142,11 +171,14 @@ enum LCStoreNativeDownloadService {
         defer { try? fileManager.removeItem(at: work) }
         let staged = work.appendingPathComponent("verified.ipa")
 
+        let tracker = NativeDownloadTransfer()
         let client = try await AppStoreIosClient(
             session: session,
-            country: account.countryCode.lowercased()
+            country: account.requestCountryCode.lowercased(),
+            downloadTransport: { try await tracker.download($0, to: $1) }
         )
         let transfer: AppStoreDownload
+        var progressTask: Task<Void, Never>?
         do {
             let offer = try await client.offer(appID: appID)
             guard offer.appId == appID, offer.bundle == expectedBundle else {
@@ -158,31 +190,41 @@ enum LCStoreNativeDownloadService {
                 _ = try await client.acquireFree(appID: appID)
             }
 
-            NativeDownloadTransfer.reset()
             onStage(.downloading)
-            let progressTask = Task.detached {
+            progressTask = Task.detached {
                 var validating = false
                 while !Task.isCancelled {
-                    let progress = NativeDownloadTransfer.current()
+                    let progress = tracker.current()
                     if progress.phase == .completed, !validating {
                         validating = true
                         onStage(.validating)
                     }
-                    onProgress(progress)
+                    if progress.phase == .downloading {
+                        onProgress(progress)
+                    }
                     try? await Task.sleep(for: .milliseconds(250))
                 }
             }
-            defer { progressTask.cancel() }
             transfer = try await withTaskCancellationHandler {
                 try Task.checkCancellation()
                 return try await client.download(appID: appID, to: staged, includeSinf: true)
             } onCancel: {
-                NativeDownloadTransfer.cancel()
+                tracker.cancel()
             }
-            onProgress(NativeDownloadTransfer.current())
+            progressTask?.cancel()
+            if let progressTask { await progressTask.value }
+            progressTask = nil
+            try Task.checkCancellation()
             try protectTree(at: work)
             try await client.close()
+        } catch let error as AppleAuthError where error.kind == .storeLicenseRequired {
+            progressTask?.cancel()
+            if let progressTask { await progressTask.value }
+            try? await client.close()
+            throw LCStoreDownloadError.licenseRequired
         } catch {
+            progressTask?.cancel()
+            if let progressTask { await progressTask.value }
             try? await client.close()
             throw error
         }
@@ -192,6 +234,7 @@ enum LCStoreNativeDownloadService {
               transfer.path == staged.path,
               let members = transfer.members, members > 0,
               transfer.mainCryptids != nil,
+              transfer.packageValidated == true,
               transfer.bytes > 0,
               transfer.sha256.count == 64,
               transfer.sha256.allSatisfy(\.isHexDigit) else {
@@ -244,15 +287,14 @@ enum LCStoreNativeDownloadService {
                         decryptTask.cancel()
                     }
                 } catch is CancellationError {
-                    decryption = .failed("Decryption was canceled. The encrypted original is kept.")
                     return LCStoreDownloadResult(
                         appName: appName,
                         bundleIdentifier: expectedBundle,
-                        accountCountry: account.countryCode,
+                        requestCountryCode: account.requestCountryCode,
                         encryptedIPA: encrypted,
                         byteCount: transfer.bytes,
                         sha256: transfer.sha256,
-                        decryption: decryption
+                        decryption: .cancelled
                     )
                 }
                 guard value.bundleIdentifier == expectedBundle else {
@@ -279,7 +321,7 @@ enum LCStoreNativeDownloadService {
         return LCStoreDownloadResult(
             appName: appName,
             bundleIdentifier: expectedBundle,
-            accountCountry: account.countryCode,
+            requestCountryCode: account.requestCountryCode,
             encryptedIPA: encrypted,
             byteCount: transfer.bytes,
             sha256: transfer.sha256,

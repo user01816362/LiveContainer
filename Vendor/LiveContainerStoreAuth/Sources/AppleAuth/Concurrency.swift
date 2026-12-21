@@ -62,14 +62,17 @@ internal final class NativeOperation: @unchecked Sendable {
         task?.cancel()
     }
 
-    func blocking<Value: Sendable>(_ body: @escaping @Sendable () async throws -> Value) throws -> Value {
+    func blocking<Value: Sendable>(waitForCancellation: Bool = false,
+        _ body: @escaping @Sendable () async throws -> Value) throws -> Value {
         try checkCancellation()
         let cell = ResultCell<Value>()
         let task = Task.detached {
             do { cell.finish(.success(try await body())) }
             catch { cell.finish(.failure(error)) }
         }
-        install(task, cancel: { cell.finish(.failure(CancellationError())) })
+        install(task, cancel: {
+            if !waitForCancellation { cell.finish(.failure(CancellationError())) }
+        })
         defer { clear() }
         return try cell.wait()
     }

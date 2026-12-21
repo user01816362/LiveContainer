@@ -6,7 +6,7 @@ struct LCStoreAccountSession: Sendable {
     let accountIdentifier: String
     let accountID: String
     let storefront: String
-    let countryCode: String
+    let requestCountryCode: String
     let propertyList: Data
 }
 
@@ -92,7 +92,7 @@ enum LCStoreAccountSessionStore {
                 accountIdentifier: record.accountIdentifier,
                 accountID: record.accountID,
                 storefront: record.storefront,
-                countryCode: record.countryCode,
+                requestCountryCode: record.countryCode,
                 propertyList: native.plist
             )
         }
@@ -151,7 +151,7 @@ enum LCStoreAccountSessionStore {
             accountIdentifier: cleanIdentifier,
             accountID: session.accountID,
             storefront: session.storefront,
-            countryCode: normalizedCountry,
+            requestCountryCode: normalizedCountry,
             propertyList: session.plist
         )
     }

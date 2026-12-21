@@ -1,5 +1,5 @@
 import Foundation
-import apple_auth
+
 
 public struct NativeDownloadTransferProgress: Sendable, Equatable {
     public enum Phase: Sendable, Equatable {
@@ -19,32 +19,59 @@ public struct NativeDownloadTransferProgress: Sendable, Equatable {
     }
 }
 
-/// The AppleAuth downloader is serial; the app must allow only one Store
-/// download at a time while reading or cancelling this process-wide transfer.
-public enum NativeDownloadTransfer {
-    public static func reset() {
-        LCStoreNativeResetDownloadProgress()
-    }
+/// One progress and cancellation handle per Store request.
+public final class NativeDownloadTransfer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active: URLSessionTask?
+    private var cancelled = false
+    private var phase: NativeDownloadTransferProgress.Phase = .idle
 
-    public static func current() -> NativeDownloadTransferProgress {
-        var received: Int64 = 0
-        var expected: Int64 = 0
-        let rawPhase = LCStoreNativeDownloadProgress(&received, &expected)
-        let phase: NativeDownloadTransferProgress.Phase
-        switch rawPhase {
-        case 1: phase = .downloading
-        case 2: phase = .completed
-        case 3: phase = .failed
-        default: phase = .idle
+    public init() {}
+
+    public func download(_ source: URL, to destination: URL) async throws -> HTTPDownloadResponse {
+        let session = SystemDownload()
+        session.tracker = self
+        defer { session.close() }
+        do {
+            let response = try await session.download(source, to: destination)
+            finish(.completed)
+            return response
+        } catch {
+            finish(.failed)
+            throw error
         }
-        return NativeDownloadTransferProgress(
-            phase: phase,
-            receivedBytes: received,
-            expectedBytes: expected
-        )
     }
 
-    public static func cancel() {
-        LCStoreNativeCancelDownload()
+    internal func track(_ task: URLSessionTask) {
+        lock.lock()
+        active = task
+        phase = .downloading
+        let cancelNow = cancelled
+        lock.unlock()
+        if cancelNow { task.cancel() }
+    }
+
+    private func finish(_ state: NativeDownloadTransferProgress.Phase) {
+        lock.lock()
+        active = nil
+        phase = state
+        lock.unlock()
+    }
+
+    public func current() -> NativeDownloadTransferProgress {
+        lock.lock()
+        let task = active
+        let state = phase
+        lock.unlock()
+        return .init(phase: state, receivedBytes: task?.countOfBytesReceived ?? 0,
+                     expectedBytes: task?.countOfBytesExpectedToReceive ?? -1)
+    }
+
+    public func cancel() {
+        lock.lock()
+        cancelled = true
+        let task = active
+        lock.unlock()
+        task?.cancel()
     }
 }

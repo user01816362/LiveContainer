@@ -4,14 +4,17 @@ import apple_auth
 internal final class NativeBridge: @unchecked Sendable {
     let deviceID = UUID()
     let transport: HTTPTransport
+    let downloadTransport: HTTPDownloadTransport
     let clock: @Sendable () -> Date
     private let systemHTTP: SystemHTTP?
+    private let systemDownload: SystemDownload?
     // These fields are used only on the device's native queue.
     var operation: NativeOperation?
     var verification: Verification?
     var failure: Error?
 
-    init(transport: HTTPTransport?, clock: @escaping @Sendable () -> Date) {
+    init(transport: HTTPTransport?, clock: @escaping @Sendable () -> Date,
+         downloadTransport: HTTPDownloadTransport? = nil) {
         self.clock = clock
         if let transport { self.transport = transport; systemHTTP = nil }
         else {
@@ -19,9 +22,17 @@ internal final class NativeBridge: @unchecked Sendable {
             systemHTTP = http
             self.transport = { try await http.send($0) }
         }
+        if let downloadTransport {
+            self.downloadTransport = downloadTransport
+            systemDownload = nil
+        } else {
+            let http = SystemDownload()
+            systemDownload = http
+            self.downloadTransport = { try await http.download($0, to: $1) }
+        }
     }
 
-    func close() { systemHTTP?.close() }
+    func close() { systemHTTP?.close(); systemDownload?.close() }
 
     func activeOperation() throws -> NativeOperation {
         guard let operation else { throw AppleAuthError("Native callback is outside a device operation") }
@@ -60,6 +71,31 @@ internal let transportCallback: aauth_transport_callback = { context, input, out
         if let body = output.pointee.body.data { response.body.copyBytes(to: body, count: response.body.count) }
         if let bytes = output.pointee.headers_json.data { headers.copyBytes(to: bytes, count: headers.count) }
         output.pointee.status = response.status
+        return 0
+    } catch { bridge.failure = error; return -1 }
+}
+
+internal let downloadCallback: aauth_download_callback = { context, source, destination, output in
+    guard let context, let source, let destination, let output else { return -1 }
+    let bridge = Unmanaged<NativeBridge>.fromOpaque(context).takeUnretainedValue()
+    do {
+        guard let url = URL(string: String(cString: source)), url.scheme == "https" else {
+            throw AppleAuthError("Invalid download HTTPS URL")
+        }
+        let target = URL(fileURLWithPath: String(cString: destination))
+        let transport = bridge.downloadTransport
+        let deviceID = bridge.deviceID
+        // Drain the async transport before returning to C, including cancellation.
+        // The SDK may remove the partial path as soon as this callback returns.
+        let response = try bridge.activeOperation().blocking(waitForCancellation: true) {
+            let result = try await NativeCallbackContext.$deviceID.withValue(deviceID) {
+                try await transport(url, target)
+            }
+            try Task.checkCancellation()
+            return result
+        }
+        output.pointee.status = response.status
+        output.pointee.content_length = response.contentLength
         return 0
     } catch { bridge.failure = error; return -1 }
 }
