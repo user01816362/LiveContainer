@@ -253,7 +253,7 @@ struct LCContainerSystemAndDisplaySection: View {
             }
             HStack {
                 Text("System Version")
-                TextField("27.2", text: $typingSpoofSystemVersion)
+                TextField(LCDeviceModelSpec.currentSystemVersion, text: $typingSpoofSystemVersion)
                     .multilineTextAlignment(.trailing)
                     .onSubmit { _ = onSave() }
             }
@@ -273,7 +273,7 @@ struct LCContainerAdvancedHardwareSection: View {
         DisclosureGroup("Advanced Hardware & Display") {
             LCLabeledTextRow(label: "Host Name", placeholder: "iPhone-18-Pro-Max", text: $container.spoofHostName, onCommit: { _ = onSave() })
             LCLabeledTextRow(label: "Board Config (hw.model)", placeholder: "V64AP", text: $container.spoofBoardModel, onCommit: { _ = onSave() })
-            LCLabeledTextRow(label: "Kernel Version", placeholder: "Darwin Kernel Version 26.2.0", text: $container.spoofKernelVersion, onCommit: { _ = onSave() })
+            LCLabeledTextRow(label: "Kernel Version", placeholder: LCDeviceModelSpec.currentKernelVersion, text: $container.spoofKernelVersion, onCommit: { _ = onSave() })
             LCLabeledInt64Row(label: "Boot Time (Unix)", value: $container.spoofBootTime)
             LCLabeledIntRow(label: "CPU Type", value: $container.spoofCPUType)
             LCLabeledIntRow(label: "CPU Subtype", value: $container.spoofCPUSubtype)

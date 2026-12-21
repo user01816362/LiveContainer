@@ -14,6 +14,26 @@ import UIKit
 /// Swift representation of a verified Apple hardware configuration sourced from
 /// ``LCDeviceProfileCatalog.h`` (`LCDeviceHardwareSpec`).
 struct LCDeviceModelSpec: Identifiable, Hashable, Sendable {
+    static var currentSystemVersion: String {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let base = "\(os.majorVersion).\(os.minorVersion)"
+        return os.patchVersion == 0 ? base : "\(base).\(os.patchVersion)"
+    }
+
+    static var currentKernelVersion: String {
+        var system = utsname()
+        guard uname(&system) == 0 else { return "" }
+        let release = withUnsafeBytes(of: system.release) {
+            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return "Darwin Kernel Version \(release)"
+    }
+
+    var defaultSystemVersion: String {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        return os.majorVersion < minOSMajor ? "\(minOSMajor).0" : Self.currentSystemVersion
+    }
+
     /// UI grouping categories for the hardware picker.
     enum GroupKind: String, CaseIterable, Identifiable, Sendable {
         case iPhone18AndDuo = "iPhone 18 & Duo"
@@ -201,11 +221,11 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
         var deviceName: String = "iPhone"
         var deviceModel: String = "iPhone"
         var systemName: String = "iOS"
-        var systemVersion: String = "27.2"
+        var systemVersion: String = LCDeviceModelSpec.currentSystemVersion
         var hardwareModel: String = "iPhone19,3"
         var boardModel: String = "V64AP"
         var hostName: String = "iPhone"
-        var kernelVersion: String = "Darwin Kernel Version 26.2.0"
+        var kernelVersion: String = LCDeviceModelSpec.currentKernelVersion
         var cpuType: Int = 16_777_228
         var cpuSubtype: Int = 2
         var processorCount: Int = 6
@@ -282,7 +302,7 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
     ) -> LCProfilePreset {
         let modelLabel = LCDeviceModelSpec.find(variantId: container.spoofDeviceVariantId, hwMachine: container.spoofHardwareModel)?.marketingName
             ?? (container.spoofHardwareModel.isEmpty ? "Custom Device" : container.spoofHardwareModel)
-        let osLabel = container.spoofSystemVersion.isEmpty ? "27.2" : container.spoofSystemVersion
+        let osLabel = container.spoofSystemVersion.isEmpty ? LCDeviceModelSpec.currentSystemVersion : container.spoofSystemVersion
         let resolvedSubtitle = subtitle ?? "\(modelLabel) · \(container.spoofSystemName.isEmpty ? "iOS" : container.spoofSystemName) \(osLabel)"
 
         let p = Payload(
@@ -494,7 +514,7 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
     private static func payload(for spec: LCDeviceModelSpec, osVersion: String, storageGB: Int64 = 256) -> Payload {
         let osMajor = Int(osVersion.split(separator: ".").first ?? "27") ?? 27
         let effectiveMajor = max(osMajor, spec.minOSMajor)
-        let resolvedOS = effectiveMajor == osMajor ? osVersion : "\(effectiveMajor).2"
+        let resolvedOS = effectiveMajor == osMajor ? osVersion : spec.defaultSystemVersion
         let darwinMajor = Int(LCExpectedDarwinMajorForOSMajor(Int32(effectiveMajor)))
         let darwinMinor = effectiveMajor >= 27 ? 2 : 0
 
@@ -511,7 +531,8 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
             .replacingOccurrences(of: "\"", with: "")
             .replacingOccurrences(of: "(", with: "")
             .replacingOccurrences(of: ")", with: "")
-        p.kernelVersion = "Darwin Kernel Version \(darwinMajor).\(darwinMinor).0"
+        p.kernelVersion = resolvedOS == LCDeviceModelSpec.currentSystemVersion
+            ? LCDeviceModelSpec.currentKernelVersion : "Darwin Kernel Version \(darwinMajor).\(darwinMinor).0"
         p.processorCount = spec.cpuCores
         p.physicalMemory = Int64(spec.physicalMemoryGB) * 1_073_741_824
         p.gpuName = spec.gpuName
@@ -542,16 +563,16 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
             name: String,
             subtitle: String,
             icon: String,
-            osVersion: String = "27.2",
+            showVersion: Bool = true,
             storageGB: Int64 = 256,
             customize: (inout Payload) -> Void = { _ in }
         ) -> LCProfilePreset {
             let spec = LCDeviceModelSpec.find(variantId: variantId) ?? LCDeviceModelSpec.all[0]
-            var p = payload(for: spec, osVersion: osVersion, storageGB: storageGB)
+            var p = payload(for: spec, osVersion: spec.defaultSystemVersion, storageGB: storageGB)
             customize(&p)
             return LCProfilePreset(
                 id: id,
-                name: name,
+                name: showVersion ? "\(name) (\(p.systemName) \(p.systemVersion))" : name,
                 subtitle: subtitle,
                 iconSystemName: icon,
                 isBuiltIn: true,
@@ -564,7 +585,7 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
             makeDevicePreset(
                 id: "builtin.iphone18-pro-max",
                 variantId: "iphone18-pro-max",
-                name: "iPhone 18 Pro Max (iOS 27.2)",
+                name: "iPhone 18 Pro Max",
                 subtitle: "A20 Pro · iPhone19,3 / V64AP · 12 GB · 120 Hz",
                 icon: "iphone.gen3",
                 storageGB: 512
@@ -572,7 +593,7 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
             makeDevicePreset(
                 id: "builtin.iphone18-pro",
                 variantId: "iphone18-pro",
-                name: "iPhone 18 Pro (iOS 27.2)",
+                name: "iPhone 18 Pro",
                 subtitle: "A20 Pro · iPhone19,2 / V63AP · 12 GB · 120 Hz",
                 icon: "iphone.gen3",
                 storageGB: 256
@@ -580,7 +601,7 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
             makeDevicePreset(
                 id: "builtin.iphone-duo-unfolded",
                 variantId: "iphone-duo-unfolded",
-                name: "iPhone Duo — Unfolded 7.6\" (iOS 27.2)",
+                name: "iPhone Duo — Unfolded 7.6\"",
                 subtitle: "A20 Pro Foldable · iPhone19,4 / V68AP · 1878×2670 Regular",
                 icon: "iphone.landscape",
                 storageGB: 512
@@ -588,7 +609,7 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
             makeDevicePreset(
                 id: "builtin.iphone-duo-cover",
                 variantId: "iphone-duo-cover",
-                name: "iPhone Duo — Cover 5.4\" (iOS 27.2)",
+                name: "iPhone Duo — Cover 5.4\"",
                 subtitle: "A20 Pro Cover Display · iPhone19,4 / V68AP · 1398×2034 Compact",
                 icon: "iphone",
                 storageGB: 512
@@ -596,7 +617,7 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
             makeDevicePreset(
                 id: "builtin.iphone-air",
                 variantId: "iphone-air",
-                name: "iPhone Air (iOS 27.2)",
+                name: "iPhone Air",
                 subtitle: "A19 Pro · iPhone18,4 / D23AP · 12 GB · 120 Hz",
                 icon: "iphone.gen3",
                 storageGB: 256
@@ -604,7 +625,7 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
             makeDevicePreset(
                 id: "builtin.iphone17-pro-max",
                 variantId: "iphone17-pro-max",
-                name: "iPhone 17 Pro Max (iOS 27.2)",
+                name: "iPhone 17 Pro Max",
                 subtitle: "A19 Pro · iPhone18,2 / V54AP · 12 GB · 120 Hz",
                 icon: "iphone.gen3",
                 storageGB: 256
@@ -612,7 +633,7 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
             makeDevicePreset(
                 id: "builtin.iphone17e",
                 variantId: "iphone17e",
-                name: "iPhone 17e (iOS 27.2)",
+                name: "iPhone 17e",
                 subtitle: "A19 · iPhone18,5 / V159AP · 8 GB · 60 Hz",
                 icon: "iphone.gen2",
                 storageGB: 128
@@ -620,7 +641,7 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
             makeDevicePreset(
                 id: "builtin.ipad-pro-m5",
                 variantId: "ipad-pro-m5-13",
-                name: "iPad Pro M5 13\" (iPadOS 27.2)",
+                name: "iPad Pro M5 13\"",
                 subtitle: "Apple M5 · iPad17,3 / J820AP · 12 GB · 2064×2752",
                 icon: "ipad",
                 storageGB: 512
@@ -631,6 +652,7 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
                 name: "Dynamic Launch Rotation (iOS 26–27)",
                 subtitle: "Rotates verified template + IDFV + Geo on every launch",
                 icon: "arrow.triangle.2.circlepath",
+                showVersion: false,
                 customize: { p in
                     p.rotateSpoofProfileOnLaunch = true
                     p.rotateOSMajorVersions = "26,27"
@@ -643,6 +665,7 @@ struct LCProfilePreset: Codable, Identifiable, Equatable, Hashable, Sendable {
                 name: "Strict Ephemeral Sandbox",
                 subtitle: "Isolates App Group, blocks device reads & auto-wipes on exit",
                 icon: "shield.lefthalf.filled.badge.checkmark",
+                showVersion: false,
                 customize: { p in
                     p.strictTestMode = true
                     p.strictAutoWipeOnExit = true
@@ -780,7 +803,7 @@ final class LCProfilePresetStore: ObservableObject {
             return
         case .randomCoherentPhone:
             let spec = LCDeviceModelSpec.random(isPad: false)
-            let osVersion = "\(max(27, spec.minOSMajor)).2"
+            let osVersion = spec.defaultSystemVersion
             let geo = LCDeviceModelSpec.coherentGeoPair()
             container.spoofProfileEnabled = true
             container.spoofIdentifierForVendor = true

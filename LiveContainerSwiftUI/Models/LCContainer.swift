@@ -220,7 +220,7 @@ class LCContainer : ObservableObject, Hashable {
         spoofHardwareModel: String = "",
         spoofHostName: String = "",
         spoofBoardModel: String = "",
-        spoofKernelVersion: String = "Darwin Kernel Version 26.2.0",
+        spoofKernelVersion: String = LCDeviceModelSpec.currentKernelVersion,
         spoofBootTime: Int64 = Int64(Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime),
         spoofCPUType: Int = 16_777_228,
         spoofCPUSubtype: Int = 2,
@@ -457,7 +457,7 @@ class LCContainer : ObservableObject, Hashable {
         let currentMajor = Int(targetVersion.split(separator: ".").first ?? "") ?? 0
         let resolvedOSVersion: String
         if currentMajor < spec.minOSMajor || targetVersion.isEmpty {
-            resolvedOSVersion = "\(max(spec.minOSMajor, 27)).2"
+            resolvedOSVersion = spec.defaultSystemVersion
         } else {
             resolvedOSVersion = targetVersion
         }
@@ -465,7 +465,8 @@ class LCContainer : ObservableObject, Hashable {
         let resolvedMajor = Int(resolvedOSVersion.split(separator: ".").first ?? "") ?? max(spec.minOSMajor, 27)
         let darwinMajor = Int(LCExpectedDarwinMajorForOSMajor(Int32(resolvedMajor)))
         let darwinMinor = resolvedMajor >= 27 ? 2 : 0
-        spoofKernelVersion = "Darwin Kernel Version \(darwinMajor).\(darwinMinor).0"
+        spoofKernelVersion = resolvedOSVersion == LCDeviceModelSpec.currentSystemVersion
+            ? LCDeviceModelSpec.currentKernelVersion : "Darwin Kernel Version \(darwinMajor).\(darwinMinor).0"
 
         spoofCPUType = 16_777_228
         spoofCPUSubtype = 2
@@ -741,7 +742,7 @@ class LCContainer : ObservableObject, Hashable {
     private func loadSystemDisplayProfile(from dictionary: [String: Any]) {
         spoofHostName = dictionary["spoofHostName"] as? String ?? ""
         spoofBoardModel = dictionary["spoofBoardModel"] as? String ?? ""
-        spoofKernelVersion = dictionary["spoofKernelVersion"] as? String ?? "Darwin Kernel Version 26.2.0"
+        spoofKernelVersion = dictionary["spoofKernelVersion"] as? String ?? LCDeviceModelSpec.currentKernelVersion
         spoofBootTime = dictionary["spoofBootTime"] as? Int64
             ?? Int64(Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime)
         spoofCPUType = dictionary["spoofCPUType"] as? Int ?? 16_777_228
