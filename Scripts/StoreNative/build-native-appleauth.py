@@ -19,7 +19,7 @@ LIBZIP_REVISION = "8e037534ccd62f444abbe4ce265443ee74bbfeb3"
 DEPLOYMENT_TARGET = "27.0"
 UPSTREAM_INPUT_SHA256 = {
     "apple-auth-ios-login.patch": "5acd8a8cd0642d84ddc99ca0d90e94a6695182fd1f42892b334a76ecb055505b",
-    "store-license-diagnostics.patch": "bc711ac61f5728ba77e34baf7394c05cc1949170d3ad6c9018b0df18934efa7d",
+    "store-license-diagnostics.patch": "1c82cded7d6b9673315257e82a686c74de963de84a476767df95e4e128bf1b1d",
 }
 
 

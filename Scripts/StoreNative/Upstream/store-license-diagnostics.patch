@@ -37,7 +37,7 @@ index a36be24..f1566e1 100644
 +            }
 +            return value;
 +        };
-+        throw Error("Free-app acquisition was not confirmed (response_type=" +
++        throw apple_auth::Error("Free-app acquisition was not confirmed (response_type=" +
 +                    safe_value(response_type) + ", status_ok=" +
 +                    (status_ok ? "true" : "false") + ", account_match=" +
 +                    (account_matches ? "true" : "false") + ")");
