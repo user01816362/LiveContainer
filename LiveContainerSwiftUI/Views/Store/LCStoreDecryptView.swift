@@ -29,6 +29,7 @@ final class LCStoreDecryptController: ObservableObject {
     }
 
     func selectIPA(_ url: URL, importedCopy: Bool) {
+        guard !busy else { return }
         if ownsSelectedIPA, selectedIPA != url, let selectedIPA {
             try? FileManager.default.removeItem(at: selectedIPA)
         }
@@ -78,8 +79,13 @@ final class LCStoreDecryptController: ObservableObject {
     }
 
     func removeCredential() {
-        LCStoreCredentialStore.delete()
-        refreshCredential()
+        do {
+            try LCStoreCredentialStore.delete()
+            refreshCredential()
+            errorText = nil
+        } catch {
+            errorText = localized(error)
+        }
     }
 
     func decrypt() {
@@ -160,6 +166,7 @@ struct LCStoreDecryptView: View {
                 Button("lc.store.decrypt.selectIPA".loc, systemImage: "doc.badge.plus") {
                     showingIPAImporter = true
                 }
+                .disabled(controller.busy)
                 if let selected = controller.selectedIPA {
                     Text("lc.store.decrypt.selected %@".localizeWithFormat(selected.lastPathComponent))
                         .font(.caption)
@@ -192,14 +199,16 @@ struct LCStoreDecryptView: View {
                 .textInputAutocapitalization(.never)
                 .keyboardType(.asciiCapable)
                 Button("lc.store.decrypt.saveCredential".loc) { controller.saveCredentialFromText() }
-                    .disabled(controller.credentialText.isEmpty)
+                    .disabled(controller.busy || controller.credentialText.isEmpty)
                 Button("lc.store.decrypt.importCredentialFile".loc, systemImage: "square.and.arrow.down") {
                     showingCredentialImporter = true
                 }
+                .disabled(controller.busy)
                 if controller.credentialStored {
                     Button("lc.store.decrypt.removeCredential".loc, role: .destructive) {
                         controller.removeCredential()
                     }
+                    .disabled(controller.busy)
                 }
             } header: {
                 Text("lc.store.decrypt.credentialHeader".loc)

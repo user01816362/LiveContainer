@@ -12,6 +12,7 @@ enum LCStoreCredentialError: LocalizedError, Sendable {
     case invalidFormat
     case saveFailed(OSStatus)
     case loadFailed(OSStatus)
+    case deleteFailed(OSStatus)
 
     var errorDescription: String? {
         switch self {
@@ -19,6 +20,7 @@ enum LCStoreCredentialError: LocalizedError, Sendable {
             "A credential must be exactly 16 bytes, or 32 hexadecimal characters."
         case .saveFailed(let status): "Keychain save failed (\(status))."
         case .loadFailed(let status): "Keychain read failed (\(status))."
+        case .deleteFailed(let status): "Keychain credential removal failed (\(status))."
         }
     }
 
@@ -27,6 +29,7 @@ enum LCStoreCredentialError: LocalizedError, Sendable {
         case .invalidFormat: "lc.store.decrypt.error.credentialFormat"
         case .saveFailed: "lc.store.decrypt.error.keychainSave"
         case .loadFailed: "lc.store.decrypt.error.keychainLoad"
+        case .deleteFailed: "lc.store.decrypt.error.keychainDelete"
         }
     }
 }
@@ -135,9 +138,12 @@ enum LCStoreCredentialStore {
         return nil
     }
 
-    static func delete() {
+    static func delete() throws {
         for group in accessGroups {
-            _ = SecItemDelete(baseQuery(accessGroup: group) as CFDictionary)
+            let status = SecItemDelete(baseQuery(accessGroup: group) as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound || status == errSecMissingEntitlement else {
+                throw LCStoreCredentialError.deleteFailed(status)
+            }
         }
     }
 

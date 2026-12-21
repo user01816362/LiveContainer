@@ -169,9 +169,14 @@ enum LCFairPlayMachO {
         _ file: LCMachOFile,
         slices: [LCFairPlaySlice],
         supf: Data,
-        work: Data
+        work: Data,
+        onProgress: @Sendable (Double) -> Void = { _ in }
     ) throws {
         let pagesPerBatch = 64
+        let totalPages = slices.reduce(0) { $0 + $1.size / LCFairPlayCrypto.pageSize }
+        let progressInterval = max(1, totalPages / 100)
+        var completedPages = 0
+        var lastReportedPages = 0
         for slice in slices {
             let count = slice.size / LCFairPlayCrypto.pageSize
             let isSUPP = [1, 4].contains(supf.first ?? 0)
@@ -214,6 +219,12 @@ enum LCFairPlayMachO {
                         batch.replaceSubrange(page, with: clear)
                     }
                     try file.write(batch, at: fileOffset)
+                }
+                completedPages += min(pagesPerBatch, count - first)
+                if totalPages > 0,
+                   (completedPages - lastReportedPages >= progressInterval || completedPages == totalPages) {
+                    onProgress(Double(completedPages) / Double(totalPages))
+                    lastReportedPages = completedPages
                 }
             }
             try file.write(Data(repeating: 0, count: 4), at: slice.cryptID)

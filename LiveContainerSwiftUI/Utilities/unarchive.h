@@ -47,3 +47,12 @@ extern NSString * _Nullable LCCreateZipArchive(
     NSString * _Nonnull destinationPath,
     NSArray<NSDictionary<NSString *, id> *> * _Nonnull rootMappings
 );
+
+/// Creates a ZIP archive and checks `progress.isCancelled` between entries and
+/// streamed file chunks. The progress total should be the sum of regular-file
+/// bytes in the selected mappings.
+extern NSString * _Nullable LCCreateZipArchiveWithProgress(
+    NSString * _Nonnull destinationPath,
+    NSArray<NSDictionary<NSString *, id> *> * _Nonnull rootMappings,
+    NSProgress * _Nullable progress
+);

@@ -77,14 +77,19 @@ enum LCStoreAgentToolDecrypt {
         )
         let options = LCStoreDecryptOptions(redactAccountData: redact)
         do {
-            let result = try await Task.detached(priority: .userInitiated) {
+            let decryptTask = Task.detached(priority: .userInitiated) {
                 try await LCStoreDecryptService.decrypt(
                     source: source,
                     destination: output,
                     credentials: credentials,
                     options: options
                 )
-            }.value
+            }
+            let result = try await withTaskCancellationHandler {
+                try await decryptTask.value
+            } onCancel: {
+                decryptTask.cancel()
+            }
             return textJSON([
                 "path": result.outputURL.path,
                 "decryptedSlices": result.decryptedSliceCount,

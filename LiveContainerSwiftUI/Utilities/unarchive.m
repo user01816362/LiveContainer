@@ -536,9 +536,13 @@ static NSString *LCWriteArchiveEntry(
     NSString *relPathInsideMapping,
     BOOL skipSymlinks,
     NSSet<NSString *> *excludedNames,
+    NSProgress *progress,
     uint8_t *copyBuffer,
     NSUInteger depth
 ) {
+    if (progress && progress.isCancelled) {
+        return @"Archive creation cancelled.";
+    }
     if (depth > kLCMaxZipDepth) {
         return [NSString stringWithFormat:@"Directory nesting exceeds maximum depth (%lu) at %@", (unsigned long)kLCMaxZipDepth, relPathInsideMapping];
     }
@@ -638,11 +642,19 @@ static NSString *LCWriteArchiveEntry(
 
         off_t remaining = fdStat.st_size;
         while (remaining > 0) {
+            if (progress && progress.isCancelled) {
+                close(fd);
+                return @"Archive creation cancelled.";
+            }
             size_t toRead = (size_t)(remaining > (off_t)kLCZipCopyBufferSize ? kLCZipCopyBufferSize : (size_t)remaining);
             ssize_t nRead = read(fd, copyBuffer, toRead);
             if (nRead > 0) {
                 size_t totalWritten = 0;
                 while (totalWritten < (size_t)nRead) {
+                    if (progress && progress.isCancelled) {
+                        close(fd);
+                        return @"Archive creation cancelled.";
+                    }
                     la_ssize_t written = archive_write_data(aw, copyBuffer + totalWritten, (size_t)nRead - totalWritten);
                     if (written < 0) {
                         close(fd);
@@ -653,6 +665,9 @@ static NSString *LCWriteArchiveEntry(
                         return [NSString stringWithFormat:@"Unexpected short write archiving %@", archivePath];
                     }
                     totalWritten += (size_t)written;
+                }
+                if (progress) {
+                    progress.completedUnitCount += nRead;
                 }
                 remaining -= (off_t)nRead;
             } else if (nRead == 0) {
@@ -742,6 +757,7 @@ static NSString *LCWriteArchiveEntry(
                     childRelPath,
                     skipSymlinks,
                     excludedNames,
+                    progress,
                     copyBuffer,
                     depth + 1
                 );
@@ -756,12 +772,16 @@ static NSString *LCWriteArchiveEntry(
     return nil;
 }
 
-NSString *LCCreateZipArchive(
+static NSString *LCCreateZipArchiveInternal(
     NSString *destinationPath,
-    NSArray<NSDictionary<NSString *, id> *> *rootMappings
+    NSArray<NSDictionary<NSString *, id> *> *rootMappings,
+    NSProgress *progress
 ) {
     if (destinationPath.length == 0 || rootMappings.count == 0) {
         return @"Invalid archive destination or empty input mappings.";
+    }
+    if (progress) {
+        progress.completedUnitCount = 0;
     }
 
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -799,6 +819,10 @@ NSString *LCCreateZipArchive(
     if (!errorMessage) {
         NSMutableSet<NSString *> *emittedParentDirs = [NSMutableSet set];
         for (NSDictionary<NSString *, id> *mapping in rootMappings) {
+            if (progress && progress.isCancelled) {
+                errorMessage = @"Archive creation cancelled.";
+                break;
+            }
             NSString *sourcePath = mapping[@"sourcePath"];
             if (![sourcePath isKindOfClass:NSString.class] || sourcePath.length == 0) {
                 errorMessage = @"Archive mapping missing sourcePath.";
@@ -852,6 +876,7 @@ NSString *LCCreateZipArchive(
                 @"",
                 skipSymlinks,
                 excludedSet,
+                progress,
                 copyBuffer,
                 0
             );
@@ -868,8 +893,26 @@ NSString *LCCreateZipArchive(
     archive_write_free(aw);
     free(copyBuffer);
 
+    if (!errorMessage && progress) {
+        progress.completedUnitCount = progress.totalUnitCount;
+    }
     if (errorMessage) {
         [fm removeItemAtPath:destinationPath error:nil];
     }
     return errorMessage;
+}
+
+NSString *LCCreateZipArchive(
+    NSString *destinationPath,
+    NSArray<NSDictionary<NSString *, id> *> *rootMappings
+) {
+    return LCCreateZipArchiveInternal(destinationPath, rootMappings, nil);
+}
+
+NSString *LCCreateZipArchiveWithProgress(
+    NSString *destinationPath,
+    NSArray<NSDictionary<NSString *, id> *> *rootMappings,
+    NSProgress *progress
+) {
+    return LCCreateZipArchiveInternal(destinationPath, rootMappings, progress);
 }
