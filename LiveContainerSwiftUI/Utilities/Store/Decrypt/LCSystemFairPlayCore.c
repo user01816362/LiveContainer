@@ -125,6 +125,8 @@ int32_t LCStoreFairPlayDecryptRange(
         return LC_STORE_FAIRPLAY_UNSUPPORTED;
     }
     uint64_t pageSize = (uint64_t)rawPageSize;
+    uint64_t pagesTotal = rangeLength / pageSize + (rangeLength % pageSize != 0);
+    if (stats) stats->pagesTotal = pagesTotal;
     if (fileOffset % pageSize != 0 ||
         fileOffset > (uint64_t)fileInfo.st_size ||
         rangeLength > (uint64_t)fileInfo.st_size - fileOffset ||
@@ -154,8 +156,6 @@ int32_t LCStoreFairPlayDecryptRange(
         return LC_STORE_FAIRPLAY_MAPPING_FAILED;
     }
 
-    uint64_t pagesTotal = (rangeLength + pageSize - 1) / pageSize;
-    if (stats) stats->pagesTotal = pagesTotal;
     size_t windowSize = 2u * 1024u * 1024u;
     if ((uint64_t)windowSize < pageSize) windowSize = (size_t)pageSize;
     windowSize = (windowSize / (size_t)pageSize) * (size_t)pageSize;

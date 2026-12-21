@@ -2,8 +2,8 @@
 //  LiveContainerSwiftUI
 //
 //  Minimal bridge to the device FairPlay remapping path. The Store decrypt
-//  service stages files in an authorized App Group and supplies validated
-//  Mach-O ranges; this core only asks the kernel to remap and reads the result.
+//  service supplies a staged file and validated Mach-O ranges; this core asks
+//  the kernel to remap, reads the result, and reports OS diagnostics.
 
 #ifndef LCSystemFairPlayCore_h
 #define LCSystemFairPlayCore_h

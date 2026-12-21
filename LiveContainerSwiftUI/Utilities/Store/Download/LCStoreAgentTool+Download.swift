@@ -14,7 +14,7 @@ enum LCStoreAgentToolDownload {
         ),
         LCAgentToolDefinition(
             name: "store_download",
-            description: "Download the current eligible iOS App Store IPA using the separately saved Store account, then automatically ask iOS FairPlay to decrypt it on-device. No JIT or jailbreak. Decryption requires an App Group granted by the installed signing profile and the matching Apple Account authorized under system Media & Purchases; the in-app Store login does not provide that system authorization. Requires a numeric app_id, exact bundle_id and confirm: true after user approval. If Apple reports that a free-app license is required, LiveContainer requests it automatically only after verifying the current price is zero; it never attempts a paid purchase. Never accepts URLs or passwords. The encrypted original is retained when system decryption is unavailable.",
+            description: "Download the current eligible iOS App Store IPA using the separately saved Store account, then ask iOS FairPlay to process it on-device. No JIT or jailbreak. A granted App Group is required for staging; successful staging does not confirm system Media & Purchases authorization or that this device has license context for the app. Requires a numeric app_id, exact bundle_id and confirm: true after user approval. If Apple reports that a free-app license is required, LiveContainer requests it automatically only after verifying the current price is zero; it never attempts a paid purchase. Never accepts URLs or passwords. The encrypted original is retained when system decryption is unavailable.",
             inputSchema: [
                 "type": .string("object"),
                 "additionalProperties": .bool(false),
@@ -127,7 +127,7 @@ enum LCStoreAgentToolDownload {
             case .failed(let message):
                 payload["decryption"] = "failed"
                 payload["decryption_detail"] = message.hasPrefix("lc.store.") ? message.loc : message
-                payload["note"] = "The encrypted original is retained. Explain the reported App Group or system FairPlay requirement, then retry in Discover → Decrypt. Do not pass the encrypted path to install tools or claim it is runnable."
+                payload["note"] = "The encrypted original is retained. Explain the exact FairPlay error as a generic OS denial, not a confirmed account problem. LiveContainer created its App Group staging directory, but this does not prove iOS FairPlay can read the staged license. Mention possible system authorization or ownership, device license context, and staged-path policy causes without choosing one. Ask only whether the system Media & Purchases account matches the download account and directly owns the app, and whether the app has been installed and opened on this device; never ask for account identifiers or credentials. Do not pass the encrypted path to install tools or claim it is runnable."
             }
             return json(payload)
         } catch {
@@ -147,7 +147,7 @@ enum LCStoreAgentToolDownload {
             return "The App Store request failed (code \(appleError.code)). Check the separate Store session and try again."
         }
         if let decryptError = error as? LCFairPlayError {
-            return decryptError.localizationKey.loc
+            return decryptError.localizedMessage
         }
         return error.localizedDescription
     }

@@ -33568,13 +33568,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "رفض iOS طلب FairPlay. تأكد من تسجيل حساب Apple المالك ضمن الإعدادات ← حساب Apple ← الوسائط والمشتريات، ومن أن ملف التوقيع المثبت يمنح App Group صالحة. لا يحدد رد النظام أي شرط تسبب في الرفض؛ وقد احتُفظ بالأصل المشفّر."
+            "value" : "رفض iOS إعادة تعيين FairPlay (%@؛ الصفحات %@/%@). أنشأ LiveContainer مجلد App Group، لكن هذا لا يثبت أن FairPlay يستطيع قراءة الترخيص المُجهّز. لا يحدد رمز النظام ما إذا كان السبب هو التفويض أو ملكية التطبيق أو سياق الترخيص على الجهاز أو سياسة مسار التجهيز. تحقّق من أن الحساب في الإعدادات ← حساب Apple ← الوسائط والمشتريات هو نفسه المستخدم للتنزيل ويملك التطبيق مباشرةً. إذا لم يسبق تثبيت التطبيق وفتحه على هذا الجهاز، جرّب ذلك مرة ثم أعد المحاولة. تم الاحتفاظ بالأصل المشفّر."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "iOS rejected the FairPlay request. Confirm the owning Apple Account is signed in under Settings → Apple Account → Media & Purchases and the installed profile grants a usable App Group. The system result does not identify which condition caused the rejection; the encrypted original is preserved."
+            "value" : "iOS denied the FairPlay remap (%@; pages=%@/%@). LiveContainer created its App Group staging directory, but that does not prove iOS FairPlay can read the staged license. The OS code does not identify whether authorization, app ownership, device license context, or staging-path policy caused the denial. Check that Settings → Apple Account → Media & Purchases uses the download account and directly owns this app. If this app has never been installed and opened on this device, try that once before retrying. The encrypted original was preserved."
           }
         }
       }

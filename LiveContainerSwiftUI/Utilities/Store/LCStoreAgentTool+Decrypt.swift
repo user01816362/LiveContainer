@@ -10,7 +10,7 @@ enum LCStoreAgentToolDecrypt {
     static let definitions: [LCAgentToolDefinition] = [
         LCAgentToolDefinition(
             name: "store_decrypt",
-            description: "Ask iOS system FairPlay to decrypt a local encrypted IPA. The signed build needs a granted App Group, and the Apple Account that owns the app must be authorized under system Media & Purchases. This is separate from Discover Store sign-in. No Go, JIT, jailbreak or credential import. The tool accepts only a local sandbox path, requires confirm: true, and never accepts App Store/TestFlight URLs or credentials.",
+            description: "Ask iOS system FairPlay to process a local encrypted IPA. A granted App Group is required for staging. System Media & Purchases authorization and device-side license context are separate from Discover Store sign-in. A system denial is generic; do not claim its cause from EPERM/EACCES alone. No JIT, jailbreak or credential import. The tool accepts only a local sandbox path, requires confirm: true, and never accepts App Store/TestFlight URLs or credentials.",
             inputSchema: [
                 "type": .string("object"),
                 "additionalProperties": .bool(false),
@@ -77,7 +77,7 @@ enum LCStoreAgentToolDecrypt {
     }
 
     private static func localized(_ error: Error) -> String {
-        if let failure = error as? LCFairPlayError { return failure.localizationKey.loc }
+        if let failure = error as? LCFairPlayError { return failure.localizedMessage }
         return error.localizedDescription
     }
 

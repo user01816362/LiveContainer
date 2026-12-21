@@ -4,11 +4,12 @@
 //  Errors for the isolated system FairPlay and IPA staging flow.
 
 import Foundation
+import Darwin
 
 enum LCFairPlayError: LocalizedError, Sendable {
     case appGroupUnavailable
     case operationInProgress
-    case systemFairPlayRejected
+    case systemFairPlayRejected(systemError: Int32, pagesRead: UInt64, pagesTotal: UInt64)
     case systemFairPlayUnsupported
     case systemFairPlayIO
     case duplicatePath
@@ -33,8 +34,8 @@ enum LCFairPlayError: LocalizedError, Sendable {
             "This signed build does not have a usable App Group for iOS FairPlay staging."
         case .operationInProgress:
             "Another IPA decryption is already running. Wait for it to finish, then try again."
-        case .systemFairPlayRejected:
-            "iOS rejected the FairPlay request. Confirm the owning Apple Account is signed in under Media & Purchases and the installed profile grants a usable App Group. The system result does not identify which condition caused the rejection."
+        case .systemFairPlayRejected(let systemError, let pagesRead, let pagesTotal):
+            "iOS denied the FairPlay remap (\(Self.systemErrorName(systemError)); pages=\(pagesRead)/\(pagesTotal)). LiveContainer created its App Group staging directory, but that does not prove iOS FairPlay can read the staged license. The OS code does not identify whether authorization, app ownership, device license context, or staging-path policy caused the denial. Check that Settings → Apple Account → Media & Purchases uses the download account and directly owns this app. If this app has never been installed and opened on this device, try that once before retrying. The encrypted original was preserved."
         case .systemFairPlayUnsupported:
             "This iOS version or device does not expose the FairPlay remapping method required here."
         case .systemFairPlayIO:
@@ -95,5 +96,22 @@ enum LCFairPlayError: LocalizedError, Sendable {
         case .archiveFailed: "lc.store.decrypt.error.archive"
         case .outputExists: "lc.store.decrypt.error.outputExists"
         }
+    }
+
+    var localizedMessage: String {
+        switch self {
+        case .systemFairPlayRejected(let systemError, let pagesRead, let pagesTotal):
+            "lc.store.decrypt.error.systemRejected %@ %@ %@".localizeWithFormat(
+                Self.systemErrorName(systemError), String(pagesRead), String(pagesTotal)
+            )
+        default:
+            localizationKey.loc
+        }
+    }
+
+    private static func systemErrorName(_ value: Int32) -> String {
+        if value == EPERM { return "EPERM" }
+        if value == EACCES { return "EACCES" }
+        return "errno \(value)"
     }
 }

@@ -42,25 +42,30 @@ Account's region or purchase rights.
    validation to finish. The download path uses native client code and does not
    require JIT, jailbreak entitlements or a companion Mac.
 5. The encrypted original is retained in `Documents/StoreDownloads/`. After
-   validation, LiveContainer automatically asks iOS system FairPlay to decrypt
-   the package and writes a separate redacted IPA to `Documents/Decrypted/`.
-   This requires the Apple Account that owns the app to be authorized in system
-   Settings → Apple Account → Media & Purchases. The in-app Store session does
-   not sign in to that system service. The installed signing profile must also
-   grant a usable App Group; the service reads the effective signed
-   entitlements, stages in a unique temporary directory with complete file
-   protection, then removes that work directory. Apps granted the same App
-   Group can access temporary staging files while processing. If authorization, signing
-   capability or the system method is unavailable, the encrypted original is
-   retained and the result explains the failure. Discover → Decrypt can retry
-   the same local file after the user addresses the reported prerequisite.
+   validation, LiveContainer attempts iOS system FairPlay processing and only
+   publishes a separate redacted IPA if every encrypted page is verified as
+   changed. This path requires the Apple Account that owns the app to be
+   authorized in system Settings → Apple Account → Media & Purchases; the
+   in-app Store session does not sign in to that system service. The installed
+   profile must grant an App Group so LiveContainer can create its protected
+   temporary staging directory. A physical-device attempt reached the system
+   remap and was denied after staging succeeded. The first build discarded the
+   OS error; the updated flow reports errno and page counts. EPERM/EACCES do not
+   reveal the exact cause. Possible causes include a mismatch between the
+   download account and system Media & Purchases authorization, an app owned by
+   another account or through Family Sharing, or missing device-side license
+   context, or iOS policy preventing the FairPlay service from reading the
+   staged license path. Check whether the app was installed and opened on this
+   device, but do not present that as a guaranteed fix. The encrypted original
+   remains available for retry. Do not report any one cause as confirmed or ask
+   the user to share account identifiers.
    Local extraction is capped at 12 GiB expanded data and 200,000 archive
    entries, and rejects duplicate paths, to bound disk use and avoid ambiguous
    package contents from malformed or hostile IPA archives.
    The App Store login does not provide the OS Media & Purchases authorization.
-6. A decrypted IPA can be installed as a LiveContainer guest, sent to
-   Self-Signer for standalone device signing, or shared using the system share
-   sheet. Guest installation keeps the decrypted IPA in `Documents/Decrypted`
+6. Only a verified decrypted IPA can be installed as a LiveContainer guest,
+   sent to Self-Signer for standalone device signing, or shared using the system
+   share sheet. Guest installation keeps the decrypted IPA in `Documents/Decrypted`
    after success, cancellation or failure so it remains available to share or
    retry. If Self-Signer is not signed in or the paired device is not ready, the
    IPA appears as a queued item in the Self-Signer hub; the user resumes it
@@ -73,9 +78,11 @@ The App Store Configurator session, Self-Signer Developer Portal session and
 iOS system Media & Purchases authorization are three separate states. Store
 and Developer Portal sessions use separate APIs, Keychain service names and
 state directories; neither sign-in flow reuses the other's session. System
-FairPlay depends on the OS account and signing-profile App Group, not a key
-retrieved by Store login. This separation is between LiveContainer flows, not a
-security boundary against guest code: LiveContainer runs guests in its host
+FairPlay depends on OS account authorization and device-side license context,
+not a key retrieved by Store login. App Group access is a staging prerequisite,
+not proof of system Store authorization. This
+separation is between LiveContainer flows, not a security boundary against
+guest code: LiveContainer runs guests in its host
 process and does not sandbox them from host-held data.
 
 The Store UI downloads the latest offer selected by Apple's current catalog; it
@@ -112,6 +119,15 @@ Source and API review confirms a native no-JIT route exists. A source review is
 not proof that Apple will continue accepting the private Store protocol or that
 the exact LiveContainer signing setup works. Before describing the feature as
 device-verified, check the GitHub Actions archive on the target iOS 27 device:
+
+The first physical-device attempt confirmed the App Store download completed,
+then system FairPlay remapping was denied. That build discarded the OS error
+number. The updated flow captures errno and page counts, but EPERM/EACCES still
+do not identify whether the cause is system account authorization, direct app
+ownership, device-side license context, or iOS policy for the staged license
+path. Creating the App Group staging directory only proves LiveContainer can
+write there; it does not prove the FairPlay service can read the license from
+that location. End-to-end decryption is not device-verified yet.
 
 - Store sign-in, trusted-device 2FA, persistence after relaunch, sign-out and
   session expiry; confirm Self-Signer remains separate.

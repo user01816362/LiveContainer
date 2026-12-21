@@ -63,9 +63,10 @@ enum LCSystemFairPlayRangeDecryptor {
         let length = UInt64(slice.size)
         let context = LCSystemFairPlayPollContext(cancellation: cancellation, progress: onProgress)
         let contextPointer = Unmanaged.passUnretained(context).toOpaque()
-        let status = await withTaskCancellationHandler {
+        let (status, systemError, pagesRead, pagesTotal) = await withTaskCancellationHandler {
             withExtendedLifetime(context) {
-                fileURL.path.withCString { path in
+                var stats = LCStoreFairPlayRangeStats()
+                let status = fileURL.path.withCString { path in
                     LCStoreFairPlayDecryptRange(
                         path,
                         fileOffset,
@@ -74,9 +75,10 @@ enum LCSystemFairPlayRangeDecryptor {
                         slice.subtype,
                         lcSystemFairPlayPoll,
                         contextPointer,
-                        nil
+                        &stats
                     )
                 }
+                return (status, stats.systemError, stats.pagesRead, stats.pagesTotal)
             }
         } onCancel: {
             cancellation.cancel()
@@ -88,7 +90,11 @@ enum LCSystemFairPlayRangeDecryptor {
             case Int32(LC_STORE_FAIRPLAY_UNSUPPORTED):
                 throw LCFairPlayError.systemFairPlayUnsupported
             case Int32(LC_STORE_FAIRPLAY_SYSTEM_REJECTED):
-                throw LCFairPlayError.systemFairPlayRejected
+                throw LCFairPlayError.systemFairPlayRejected(
+                    systemError: systemError,
+                    pagesRead: pagesRead,
+                    pagesTotal: pagesTotal
+                )
             case Int32(LC_STORE_FAIRPLAY_INVALID_RANGE):
                 throw LCFairPlayError.invalidEncryptionRange
             case Int32(LC_STORE_FAIRPLAY_MAPPING_FAILED),

@@ -92,7 +92,7 @@ final class LCStoreDecryptController: ObservableObject {
     }
 
     private func localized(_ error: Error) -> String {
-        if let failure = error as? LCFairPlayError { return failure.localizationKey.loc }
+        if let failure = error as? LCFairPlayError { return failure.localizedMessage }
         return error.localizedDescription
     }
 }
