@@ -387,6 +387,7 @@ actor LCSelfSignerInstallService {
         deviceName: String,
         deviceModel: String? = nil,
         existingBundleIDs: Set<String> = [],
+        peerHost: String? = nil,
         progress: (@Sendable (Double, String) -> Void)?,
         onBeforeSelfReinstall: (@MainActor @Sendable (LCSideloadedAppRecord) -> Void)? = nil
     ) async throws -> (
@@ -422,7 +423,7 @@ actor LCSelfSignerInstallService {
             forceRegenerate: false
         )
 
-        if settings.autoSyncJITLessCertificate {
+        if peerHost == nil && settings.autoSyncJITLessCertificate {
             _ = await MainActor.run {
                 LCSelfSignerCertificateBridge.syncToLiveContainerHostKeychain(
                     p12Data: identity.p12Data,
@@ -488,8 +489,8 @@ actor LCSelfSignerInstallService {
         }
 
         // Cache a copy of the original IPA for future cert-rotation re-signs.
-        progress?(0.50, "Caching source IPA for future refreshes…")
-        let cachedIPAFileName = try Self.cacheSourceIPA(at: sourceIPAURL, bundleID: targetMainBundleID)
+        try Task.checkCancellation()
+        let cachedIPAFileName = peerHost == nil ? try Self.cacheSourceIPA(at: sourceIPAURL, bundleID: targetMainBundleID) : nil
 
         progress?(0.54, "Signing \(inspection.displayName)…")
         let tempSignedURL = FileManager.default.temporaryDirectory
@@ -510,14 +511,17 @@ actor LCSelfSignerInstallService {
         )
 
         // ============================================================
-        // PHASE 2: Local Loopback Installation
+        // PHASE 2: Device installation
         // ============================================================
-        progress?(0.68, "Activating local loopback tunnel…")
-        try await ensureLoopbackReady()
+        try Task.checkCancellation()
+        if peerHost == nil {
+            progress?(0.68, "Activating local loopback tunnel…")
+            try await ensureLoopbackReady()
+        }
 
-        let isSelfUpgrade = Bundle.main.bundleIdentifier.map {
+        let isSelfUpgrade = peerHost == nil && Bundle.main.bundleIdentifier.map {
             $0.caseInsensitiveCompare(targetMainBundleID) == .orderedSame
-        } ?? false
+        } == true
 
         let now = Date()
         let record = LCSideloadedAppRecord(
@@ -561,6 +565,7 @@ actor LCSelfSignerInstallService {
             isUpgrade: isUpgrade,
             rpPairingData: rpPairingData,
             cachedPort: cachedPort,
+            peerHost: peerHost,
             progress: { installFraction, statusText in
                 let scaled = 0.70 + (0.29 * installFraction)
                 progress?(min(0.99, scaled), statusText)
@@ -604,7 +609,7 @@ actor LCSelfSignerInstallService {
 
     // MARK: - Private Helpers
 
-    private static func packageRunningAppBundleAsTempIPA() throws -> URL {
+    static func packageRunningAppBundleAsTempIPA() throws -> URL {
         let bundleURL = Bundle.main.bundleURL
         let rawName = bundleURL.lastPathComponent
         let appName = rawName.lowercased().hasSuffix(".app") ? rawName : "\(rawName).app"

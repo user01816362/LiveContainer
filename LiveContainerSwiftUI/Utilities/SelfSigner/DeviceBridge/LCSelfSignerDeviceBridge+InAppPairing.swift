@@ -21,9 +21,10 @@ extension LCSelfSignerDeviceBridge {
 
     func startInAppPairing(
         hostName: String = "LiveContainer",
+        temporaryPeer: Bool = false,
         onStatus: (@Sendable (String) -> Void)? = nil,
         onPIN: @escaping @Sendable (String) -> Void
-    ) async throws -> (rpPairingData: Data, udid: String?, deviceName: String?, deviceModel: String?) {
+    ) async throws -> (rpPairingData: Data, udid: String?, deviceName: String?, deviceModel: String?, peerAddress: String?) {
         cancelInAppPairing()
 
         let cancelState = LCPairingCancellationState()
@@ -149,7 +150,7 @@ extension LCSelfSignerDeviceBridge {
         // 3. Accept incoming pairing connections from iOS Settings and run pair-setup.
         // Loop until a real pairing handshake completes, cancellation occurs, or the 180s deadline expires,
         // closing transient probe client sockets cleanly rather than aborting on the first probe.
-        let result: (Data, String?, String?, String?) = try await withTaskCancellationHandler {
+        let result: (Data, String?, String?, String?, String?) = try await withTaskCancellationHandler {
             try await runBlockingFFI(on: pairingQueue) {
                 defer {
                     cancelState.clearListenFD()
@@ -181,7 +182,8 @@ extension LCSelfSignerDeviceBridge {
                         )
                         cancelState.setActiveClientFD(clientFD)
 
-                        let attemptResult: (Data, String?, String?, String?)? = {
+                        let address = temporaryPeer ? Self.peerIPv4(clientFD) : nil
+                        let attemptResult: (Data, String?, String?, String?, String?)? = {
                             defer {
                                 cancelState.clearActiveClientFD()
                                 Darwin.close(clientFD)
@@ -234,8 +236,8 @@ extension LCSelfSignerDeviceBridge {
                             defer { idevice_data_free(outBytes, outLen) }
 
                             let data = Data(bytes: outBytes, count: Int(outLen))
-                            _ = LCSelfSignerKeychain.savePairingHostIdentity(prepared.hostAltIRK)
-                            return (data, udid, deviceName, deviceModel)
+                            if !temporaryPeer { _ = LCSelfSignerKeychain.savePairingHostIdentity(prepared.hostAltIRK) }
+                            return (data, udid, deviceName, deviceModel, address)
                         }()
 
                         if let completed = attemptResult {

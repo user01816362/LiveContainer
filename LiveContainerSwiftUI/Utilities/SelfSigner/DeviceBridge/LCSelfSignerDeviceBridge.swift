@@ -67,13 +67,14 @@ actor LCSelfSignerDeviceBridge {
     /// Queries the device's hardware UniqueDeviceID (UDID) over RSD/lockdownd using an RPPairing record.
     func queryDeviceUDID(
         rpPairingData: Data,
-        cachedPort: UInt16? = nil
+        cachedPort: UInt16? = nil,
+        peerHost: String? = nil
     ) async throws -> String {
         guard !rpPairingData.isEmpty else {
             throw LCSelfSignerError.missingPairingFile
         }
-        try await LCSelfSignerWireGuardServer.ensureLoopbackReady()
-        let tunnel = try await openTunnel(rpPairingData: rpPairingData, cachedPort: cachedPort)
+        if peerHost == nil { try await LCSelfSignerWireGuardServer.ensureLoopbackReady() }
+        let tunnel = try await openTunnel(rpPairingData: rpPairingData, cachedPort: cachedPort, host: peerHost ?? Self.defaultHost)
 
         return try await runBlockingFFI {
             defer { tunnel.close() }
@@ -152,6 +153,10 @@ actor LCSelfSignerDeviceBridge {
             if await probeRPPairingPortAsync(host: host, port: port, connectTimeout: 1.5, answerTimeout: 2.0) {
                 return port
             }
+        }
+
+        guard host == Self.defaultHost else {
+            throw LCSelfSignerError.tunnelFailed("lc.nearby.retry".loc)
         }
 
         // 4. Bounded parallel probe across ephemeral ports 49153...65535 (skipping 62078).

@@ -337,6 +337,13 @@ struct LCSelfSignerHubView: View {
             NavigationLink(value: LCSelfSignerManager.HubSection.appIDs) {
                 hubLinkRow("app.badge.checkmark.fill", .indigo, "App IDs & Quota", "\(signerManager.appIDs.count)")
             }
+            if !signerManager.isSecondaryLiveContainer {
+                NavigationLink {
+                    LCSideBySideView()
+                } label: {
+                    hubLinkRow("iphone.gen3.radiowaves.left.and.right", .blue, "lc.nearby.title".loc, "lc.nearby.another".loc)
+                }
+            }
             NavigationLink(value: LCSelfSignerManager.HubSection.pairing) {
                 hubLinkRow("network.badge.shield.half.filled", .orange, "Pairing, WireGuard & Shortcuts", signerManager.pairingStatus.isPaired ? "Paired" : "Setup")
             }

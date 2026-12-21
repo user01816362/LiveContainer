@@ -108,6 +108,7 @@ extension LCSelfSignerDeviceBridge {
         isUpgrade: Bool,
         rpPairingData: Data,
         cachedPort: UInt16?,
+        peerHost: String? = nil,
         progress: (@Sendable (Double, String) -> Void)?,
         onBeforeInstallProxyUpgrade: (@Sendable () -> Void)? = nil
     ) async throws -> UInt16 {
@@ -118,7 +119,7 @@ extension LCSelfSignerDeviceBridge {
         }
 
         progress?(0.05, "Opening device tunnel…")
-        let tunnel = try await openTunnel(rpPairingData: rpPairingData, cachedPort: cachedPort)
+        let tunnel = try await openTunnel(rpPairingData: rpPairingData, cachedPort: cachedPort, host: peerHost ?? "10.7.0.1")
         let stagingName = "LC_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10)).ipa"
         let remotePath = "/PublicStaging/\(stagingName)"
 
