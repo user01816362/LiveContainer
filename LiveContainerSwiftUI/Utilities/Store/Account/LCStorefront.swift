@@ -1,4 +1,4 @@
-// Numeric storefront IDs from majd/ipatool v2.2.0 pkg/appstore/storefront.go.
+// Numeric Apple storefront identifiers used by the native Store session.
 enum LCStorefront {
     static func country(_ storefront: String) -> String? {
         let id = String(storefront.prefix { $0.isNumber })

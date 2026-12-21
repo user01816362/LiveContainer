@@ -1,8 +1,7 @@
 //  LCStoreDecryptView.swift
 //  LiveContainerSwiftUI
 //
-//  File-based FairPlay decryption UI. A 16-byte credential must already be
-//  imported; the separate Store download flow cannot mint it.
+//  Native UI for local and automatic iOS system FairPlay decryption.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -16,17 +15,9 @@ final class LCStoreDecryptController: ObservableObject {
     @Published var result: LCStoreDecryptResult?
     @Published var redact = true
     @Published var selectedIPA: URL?
-    @Published var credentialText = ""
-    @Published var showsCredential = false
-    @Published var credentialStored = false
 
     private var ownsSelectedIPA = false
     private var decryptTask: Task<Void, Never>?
-
-    func refreshCredential() {
-        credentialStored = LCStoreCredentialStore.hasCredential()
-        if !credentialStored { credentialText = "" }
-    }
 
     func selectIPA(_ url: URL, importedCopy: Bool) {
         guard !busy else { return }
@@ -37,6 +28,7 @@ final class LCStoreDecryptController: ObservableObject {
         ownsSelectedIPA = importedCopy
         result = nil
         errorText = nil
+        fraction = 0
     }
 
     func cleanupSelectedImport() {
@@ -46,58 +38,12 @@ final class LCStoreDecryptController: ObservableObject {
         ownsSelectedIPA = false
     }
 
-    func saveCredentialFromText() {
-        do {
-            let value = try LCStoreCredentialStore.parse(credentialText)
-            _ = try LCStoreCredentialStore.save(value)
-            credentialStored = true
-            credentialText = ""
-            showsCredential = false
-            errorText = nil
-        } catch {
-            errorText = localized(error)
-        }
-    }
-
-    func saveCredentialFromFile(_ url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        do {
-            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-            guard (attributes[.size] as? NSNumber)?.intValue == 16 else {
-                throw LCStoreCredentialError.invalidFormat
-            }
-            let data = try Data(contentsOf: url)
-            _ = try LCStoreCredentialStore.save(data)
-            credentialStored = true
-            credentialText = ""
-            showsCredential = false
-            errorText = nil
-        } catch {
-            errorText = localized(error)
-        }
-    }
-
-    func removeCredential() {
-        do {
-            try LCStoreCredentialStore.delete()
-            refreshCredential()
-            errorText = nil
-        } catch {
-            errorText = localized(error)
-        }
-    }
-
     func decrypt() {
         guard let source = selectedIPA else {
             errorText = "lc.store.decrypt.error.noIPA".loc
             return
         }
-        let credentials = LCStoreCredentialStore.credentials()
-        guard !credentials.isEmpty else {
-            errorText = "lc.store.decrypt.error.credential".loc
-            return
-        }
+        guard !busy else { return }
         busy = true
         fraction = 0
         stage = .extracting
@@ -117,7 +63,6 @@ final class LCStoreDecryptController: ObservableObject {
                 let value = try await LCStoreDecryptService.decrypt(
                     source: source,
                     destination: output,
-                    credentials: credentials,
                     options: options
                 ) { fraction, stage in
                     Task { @MainActor in
@@ -148,7 +93,6 @@ final class LCStoreDecryptController: ObservableObject {
 
     private func localized(_ error: Error) -> String {
         if let failure = error as? LCFairPlayError { return failure.localizationKey.loc }
-        if let failure = error as? LCStoreCredentialError { return failure.localizationKey.loc }
         return error.localizedDescription
     }
 }
@@ -158,7 +102,6 @@ struct LCStoreDecryptView: View {
     let initialIPA: URL?
     @StateObject private var controller = LCStoreDecryptController()
     @State private var showingIPAImporter = false
-    @State private var showingCredentialImporter = false
 
     var body: some View {
         Group {
@@ -179,62 +122,36 @@ struct LCStoreDecryptView: View {
             }
 
             Section {
-                if controller.credentialStored {
-                    HStack {
-                        Text("lc.store.decrypt.credentialStored".loc).font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                            .accessibilityHidden(true)
-                    }
-                    .accessibilityLabel("lc.store.decrypt.credentialStored".loc)
-                }
-                Group {
-                    if controller.showsCredential {
-                        TextField("lc.store.decrypt.credentialPlaceholder".loc, text: $controller.credentialText)
-                    } else {
-                        SecureField("lc.store.decrypt.credentialPlaceholder".loc, text: $controller.credentialText)
-                    }
-                }
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .keyboardType(.asciiCapable)
-                Button("lc.store.decrypt.saveCredential".loc) { controller.saveCredentialFromText() }
-                    .disabled(controller.busy || controller.credentialText.isEmpty)
-                Button("lc.store.decrypt.importCredentialFile".loc, systemImage: "square.and.arrow.down") {
-                    showingCredentialImporter = true
-                }
-                .disabled(controller.busy)
-                if controller.credentialStored {
-                    Button("lc.store.decrypt.removeCredential".loc, role: .destructive) {
-                        controller.removeCredential()
-                    }
-                    .disabled(controller.busy)
-                }
-            } header: {
-                Text("lc.store.decrypt.credentialHeader".loc)
-            } footer: {
-                Text("lc.store.decrypt.credentialFooter".loc)
+                Label("lc.store.decrypt.systemAccountHint".loc, systemImage: "person.crop.circle.badge.checkmark")
+                    .font(.subheadline)
+                Text("lc.store.decrypt.appGroupHint".loc)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section {
                 Toggle("lc.store.decrypt.redact".loc, isOn: $controller.redact)
                 Text("lc.store.decrypt.redactHint".loc)
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Button {
                     controller.decrypt()
                 } label: {
                     Label("lc.store.decrypt.action".loc, systemImage: "lock.open")
                 }
                 .buttonStyle(.glassProminent)
-                .disabled(controller.busy || controller.selectedIPA == nil || !controller.credentialStored)
+                .disabled(controller.busy || controller.selectedIPA == nil)
                 if controller.busy {
                     ProgressView(value: controller.fraction)
                     Text(controller.stage.localizationKey.loc)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Button("lc.store.cancel".loc, role: .cancel) { controller.cancel() }
                 }
                 if let error = controller.errorText {
-                    Text(error).foregroundStyle(.red).font(.caption)
+                    Text(error)
+                        .foregroundStyle(.red)
+                        .font(.caption)
                 }
             }
 
@@ -245,7 +162,8 @@ struct LCStoreDecryptView: View {
                     Text("lc.store.decrypt.resultDetail %@ %@".localizeWithFormat(
                         result.bundleIdentifier ?? "—", result.version ?? "—"
                     ))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     ShareLink(item: result.outputURL) {
                         Label("lc.store.download.shareDecrypted".loc, systemImage: "square.and.arrow.up")
                     }
@@ -267,21 +185,13 @@ struct LCStoreDecryptView: View {
         } onDismiss: {
             showingIPAImporter = false
         }
-        .betterFileImporter(
-            isPresented: $showingCredentialImporter,
-            types: [UTType(filenameExtension: "bin") ?? .data],
-            multiple: false
-        ) { urls in
-            guard let first = urls.first else { return }
-            controller.saveCredentialFromFile(first)
-        } onDismiss: {
-            showingCredentialImporter = false
-        }
         .onAppear {
-            controller.refreshCredential()
             if controller.selectedIPA == nil, let initialIPA {
                 controller.selectIPA(initialIPA, importedCopy: false)
             }
+        }
+        .onChange(of: initialIPA) { _, newValue in
+            if let newValue { controller.selectIPA(newValue, importedCopy: false) }
         }
         .onDisappear {
             if controller.busy { controller.cancel() }

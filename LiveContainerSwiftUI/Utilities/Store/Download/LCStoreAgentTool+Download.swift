@@ -14,7 +14,7 @@ enum LCStoreAgentToolDownload {
         ),
         LCAgentToolDefinition(
             name: "store_download",
-            description: "Download the current eligible iOS App Store IPA using the separately saved Store account, then attempt local decryption with the already imported FairPlay credential. No Go, JIT or jailbreak. Requires a numeric app_id, exact bundle_id and confirm: true. acquire_free: true also requires confirm_free: true after separate user approval and confirmation that the selected Store request country matches their current Apple Account Store country. The request-country choice is not validated against Apple's session storefront. Never accepts URLs or passwords. A download may remain encrypted if no matching credential is imported.",
+            description: "Download the current eligible iOS App Store IPA using the separately saved Store account, then automatically ask iOS FairPlay to decrypt it on-device. No JIT or jailbreak. Decryption requires an App Group granted by the installed signing profile and the matching Apple Account authorized under system Media & Purchases; the in-app Store login does not provide that system authorization. Requires a numeric app_id, exact bundle_id and confirm: true. acquire_free: true also requires confirm_free: true after separate user approval and confirmation that the selected Store request country matches their current Apple Account Store country. The request-country choice is not validated against Apple's session storefront. Never accepts URLs or passwords. The encrypted original is retained when system decryption is unavailable.",
             inputSchema: [
                 "type": .string("object"),
                 "additionalProperties": .bool(false),
@@ -22,7 +22,7 @@ enum LCStoreAgentToolDownload {
                     "app_id": .object(["type": .string("integer"), "description": .string("Numeric Apple App Store track ID from store_discover.")]),
                     "bundle_id": .object(["type": .string("string"), "description": .string("Exact bundle ID returned by store_discover; checked again against Apple's Store offer and IPA metadata.")]),
                     "confirm": .object(["type": .string("boolean"), "description": .string("Required. The user must approve downloading this app before calling the tool.")]),
-                    "acquire_free": .object(["type": .string("boolean"), "description": .string("Set true only after separate user approval; requires confirm_free: true. The user must confirm the selected Store request country matches their current Apple Account Store country. AppleAuth checks the public catalog price for the selected request country and sends an explicit price-0 request; LiveContainer does not validate it against Apple's session storefront.")]),
+                    "acquire_free": .object(["type": .string("boolean"), "description": .string("Set true only after separate user approval; requires confirm_free: true. The user must confirm the selected Store request country matches their current Apple Account Store country. The native Store client checks the public catalog price for the selected request country and sends an explicit price-0 request; LiveContainer does not validate it against Apple's session storefront.")]),
                     "confirm_free": .object(["type": .string("boolean"), "description": .string("Required true with acquire_free: true. This is separate consent for one explicit free-license request, not consent to the download alone.")])
                 ]),
                 "required": .array([.string("app_id"), .string("bundle_id"), .string("confirm")])
@@ -134,19 +134,13 @@ enum LCStoreAgentToolDownload {
                 payload["installable_ipa_path"] = url.path
                 payload["version"] = version.map { $0 as Any } ?? NSNull()
                 payload["note"] = "A redacted decrypted IPA is ready. Install it with install_ipa for a LiveContainer guest or signer_manage sideload_ipa for a standalone signed app."
-            case .missingCredential:
-                payload["decryption"] = "credential_missing"
-                payload["note"] = "The downloaded IPA remains FairPlay-encrypted. Ask the user to import a matching App Store credential in Discover → Decrypt; Store sign-in does not provide that credential."
-            case .credentialMismatch:
-                payload["decryption"] = "credential_mismatch"
-                payload["note"] = "The imported credential did not match this App Store license. The encrypted IPA is retained; do not claim it can be installed."
             case .cancelled:
                 payload["decryption"] = "cancelled"
                 payload["note"] = "Local decryption was canceled. The encrypted original is retained; the user can retry in Discover → Decrypt."
             case .failed(let message):
                 payload["decryption"] = "failed"
                 payload["decryption_detail"] = message.hasPrefix("lc.store.") ? message.loc : message
-                payload["note"] = "The encrypted original is retained. Do not claim an installable IPA was produced."
+                payload["note"] = "The encrypted original is retained. Explain the reported App Group or system FairPlay requirement, then retry in Discover → Decrypt. Do not pass the encrypted path to install tools or claim it is runnable."
             }
             return json(payload)
         } catch {
@@ -164,7 +158,7 @@ enum LCStoreAgentToolDownload {
             return downloadError.errorDescription ?? "App Store download failed."
         }
         if let appleError = error as? AppleAuthError {
-            return "The App Store request failed (AppleAuth code \(appleError.code)). Check the separate Store session and try again."
+            return "The App Store request failed (code \(appleError.code)). Check the separate Store session and try again."
         }
         if let decryptError = error as? LCFairPlayError {
             return decryptError.localizationKey.loc

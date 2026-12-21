@@ -33154,13 +33154,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "يفك تشفير ملف IPA محلي على هذا الجهاز باستخدام اعتماد FairPlay من 16 بايت تستورده. يستخدم تنزيل App Store حساباً منفصلاً، ولا يوفر تسجيل الدخول هذا الاعتماد. لا يستطيع LiveContainer إنشاءه، لكن فك تشفير الملف نفسه لا يحتاج إلى جيلبريك أو جهاز Mac."
+            "value" : "يفك LiveContainer ملف IPA محليًا عبر FairPlay في iOS. يجب تسجيل حساب Apple نفسه الذي يملك التطبيق ضمن الوسائط والمشتريات، كما يجب أن يسمح ملف توقيع LiveContainer بحاوية App Group. تسجيل الدخول داخل Discover منفصل عن حساب النظام."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Decrypts a local IPA on this device using an imported 16-byte FairPlay credential. App Store downloads use a separate account, and that sign-in does not provide the credential. LiveContainer cannot mint it; the file decryption itself needs no jailbreak or Mac."
+            "value" : "LiveContainer asks iOS FairPlay to decrypt this IPA on-device. The Apple Account that owns the app must be signed in under Media & Purchases, and the installed signing profile must grant an App Group. Discover sign-in is separate from the system account."
           }
         }
       }
@@ -33181,6 +33181,38 @@
         }
       }
     },
+    "lc.store.decrypt.systemAccountHint" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يحتاج FairPlay في iOS إلى حساب Apple نفسه الذي يملك التطبيق ضمن الإعدادات ← حساب Apple ← الوسائط والمشتريات. تسجيل الدخول إلى App Store داخل Discover لا يمنح هذا التفويض للنظام."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iOS FairPlay needs the Apple Account that owns the app under Settings → Apple Account → Media & Purchases. Discover’s App Store sign-in does not grant this system authorization."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.appGroupHint" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يستخدم فك التشفير حاوية App Group التي يسمح بها ملف التوقيع المثبت مؤقتًا. يمكن للتطبيقات الأخرى التي تملك صلاحية المجموعة قراءة الملفات المؤقتة حتى انتهاء المعالجة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Decryption temporarily stages files in the App Group granted by the installed signing profile. Other apps with access to that group can read temporary files until processing ends."
+          }
+        }
+      }
+    },
     "lc.store.decrypt.selected %@" : {
       "localizations" : {
         "ar" : {
@@ -33193,118 +33225,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Selected: %@"
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.credentialHeader" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "بيانات اعتماد FairPlay"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FairPlay credential"
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.credentialStored" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تم حفظ بيانات اعتماد FairPlay على هذا الجهاز"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "FairPlay credential stored on this device"
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.credentialPlaceholder" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "32 حرفًا سداسيًا عشريًا أو الصق من ملف"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "32 hex characters or paste from a file"
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.saveCredential" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "حفظ بيانات الاعتماد"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Save credential"
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.importCredentialFile" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "استيراد ملف بيانات الاعتماد"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Import credential file"
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.removeCredential" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "إزالة بيانات الاعتماد"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Remove credential"
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.credentialFooter" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "16 بايتًا بالضبط (32 حرفًا سداسيًا عشريًا). تُحفظ في سلسلة المفاتيح على هذا الجهاز فقط ولا تُرسل إلى الوكيل أو Apple."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Exactly 16 bytes (32 hex characters). Stored in the Keychain on this device only and never sent to the Agent or Apple."
           }
         }
       }
@@ -33353,22 +33273,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Decrypt IPA"
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.working" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "جارٍ العمل…"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Working…"
           }
         }
       }
@@ -33479,22 +33383,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Clear result"
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.signInThenChoose" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "سجّل الدخول إلى Self-Signer، ثم اختر ملف IPA المفكوك من Documents/Decrypted لتثبيته."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sign in to Self-Signer, then choose the decrypted IPA from Documents/Decrypted to install it."
           }
         }
       }
@@ -33643,6 +33531,86 @@
         }
       }
     },
+    "lc.store.decrypt.error.appGroup" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ملف التوقيع المثبت لا يمنح صلاحية App Group اللازمة لـ FairPlay. أعد توقيع LiveContainer بملف يسمح بمجموعة تطبيقات، ثم أعد المحاولة. احتُفظ بملف IPA المشفّر."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The installed signing profile does not grant the App Group FairPlay needs. Re-sign LiveContainer with a profile that allows an App Group, then retry. The encrypted IPA is preserved."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.busy" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "هناك عملية فك تشفير أخرى قيد التنفيذ. انتظر حتى تنتهي ثم أعد المحاولة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Another IPA decryption is already running. Wait for it to finish, then try again."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.systemRejected" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "رفض iOS طلب FairPlay. تأكد من تسجيل حساب Apple المالك ضمن الإعدادات ← حساب Apple ← الوسائط والمشتريات، ومن أن ملف التوقيع المثبت يمنح App Group صالحة. لا يحدد رد النظام أي شرط تسبب في الرفض؛ وقد احتُفظ بالأصل المشفّر."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iOS rejected the FairPlay request. Confirm the owning Apple Account is signed in under Settings → Apple Account → Media & Purchases and the installed profile grants a usable App Group. The system result does not identify which condition caused the rejection; the encrypted original is preserved."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.systemUnsupported" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "لا يوفّر هذا الجهاز أو إصدار iOS طريقة FairPlay المطلوبة. احتُفظ بملف IPA الأصلي المشفّر."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This device or iOS version does not expose the FairPlay method required here. The encrypted original is preserved."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.systemIO" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تعذرت قراءة بعض صفحات FairPlay أو كتابتها. لم يتم تصدير ملف IPA مفكوك التشفير، واحتُفظ بالأصل المشفّر."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iOS FairPlay could not read or write every encrypted page. No decrypted IPA was exported; the encrypted original is preserved."
+          }
+        }
+      }
+    },
       "lc.store.decrypt.error.bundleMismatch": {
         "localizations": {
           "en": {
@@ -33659,22 +33627,6 @@
           }
         }
       },
-    "lc.store.decrypt.error.credential" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "استورد بيانات اعتماد FairPlay من 16 بايت أولًا."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Import a 16-byte FairPlay credential first."
-          }
-        }
-      }
-    },
     "lc.store.decrypt.error.duplicatePath" : {
       "localizations" : {
         "ar" : {
@@ -33739,22 +33691,6 @@
           }
         }
       },
-    "lc.store.decrypt.error.tooLarge" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "أحد تراخيص أو ملفات التنفيذ في IPA كبير جدًا."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "A license or executable in the IPA is too large."
-          }
-        }
-      }
-    },
     "lc.store.decrypt.error.missingExecutable" : {
       "localizations" : {
         "ar" : {
@@ -33776,93 +33712,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "لا يحتوي IPA على زوج ترخيص SINF/SUPF مدعوم."
+            "value" : "لا يحتوي ملف IPA على ترخيص SINF المطلوب لـ FairPlay في iOS."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The IPA has no supported SINF/SUPF license pair."
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.error.unsupportedLicense" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "صيغة ترخيص SINF هذه غير مدعومة."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This SINF license format is not supported."
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.error.mismatch" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "بيانات الاعتماد لا تطابق ترخيص هذا الملف."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The credential does not match this IPA's license."
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.error.unsupportedSUPF" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "صيغة مفاتيح صفحات SUPF هذه غير مدعومة."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This SUPF page-key format is not supported."
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.error.missingPageKeys" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "سجل SUPF يفتقد مفاتيح الصفحات."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The SUPF record is missing page keys."
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.error.unsupportedSUPP" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "صيغة مفاتيح صفحات SUPP هذه غير مدعومة."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "This SUPP page-key format is not supported."
+            "value" : "The IPA has no SINF license required by iOS FairPlay."
           }
         }
       }
@@ -33911,38 +33767,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "The Mach-O encryption range is not supported."
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.error.crc" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "فشل فحص CRC لملف IPA."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The IPA failed its CRC check."
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.error.aes" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "فشلت معالجة AES."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "AES processing failed."
           }
         }
       }
@@ -34023,70 +33847,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "The output must be a different file."
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.error.credentialFormat" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "يجب أن تكون بيانات الاعتماد 16 بايتًا بالضبط أو 32 حرفًا سداسي عشري."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "A credential must be exactly 16 bytes, or 32 hexadecimal characters."
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.error.keychainSave" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تعذّر حفظ بيانات اعتماد FairPlay في سلسلة المفاتيح."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Could not save the FairPlay credential to Keychain."
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.error.keychainLoad" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تعذّرت قراءة بيانات اعتماد FairPlay من سلسلة المفاتيح."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Could not read the FairPlay credential from Keychain."
-          }
-        }
-      }
-    },
-    "lc.store.decrypt.error.keychainDelete" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تعذّرت إزالة بيانات اعتماد FairPlay من سلسلة المفاتيح."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Could not remove the FairPlay credential from Keychain."
           }
         }
       }
@@ -34263,54 +34023,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Store sign-in is separate from Self-Signer. Your password is not saved. The browse region only changes search results."
-          }
-        }
-      }
-    },
-    "lc.store.account.legalHeader" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "التراخيص"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Licenses"
-          }
-        }
-      }
-    },
-    "lc.store.account.openSourceLicenses" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تراخيص البرامج مفتوحة المصدر"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Open-source licenses"
-          }
-        }
-      }
-    },
-    "lc.store.account.licensesUnavailable" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تعذّر تحميل إشعارات التراخيص المضمّنة."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The bundled license notices could not be loaded."
           }
         }
       }
@@ -35088,13 +34800,13 @@
           "en": {
             "stringUnit": {
               "state": "translated",
-              "value": "Cancel is requested now, but AppleAuth finishes validating the received package before LiveContainer discards it."
+              "value": "Cancel is requested. The Store client validates the received package before LiveContainer removes it."
             }
           },
           "ar": {
             "stringUnit": {
               "state": "translated",
-              "value": "تم طلب الإلغاء، لكن AppleAuth يُكمل التحقق من الحزمة المستلمة قبل أن يتخلّص منها LiveContainer."
+              "value": "تم طلب الإلغاء. يتحقق عميل المتجر من الحزمة المستلمة قبل أن يزيلها LiveContainer."
             }
           }
         }
@@ -35127,22 +34839,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Store download failed"
-          }
-        }
-      }
-    },
-    "lc.store.download.complete" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "اكتمل التنزيل"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Download complete"
           }
         }
       }
@@ -35275,38 +34971,6 @@
         }
       }
     },
-    "lc.store.download.needsCredential" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "حُفظ ملف IPA المشفّر. استورد بيانات اعتماد FairPlay مطابقة من App Store في قسم فك التشفير لإنشاء نسخة قابلة للتثبيت."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The encrypted IPA is saved. Import a matching App Store FairPlay credential in Decrypt to make an installable copy."
-          }
-        }
-      }
-    },
-    "lc.store.download.credentialMismatch" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "بيانات اعتماد FairPlay المستوردة لا تطابق ترخيص App Store هذا. حُفظت النسخة الأصلية المشفّرة."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The imported FairPlay credential does not match this App Store license. The encrypted original is preserved."
-          }
-        }
-      }
-    },
     "lc.store.download.decryptFailed %@" : {
       "localizations" : {
         "ar" : {
@@ -35323,18 +34987,18 @@
         }
       }
     },
-    "lc.store.download.openDecrypt" : {
+    "lc.store.download.retryDecrypt" : {
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "فتح قسم فك التشفير"
+            "value" : "إعادة محاولة فك التشفير"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open Decrypt"
+            "value" : "Retry decryption"
           }
         }
       }
@@ -35383,54 +35047,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Apple requires a license for this app. You can make a separate free-license request if Apple confirms its price is zero."
-          }
-        }
-      }
-    },
-    "lc.store.download.licenseRequiredTitle %@" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "يتطلب %@ ترخيص App Store"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ requires an App Store license"
-          }
-        }
-      }
-    },
-    "lc.store.download.acquireFreeRetry" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "طلب الترخيص المجاني وإعادة المحاولة"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Acquire free license and retry"
-          }
-        }
-      }
-    },
-    "lc.store.download.licenseRequiredMessage" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "يتطلب هذا التطبيق ترخيصًا. يمكنك طلب ترخيص مجاني منفصل. يفحص LiveContainer السعر العام في بلد الطلبات المحدد ويرسل طلبًا بسعر صفر فقط؛ ولا يستدعي مسار شراء مدفوع. لا يستطيع التحقق من أن بلد الطلبات يطابق واجهة المتجر في الجلسة، لذا تابع فقط إذا أكدت أن البلد يطابق بلد متجر حساب Apple الحالي. Apple هي التي تحدد نتيجة الطلب."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Apple requires a license. You can make a separate free-license request. LiveContainer checks the public price in the selected request country and sends a price-0 request only; it does not invoke the paid-purchase operation. LiveContainer cannot verify that the request country matches the session storefront, so continue only if you confirm it matches your Apple Account's current Store country. Apple's response determines the result."
           }
         }
       }

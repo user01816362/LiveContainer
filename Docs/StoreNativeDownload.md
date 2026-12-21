@@ -2,7 +2,7 @@
 
 Discover's App Store section keeps public search separate from authenticated
 download. Search uses the selected **browse region**. Downloads use a separate
-AppleAuth Configurator Store session and derive the request country from the session storefront.
+native Store session and derive the request country from the session storefront.
 Unknown IDs fall back to the saved request country or, on new sign-in, the device
 region (US if unavailable). Check the country shown before confirming a license.
 The setting does not change an Apple Account's region or purchase rights.
@@ -11,7 +11,7 @@ The setting does not change an Apple Account's region or purchase rights.
 
 1. The user signs in from Discover → App Store account. The Store password is
    transient; six-digit verification codes are transient. A Configurator
-   session is stored in a device-only Keychain item. AppleAuth identity/ADI
+   session is stored in a device-only Keychain item. Store identity data
    files live under `Application Support/LiveContainer/Store/Configurator`, are
    protected with complete file protection, and are excluded from backups.
    Self-Signer Developer Portal state is not read or changed.
@@ -25,7 +25,7 @@ The setting does not change an Apple Account's region or purchase rights.
    offer requested with the saved Store request country and the downloaded
    IPA's own metadata.
 3. A normal download uses the account's existing Store entitlement. The user
-   can separately request a free-app license. AppleAuth checks the public
+   can separately request a free-app license. The native Store client checks the public
    catalog price for the request country and sends an explicit
    `price: "0"` request only if the price is exactly zero; LiveContainer does
    not call the paid-purchase operation. The request country is not verified
@@ -34,24 +34,32 @@ The setting does not change an Apple Account's region or purchase rights.
    granted. Paid apps need an existing entitlement. If a normal download
    reports that a license is required, the UI offers the same separately
    confirmed free-license request.
-4. The native AppleAuth `AppStoreIosClient` downloads the current eligible iOS
+4. The native Store client downloads the current eligible iOS
    offer, inserts Apple's SINF record, and validates app ID, bundle, platform,
    metadata, digest, size and ZIP CRCs. The downloader uses URLSession with
    cookie storage disabled, permits only HTTPS Apple CDN redirects, and exposes
-   transfer progress/cancellation. After bytes arrive, AppleAuth synchronously
-   validates and prepares the package; cancellation during that stage is
+   transfer progress/cancellation. After bytes arrive, the Store client
+   synchronously validates and prepares the package; cancellation during that stage is
    honored before LiveContainer publishes the IPA, but the user may wait for
-   validation to finish. It does not use Go, Unicorn, TCI, WASM, JIT, jailbreak
-   entitlements or a companion Mac.
-5. The encrypted original is retained in `Documents/StoreDownloads/`. If a
-   matching imported 16-byte FairPlay credential exists, LiveContainer tries
-   the existing local decryptor and writes a separate redacted output to
-   `Documents/Decrypted/`. The original remains available if decryption fails.
+   validation to finish. The download path uses native client code and does not
+   require JIT, jailbreak entitlements or a companion Mac.
+5. The encrypted original is retained in `Documents/StoreDownloads/`. After
+   validation, LiveContainer automatically asks iOS system FairPlay to decrypt
+   the package and writes a separate redacted IPA to `Documents/Decrypted/`.
+   This requires the Apple Account that owns the app to be authorized in system
+   Settings → Apple Account → Media & Purchases. The in-app Store session does
+   not sign in to that system service. The installed signing profile must also
+   grant a usable App Group; the service reads the effective signed
+   entitlements, stages in a unique temporary directory with complete file
+   protection, then removes that work directory. Apps granted the same App
+   Group can access temporary staging files while processing. If authorization, signing
+   capability or the system method is unavailable, the encrypted original is
+   retained and the result explains the failure. Discover → Decrypt can retry
+   the same local file after the user addresses the reported prerequisite.
    Local extraction is capped at 12 GiB expanded data and 200,000 archive
    entries, and rejects duplicate paths, to bound disk use and avoid ambiguous
    package contents from malformed or hostile IPA archives.
-   Store login does not mint this credential; the same Apple Account does not
-   guarantee that a credential matches the IPA's SINF selectors.
+   The App Store login does not provide the OS Media & Purchases authorization.
 6. A decrypted IPA can be installed as a LiveContainer guest, sent to
    Self-Signer for standalone device signing, or shared using the system share
    sheet. Guest installation keeps the decrypted IPA in `Documents/Decrypted`
@@ -63,11 +71,14 @@ The setting does not change an Apple Account's region or purchase rights.
    stays saved in Documents. Encrypted files are never presented as installable
    or shareable decrypted output.
 
-Store and Developer Portal sessions use separate APIs, Keychain service names
-and state directories, and neither sign-in flow reuses the other's session.
-This is separation between LiveContainer flows, not a security boundary against
-guest code: LiveContainer runs guests in its host process and does not sandbox
-them from host-held data.
+The App Store Configurator session, Self-Signer Developer Portal session and
+iOS system Media & Purchases authorization are three separate states. Store
+and Developer Portal sessions use separate APIs, Keychain service names and
+state directories; neither sign-in flow reuses the other's session. System
+FairPlay depends on the OS account and signing-profile App Group, not a key
+retrieved by Store login. This separation is between LiveContainer flows, not a
+security boundary against guest code: LiveContainer runs guests in its host
+process and does not sandbox them from host-held data.
 
 The Store UI downloads the latest offer selected by Apple's current catalog; it
 does not select historical versions.
@@ -75,7 +86,7 @@ does not select historical versions.
 ## TestFlight
 
 Discover keeps the TestFlight account independent of the Configurator and
-Self-Signer sessions. AppleAuth v0.1.5 requires a macOS Accounts Store session
+Self-Signer sessions. The current native TestFlight flow requires a macOS Accounts Store session
 for TestFlight. The ordinary Configurator session cannot create that session.
 A catalog request lists joined apps. The native client selects an eligible
 build by bundle ID. Availability and download authorization depend on Apple.
@@ -93,15 +104,9 @@ python3 Scripts/StoreNative/build-native-appleauth.py \
   --work "$TMPDIR/LiveContainerNativeStoreSDK"
 ```
 
-The builder pins AppleAuth v0.1.5 `e262cd68a79be35258e85d859918bbdb5cdfe745`, libzip 1.12.1
-`8e037534ccd62f444abbe4ce265443ee74bbfeb3`, and LZFSE
-`e634ca58b4821d9f3d560cdc6df5dec02ffc93fd`; local patch/input hashes are in
-`Scripts/StoreNative/Upstream/README.md`. It builds arm64 iOS device and
-simulator slices for iOS 27. The package carries the AppleAuth MIT license,
-source attributions, and licenses for the dependencies used by this iOS build.
-The complete third-party notices and license texts, including the local
-FairPlay decryptor's GPL-3.0 attribution, are bundled as a Swift-package
-resource.
+The repository builder creates arm64 iOS device and simulator slices for iOS
+27 before `xcodebuild`. Build inputs and patch checksums are maintained beside
+the builder under `Scripts/StoreNative/`.
 
 ## Acceptance status
 
@@ -116,8 +121,10 @@ device-verified, check the GitHub Actions archive on the target iOS 27 device:
   unowned paid app, selected request-country mismatch and region-limited listing.
 - Progress, cancellation, retry, low storage, network failure and Store 2FA
   failure. Confirm failed downloads leave no `.appstore-*` metadata behind.
-- Encrypted-original retention, missing credential, matching credential,
-  mismatched credential and redaction; then guest install, standalone signing
-  and Share Sheet output.
+- Automatic system FairPlay after download; authorized and unauthorized
+  Media & Purchases accounts; App Group available and missing from the
+  installed profile; retry after fixing each prerequisite; encrypted-original
+  retention, redaction, guest install, standalone signing and Share Sheet
+  output.
 - TestFlight invitation links with and without tester access continue to open
   Apple's own enrollment flow and never report a false download success.

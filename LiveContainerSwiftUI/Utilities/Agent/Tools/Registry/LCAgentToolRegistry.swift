@@ -174,7 +174,7 @@ enum LCAgentToolRegistry {
             )
         case "store_discover":
             return await LCStoreAgentTool.execute(args)
-        case "store_credential_status", "store_decrypt":
+        case "store_decrypt":
             return await LCStoreAgentToolDecrypt.execute(name: call.name, args: args)
         case "store_account_status", "store_download":
             return await LCStoreAgentToolDownload.execute(

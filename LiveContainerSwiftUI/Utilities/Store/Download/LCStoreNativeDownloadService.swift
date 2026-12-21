@@ -31,8 +31,6 @@ enum LCStoreDownloadError: LocalizedError, Sendable {
 
 enum LCStoreDownloadedDecryption: Sendable {
     case decrypted(URL, bundleIdentifier: String?, version: String?)
-    case missingCredential
-    case credentialMismatch
     case cancelled
     case failed(String)
 }
@@ -187,8 +185,8 @@ enum LCStoreNativeDownloadService {
                 throw LCStoreDownloadError.bundleMismatch
             }
             if acquireFreeLicense {
-                // AppleAuth independently verifies the current public price is zero
-                // before it submits this one explicit free-license request.
+                // The native Store client independently verifies the current
+                // public price is zero before submitting a free-license request.
                 _ = try await client.acquireFree(appID: appID)
             }
 
@@ -262,62 +260,49 @@ enum LCStoreNativeDownloadService {
             throw error
         }
 
+        onStage(.decrypting)
+        let decrypted = LCStoreDecryptService.outputURL(
+            for: encrypted,
+            in: LCPath.docPath.appendingPathComponent("Decrypted", isDirectory: true)
+        )
         let decryption: LCStoreDownloadedDecryption
-        let credentials = LCStoreCredentialStore.credentials()
-        if credentials.isEmpty {
-            decryption = .missingCredential
-        } else {
-            onStage(.decrypting)
-            let decrypted = LCStoreDecryptService.outputURL(
-                for: encrypted,
-                in: LCPath.docPath.appendingPathComponent("Decrypted", isDirectory: true)
-            )
-            do {
-                let decryptTask = Task.detached(priority: .userInitiated) {
-                    try await LCStoreDecryptService.decrypt(
-                        source: encrypted,
-                        destination: decrypted,
-                        credentials: credentials,
-                        options: LCStoreDecryptOptions(redactAccountData: true)
-                    )
-                }
-                let value: LCStoreDecryptResult
-                do {
-                    value = try await withTaskCancellationHandler {
-                        try await decryptTask.value
-                    } onCancel: {
-                        decryptTask.cancel()
-                    }
-                } catch is CancellationError {
-                    return LCStoreDownloadResult(
-                        appName: appName,
-                        bundleIdentifier: expectedBundle,
-                        requestCountryCode: account.requestCountryCode,
-                        encryptedIPA: encrypted,
-                        byteCount: transfer.bytes,
-                        sha256: transfer.sha256,
-                        decryption: .cancelled
-                    )
-                }
-                guard value.bundleIdentifier == expectedBundle else {
-                    try? fileManager.removeItem(at: value.outputURL)
-                    throw LCFairPlayError.bundleMismatch
-                }
-                decryption = .decrypted(
-                    value.outputURL,
-                    bundleIdentifier: value.bundleIdentifier,
-                    version: value.version
+        do {
+            let decryptTask = Task.detached(priority: .userInitiated) {
+                try await LCStoreDecryptService.decrypt(
+                    source: encrypted,
+                    destination: decrypted,
+                    options: LCStoreDecryptOptions(redactAccountData: true)
                 )
-            } catch let failure as LCFairPlayError {
-                switch failure {
-                case .credentialMismatch:
-                    decryption = .credentialMismatch
-                default:
-                    decryption = .failed(safeDecryptionMessage(failure))
-                }
-            } catch {
-                decryption = .failed(safeDecryptionMessage(error))
             }
+            let value: LCStoreDecryptResult
+            do {
+                value = try await withTaskCancellationHandler {
+                    try await decryptTask.value
+                } onCancel: {
+                    decryptTask.cancel()
+                }
+            } catch is CancellationError {
+                return LCStoreDownloadResult(
+                    appName: appName,
+                    bundleIdentifier: expectedBundle,
+                    requestCountryCode: account.requestCountryCode,
+                    encryptedIPA: encrypted,
+                    byteCount: transfer.bytes,
+                    sha256: transfer.sha256,
+                    decryption: .cancelled
+                )
+            }
+            guard value.bundleIdentifier == expectedBundle else {
+                try? fileManager.removeItem(at: value.outputURL)
+                throw LCFairPlayError.bundleMismatch
+            }
+            decryption = .decrypted(
+                value.outputURL,
+                bundleIdentifier: value.bundleIdentifier,
+                version: value.version
+            )
+        } catch {
+            decryption = .failed(safeDecryptionMessage(error))
         }
 
         return LCStoreDownloadResult(

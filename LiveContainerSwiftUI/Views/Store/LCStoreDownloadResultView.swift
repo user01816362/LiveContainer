@@ -39,24 +39,10 @@ struct LCStoreDownloadResultView: View {
                             installDecrypted(url, .device)
                             dismiss()
                         }
-                    case .missingCredential:
-                        Text("lc.store.download.needsCredential".loc)
-                            .foregroundStyle(.secondary)
-                        Button("lc.store.download.openDecrypt".loc, systemImage: "lock.open") {
-                            openDecrypt(result.encryptedIPA)
-                            dismiss()
-                        }
-                    case .credentialMismatch:
-                        Text("lc.store.download.credentialMismatch".loc)
-                            .foregroundStyle(.secondary)
-                        Button("lc.store.download.openDecrypt".loc, systemImage: "lock.open") {
-                            openDecrypt(result.encryptedIPA)
-                            dismiss()
-                        }
                     case .cancelled:
                         Text("lc.store.download.decryptCancelled".loc)
                             .foregroundStyle(.secondary)
-                        Button("lc.store.download.openDecrypt".loc, systemImage: "lock.open") {
+                        Button("lc.store.download.retryDecrypt".loc, systemImage: "arrow.clockwise") {
                             openDecrypt(result.encryptedIPA)
                             dismiss()
                         }
@@ -65,7 +51,7 @@ struct LCStoreDownloadResultView: View {
                             message.hasPrefix("lc.store.") ? message.loc : message
                         ))
                             .foregroundStyle(.secondary)
-                        Button("lc.store.download.openDecrypt".loc, systemImage: "lock.open") {
+                        Button("lc.store.download.retryDecrypt".loc, systemImage: "arrow.clockwise") {
                             openDecrypt(result.encryptedIPA)
                             dismiss()
                         }

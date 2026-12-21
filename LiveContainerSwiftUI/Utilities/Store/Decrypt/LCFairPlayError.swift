@@ -1,32 +1,24 @@
 //  LCFairPlayError.swift
 //  LiveContainerSwiftUI
 //
-//  SPDX-License-Identifier: GPL-3.0-only
-//  Swift implementation derived from EthanArbuckle/fairplay-decrypt's core.py
-//  and the Re13orn/IPA-Decrypt Swift port. Kept isolated from the rest of
-//  LiveContainer so the credentialed Store session never mixes with
-//  Self-Signer's Developer Portal session.
+//  Errors for the isolated system FairPlay and IPA staging flow.
 
 import Foundation
 
 enum LCFairPlayError: LocalizedError, Sendable {
-    case noCredential
+    case appGroupUnavailable
+    case operationInProgress
+    case systemFairPlayRejected
+    case systemFairPlayUnsupported
+    case systemFairPlayIO
     case duplicatePath
     case unsafePath
     case badSize
-    case licenseTooLarge
     case missingExecutable
     case missingLicense
-    case unsupportedLicense
-    case credentialMismatch
-    case unsupportedSUPF
-    case unsupportedSUPP
-    case missingPageKeys
     case unsupportedMachO
     case invalidMachO
     case invalidEncryptionRange
-    case corruptCRC
-    case aesFailed
     case noEncryptedSlice
     case incompleteDecryption
     case bundleMismatch
@@ -37,52 +29,64 @@ enum LCFairPlayError: LocalizedError, Sendable {
 
     var errorDescription: String? {
         switch self {
-        case .noCredential: "Import a 16-byte FairPlay credential first."
-        case .duplicatePath: "The IPA contains duplicate file paths."
-        case .unsafePath: "The IPA contains an unsafe file path."
-        case .badSize: "The IPA contains an invalid file size."
-        case .licenseTooLarge: "A license or executable in the IPA is too large."
-        case .missingExecutable: "The executable for an SC_Info record is missing."
-        case .missingLicense: "The IPA has no supported SINF/SUPF license pair."
-        case .unsupportedLicense: "This SINF license format is not supported."
-        case .credentialMismatch: "The credential does not match this IPA's license."
-        case .unsupportedSUPF: "This SUPF page-key format is not supported."
-        case .unsupportedSUPP: "This SUPP page-key format is not supported."
-        case .missingPageKeys: "The SUPF record is missing page keys."
-        case .unsupportedMachO: "This Mach-O format is not supported."
-        case .invalidMachO: "The Mach-O slice is invalid."
-        case .invalidEncryptionRange: "The Mach-O encryption range is not supported."
-        case .corruptCRC: "The IPA failed its CRC check."
-        case .aesFailed: "AES processing failed."
-        case .noEncryptedSlice: "No encrypted ARM Mach-O slice was found."
-        case .incompleteDecryption: "Encrypted ARM Mach-O slices remain; no IPA was exported."
-        case .bundleMismatch: "The decrypted IPA bundle ID does not match the selected App Store app."
-        case .redactionFailed: "Account data could not be removed from the IPA. No output was exported."
-        case .extractionFailed(let detail): "Could not extract the IPA: \(detail)"
-        case .archiveFailed(let detail): "Could not create the IPA: \(detail)"
-        case .outputExists: "The output must be a different file."
+        case .appGroupUnavailable:
+            "This signed build does not have a usable App Group for iOS FairPlay staging."
+        case .operationInProgress:
+            "Another IPA decryption is already running. Wait for it to finish, then try again."
+        case .systemFairPlayRejected:
+            "iOS rejected the FairPlay request. Confirm the owning Apple Account is signed in under Media & Purchases and the installed profile grants a usable App Group. The system result does not identify which condition caused the rejection."
+        case .systemFairPlayUnsupported:
+            "This iOS version or device does not expose the FairPlay remapping method required here."
+        case .systemFairPlayIO:
+            "iOS FairPlay could not read or write every encrypted page. No output IPA was exported."
+        case .duplicatePath:
+            "The IPA contains duplicate file paths."
+        case .unsafePath:
+            "The IPA contains a symbolic link that escapes its staged app bundle."
+        case .badSize:
+            "The IPA contains an invalid file size."
+        case .missingExecutable:
+            "The IPA does not contain a valid app executable."
+        case .missingLicense:
+            "The IPA is missing a FairPlay SINF license required by iOS."
+        case .unsupportedMachO:
+            "This Mach-O format is not supported."
+        case .invalidMachO:
+            "The Mach-O slice is invalid."
+        case .invalidEncryptionRange:
+            "The Mach-O encryption range is not supported by this device."
+        case .noEncryptedSlice:
+            "No encrypted ARM Mach-O slice was found."
+        case .incompleteDecryption:
+            "Encrypted ARM Mach-O slices remain; no IPA was exported."
+        case .bundleMismatch:
+            "The decrypted IPA bundle ID does not match the selected App Store app."
+        case .redactionFailed:
+            "Account data could not be removed from the IPA. No output was exported."
+        case .extractionFailed(let detail):
+            "Could not extract the IPA: \(detail)"
+        case .archiveFailed(let detail):
+            "Could not create the IPA: \(detail)"
+        case .outputExists:
+            "The output must be a different file."
         }
     }
 
     var localizationKey: String {
         switch self {
-        case .noCredential: "lc.store.decrypt.error.credential"
+        case .appGroupUnavailable: "lc.store.decrypt.error.appGroup"
+        case .operationInProgress: "lc.store.decrypt.error.busy"
+        case .systemFairPlayRejected: "lc.store.decrypt.error.systemRejected"
+        case .systemFairPlayUnsupported: "lc.store.decrypt.error.systemUnsupported"
+        case .systemFairPlayIO: "lc.store.decrypt.error.systemIO"
         case .duplicatePath: "lc.store.decrypt.error.duplicatePath"
         case .unsafePath: "lc.store.decrypt.error.unsafePath"
         case .badSize: "lc.store.decrypt.error.badSize"
-        case .licenseTooLarge: "lc.store.decrypt.error.tooLarge"
         case .missingExecutable: "lc.store.decrypt.error.missingExecutable"
         case .missingLicense: "lc.store.decrypt.error.missingLicense"
-        case .unsupportedLicense: "lc.store.decrypt.error.unsupportedLicense"
-        case .credentialMismatch: "lc.store.decrypt.error.mismatch"
-        case .unsupportedSUPF: "lc.store.decrypt.error.unsupportedSUPF"
-        case .unsupportedSUPP: "lc.store.decrypt.error.unsupportedSUPP"
-        case .missingPageKeys: "lc.store.decrypt.error.missingPageKeys"
         case .unsupportedMachO: "lc.store.decrypt.error.unsupportedMachO"
         case .invalidMachO: "lc.store.decrypt.error.invalidMachO"
         case .invalidEncryptionRange: "lc.store.decrypt.error.encryptionRange"
-        case .corruptCRC: "lc.store.decrypt.error.crc"
-        case .aesFailed: "lc.store.decrypt.error.aes"
         case .noEncryptedSlice: "lc.store.decrypt.error.noSlice"
         case .incompleteDecryption: "lc.store.decrypt.error.incomplete"
         case .bundleMismatch: "lc.store.decrypt.error.bundleMismatch"

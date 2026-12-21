@@ -27,11 +27,6 @@ license texts are provided in `Licenses/`:
 The iOS build uses Apple's CoreFoundation property-list support and does not
 link libcurl or libplist. TestFlight networking is not exposed by LiveContainer.
 
-LiveContainer's app-local FairPlay decryptor is derived from Re13orn/IPA-Decrypt
-revision `036c51bbcfa12eca2f9b394339ed57fdc860085b`, which credits
-EthanArbuckle/fairplay-decrypt. Its GPL-3.0-only license text and adaptation
-notice are bundled under `Resources/OpenSourceLicenses/`.
-
 ## ipsw / ipatool
 
 MIT License

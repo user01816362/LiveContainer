@@ -1,13 +1,6 @@
 //  LCStoreDecryptService.swift
 //  LiveContainerSwiftUI
-//
-//  SPDX-License-Identifier: GPL-3.0-only
-//  Derived from the Re13orn/IPA-Decrypt Swift port of fairplay-decrypt.
-//
-//  File-based FairPlay decryption. It never contacts Apple, never mints a
-//  credential, and needs no jailbreak, companion Mac or private entitlement.
-//  The 16-byte credential is supplied by the user and stored separately by
-//  LCStoreCredentialStore.
+//  Safe archive staging and post-processing around iOS system FairPlay.
 
 import Foundation
 
@@ -52,12 +45,30 @@ private final class LCStoreArchiveProgress: @unchecked Sendable {
     func cancel() { value.cancel() }
 }
 
+private final class LCStoreDecryptGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var occupied = false
+
+    func acquire() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !occupied else { return false }
+        occupied = true
+        return true
+    }
+
+    func release() {
+        lock.lock()
+        occupied = false
+        lock.unlock()
+    }
+}
+
 enum LCStoreDecryptService {
+    private static let gate = LCStoreDecryptGate()
     private static let maxArchiveInputBytes: UInt64 = 16 * 1024 * 1024 * 1024
     private static let maxArchiveExpandedBytes: UInt64 = 12 * 1024 * 1024 * 1024
     private static let maxArchiveEntries: UInt64 = 200_000
-    private static let maxLicenseBytes = 1 * 1024 * 1024
-    private static let maxPageKeyBytes = 32 * 1024 * 1024
     private static let maxMetadataBytes = 16 * 1024 * 1024
     private static let accountMetadataKeys: Set<String> = [
         "appleid", "username", "playlistname", "firstname", "lastname", "fullname",
@@ -79,12 +90,12 @@ enum LCStoreDecryptService {
     static func decrypt(
         source: URL,
         destination: URL,
-        credentials: [Data],
         options: LCStoreDecryptOptions = LCStoreDecryptOptions(),
         onStage: @escaping @Sendable (Double, LCStoreDecryptStage) -> Void = { _, _ in }
     ) async throws -> LCStoreDecryptResult {
-        let valid = credentials.filter { $0.count == 16 }
-        guard !valid.isEmpty else { throw LCFairPlayError.noCredential }
+        guard gate.acquire() else { throw LCFairPlayError.operationInProgress }
+        defer { gate.release() }
+
         guard source.standardizedFileURL != destination.standardizedFileURL else {
             throw LCFairPlayError.outputExists
         }
@@ -101,11 +112,7 @@ enum LCStoreDecryptService {
             throw LCFairPlayError.badSize
         }
 
-        let work = fm.temporaryDirectory.appendingPathComponent(
-            "LCFairPlay-\(UUID().uuidString)", isDirectory: true
-        )
-        try fm.createDirectory(at: work, withIntermediateDirectories: true)
-        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: work.path)
+        let work = try LCSystemFairPlayEnvironment.makeStagingDirectory()
         defer { try? fm.removeItem(at: work) }
         let extracted = work.appendingPathComponent("extracted", isDirectory: true)
         try fm.createDirectory(at: extracted, withIntermediateDirectories: true)
@@ -152,42 +159,43 @@ enum LCStoreDecryptService {
         }
         let info = bundleInfo(in: extracted, relativePaths: relativePaths)
 
-        let plans = try licensePlans(relativePaths: relativePaths, extracted: extracted)
-        guard !plans.isEmpty else { throw LCFairPlayError.missingLicense }
+        let binaries = try encryptedBinaries(relativePaths: relativePaths, extracted: extracted)
+        guard !binaries.isEmpty else { throw LCFairPlayError.noEncryptedSlice }
+        try replicateSinf(for: binaries, relativePaths: relativePaths, extracted: extracted)
 
         onStage(0.25, .decrypting)
         var changed = 0
-        for (planIndex, plan) in plans.enumerated() {
+        let totalSlices = binaries.reduce(0) { $0 + $1.slices.count }
+        let cancellation = LCSystemFairPlayCancellation()
+        for binary in binaries {
             try Task.checkCancellation()
-            let sinf = try limitedData(at: plan.sinf, max: maxLicenseBytes)
-            let supf = try limitedData(at: plan.supf, max: maxPageKeyBytes)
-            guard let workKey = valid.lazy.compactMap({ try? LCFairPlayCrypto.unwrap(sinf, key: $0) }).first else {
-                throw LCFairPlayError.credentialMismatch
-            }
-            let handle = try FileHandle(forUpdating: plan.executable)
+            let handle = try FileHandle(forUpdating: binary.url)
             defer { try? handle.close() }
-            let attributes = try fm.attributesOfItem(atPath: plan.executable.path)
+            let attributes = try fm.attributesOfItem(atPath: binary.url.path)
             let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
-            let slices = try LCFairPlayMachO.slices(in: LCMachOFile(handle: handle, count: size))
-            guard !slices.isEmpty else { continue }
-            try LCFairPlayMachO.decrypt(
-                LCMachOFile(handle: handle, count: size),
-                slices: slices,
-                supf: supf,
-                work: workKey,
-                onProgress: { fraction in
-                    let aggregate = (Double(planIndex) + fraction) / Double(plans.count)
-                    onStage(0.25 + aggregate * 0.4, .decrypting)
-                }
-            )
-            changed += slices.count
+            let file = LCMachOFile(handle: handle, count: size)
+            for slice in binary.slices {
+                try Task.checkCancellation()
+                let completedSlices = changed
+                try await LCSystemFairPlayRangeDecryptor.decrypt(
+                    fileURL: binary.url,
+                    slice: slice,
+                    cancellation: cancellation,
+                    onProgress: { fraction in
+                        let aggregate = (Double(completedSlices) + fraction) / Double(max(1, totalSlices))
+                        onStage(0.25 + aggregate * 0.4, .decrypting)
+                    }
+                )
+                try Task.checkCancellation()
+                try LCFairPlayMachO.clearCryptID(file, for: slice)
+                changed += 1
+            }
         }
         guard changed > 0 else { throw LCFairPlayError.noEncryptedSlice }
 
         for path in relativePaths where path.hasPrefix("Payload/") {
-            let url = extracted.appendingPathComponent(path)
-            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey]),
-                  values.isRegularFile == true else { continue }
+            guard let url = safeStagedURL(path, in: extracted),
+                  isRegularFile(at: url, relativeTo: extracted) else { continue }
             if try LCFairPlayMachO.containsEncryptedSlices(at: url) {
                 throw LCFairPlayError.incompleteDecryption
             }
@@ -259,82 +267,191 @@ enum LCStoreDecryptService {
         )
     }
 
-    // MARK: - License plans
+    // MARK: - System FairPlay inputs
 
-    private struct LicensePlan {
-        let sinf: URL
-        let supf: URL
-        let executable: URL
+    private struct FairPlayBinaryPlan {
+        let relativePath: String
+        let url: URL
+        let slices: [LCFairPlaySlice]
     }
 
-    private static func licensePlans(
+    private static func encryptedBinaries(
         relativePaths: [String],
         extracted: URL
-    ) throws -> [LicensePlan] {
-        let paths = Set(relativePaths)
-        var plans: [String: LicensePlan] = [:]
-        let suffixes = [".v5.supf", ".v4.supp", ".supf", ".supp"]
-        var selected: [String: (path: String, suffix: String, rank: Int)] = [:]
-        for path in relativePaths where path.contains("/SC_Info/") {
-            guard let suffix = suffixes.first(where: { path.hasSuffix($0) }),
-                  let boundary = path.range(of: "/SC_Info/", options: .backwards) else { continue }
-            let bundle = String(path[..<boundary.lowerBound])
-            let file = String(path[boundary.upperBound...].dropLast(suffix.count))
-            let executable = bundle + "/" + file
-            let rank = suffixes.firstIndex(of: suffix)!
-            if let current = selected[executable], current.rank <= rank { continue }
-            selected[executable] = (path, suffix, rank)
-        }
-
-        for (executable, selection) in selected.sorted(by: { $0.key < $1.key }) {
-            guard let boundary = selection.path.range(of: "/SC_Info/", options: .backwards) else { continue }
-            let bundle = String(selection.path[..<boundary.lowerBound])
-            let file = String(selection.path[boundary.upperBound...].dropLast(selection.suffix.count))
-            guard paths.contains(executable) else { throw LCFairPlayError.missingExecutable }
-            let scInfo = bundle + "/SC_Info/"
-            let prefersV4 = selection.suffix == ".v5.supf" || selection.suffix == ".v4.supp"
-            let candidates = prefersV4
-                ? [scInfo + file + ".v4.sinf", scInfo + file + ".sinf"]
-                : [scInfo + file + ".sinf", scInfo + file + ".v4.sinf"]
-            guard let sinfPath = candidates.first(where: paths.contains)
-                    ?? enclosingAppSinf(relativePaths: relativePaths, bundle: bundle) else {
-                throw LCFairPlayError.missingLicense
+    ) throws -> [FairPlayBinaryPlan] {
+        var result: [FairPlayBinaryPlan] = []
+        for path in relativePaths where path.hasPrefix("Payload/") && path.contains(".app/") {
+            guard let url = safeStagedURL(path, in: extracted),
+                  isRegularFile(at: url, relativeTo: extracted),
+                  try LCFairPlayMachO.isMachO(at: url) else { continue }
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let size = (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let slices: [LCFairPlaySlice]
+            do {
+                slices = try LCFairPlayMachO.slices(in: LCMachOFile(handle: handle, count: size))
+            } catch LCFairPlayError.unsupportedMachO {
+                continue
             }
-            plans[executable] = LicensePlan(
-                sinf: extracted.appendingPathComponent(sinfPath),
-                supf: extracted.appendingPathComponent(selection.path),
-                executable: extracted.appendingPathComponent(executable)
-            )
+            if !slices.isEmpty {
+                result.append(FairPlayBinaryPlan(relativePath: path, url: url, slices: slices))
+            }
         }
-        return plans.values.sorted { $0.executable.path < $1.executable.path }
+        return result
     }
 
-    private static func enclosingAppSinf(relativePaths: [String], bundle: String) -> String? {
-        let components = bundle.split(separator: "/").map(String.init)
-        for end in components.indices.reversed() where components[end].hasSuffix(".app") {
-            let app = components[...end].joined(separator: "/")
-            let scInfo = app + "/SC_Info/"
-            let candidates = relativePaths.filter {
-                $0.hasPrefix(scInfo) && $0.hasSuffix(".sinf")
-                    && !$0.dropFirst(scInfo.count).contains("/")
-            }.sorted()
-            guard !candidates.isEmpty else { continue }
-            let appName = String(components[end].dropLast(4))
-            for suffix in [".sinf", ".v4.sinf"] {
-                let preferred = scInfo + appName + suffix
-                if candidates.contains(preferred) { return preferred }
+    private static func replicateSinf(
+        for binaries: [FairPlayBinaryPlan],
+        relativePaths: [String],
+        extracted: URL
+    ) throws {
+        for binary in binaries {
+            guard let license = licensePlan(
+                for: binary.relativePath,
+                relativePaths: relativePaths,
+                extracted: extracted
+            ) else {
+                throw LCFairPlayError.missingLicense
             }
-            return candidates.first(where: { !$0.hasSuffix(".v4.sinf") }) ?? candidates.first
+
+            for relative in license.replicationPaths {
+                try copySinf(license.source, to: relative, extracted: extracted)
+            }
+            let parent = (binary.relativePath as NSString).deletingLastPathComponent
+            let filename = URL(fileURLWithPath: binary.relativePath).lastPathComponent
+            try copySinf(license.source, to: parent + "/SC_Info/" + filename + ".sinf", extracted: extracted)
+        }
+    }
+
+    private static func licensePlan(
+        for binaryPath: String,
+        relativePaths: [String],
+        extracted: URL
+    ) -> SinfPlan? {
+        for bundle in enclosingAppPaths(for: binaryPath) {
+            if let license = primarySinf(in: bundle, relativePaths: relativePaths, extracted: extracted) {
+                return license
+            }
         }
         return nil
     }
 
-    private static func limitedData(at url: URL, max: Int) throws -> Data {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attributes[.size] as? NSNumber, size.intValue <= max else {
-            throw LCFairPlayError.licenseTooLarge
+    private struct SinfPlan {
+        let source: URL
+        let replicationPaths: [String]
+    }
+
+    private static func primarySinf(
+        in bundle: String,
+        relativePaths: [String],
+        extracted: URL
+    ) -> SinfPlan? {
+        let paths = Set(relativePaths)
+        let scInfo = bundle + "/SC_Info"
+        let manifestPath = scInfo + "/Manifest.plist"
+        if paths.contains(manifestPath),
+           let manifestURL = safeStagedURL(manifestPath, in: extracted),
+           isRegularFile(at: manifestURL, relativeTo: extracted),
+           let data = try? Data(contentsOf: manifestURL),
+           data.count <= maxMetadataBytes,
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let sourcePaths = plist["SinfPaths"] as? [String] {
+            for rawPath in sourcePaths {
+                guard let candidate = resolveBundlePath(rawPath, bundle: bundle),
+                      candidate.lowercased().hasSuffix(".sinf"), paths.contains(candidate),
+                      let url = safeStagedURL(candidate, in: extracted),
+                      isRegularFile(at: url, relativeTo: extracted) else { continue }
+                let replicationPaths = (plist["SinfReplicationPaths"] as? [String] ?? []).compactMap {
+                    resolveBundlePath($0, bundle: bundle)
+                }.filter { $0.lowercased().hasSuffix(".sinf") }
+                return SinfPlan(source: url, replicationPaths: replicationPaths)
+            }
         }
-        return try Data(contentsOf: url)
+
+        let infoPath = bundle + "/Info.plist"
+        var executable: String?
+        if paths.contains(infoPath),
+           let infoURL = safeStagedURL(infoPath, in: extracted),
+           isRegularFile(at: infoURL, relativeTo: extracted),
+           let data = try? Data(contentsOf: infoURL),
+           let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+            executable = info["CFBundleExecutable"] as? String
+        }
+        guard let executable, isSafeRelativePath(executable), !executable.contains("/") else { return nil }
+        let fallback = scInfo + "/" + executable + ".sinf"
+        guard paths.contains(fallback), let url = safeStagedURL(fallback, in: extracted),
+              isRegularFile(at: url, relativeTo: extracted) else { return nil }
+        return SinfPlan(source: url, replicationPaths: [])
+    }
+
+    private static func resolveBundlePath(_ rawPath: String, bundle: String) -> String? {
+        guard isSafeRelativePath(rawPath) else { return nil }
+        if rawPath == bundle || rawPath.hasPrefix(bundle + "/") { return rawPath }
+        if rawPath.hasPrefix("SC_Info/") { return bundle + "/" + rawPath }
+        return bundle + "/SC_Info/" + rawPath
+    }
+
+    private static func copySinf(_ source: URL, to relativePath: String, extracted: URL) throws {
+        guard let destination = safeStagedURL(relativePath, in: extracted) else {
+            throw LCFairPlayError.unsafePath
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) {
+            guard isRegularFile(at: destination, relativeTo: extracted) else {
+                throw LCFairPlayError.unsafePath
+            }
+            return
+        }
+        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard safeStagedURL(relativePath, in: extracted) != nil else { throw LCFairPlayError.unsafePath }
+        try fm.copyItem(at: source, to: destination)
+        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: destination.path)
+    }
+
+    private static func enclosingAppPaths(for path: String) -> [String] {
+        let components = path.split(separator: "/").map(String.init)
+        return components.indices.reversed()
+            .filter { components[$0].hasSuffix(".app") }
+            .map { components[...$0].joined(separator: "/") }
+    }
+
+    private static func safeStagedURL(_ relativePath: String, in root: URL) -> URL? {
+        guard isSafeRelativePath(relativePath), hasNoSymlinkAncestors(relativePath, in: root) else { return nil }
+        return root.appendingPathComponent(relativePath)
+    }
+
+    private static func isSafeRelativePath(_ path: String) -> Bool {
+        !path.isEmpty && !path.hasPrefix("/") && !path.contains("\\") && !path.contains("\0")
+            && path.split(separator: "/", omittingEmptySubsequences: false)
+                .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
+
+    private static func hasNoSymlinkAncestors(_ relativePath: String, in root: URL) -> Bool {
+        guard isSafeRelativePath(relativePath) else { return false }
+        var current = root
+        let components = relativePath.split(separator: "/").map(String.init)
+        for (index, component) in components.enumerated() {
+            current.appendPathComponent(component)
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: current.path) else {
+                if index == components.count - 1 { return true }
+                continue
+            }
+            let type = attributes[.type] as? FileAttributeType
+            guard type != .typeSymbolicLink else { return false }
+            if index < components.count - 1, type != .typeDirectory { return false }
+        }
+        return true
+    }
+
+    private static func isRegularFile(at url: URL, relativeTo root: URL) -> Bool {
+        let rootPath = root.standardizedFileURL.path
+        let filePath = url.standardizedFileURL.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        guard filePath.hasPrefix(prefix) else { return false }
+        let relative = String(filePath.dropFirst(prefix.count))
+        guard hasNoSymlinkAncestors(relative, in: root),
+              let attributes = try? FileManager.default.attributesOfItem(atPath: filePath) else { return false }
+        return (attributes[.type] as? FileAttributeType) == .typeRegular
     }
 
     private static func archiveByteCount(in root: URL, paths: [String]) throws -> Int64 {
@@ -359,7 +476,7 @@ enum LCStoreDecryptService {
 
     private static func safeRelativePaths(in directory: URL) throws -> [String] {
         try FileManager.default.subpathsOfDirectory(atPath: directory.path)
-            .filter { !$0.contains("\\") && !$0.split(separator: "/").contains("..") }
+            .filter(isSafeRelativePath)
     }
 
     // MARK: - Metadata
@@ -375,7 +492,7 @@ enum LCStoreDecryptService {
             $0.hasPrefix("Payload/") && $0.contains(".app/") && $0.hasSuffix("/Info.plist")
         }
         for path in candidates.sorted() {
-            let url = root.appendingPathComponent(path)
+            guard let url = safeStagedURL(path, in: root), isRegularFile(at: url, relativeTo: root) else { continue }
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
                   let size = attributes[.size] as? NSNumber,
                   size.intValue <= maxMetadataBytes,
@@ -403,6 +520,7 @@ enum LCStoreDecryptService {
             }
         }
         for path in scInfoDirectories {
+            guard hasNoSymlinkAncestors(path, in: root) else { throw LCFairPlayError.unsafePath }
             let url = root.appendingPathComponent(path)
             if FileManager.default.fileExists(atPath: url.path) {
                 try FileManager.default.removeItem(at: url)
@@ -410,7 +528,9 @@ enum LCStoreDecryptService {
         }
         for path in relativePaths where URL(fileURLWithPath: path).lastPathComponent
             .caseInsensitiveCompare("iTunesMetadata.plist") == .orderedSame {
-            let url = root.appendingPathComponent(path)
+            guard let url = safeStagedURL(path, in: root), isRegularFile(at: url, relativeTo: root) else {
+                throw LCFairPlayError.unsafePath
+            }
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
             guard (attributes[.type] as? FileAttributeType) == .typeRegular,
                   let size = attributes[.size] as? NSNumber,

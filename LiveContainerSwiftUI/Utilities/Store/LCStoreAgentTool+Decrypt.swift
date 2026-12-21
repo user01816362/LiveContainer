@@ -1,25 +1,16 @@
 //  LCStoreAgentTool+Decrypt.swift
 //  LiveContainerSwiftUI
 //
-//  Agent tools for the isolated, file-based decrypt flow. No Apple Account
-//  access and no credential bytes ever enter Agent chat.
+//  Local-only system FairPlay decryption tool. It never receives Apple or
+//  Developer Portal credentials and never opens a remote URL.
 
 import Foundation
 
 enum LCStoreAgentToolDecrypt {
     static let definitions: [LCAgentToolDefinition] = [
         LCAgentToolDefinition(
-            name: "store_credential_status",
-            description: "Report whether a local FairPlay credential is already imported in Discover. Never reveals credential bytes and never contacts Apple.",
-            inputSchema: [
-                "type": .string("object"),
-                "additionalProperties": .bool(false),
-                "properties": .object([:])
-            ]
-        ),
-        LCAgentToolDefinition(
             name: "store_decrypt",
-            description: "Decrypt a local FairPlay-encrypted IPA using the credential already stored by Discover. No downloads, no Apple Account access, no jailbreak. The input must be a local IPA inside Documents/, AppGroup/, StudioProjects/ or tmp/. Requires confirm: true. Never pass App Store or TestFlight links here and never paste credential bytes into chat.",
+            description: "Ask iOS system FairPlay to decrypt a local encrypted IPA. The signed build needs a granted App Group, and the Apple Account that owns the app must be authorized under system Media & Purchases. This is separate from Discover Store sign-in. No Go, JIT, jailbreak or credential import. The tool accepts only a local sandbox path, requires confirm: true, and never accepts App Store/TestFlight URLs or credentials.",
             inputSchema: [
                 "type": .string("object"),
                 "additionalProperties": .bool(false),
@@ -34,23 +25,10 @@ enum LCStoreAgentToolDecrypt {
     ]
 
     static func execute(name: String, args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
-        switch name {
-        case "store_credential_status":
-            return status()
-        case "store_decrypt":
-            return await decrypt(args)
-        default:
-            return LCAgentToolExecutionOutcome(
-                content: "Unknown Store decrypt tool '\(name)'.", isError: true
-            )
+        guard name == "store_decrypt" else {
+            return LCAgentToolExecutionOutcome(content: "Unknown Store decrypt tool '\(name)'.", isError: true)
         }
-    }
-
-    private static func status() -> LCAgentToolExecutionOutcome {
-        let payload: [String: Any] = [
-            "imported": LCStoreCredentialStore.hasCredential(),
-        ]
-        return textJSON(payload)
+        return await decrypt(args)
     }
 
     private static func decrypt(_ args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
@@ -66,22 +44,16 @@ enum LCStoreAgentToolDecrypt {
         case .failure(let outcome): return outcome
         case .success(let url): source = url
         }
-        let credentials = LCStoreCredentialStore.credentials()
-        guard !credentials.isEmpty else {
-            return failure("No credential is imported. Ask the user to import it in Discover → Decrypt. Never ask them to paste it into chat.")
-        }
-        let redact = args["redact"]?.boolValue ?? true
         let output = LCStoreDecryptService.outputURL(
             for: source,
             in: LCPath.docPath.appendingPathComponent("Decrypted", isDirectory: true)
         )
-        let options = LCStoreDecryptOptions(redactAccountData: redact)
+        let options = LCStoreDecryptOptions(redactAccountData: args["redact"]?.boolValue ?? true)
         do {
             let decryptTask = Task.detached(priority: .userInitiated) {
                 try await LCStoreDecryptService.decrypt(
                     source: source,
                     destination: output,
-                    credentials: credentials,
                     options: options
                 )
             }
@@ -97,7 +69,7 @@ enum LCStoreAgentToolDecrypt {
                 "bundleID": result.bundleIdentifier ?? NSNull(),
                 "displayName": result.displayName ?? NSNull(),
                 "version": result.version ?? NSNull(),
-                "note": "A decrypted IPA is not an App Store download. Install it as a LiveContainer guest with install_ipa, or sign and install it with signer_manage sideload_ipa."
+                "note": "System FairPlay decrypted the local IPA. Install it with install_ipa for a LiveContainer guest, or signer_manage sideload_ipa for a standalone signed app."
             ])
         } catch {
             return failure(localized(error))
@@ -106,7 +78,6 @@ enum LCStoreAgentToolDecrypt {
 
     private static func localized(_ error: Error) -> String {
         if let failure = error as? LCFairPlayError { return failure.localizationKey.loc }
-        if let failure = error as? LCStoreCredentialError { return failure.localizationKey.loc }
         return error.localizedDescription
     }
 
@@ -118,8 +89,6 @@ enum LCStoreAgentToolDecrypt {
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
             return failure("Could not encode the result.")
         }
-        return LCAgentToolExecutionOutcome(
-            content: String(decoding: data, as: UTF8.self)
-        )
+        return LCAgentToolExecutionOutcome(content: String(decoding: data, as: UTF8.self))
     }
 }
