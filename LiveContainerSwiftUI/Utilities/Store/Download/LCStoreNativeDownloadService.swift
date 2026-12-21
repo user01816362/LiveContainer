@@ -119,6 +119,7 @@ enum LCStoreNativeDownloadService {
         appName: String,
         account: LCStoreAccountSession,
         acquireFreeLicense: Bool,
+        tracker: NativeDownloadTransfer = NativeDownloadTransfer(),
         onProgress: @escaping @Sendable (NativeDownloadTransferProgress) -> Void = { _ in },
         onStage: @escaping @Sendable (LCStoreDownloadStage) -> Void = { _ in }
     ) async throws -> LCStoreDownloadResult {
@@ -136,6 +137,7 @@ enum LCStoreNativeDownloadService {
                 appName: appName,
                 account: account,
                 acquireFreeLicense: acquireFreeLicense,
+                tracker: tracker,
                 onProgress: onProgress,
                 onStage: onStage
             )
@@ -153,6 +155,7 @@ enum LCStoreNativeDownloadService {
         appName: String,
         account: LCStoreAccountSession,
         acquireFreeLicense: Bool,
+        tracker: NativeDownloadTransfer,
         onProgress: @escaping @Sendable (NativeDownloadTransferProgress) -> Void,
         onStage: @escaping @Sendable (LCStoreDownloadStage) -> Void
     ) async throws -> LCStoreDownloadResult {
@@ -171,7 +174,6 @@ enum LCStoreNativeDownloadService {
         defer { try? fileManager.removeItem(at: work) }
         let staged = work.appendingPathComponent("verified.ipa")
 
-        let tracker = NativeDownloadTransfer()
         let client = try await AppStoreIosClient(
             session: session,
             country: account.requestCountryCode.lowercased(),

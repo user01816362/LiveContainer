@@ -67,6 +67,15 @@ public final class NativeDownloadTransfer: @unchecked Sendable {
                      expectedBytes: task?.countOfBytesExpectedToReceive ?? -1)
     }
 
+    public func setPaused(_ paused: Bool) -> Bool {
+        lock.lock()
+        let task = cancelled ? nil : active
+        lock.unlock()
+        guard let task, task.state == (paused ? .running : .suspended) else { return false }
+        if paused { task.suspend() } else { task.resume() }
+        return true
+    }
+
     public func cancel() {
         lock.lock()
         cancelled = true

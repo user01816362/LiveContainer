@@ -108,7 +108,9 @@ enum LCStoreTestFlightService {
         var mutable = root
         try mutable.setResourceValues(values)
 
-        let jobDirectory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let id = UUID().uuidString
+        let jobDirectory = root.appendingPathComponent("." + id, isDirectory: true)
+        let finished = root.appendingPathComponent(id, isDirectory: true)
         try FileManager.default.createDirectory(at: jobDirectory, withIntermediateDirectories: false)
         try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: jobDirectory.path)
         let safeName = String(app.name.unicodeScalars.filter {
@@ -127,9 +129,11 @@ enum LCStoreTestFlightService {
                 try? FileManager.default.removeItem(at: item)
             }
             try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: destination.path)
+            try Task.checkCancellation()
+            try FileManager.default.moveItem(at: jobDirectory, to: finished)
             return LCStoreTestFlightDownloadReceipt(
                 app: app,
-                file: destination,
+                file: finished.appendingPathComponent(destination.lastPathComponent),
                 archive: result.archive,
                 downloadedBytes: result.downloadedBytes
             )

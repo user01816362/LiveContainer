@@ -43,7 +43,8 @@ struct LCStoreRegionPicker: View {
                     Text("lc.store.regionFooter".loc)
                 }
             }
-            .searchable(text: $filter, prompt: "lc.store.regionSearch".loc)
+            .searchable(text: $filter, placement: .navigationBarDrawer(displayMode: .always), prompt: "lc.store.regionSearch".loc)
+            .navigationBarTitleDisplayMode(.inline)
             .navigationTitle("lc.store.regionTitle".loc)
             .toolbar { Button("lc.store.cancel".loc) { dismiss() } }
         }

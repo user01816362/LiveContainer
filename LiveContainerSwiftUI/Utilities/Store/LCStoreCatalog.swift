@@ -11,6 +11,11 @@ enum LCStoreCatalog {
         let price: Double?
         let formattedPrice: String?
         let artworkUrl100: URL?
+        var fileSizeBytes: String? = nil
+        var displaySize: String? {
+            guard let fileSizeBytes, let bytes = Int64(fileSizeBytes), bytes > 0 else { return nil }
+            return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        }
         var id: Int { trackId }
 
         func link(in country: String) -> URL {

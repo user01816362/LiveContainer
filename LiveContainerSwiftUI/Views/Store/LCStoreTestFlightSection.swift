@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct LCStoreTestFlightSection: View {
-    @StateObject private var model = LCStoreTestFlightController()
+    @ObservedObject var model: LCStoreTestFlightController
     @State private var email = ""
     @State private var password = ""
     @State private var code = ""
@@ -52,10 +52,9 @@ struct LCStoreTestFlightSection: View {
         .onDisappear {
             password = ""
             code = ""
-            model.cancel()
         }
 
-        if let receipt = model.receipt {
+        if let receipt = model.receipt, FileManager.default.fileExists(atPath: receipt.file.path) {
             Section("lc.store.beta.saved".loc) {
                 Text(receipt.app.name)
                 Text(receipt.file.lastPathComponent).font(.caption)

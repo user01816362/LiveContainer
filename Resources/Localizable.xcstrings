@@ -34256,13 +34256,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "تُستخدم جلسة App Store المنفصلة هذه للتنزيلات المؤهلة. البلد إعداد للطلبات ولا يتحقق LiveContainer من مطابقته لواجهة المتجر في الجلسة. تحقّق من مطابقته لبلد متجر حساب Apple قبل طلب ترخيص مجاني. لا يغيّر ذلك منطقة الحساب أو حقوق الشراء. تُستخدم كلمة المرور لتسجيل الدخول فقط ولا تُحفَظ."
+            "value" : "تسجيل الدخول إلى المتجر منفصل عن التوقيع الذاتي. لا تُحفظ كلمة السر. تؤثر منطقة التصفح في نتائج البحث فقط."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This separate App Store session is used for eligible downloads. The country is a request setting and LiveContainer does not verify it against the session storefront. Confirm it matches your Apple Account's current Store country before requesting a free license. It does not change your account region or purchase rights. Your password is used only for sign-in and is not saved."
+            "value" : "Store sign-in is separate from Self-Signer. Your password is not saved. The browse region only changes search results."
           }
         }
       }
@@ -34448,13 +34448,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "أدخل حساب Apple وكلمة المرور، ثم اختر بلد المتجر المرتبط بالحساب."
+            "value" : "أدخل حساب Apple وكلمة السر."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enter your Apple Account and password, then choose the account's Store country."
+            "value" : "Enter your Apple Account and password."
           }
         }
       }
@@ -34608,13 +34608,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "سيستخدم ذلك جلسة المتجر المسجّل بها وبلد الطلبات %@ للتطبيق %@. لن يغيّر منطقة حساب Apple. ظهور التطبيق لا يؤكد حقوق الشراء. قبل طلب ترخيص مجاني، تحقّق من أن بلد الطلبات يطابق بلد المتجر الحالي للحساب. يفحص LiveContainer السعر العام في بلد الطلبات ويرسل طلب ترخيص بسعر صفر فقط؛ ولا يستدعي مسار شراء مدفوع."
+            "value" : "بلد المتجر: %1$@\nمعرّف الحزمة: %2$@\nيمكن تنزيل التطبيقات المتاحة لهذا الحساب فقط. يلزم تأكيد منفصل للحصول على ترخيص مجاني."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This uses the signed-in Store session and the %@ request country for %@. It does not change your Apple Account region. Catalog visibility does not confirm purchase rights. Before requesting a free license, confirm the request country matches your account's current Store country. LiveContainer checks the public price for the selected request country and sends only a price-0 license request; it does not invoke the paid-purchase operation."
+            "value" : "Store country: %@\nBundle ID: %@\nOnly apps available to this account can be downloaded. Free licenses require separate approval."
           }
         }
       }
@@ -34843,6 +34843,150 @@
         }
       }
     },
+    "lc.store.files.title" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloads"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "التنزيلات"
+          }
+        }
+      }
+    },
+    "lc.store.files.empty" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No saved downloads"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "لا توجد تنزيلات محفوظة"
+          }
+        }
+      }
+    },
+    "lc.store.files.local" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Local IPA"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ملف IPA محلي"
+          }
+        }
+      }
+    },
+    "lc.store.files.pause" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pause"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "إيقاف مؤقت"
+          }
+        }
+      }
+    },
+    "lc.store.files.resume" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resume"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "استئناف"
+          }
+        }
+      }
+    },
+    "lc.store.files.paused" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Paused"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "متوقف مؤقتًا"
+          }
+        }
+      }
+    },
+    "lc.store.files.delete" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete file"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "حذف الملف"
+          }
+        }
+      }
+    },
+    "lc.store.files.clear" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear search"
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "مسح البحث"
+          }
+        }
+      }
+    },
+    "lc.store.files.privacy" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Files may contain account information. Share only with people you trust. Deleting a file leaves installed apps unchanged."
+          }
+        },
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "قد تحتوي الملفات على معلومات الحساب. شاركها مع من تثق به فقط. لا يؤثر حذف الملف في التطبيقات المثبتة."
+          }
+        }
+      }
+    },
     "lc.store.download.freeTitle %@" : {
       "localizations" : {
         "en" : {
@@ -34960,13 +35104,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "جارٍ تنزيل ملف IPA والتحقق منه…"
+            "value" : "جارٍ التنزيل…"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Downloading and validating IPA…"
+            "value" : "Downloading…"
           }
         }
       }

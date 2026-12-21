@@ -2,9 +2,9 @@
 
 Discover's App Store section keeps public search separate from authenticated
 download. Search uses the selected **browse region**. Downloads use a separate
-AppleAuth Configurator Store session and a user-selected **Store request
-country**. AppleAuth carries that country separately from the session's raw
-storefront value; LiveContainer does not authoritatively verify they match.
+AppleAuth Configurator Store session and derive the request country from the session storefront.
+Unknown IDs fall back to the saved request country or, on new sign-in, the device
+region (US if unavailable). Check the country shown before confirming a license.
 The setting does not change an Apple Account's region or purchase rights.
 
 ## Flow and boundaries
@@ -26,10 +26,10 @@ The setting does not change an Apple Account's region or purchase rights.
    IPA's own metadata.
 3. A normal download uses the account's existing Store entitlement. The user
    can separately request a free-app license. AppleAuth checks the public
-   catalog price for the selected request country and sends an explicit
+   catalog price for the request country and sends an explicit
    `price: "0"` request only if the price is exactly zero; LiveContainer does
    not call the paid-purchase operation. The request country is not verified
-   against the authenticated session storefront, so the UI displays the selected country for confirmation. The Agent
+   against the authenticated session storefront, so the UI displays the request country for confirmation. The Agent
    also requires `confirm_free: true` separately from download consent. Apple's response determines whether the license was
    granted. Paid apps need an existing entitlement. If a normal download
    reports that a license is required, the UI offers the same separately
@@ -101,8 +101,7 @@ simulator slices for iOS 27. The package carries the AppleAuth MIT license,
 source attributions, and licenses for the dependencies used by this iOS build.
 The complete third-party notices and license texts, including the local
 FairPlay decryptor's GPL-3.0 attribution, are bundled as a Swift-package
-resource and are available from Discover → App Store account → Open-source
-licenses.
+resource.
 
 ## Acceptance status
 

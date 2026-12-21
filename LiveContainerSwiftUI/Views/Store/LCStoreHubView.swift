@@ -22,8 +22,9 @@ struct LCStoreHubView: View {
     @State private var loading = false
     @State private var error: String?
     @State private var openFailed = false
+    @StateObject private var beta = LCStoreTestFlightController()
     @StateObject private var storeAccount = LCStoreAccountController()
-    @StateObject private var downloads = LCStoreDownloadController()
+    @ObservedObject private var downloads = LCStoreDownloadController.shared
 
     var body: some View {
         NavigationStack {
@@ -39,7 +40,7 @@ struct LCStoreHubView: View {
 
                 switch source {
                 case .testFlight:
-                    LCStoreTestFlightSection()
+                    LCStoreTestFlightSection(model: beta)
                     invitation
                 case .decrypt:
                     LCStoreDecryptView(installDecrypted: installDecrypted, initialIPA: decryptIPA)
@@ -63,15 +64,20 @@ struct LCStoreHubView: View {
                             ? "lc.store.account.signIn".loc
                             : "lc.store.account.manage".loc)
                     }
-                    ToolbarItem {
-                        Button { pickingRegion = true } label: {
-                            Text("\(LCStoreRegionPicker.flag(country)) \(country)")
+                }
+                ToolbarItem {
+                    NavigationLink {
+                        LCStoreDownloadsView(downloads: downloads, beta: beta)
+                    } label: {
+                        if downloads.isDownloading {
+                            LCStoreTransferRing(downloads: downloads)
+                        } else {
+                            Image(systemName: "arrow.down.circle")
                         }
-                        .accessibilityLabel("lc.store.browseRegion %@".localizeWithFormat(LCStoreRegionPicker.name(country)))
                     }
+                    .accessibilityLabel("lc.store.files.title".loc)
                 }
             }
-            .sheet(isPresented: $pickingRegion) { LCStoreRegionPicker(country: $country) }
             .sheet(isPresented: $showingAccount) {
                 LCStoreAccountView(controller: storeAccount)
             }
@@ -103,7 +109,7 @@ struct LCStoreHubView: View {
                     app.bundleId
                 ))
             }
-            .onChange(of: downloads.licenseRequiredApp?.trackId) { _, _ in
+            .onChange(of: downloads.licenseRequiredApp?.trackId, initial: true) { _, _ in
                 guard let app = downloads.licenseRequiredApp else { return }
                 downloads.dismissLicensePrompt()
                 freeLicenseApp = app
@@ -138,48 +144,56 @@ struct LCStoreHubView: View {
                     downloads.cancel()
                 }
             }
-            .task(id: searchID) { await load() }
         }
+        .task(id: searchID) { await load() }
+        .onDisappear { beta.cancel() }
     }
 
     @ViewBuilder private var catalog: some View {
         Section {
             HStack {
+                Button { pickingRegion = true } label: {
+                    HStack(spacing: 4) {
+                        Text(LCStoreRegionPicker.flag(country))
+                        Image(systemName: "chevron.down").font(.caption2.bold())
+                    }
+                    .frame(minHeight: 44)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("lc.store.browseRegion %@".localizeWithFormat(LCStoreRegionPicker.name(country)))
+                .popover(isPresented: $pickingRegion) {
+                    LCStoreRegionPicker(country: $country)
+                        .frame(idealWidth: 340, idealHeight: 440)
+                        .presentationCompactAdaptation(.popover)
+                }
+                Divider().frame(height: 22)
                 TextField("lc.store.searchPlaceholder".loc, text: $query)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .submitLabel(.search)
                     .onSubmit { reset(submit: true) }
-                Button(loading ? "lc.store.cancel".loc : "lc.store.search".loc) {
-                    reset(submit: !loading)
+                if !query.isEmpty && !loading {
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("lc.store.files.clear".loc)
+                    .buttonStyle(.borderless)
                 }
+                Button { reset(submit: !loading) } label: {
+                    Image(systemName: loading ? "stop.circle.fill" : "magnifyingglass")
+                        .frame(width: 36, height: 44)
+                }
+                .accessibilityLabel(loading ? "lc.store.cancel".loc : "lc.store.search".loc)
                 .buttonStyle(.borderless)
                 .disabled(query.isEmpty)
             }
+            .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 6))
         } footer: {
             Text("lc.store.browsingFooter %@".localizeWithFormat(LCStoreRegionPicker.name(country)))
         }
 
         if downloads.isDownloading {
-            Section {
-                if downloads.stage == .downloading {
-                    ProgressView(value: downloads.progress)
-                } else {
-                    ProgressView()
-                }
-                HStack {
-                    Text(downloads.stage.localizationKey.loc)
-                        .font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("lc.store.cancel".loc, role: .cancel) { downloads.cancel() }
-                        .font(.caption)
-                }
-                if downloads.stage == .validating {
-                    Text("lc.store.download.cancelAfterValidation".loc)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
+            Section { LCStoreTransferView(downloads: downloads) }
         }
         if let downloadError = downloads.errorText {
             Section {
@@ -311,13 +325,11 @@ private struct LCStoreResultRow: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(app.trackName).font(.headline)
                         Text(app.artistName).font(.subheadline).foregroundStyle(.secondary)
-                        Text([app.formattedPrice, app.version.map { "v\($0)" }, app.minimumOsVersion.map { "iOS \($0)+" }]
+                        Text([app.formattedPrice, app.displaySize, app.version.map { "v\($0)" }, app.minimumOsVersion.map { "iOS \($0)+" }]
                             .compactMap { $0 }.joined(separator: " · "))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 2)
-                    Image(systemName: "arrow.up.right").foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
                 }
             }
             .buttonStyle(.plain)

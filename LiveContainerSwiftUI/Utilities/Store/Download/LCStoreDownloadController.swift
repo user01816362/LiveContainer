@@ -10,6 +10,17 @@ final class LCStoreDownloadController: ObservableObject {
     @Published var result: LCStoreDownloadResult?
     @Published private(set) var licenseRequiredApp: LCStoreCatalog.App?
 
+    static let shared = LCStoreDownloadController()
+    @Published private(set) var activeApp: LCStoreCatalog.App?
+    @Published private(set) var paused = false
+    @Published private(set) var transfer: NativeDownloadTransferProgress?
+    private var tracker: NativeDownloadTransfer?
+
+    func togglePause() {
+        guard stage == .downloading, tracker?.setPaused(!paused) == true else { return }
+        paused.toggle()
+    }
+
     private var downloadTask: Task<Void, Never>?
 
     func start(
@@ -18,6 +29,9 @@ final class LCStoreDownloadController: ObservableObject {
         acquireFreeLicense: Bool
     ) {
         guard !isDownloading else { return }
+        let handle = NativeDownloadTransfer()
+        tracker = handle
+        activeApp = app
         isDownloading = true
         progress = 0
         stage = .downloading
@@ -34,13 +48,19 @@ final class LCStoreDownloadController: ObservableObject {
                     appName: app.trackName,
                     account: account,
                     acquireFreeLicense: acquireFreeLicense,
+                    tracker: handle,
                     onProgress: { [weak self] transfer in
                         Task { @MainActor in
-                            if let fraction = transfer.fraction { self?.progress = fraction }
+                            guard let self, self.tracker === handle, self.stage == .downloading else { return }
+                            self.transfer = transfer
+                            self.progress = transfer.fraction ?? 0
                         }
                     },
                     onStage: { [weak self] stage in
-                        Task { @MainActor in self?.stage = stage }
+                        Task { @MainActor in
+                            guard let self, self.tracker === handle else { return }
+                            self.stage = stage
+                        }
                     }
                 )
                 controller.progress = 1
@@ -58,6 +78,10 @@ final class LCStoreDownloadController: ObservableObject {
                     controller.errorText = error.localizedDescription
                 }
             }
+            controller.tracker = nil
+            controller.activeApp = nil
+            controller.transfer = nil
+            controller.paused = false
             controller.isDownloading = false
             controller.downloadTask = nil
         }

@@ -6,7 +6,6 @@ final class LCStoreAccountController: ObservableObject {
     @Published private(set) var session: LCStoreAccountSession?
     @Published var accountIdentifier = ""
     @Published var password = ""
-    @Published var countryCode = ""
     @Published var verificationCode = ""
     @Published private(set) var waitingForCode = false
     @Published private(set) var busy = false
@@ -32,9 +31,7 @@ final class LCStoreAccountController: ObservableObject {
     func signIn() {
         guard !busy else { return }
         let cleanIdentifier = accountIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanCountry = countryCode.uppercased()
-        guard !cleanIdentifier.isEmpty, cleanIdentifier.count <= 320, !password.isEmpty,
-              LCStoreCatalog.countries.contains(cleanCountry) else {
+        guard !cleanIdentifier.isEmpty, cleanIdentifier.count <= 320, !password.isEmpty else {
             errorText = "lc.store.account.error.credentials".loc
             return
         }
@@ -54,6 +51,7 @@ final class LCStoreAccountController: ObservableObject {
                         return try await self.requestVerificationCode()
                     }
                 )
+                let cleanCountry = LCStorefront.country(native.storefront) ?? LCStoreCatalog.defaultCountry
                 _ = try native.iosContext(country: cleanCountry.lowercased())
                 session = try LCStoreAccountSessionStore.save(
                     native,
@@ -62,7 +60,6 @@ final class LCStoreAccountController: ObservableObject {
                 )
                 password = ""
                 accountIdentifier = cleanIdentifier
-                countryCode = cleanCountry
             } catch is CancellationError {
                 password = ""
             } catch {
@@ -122,7 +119,6 @@ final class LCStoreAccountController: ObservableObject {
             session = nil
             accountIdentifier = ""
             password = ""
-            countryCode = ""
             errorText = nil
         } catch {
             do {
@@ -133,7 +129,6 @@ final class LCStoreAccountController: ObservableObject {
             if session == nil {
                 accountIdentifier = ""
                 password = ""
-                countryCode = ""
                 needsStateCleanup = true
             }
             errorText = "lc.store.account.error.signOut".loc
@@ -170,7 +165,6 @@ final class LCStoreAccountController: ObservableObject {
 struct LCStoreAccountView: View {
     @ObservedObject var controller: LCStoreAccountController
     @Environment(\.dismiss) private var dismiss
-    @State private var choosingCountry = false
 
     var body: some View {
         NavigationStack {
@@ -178,9 +172,6 @@ struct LCStoreAccountView: View {
                 if let session = controller.session {
                     Section {
                         LabeledContent("lc.store.account.signedIn".loc, value: session.accountIdentifier)
-                        LabeledContent("lc.store.account.country".loc) {
-                            Text("\(LCStoreRegionPicker.flag(session.requestCountryCode)) \(LCStoreRegionPicker.name(session.requestCountryCode))")
-                        }
                         LabeledContent("lc.store.account.storefront".loc, value: session.storefront)
                     } footer: {
                         Text("lc.store.account.separateSession".loc)
@@ -208,22 +199,6 @@ struct LCStoreAccountView: View {
                             .autocorrectionDisabled()
                         SecureField("lc.store.account.password".loc, text: $controller.password)
                             .textContentType(.password)
-                        Button {
-                            choosingCountry = true
-                        } label: {
-                            HStack {
-                                Text("lc.store.account.country".loc)
-                                Spacer()
-                                if LCStoreCatalog.countries.contains(controller.countryCode) {
-                                    Text("\(LCStoreRegionPicker.flag(controller.countryCode)) \(LCStoreRegionPicker.name(controller.countryCode))")
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Text("lc.store.account.chooseCountry".loc)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .accessibilityHint("lc.store.account.countryHint".loc)
                     } header: {
                         Text("lc.store.account.signIn".loc)
                     } footer: {
@@ -257,12 +232,6 @@ struct LCStoreAccountView: View {
                     }
                 }
 
-                Section("lc.store.account.legalHeader".loc) {
-                    NavigationLink("lc.store.account.openSourceLicenses".loc) {
-                        LCStoreLicenseNoticesView()
-                    }
-                }
-
                 if let error = controller.errorText {
                     Section { Text(error).foregroundStyle(.red) }
                 }
@@ -276,9 +245,6 @@ struct LCStoreAccountView: View {
                     }
                 }
             }
-            .sheet(isPresented: $choosingCountry) {
-                LCStoreRegionPicker(country: $controller.countryCode)
-            }
             .overlay {
                 if controller.busy && !controller.waitingForCode {
                     ProgressView("lc.store.account.signingIn".loc)
@@ -290,37 +256,5 @@ struct LCStoreAccountView: View {
                 controller.cancelSignIn()
             }
         }
-    }
-}
-
-private struct LCStoreLicenseNoticesView: View {
-    @State private var notices: String?
-    @State private var loaded = false
-
-    var body: some View {
-        ScrollView {
-            if let notices {
-                Text(notices)
-                    .font(.system(.footnote, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-            } else if loaded {
-                Text("lc.store.account.licensesUnavailable".loc)
-                    .padding()
-            } else {
-                ProgressView()
-                    .frame(maxWidth: .infinity, minHeight: 120)
-            }
-        }
-        .task {
-            guard !loaded else { return }
-            notices = await Task.detached(priority: .utility) {
-                AppleAuthLicenseNotices.bundledText()
-            }.value
-            loaded = true
-        }
-        .navigationTitle("lc.store.account.openSourceLicenses".loc)
-        .navigationBarTitleDisplayMode(.inline)
     }
 }

@@ -1,6 +1,6 @@
 # Discover
 
-The Apps toolbar opens Discover on primary instances. Its initial country follows the device locale with a US fallback. The flag changes the public catalog only. The list comes from Foundation region codes, so some entries lack an Apple catalog. An empty result means the public search returned no matches and does not prove account eligibility or availability. App Store download requests use the country selected in the separate Store account sheet; this request setting does not change the Apple Account region or purchase rights.
+The Apps toolbar opens Discover on primary instances. Its initial country follows the device locale with a US fallback. The flag changes the public catalog only. The list comes from Foundation region codes, so some entries lack an Apple catalog. An empty result means the public search returned no matches and does not prove account eligibility or availability. App Store download requests use the session storefront mapping, falling back to a saved or device region; this request setting does not change the Apple Account region or purchase rights.
 
 Search queries both `software` and `iPadSoftware` and merges duplicate track IDs. Apple documents the two entity types separately and limits the Search API to about 20 calls per minute, subject to change. A combined search uses two requests, so keep explicit search and clear rate-limit messaging.
 

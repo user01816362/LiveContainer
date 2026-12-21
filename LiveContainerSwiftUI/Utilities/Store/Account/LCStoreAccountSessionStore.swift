@@ -92,7 +92,7 @@ enum LCStoreAccountSessionStore {
                 accountIdentifier: record.accountIdentifier,
                 accountID: record.accountID,
                 storefront: record.storefront,
-                requestCountryCode: record.countryCode,
+                requestCountryCode: LCStorefront.country(record.storefront) ?? record.countryCode,
                 propertyList: native.plist
             )
         }
