@@ -10,6 +10,7 @@ import SwiftUI
 struct LCSelfSignerCertificatesView: View {
     private let signerManager = LCSelfSignerManager.shared
 
+    @AppStorage(LCSelfSignerManager.refreshOnLaunchKey) private var refreshSessionOnLaunch = false
     @State private var certificateToRevoke: LCSignerCertificateRecord?
     @State private var isSyncingCert = false
     @State private var isRevokingCert = false
@@ -280,6 +281,15 @@ struct LCSelfSignerCertificatesView: View {
 
     private var signingPreferencesSection: some View {
         Section {
+            Toggle(isOn: $refreshSessionOnLaunch) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Refresh signing session on launch")
+                    Text("Check the active account each time LiveContainer starts. With automatic renewal enabled, renew expired sessions or those expiring within 10 minutes.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Toggle(isOn: preferProfileOnlyRefreshBinding) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Fast Profile-Only Refresh (<5s)")

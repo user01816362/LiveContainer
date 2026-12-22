@@ -255,6 +255,25 @@ final class LCSelfSignerManager {
         await refreshDiagnostics()
     }
 
+    static let refreshOnLaunchKey = "lc.selfsigner.refreshSigningSessionOnLaunch"
+    @ObservationIgnored private var checkedLaunchSession = false
+
+    func checkSigningSessionOnLaunch() async {
+        guard !isSecondaryLiveContainer, !checkedLaunchSession else { return }
+        checkedLaunchSession = true
+        guard UserDefaults.standard.bool(forKey: Self.refreshOnLaunchKey),
+              let account = activeAccount, !isSignInSheetPresented, !isBusy else { return }
+        do {
+            _ = try await LCSelfSignerAuthService.shared.loadValidSession(
+                accountID: account.id, settings: settings, appleID: account.appleID
+            )
+        } catch {
+            guard !Task.isCancelled, activeAccount?.id == account.id,
+                  !isBusy, !isSignInSheetPresented else { return }
+            lastError = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+        }
+    }
+
     func handleAppDidBecomeActive() async {
         guard !isSecondaryLiveContainer else { return }
         bootstrapStateIfNeeded()

@@ -248,7 +248,14 @@ actor LCSelfSignerAuthService {
             throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
 
-        if storedSession.isValid {
+        if let pending = renewals[accountID] { return try await pending.value }
+        // Keep a usable token until expiry when automatic renewal is disabled.
+        let expiresSoon = storedSession.expirationDate.map { $0.timeIntervalSinceNow <= 600 } ?? false
+        let renewEarly = expiresSoon && !needsInteractiveLogin.contains(accountID)
+            && LCSelfSignerKeychain.loadSessionData(accountID: accountID) == rawSessionData
+            && LCSelfSignerKeychain.loadString(forKey: LCSelfSignerKeychain.renewalKey(accountID))?.isEmpty == false
+
+        if storedSession.isValid && !renewEarly {
             storedSession.anisetteData = try await fetchAnisetteData(settings: settings).data
             // Check server validity before any signing operation can mutate the portal.
             let account = SideSign.Account(appleID: resolvedAppleID, identifier: storedSession.dsid)
@@ -266,6 +273,11 @@ actor LCSelfSignerAuthService {
               let password = LCSelfSignerKeychain.loadString(forKey: LCSelfSignerKeychain.renewalKey(accountID)),
               !password.isEmpty else {
             throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
+        }
+        if let newer = LCSelfSignerKeychain.loadSessionData(accountID: accountID), newer != rawSessionData,
+           let refreshed = try? JSONDecoder().decode(SideSign.Session.self, from: newer),
+           refreshed.dsid == storedSession.dsid, refreshed.isValid {
+            return refreshed
         }
         if LCSelfSignerKeychain.loadSessionData(accountID: accountID) != rawSessionData {
             throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)

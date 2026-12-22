@@ -238,6 +238,7 @@ struct LCTabView: View {
             checkTeamId()
             checkAndSaveBundleId()
             checkGetTaskAllow()
+            await LCSelfSignerManager.shared.checkSigningSessionOnLaunch()
         }
         .onChange(of: sharedModel.apps) { _, _ in
             LCLaunchCatalogSync.syncFromSharedModel()
