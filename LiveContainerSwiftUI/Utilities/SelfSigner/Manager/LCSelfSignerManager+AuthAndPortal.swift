@@ -13,7 +13,7 @@ extension LCSelfSignerManager {
 
     // MARK: - Authentication & Accounts
 
-    func signIn(appleID: String, password: String) async throws {
+    func signIn(appleID: String, password: String, rememberPassword: Bool = false) async throws {
         beginBusy("Signing in to Apple Account…", progress: 0.15)
         lastError = nil
         pendingTwoFactorPrompt = nil
@@ -35,6 +35,14 @@ extension LCSelfSignerManager {
                 }
             )
 
+            let key = LCSelfSignerKeychain.renewalKey(authResult.account.id)
+            if rememberPassword {
+                guard LCSelfSignerKeychain.saveString(password, forKey: key) else {
+                    throw LCSelfSignerError.authenticationFailed("Keychain could not save your password. Turn off automatic renewal and sign in again.")
+                }
+            } else {
+                LCSelfSignerKeychain.deleteData(forKey: key)
+            }
             var signedInAccount = authResult.account
             if let existing = accounts.first(where: { $0.id == signedInAccount.id }) {
                 if signedInAccount.teams.contains(where: { $0.teamID == existing.selectedTeamID }) {

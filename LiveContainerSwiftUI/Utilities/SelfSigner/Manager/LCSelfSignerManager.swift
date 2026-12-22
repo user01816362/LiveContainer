@@ -454,6 +454,10 @@ final class LCSelfSignerManager {
             let trimmed = appleID.trimmingCharacters(in: .whitespacesAndNewlines)
             prefilledSignInAppleID = trimmed.isEmpty ? activeAccount?.appleID : trimmed
             isSignInSheetPresented = true
+        } else if LCSelfSignerAuthService.isPortalExpiry(error), !isSignInSheetPresented {
+            // A token can expire between validation and a later portal mutation.
+            prefilledSignInAppleID = activeAccount?.appleID
+            isSignInSheetPresented = true
         }
     }
 

@@ -100,6 +100,10 @@ enum LCSelfSignerKeychain {
         loadData(forKey: "acct.\(normalized(accountID)).session")
     }
 
+    static func renewalKey(_ accountID: String) -> String {
+        "acct.\(normalized(accountID)).developerRenewal"
+    }
+
     static func saveP12(_ p12Data: Data, password: String, accountID: String, teamID: String) -> Bool {
         let prefix = "acct.\(normalized(accountID)).team.\(teamID)"
         let ok1 = saveData(p12Data, forKey: "\(prefix).p12")
@@ -122,6 +126,7 @@ enum LCSelfSignerKeychain {
 
     static func deleteAllSecrets(forAccountID accountID: String, teamIDs: [String]) {
         deleteData(forKey: "acct.\(normalized(accountID)).session")
+        deleteData(forKey: renewalKey(accountID))
         for teamID in teamIDs {
             deleteP12(accountID: accountID, teamID: teamID)
         }

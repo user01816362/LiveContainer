@@ -12,6 +12,7 @@ struct LCSelfSignerSignInSheet: View {
 
     @State private var appleID = ""
     @State private var password = ""
+    @State private var rememberPassword = false
     @State private var twoFactorCode = ""
     @State private var knownTrustedPhones: [LCTwoFactorPhoneOption] = []
     @State private var twoFactorInFlightMessage: String?
@@ -144,6 +145,9 @@ struct LCSelfSignerSignInSheet: View {
             }
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
+            Toggle("Automatically renew signing sessions", isOn: $rememberPassword)
+                .disabled(isSubmitting)
+
             if let localError { errorBanner(localError) }
 
             Button {
@@ -168,7 +172,7 @@ struct LCSelfSignerSignInSheet: View {
                     .font(.subheadline)
                     .foregroundStyle(.green)
                     .accessibilityHidden(true)
-                Text("Private & Direct Authentication. Your password is sent only to Apple's servers over TLS and is never saved to disk, Keychain, or logs.")
+                Text("Automatic renewal saves your Apple Account password in this device’s Keychain for signing. Apple may still require verification. Sign in with this off to remove the saved password.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -512,7 +516,7 @@ struct LCSelfSignerSignInSheet: View {
         }
 
         do {
-            try await signerManager.signIn(appleID: email, password: password)
+            try await signerManager.signIn(appleID: email, password: password, rememberPassword: rememberPassword)
             password = ""
             dismiss()
         } catch is CancellationError {

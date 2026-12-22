@@ -121,10 +121,14 @@ actor LCSelfSignerAuthService {
 
     // MARK: - Apple Account Sign-In
 
+    private var needsInteractiveLogin = Set<String>()
+    private var renewals: [String: Task<SideSign.Session, Error>] = [:]
+
     func signIn(
         appleID: String,
         password: String,
         settings: LCSelfSignerSettings,
+        renewing: (id: String, session: Data)? = nil,
         twoFactorHandler: @escaping @Sendable (LCTwoFactorPromptKind) async -> LCTwoFactorUserReply
     ) async throws -> (account: LCSignerAccountRecord, session: SideSign.Session) {
         let normalizedAppleID = appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -145,6 +149,7 @@ actor LCSelfSignerAuthService {
                 verificationHandler: verificationHandler
             )
         } catch let authError {
+            if renewing != nil, authError is URLError { throw authError }
             // If ODA was used first and Apple rejected the Android ADI token (-80046),
             // transparently retry once against the Mac/Windows remote pool.
             if settings.anisetteStrategy == .odaFirst && Self.isAndroidADIRejection(authError) {
@@ -160,6 +165,7 @@ actor LCSelfSignerAuthService {
                         verificationHandler: verificationHandler
                     )
                 } catch {
+                    if renewing != nil, error is URLError { throw error }
                     throw Self.mapAuthError(error)
                 }
             } else {
@@ -184,11 +190,21 @@ actor LCSelfSignerAuthService {
         }
 
         let accountID = Self.resolveAccountID(account: authSession.account, fallbackAppleID: normalizedAppleID, dsid: authSession.session.dsid)
+        if let renewing {
+            // A sign-out or interactive login may have happened while awaiting Apple.
+            guard accountID == renewing.id,
+                  LCSelfSignerKeychain.loadSessionData(accountID: accountID) == renewing.session,
+                  let previous = try? JSONDecoder().decode(SideSign.Session.self, from: renewing.session),
+                  previous.dsid == authSession.session.dsid else {
+                throw LCSelfSignerError.sessionExpired(appleID: normalizedAppleID)
+            }
+        }
         let encodedSession = try JSONEncoder().encode(authSession.session)
         guard LCSelfSignerKeychain.saveSessionData(encodedSession, accountID: accountID) else {
             throw LCSelfSignerError.authenticationFailed("Could not persist Apple Account session in host Keychain.")
         }
 
+        needsInteractiveLogin.remove(accountID)
         let teamRecords = portalTeams.map { Self.mapTeamRecord($0) }
         let preferredTeamID = teamRecords.first(where: { $0.kind.isPaid })?.teamID ?? teamRecords[0].teamID
         let rawDisplayName = authSession.account.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -232,18 +248,58 @@ actor LCSelfSignerAuthService {
             throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
 
-        guard storedSession.isValid else {
+        if storedSession.isValid {
+            storedSession.anisetteData = try await fetchAnisetteData(settings: settings).data
+            // Check server validity before any signing operation can mutate the portal.
+            let account = SideSign.Account(appleID: resolvedAppleID, identifier: storedSession.dsid)
+            do {
+                _ = try await SideSign.DeveloperPortal.shared.fetchTeams(for: account, session: storedSession)
+                return storedSession
+            } catch {
+                guard Self.isPortalExpiry(error) else { throw error }
+            }
+        }
+
+        try Task.checkCancellation()
+        if let pending = renewals[accountID] { return try await pending.value }
+        guard !needsInteractiveLogin.contains(accountID),
+              let password = LCSelfSignerKeychain.loadString(forKey: LCSelfSignerKeychain.renewalKey(accountID)),
+              !password.isEmpty else {
             throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
-
-        let refreshedAnisette = try await fetchAnisetteData(settings: settings)
-        storedSession.anisetteData = refreshedAnisette.data
-
-        if let reencoded = try? JSONEncoder().encode(storedSession) {
-            _ = LCSelfSignerKeychain.saveSessionData(reencoded, accountID: accountID)
+        if LCSelfSignerKeychain.loadSessionData(accountID: accountID) != rawSessionData {
+            throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
+        let renewal = Task<SideSign.Session, Error> {
+            do {
+                let result = try await self.signIn(
+                    appleID: resolvedAppleID, password: password, settings: settings,
+                    renewing: (accountID, rawSessionData),
+                    twoFactorHandler: { _ in .cancel }
+                )
+                return result.session
+            } catch {
+                try Task.checkCancellation()
+                guard let failure = error as? LCSelfSignerError else { throw error }
+                switch failure {
+                case .authenticationCancelled, .authenticationFailed:
+                    if LCSelfSignerKeychain.loadSessionData(accountID: accountID) == rawSessionData {
+                        self.needsInteractiveLogin.insert(accountID)
+                    }
+                default:
+                    throw failure
+                }
+                throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
+            }
+        }
+        renewals[accountID] = renewal
+        defer { renewals[accountID] = nil }
+        return try await renewal.value
+    }
 
-        return storedSession
+    nonisolated static func isPortalExpiry(_ error: Error) -> Bool {
+        let message = error.localizedDescription.lowercased()
+        return message.contains("session has expired") || message.contains("session expired")
     }
 
     // MARK: - Private Anisette Helpers
