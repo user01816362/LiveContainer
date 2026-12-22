@@ -321,6 +321,14 @@ struct LCSelfSignerCertificatesView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
+            Button {
+                LCSelfSignerKeychain.clearAllADIBlobs()
+                errorMessage = nil
+                statusMessage = "Cleared stored Anisette identities. The next sign-in will provision a fresh device identity."
+            } label: {
+                Label("Reset Anisette Identity", systemImage: "arrow.triangle.2.circlepath")
+            }
         } header: {
             Text("Signing Preferences")
         }

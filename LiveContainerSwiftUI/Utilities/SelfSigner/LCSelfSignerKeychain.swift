@@ -132,19 +132,69 @@ enum LCSelfSignerKeychain {
         }
     }
 
-    // MARK: - Per-Family ADI Isolation (Prevents -45061 / -45063 Cross-Server Corruption)
+    // MARK: - Per-Server ADI Isolation (Prevents -29004 / -45061 Cross-Library Corruption)
+
+    private static let adiKeyPrefix = "anisette.adi."
+
+    /// Anisette identities are bound to the ADI library and server that provisioned
+    /// them. Pool identities (e.g. lillq) don't work on Mac ADI servers at all, so
+    /// each host keeps its own blob instead of sharing one per coarse family.
+    static func adiKey(serverURL: URL) -> String? {
+        guard let host = serverURL.host?.lowercased(), !host.isEmpty else { return nil }
+        let port = serverURL.port
+        let identity = port == nil ? host : "\(host):\(port!)"
+        return "\(adiKeyPrefix)host.\(identity)"
+    }
+
+    static func saveADIBlob(_ data: Data, serverURL: URL) {
+        guard let key = adiKey(serverURL: serverURL) else { return }
+        _ = saveData(data, forKey: key)
+    }
+
+    static func loadADIBlob(serverURL: URL) -> Data? {
+        guard let key = adiKey(serverURL: serverURL) else { return nil }
+        return loadData(forKey: key)
+    }
+
+    static func clearADIBlob(serverURL: URL) {
+        guard let key = adiKey(serverURL: serverURL) else { return }
+        deleteData(forKey: key)
+    }
 
     static func saveADIBlob(_ data: Data, family: LCADIServerFamily) {
-        _ = saveData(data, forKey: "anisette.adi.\(family.rawValue)")
+        _ = saveData(data, forKey: "\(adiKeyPrefix)\(family.rawValue)")
     }
 
     static func loadADIBlob(family: LCADIServerFamily) -> Data? {
-        loadData(forKey: "anisette.adi.\(family.rawValue)")
+        loadData(forKey: "\(adiKeyPrefix)\(family.rawValue)")
     }
 
+    static func clearADIBlob(family: LCADIServerFamily) {
+        deleteData(forKey: "\(adiKeyPrefix)\(family.rawValue)")
+    }
+
+    /// Removes all ADI identities, including ones provisioned by removed servers
+    /// or older per-family keys, so the next sign-in can re-provision cleanly.
     static func clearAllADIBlobs() {
-        for family in [LCADIServerFamily.mac, .windows, .custom, .oda] {
-            deleteData(forKey: "anisette.adi.\(family.rawValue)")
+        let groups: [String?] = hostAccessGroup != nil ? [hostAccessGroup, nil] : [nil]
+        for group in groups {
+            var query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecReturnAttributes as String: kCFBooleanTrue as Any,
+                kSecMatchLimit as String: kSecMatchLimitAll
+            ]
+            if let group {
+                query[kSecAttrAccessGroup as String] = group
+            }
+            var result: AnyObject?
+            guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+                  let items = result as? [[String: Any]] else { continue }
+            for item in items {
+                guard let account = item[kSecAttrAccount as String] as? String,
+                      account.hasPrefix(adiKeyPrefix) else { continue }
+                deleteData(forKey: account)
+            }
         }
     }
 

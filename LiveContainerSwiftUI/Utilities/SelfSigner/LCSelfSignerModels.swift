@@ -42,6 +42,32 @@ enum LCADIServerFamily: String, Codable, Sendable {
     case oda = "oda"
 }
 
+/// The Apple ADI library that produced an Anisette machine ID.
+/// Its client identity must match the machine ID's provenance: a Mac client info
+/// paired with a Windows- or Android-provisioned machine ID makes GsService2
+/// answer `ec=-29004` ("possible environment mismatch") or `-80045`.
+enum LCAnisetteLibrary: String, Sendable {
+    case mac
+    case windows
+    case pool
+    case android
+
+    var clientInfo: String {
+        switch self {
+        case .mac, .pool: LCAnisetteDefaults.clientInfo
+        case .windows: LCAnisetteDefaults.windowsClientInfo
+        case .android: LCAnisetteDefaults.androidClientInfo
+        }
+    }
+
+    var userAgent: String {
+        switch self {
+        case .mac, .pool: LCAnisetteDefaults.userAgent
+        case .windows, .android: LCAnisetteDefaults.akdUserAgent
+        }
+    }
+}
+
 struct LCAnisetteServerConfig: Codable, Identifiable, Hashable, Sendable {
     var id: String { url }
     var name: String
@@ -54,6 +80,18 @@ enum LCAnisetteDefaults {
     /// Apple GSA requires `<Mac OS X;26.6;...>` rather than `<macOS;26.6;...>` to avoid HTTP 503.
     static let clientInfo = "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
     static let userAgent = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
+    static let windowsClientInfo = "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.iTunes/12.12.4.1)>"
+    static let androidClientInfo = "<Pixel 7> <Android;14;UQ1A.240205.002> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+    static let akdUserAgent = "akd/1.0 CFNetwork/808.1.4"
+    /// Hosts running Apple's macOS ADI library; they accept each other's ADI blobs.
+    static let macADIHosts: Set<String> = [
+        "new.ani.sidestore.io", "mac-ani.jkcoxson.com", "ani.iloader.app",
+        "ani3.stikstore.app", "ani2.iloader.app", "ani.jkcoxson.com",
+        "ani2.stikstore.app"
+    ]
+    static let windowsADIHosts: Set<String> = ["win.ani.sidestore.io"]
+    /// lillq's pool provisions identities that work only through its own servers.
+    static let poolHosts: Set<String> = ["anisette.lillq.me"]
     static let defaultODASourceURL = URL(string: "https://servers.sidestore.io/servers.json")!
     static let fallbackODASourceURL = URL(string: "https://zzz.haus/oda.json")!
 
