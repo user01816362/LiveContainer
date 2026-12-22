@@ -122,9 +122,43 @@ actor LCSelfSignerAuthService {
     // MARK: - Apple Account Sign-In
 
     private var needsInteractiveLogin = Set<String>()
-    private var renewals: [String: Task<SideSign.Session, Error>] = [:]
+    private var sessionChecks: [String: Task<SideSign.Session, Error>] = [:]
+
+    // Actor isolation alone permits another login at every await. Keep one
+    // owner through the complete portal exchange, including interactive 2FA.
+    private var authenticating = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    private func acquireAuthentication() async {
+        if authenticating {
+            await withCheckedContinuation { waiters.append($0) }
+        } else {
+            authenticating = true
+        }
+    }
+
+    private func releaseAuthentication() {
+        if waiters.isEmpty {
+            authenticating = false
+        } else {
+            waiters.removeFirst().resume()
+        }
+    }
 
     func signIn(
+        appleID: String,
+        password: String,
+        settings: LCSelfSignerSettings,
+        twoFactorHandler: @escaping @Sendable (LCTwoFactorPromptKind) async -> LCTwoFactorUserReply
+    ) async throws -> (account: LCSignerAccountRecord, session: SideSign.Session) {
+        await acquireAuthentication()
+        defer { releaseAuthentication() }
+        try Task.checkCancellation()
+        return try await authenticate(appleID: appleID, password: password, settings: settings,
+                                      twoFactorHandler: twoFactorHandler)
+    }
+
+    private func authenticate(
         appleID: String,
         password: String,
         settings: LCSelfSignerSettings,
@@ -234,6 +268,32 @@ actor LCSelfSignerAuthService {
         settings: LCSelfSignerSettings,
         appleID: String? = nil
     ) async throws -> SideSign.Session {
+        try Task.checkCancellation()
+        let check: Task<SideSign.Session, Error>
+        if let pending = sessionChecks[accountID] {
+            check = pending
+        } else {
+            check = Task {
+                await self.acquireAuthentication()
+                defer {
+                    self.sessionChecks[accountID] = nil
+                    self.releaseAuthentication()
+                }
+                return try await self.validateOrRenew(accountID: accountID, settings: settings, appleID: appleID)
+            }
+            sessionChecks[accountID] = check
+        }
+        // Cancelling one caller must not cancel another caller's shared login.
+        let result = await check.result
+        try Task.checkCancellation()
+        return try result.get()
+    }
+
+    private func validateOrRenew(
+        accountID: String,
+        settings: LCSelfSignerSettings,
+        appleID: String?
+    ) async throws -> SideSign.Session {
         let trimmedAppleID = appleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedAppleID = trimmedAppleID.isEmpty ? accountID : trimmedAppleID
 
@@ -248,7 +308,6 @@ actor LCSelfSignerAuthService {
             throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
 
-        if let pending = renewals[accountID] { return try await pending.value }
         // Keep a usable token until expiry when automatic renewal is disabled.
         let expiresSoon = storedSession.expirationDate.map { $0.timeIntervalSinceNow <= 600 } ?? false
         let renewEarly = expiresSoon && !needsInteractiveLogin.contains(accountID)
@@ -268,7 +327,6 @@ actor LCSelfSignerAuthService {
         }
 
         try Task.checkCancellation()
-        if let pending = renewals[accountID] { return try await pending.value }
         guard !needsInteractiveLogin.contains(accountID),
               let password = LCSelfSignerKeychain.loadString(forKey: LCSelfSignerKeychain.renewalKey(accountID)),
               !password.isEmpty else {
@@ -282,31 +340,26 @@ actor LCSelfSignerAuthService {
         if LCSelfSignerKeychain.loadSessionData(accountID: accountID) != rawSessionData {
             throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
-        let renewal = Task<SideSign.Session, Error> {
-            do {
-                let result = try await self.signIn(
-                    appleID: resolvedAppleID, password: password, settings: settings,
-                    renewing: (accountID, rawSessionData),
-                    twoFactorHandler: { _ in .cancel }
-                )
-                return result.session
-            } catch {
-                try Task.checkCancellation()
-                guard let failure = error as? LCSelfSignerError else { throw error }
-                switch failure {
-                case .authenticationCancelled, .authenticationFailed:
-                    if LCSelfSignerKeychain.loadSessionData(accountID: accountID) == rawSessionData {
-                        self.needsInteractiveLogin.insert(accountID)
-                    }
-                default:
-                    throw failure
+        do {
+            let result = try await authenticate(
+                appleID: resolvedAppleID, password: password, settings: settings,
+                renewing: (accountID, rawSessionData),
+                twoFactorHandler: { _ in .cancel }
+            )
+            return result.session
+        } catch {
+            try Task.checkCancellation()
+            guard let failure = error as? LCSelfSignerError else { throw error }
+            switch failure {
+            case .authenticationCancelled, .authenticationFailed:
+                if LCSelfSignerKeychain.loadSessionData(accountID: accountID) == rawSessionData {
+                    self.needsInteractiveLogin.insert(accountID)
                 }
-                throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
+            default:
+                throw failure
             }
+            throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
-        renewals[accountID] = renewal
-        defer { renewals[accountID] = nil }
-        return try await renewal.value
     }
 
     nonisolated static func isPortalExpiry(_ error: Error) -> Bool {

@@ -14,6 +14,9 @@ extension LCSelfSignerManager {
     // MARK: - Authentication & Accounts
 
     func signIn(appleID: String, password: String, rememberPassword: Bool = false) async throws {
+        guard !isBusy else {
+            throw LCSelfSignerError.authenticationFailed("Another signing operation is in progress. Try again when it finishes.")
+        }
         beginBusy("Signing in to Apple Account…", progress: 0.15)
         lastError = nil
         pendingTwoFactorPrompt = nil

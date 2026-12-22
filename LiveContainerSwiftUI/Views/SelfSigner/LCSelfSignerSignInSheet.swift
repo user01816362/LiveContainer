@@ -505,7 +505,7 @@ struct LCSelfSignerSignInSheet: View {
 
     private func performSignIn() async {
         let email = appleID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !email.isEmpty, !password.isEmpty else { return }
+        guard !isSubmitting, !email.isEmpty, !password.isEmpty else { return }
         localError = nil
         knownTrustedPhones = []
         twoFactorInFlightMessage = nil
