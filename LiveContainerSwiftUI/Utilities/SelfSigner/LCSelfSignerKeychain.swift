@@ -137,8 +137,8 @@ enum LCSelfSignerKeychain {
     private static let adiKeyPrefix = "anisette.adi."
 
     /// Anisette identities are bound to the ADI library and server that provisioned
-    /// them. Pool identities (e.g. lillq) don't work on Mac ADI servers at all, so
-    /// each host keeps its own blob instead of sharing one per coarse family.
+    /// them. Pool identities don't work on other servers at all, so each host keeps
+    /// its own blob instead of sharing one per coarse family.
     static func adiKey(serverURL: URL) -> String? {
         guard let host = serverURL.host?.lowercased(), !host.isEmpty else { return nil }
         let port = serverURL.port

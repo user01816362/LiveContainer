@@ -9,6 +9,23 @@ import Foundation
 import AnisetteKit
 import SideSign
 
+// Local names for the external signing library's types.
+typealias LCAnisetteData = SideSign.AnisetteData
+typealias LCAnisetteMode = SideSign.AnisetteMode
+typealias LCAnisetteManager = SideSign.AnisetteDataManager
+typealias LCAnisetteProviderError = SideSign.AnisetteError
+typealias LCAnisetteKitError = AnisetteKit.AnisetteError
+typealias LCPortal = SideSign.DeveloperPortal
+typealias LCPortalAccount = SideSign.Account
+typealias LCPortalAuthSession = SideSign.AuthSession
+typealias LCPortalSession = SideSign.Session
+typealias LCPortalTeam = SideSign.Team
+typealias LCPortalError = SideSign.DeveloperPortalError
+typealias LCPortalServerError = SideSign.ServerError
+typealias LCTrustedPhoneNumber = SideSign.TrustedPhoneNumber
+typealias LCTwoFactorRequest = SideSign.TwoFactorRequest
+typealias LCTwoFactorResponse = SideSign.TwoFactorResponse
+
 private final class LCAnisetteCallbackBox: @unchecked Sendable {
     private let lock = NSLock()
     private var handler: (@Sendable (String, String?) -> Void)?
@@ -28,7 +45,7 @@ private final class LCAnisetteCallbackBox: @unchecked Sendable {
 }
 
 struct LCAnisetteAttempt: Sendable {
-    let data: SideSign.AnisetteData
+    let data: LCAnisetteData
     let sourceLabel: String
     let serverURL: URL?
     let library: LCAnisetteLibrary
@@ -39,7 +56,7 @@ actor LCSelfSignerAuthService {
 
     private static let defaultXcodeVersion = "26.0"
 
-    private let anisetteManager: SideSign.AnisetteDataManager
+    private let anisetteManager: LCAnisetteManager
     private let anisetteCallbackBox = LCAnisetteCallbackBox()
 
     nonisolated var onAnisetteSuccess: (@Sendable (String, String?) -> Void)? {
@@ -57,7 +74,7 @@ actor LCSelfSignerAuthService {
             baseDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("SelfSignerAnisette", isDirectory: true)
         }
-        self.anisetteManager = SideSign.AnisetteDataManager(mode: nil, baseDirectory: baseDir)
+        self.anisetteManager = LCAnisetteManager(mode: nil, baseDirectory: baseDir)
     }
 
     // MARK: - Smart Hybrid Anisette Provider
@@ -133,7 +150,7 @@ actor LCSelfSignerAuthService {
     // MARK: - Apple Account Sign-In
 
     private var needsInteractiveLogin = Set<String>()
-    private var sessionChecks: [String: Task<SideSign.Session, Error>] = [:]
+    private var sessionChecks: [String: Task<LCPortalSession, Error>] = [:]
 
     // Actor isolation alone permits another login at every await. Keep one
     // owner through the complete portal exchange, including interactive 2FA.
@@ -161,7 +178,7 @@ actor LCSelfSignerAuthService {
         password: String,
         settings: LCSelfSignerSettings,
         twoFactorHandler: @escaping @Sendable (LCTwoFactorPromptKind) async -> LCTwoFactorUserReply
-    ) async throws -> (account: LCSignerAccountRecord, session: SideSign.Session) {
+    ) async throws -> (account: LCSignerAccountRecord, session: LCPortalSession) {
         await acquireAuthentication()
         defer { releaseAuthentication() }
         try Task.checkCancellation()
@@ -175,7 +192,7 @@ actor LCSelfSignerAuthService {
         settings: LCSelfSignerSettings,
         renewing: (id: String, session: Data)? = nil,
         twoFactorHandler: @escaping @Sendable (LCTwoFactorPromptKind) async -> LCTwoFactorUserReply
-    ) async throws -> (account: LCSignerAccountRecord, session: SideSign.Session) {
+    ) async throws -> (account: LCSignerAccountRecord, session: LCPortalSession) {
         let normalizedAppleID = appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedAppleID.isEmpty, !password.isEmpty else {
             throw LCSelfSignerError.authenticationFailed("Apple Account email and password are required.")
@@ -191,7 +208,7 @@ actor LCSelfSignerAuthService {
         // doesn't match the ADI library that minted X-Apple-I-MD-M, and -80046
         // when that library is Android's. Drop the offending identity and retry
         // against another server/provider with fresh provisioning.
-        var authSession: SideSign.AuthSession?
+        var authSession: LCPortalAuthSession?
         for attempt in 0..<3 {
             let anisette = try await fetchAnisetteData(
                 settings: currentSettings,
@@ -200,7 +217,7 @@ actor LCSelfSignerAuthService {
             )
             lastAnisette = anisette
             do {
-                authSession = try await SideSign.DeveloperPortal.shared.authenticate(
+                authSession = try await LCPortal.shared.authenticate(
                     appleID: normalizedAppleID,
                     password: password,
                     anisetteData: anisette.data,
@@ -232,9 +249,9 @@ actor LCSelfSignerAuthService {
             throw LCSelfSignerError.authenticationFailed("Could not obtain a valid Anisette environment (\(detail)). Sign in again.")
         }
 
-        let portalTeams: [SideSign.Team]
+        let portalTeams: [LCPortalTeam]
         do {
-            portalTeams = try await SideSign.DeveloperPortal.shared.fetchTeams(
+            portalTeams = try await LCPortal.shared.fetchTeams(
                 for: authSession.account,
                 session: authSession.session
             )
@@ -253,7 +270,7 @@ actor LCSelfSignerAuthService {
             // A sign-out or interactive login may have happened while awaiting Apple.
             guard accountID == renewing.id,
                   LCSelfSignerKeychain.loadSessionData(accountID: accountID) == renewing.session,
-                  let previous = try? JSONDecoder().decode(SideSign.Session.self, from: renewing.session),
+                  let previous = try? JSONDecoder().decode(LCPortalSession.self, from: renewing.session),
                   previous.dsid == authSession.session.dsid else {
                 throw LCSelfSignerError.sessionExpired(appleID: normalizedAppleID)
             }
@@ -292,9 +309,9 @@ actor LCSelfSignerAuthService {
         accountID: String,
         settings: LCSelfSignerSettings,
         appleID: String? = nil
-    ) async throws -> SideSign.Session {
+    ) async throws -> LCPortalSession {
         try Task.checkCancellation()
-        let check: Task<SideSign.Session, Error>
+        let check: Task<LCPortalSession, Error>
         if let pending = sessionChecks[accountID] {
             check = pending
         } else {
@@ -318,7 +335,7 @@ actor LCSelfSignerAuthService {
         accountID: String,
         settings: LCSelfSignerSettings,
         appleID: String?
-    ) async throws -> SideSign.Session {
+    ) async throws -> LCPortalSession {
         let trimmedAppleID = appleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedAppleID = trimmedAppleID.isEmpty ? accountID : trimmedAppleID
 
@@ -326,9 +343,9 @@ actor LCSelfSignerAuthService {
             throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
 
-        var storedSession: SideSign.Session
+        var storedSession: LCPortalSession
         do {
-            storedSession = try JSONDecoder().decode(SideSign.Session.self, from: rawSessionData)
+            storedSession = try JSONDecoder().decode(LCPortalSession.self, from: rawSessionData)
         } catch {
             throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
@@ -342,9 +359,9 @@ actor LCSelfSignerAuthService {
         if storedSession.isValid && !renewEarly {
             storedSession.anisetteData = try await fetchAnisetteData(settings: settings).data
             // Check server validity before any signing operation can mutate the portal.
-            let account = SideSign.Account(appleID: resolvedAppleID, identifier: storedSession.dsid)
+            let account = LCPortalAccount(appleID: resolvedAppleID, identifier: storedSession.dsid)
             do {
-                _ = try await SideSign.DeveloperPortal.shared.fetchTeams(for: account, session: storedSession)
+                _ = try await LCPortal.shared.fetchTeams(for: account, session: storedSession)
                 return storedSession
             } catch {
                 guard Self.isPortalExpiry(error) else { throw error }
@@ -358,7 +375,7 @@ actor LCSelfSignerAuthService {
             throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
         if let newer = LCSelfSignerKeychain.loadSessionData(accountID: accountID), newer != rawSessionData,
-           let refreshed = try? JSONDecoder().decode(SideSign.Session.self, from: newer),
+           let refreshed = try? JSONDecoder().decode(LCPortalSession.self, from: newer),
            refreshed.dsid == storedSession.dsid, refreshed.isValid {
             return refreshed
         }
@@ -542,7 +559,7 @@ actor LCSelfSignerAuthService {
         deviceUUID: UUID,
         forceFreshBlob: Bool
     ) async throws -> LCAnisetteAttempt {
-        let odaMode = SideSign.AnisetteMode.remoteODA(
+        let odaMode = LCAnisetteMode.remoteODA(
             sourceURL: LCAnisetteDefaults.defaultODASourceURL,
             fallbackURL: LCAnisetteDefaults.fallbackODASourceURL
         )
@@ -588,9 +605,9 @@ actor LCSelfSignerAuthService {
     }
 
     private static func enforceRequiredClientHeaders(
-        _ data: SideSign.AnisetteData,
+        _ data: LCAnisetteData,
         library: LCAnisetteLibrary
-    ) -> SideSign.AnisetteData {
+    ) -> LCAnisetteData {
         var copy = data
         copy.clientInfo = library.clientInfo
         copy.userAgent = library.userAgent
@@ -619,7 +636,7 @@ actor LCSelfSignerAuthService {
 
     private static func makeVerificationHandler(
         _ twoFactorHandler: @escaping @Sendable (LCTwoFactorPromptKind) async -> LCTwoFactorUserReply
-    ) -> SideSign.DeveloperPortal.VerificationHandler {
+    ) -> LCPortal.VerificationHandler {
         { request in
             let promptKind: LCTwoFactorPromptKind
             switch request {
@@ -659,7 +676,7 @@ actor LCSelfSignerAuthService {
         }
     }
 
-    private static func mapTeamRecord(_ team: SideSign.Team) -> LCSignerTeamRecord {
+    private static func mapTeamRecord(_ team: LCPortalTeam) -> LCSignerTeamRecord {
         let kind: LCTeamKind
         switch team.type {
         case .free: kind = .free
@@ -671,7 +688,7 @@ actor LCSelfSignerAuthService {
     }
 
     private static func resolveAccountID(
-        account: SideSign.Account,
+        account: LCPortalAccount,
         fallbackAppleID: String,
         dsid: String
     ) -> String {
@@ -686,10 +703,10 @@ actor LCSelfSignerAuthService {
     }
 
     /// Apple GSA codes meaning the Anisette device environment is invalid or
-    /// inconsistent with the claimed client identity (AltServer maps -29004 to
-    /// InvalidAnisetteData; -80045 is provenance mismatch; -80046 is Android ADI).
+    /// inconsistent with the claimed client identity: -29004 environment mismatch,
+    /// -80045 provenance mismatch, -80046 Android ADI rejection.
     private static func isAnisetteEnvironmentMismatch(_ error: Error) -> Bool {
-        if case SideSign.ServerError.underlyingError(let code, _) = error,
+        if case LCPortalServerError.underlyingError(let code, _) = error,
            [-29004, -80045, -80046].contains(code) {
             return true
         }
@@ -701,10 +718,10 @@ actor LCSelfSignerAuthService {
         if let signerError = error as? LCSelfSignerError {
             return signerError
         }
-        if let sideSignErr = error as? SideSign.AnisetteError {
-            return .anisetteFailed(LCSelfSignerKeychain.scrubSensitiveTokens(sideSignErr.localizedDescription))
+        if let providerErr = error as? LCAnisetteProviderError {
+            return .anisetteFailed(LCSelfSignerKeychain.scrubSensitiveTokens(providerErr.localizedDescription))
         }
-        if let kitErr = error as? AnisetteKit.AnisetteError {
+        if let kitErr = error as? LCAnisetteKitError {
             return .anisetteFailed(LCSelfSignerKeychain.scrubSensitiveTokens(kitErr.localizedDescription))
         }
         return .anisetteFailed(LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription))
@@ -714,7 +731,7 @@ actor LCSelfSignerAuthService {
         if let signerError = error as? LCSelfSignerError {
             return signerError
         }
-        if let portalError = error as? SideSign.DeveloperPortalError {
+        if let portalError = error as? LCPortalError {
             switch portalError {
             case .userCancelled:
                 return .authenticationCancelled

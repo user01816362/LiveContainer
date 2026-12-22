@@ -133,7 +133,7 @@ final class LCSelfSignerManager {
             return "Connect to Wi-Fi to use the local pairing tunnel (cellular-only blocks WireGuard loopback)."
         }
         if pairingStatus.wireGuardPortOccupiedByOtherApp {
-            return "UDP port 51820 is already in use by another app. Close SideStore or SideInstaller and retry."
+            return "UDP port 51820 is already in use by another app. Close other sideloading apps and retry."
         }
         return nil
     }

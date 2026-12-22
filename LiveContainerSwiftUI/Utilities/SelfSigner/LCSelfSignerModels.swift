@@ -13,7 +13,7 @@ enum LCAnisetteStrategy: String, CaseIterable, Codable, Identifiable, Sendable {
     case smartHybrid = "smart_hybrid"
     /// Remote Anisette v3 servers only (never initializes Unicorn emulator).
     case remoteOnly = "remote_only"
-    /// On-Device Anisette (AnisetteKit + Unicorn TCI) first, with remote fallback.
+    /// On-Device Anisette (local libraries + TCI) first, with remote fallback.
     case odaFirst = "oda_first"
 
     var id: String { rawValue }
@@ -90,20 +90,20 @@ enum LCAnisetteDefaults {
         "ani2.stikstore.app"
     ]
     static let windowsADIHosts: Set<String> = ["win.ani.sidestore.io"]
-    /// lillq's pool provisions identities that work only through its own servers.
+    /// A rotating pool server provisions identities that work only through its own servers.
     static let poolHosts: Set<String> = ["anisette.lillq.me"]
     static let defaultODASourceURL = URL(string: "https://servers.sidestore.io/servers.json")!
     static let fallbackODASourceURL = URL(string: "https://zzz.haus/oda.json")!
 
     static let defaultServers: [LCAnisetteServerConfig] = [
-        LCAnisetteServerConfig(name: "Lillq Mac", url: "https://anisette.lillq.me", family: .mac),
-        LCAnisetteServerConfig(name: "SideStore New", url: "https://new.ani.sidestore.io", family: .mac),
-        LCAnisetteServerConfig(name: "Coxson Mac", url: "https://mac-ani.jkcoxson.com", family: .mac),
-        LCAnisetteServerConfig(name: "iLoader Primary", url: "https://ani.iloader.app", family: .mac),
-        LCAnisetteServerConfig(name: "iLoader Secondary", url: "https://ani2.iloader.app", family: .mac),
-        LCAnisetteServerConfig(name: "StikStore 3", url: "https://ani3.stikstore.app", family: .mac),
-        LCAnisetteServerConfig(name: "StikStore 2", url: "https://ani2.stikstore.app", family: .mac),
-        LCAnisetteServerConfig(name: "SideStore Windows", url: "https://win.ani.sidestore.io", family: .windows)
+        LCAnisetteServerConfig(name: "Mac Anisette Pool", url: "https://anisette.lillq.me", family: .mac),
+        LCAnisetteServerConfig(name: "Mac Anisette 1", url: "https://new.ani.sidestore.io", family: .mac),
+        LCAnisetteServerConfig(name: "Mac Anisette 2", url: "https://mac-ani.jkcoxson.com", family: .mac),
+        LCAnisetteServerConfig(name: "Mac Anisette 3", url: "https://ani.iloader.app", family: .mac),
+        LCAnisetteServerConfig(name: "Mac Anisette 4", url: "https://ani2.iloader.app", family: .mac),
+        LCAnisetteServerConfig(name: "Mac Anisette 5", url: "https://ani3.stikstore.app", family: .mac),
+        LCAnisetteServerConfig(name: "Mac Anisette 6", url: "https://ani2.stikstore.app", family: .mac),
+        LCAnisetteServerConfig(name: "Windows Anisette", url: "https://win.ani.sidestore.io", family: .windows)
     ]
 }
 
@@ -395,7 +395,7 @@ enum LCSelfSignerError: LocalizedError, Sendable {
         case .loopbackUnavailable(let detail):
             return "Local loopback VPN is not active. Turn on Loopback in WireGuard (or LocalDevVPN) and try again. (\(detail))"
         case .wireGuardPortInUse:
-            return "UDP port 127.0.0.1:51820 is already held by another app (such as SideStore or SideInstaller). Swipe away that app and retry."
+            return "UDP port 127.0.0.1:51820 is already held by another app. Swipe away that app and retry."
         case .cellularOnlyNeedsWiFi:
             return "On cellular data without Wi-Fi, iOS blocks local pairing tunnels over WireGuard. Connect to Wi-Fi and try again."
         case .pairingFailed(let msg):
