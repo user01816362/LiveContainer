@@ -13,7 +13,7 @@ extension LCSelfSignerManager {
 
     // MARK: - Authentication & Accounts
 
-    func signIn(appleID: String, password: String, rememberPassword: Bool = false) async throws {
+    func signIn(appleID: String, password: String) async throws {
         guard !isBusy else {
             throw LCSelfSignerError.authenticationFailed("Another signing operation is in progress. Try again when it finishes.")
         }
@@ -39,12 +39,8 @@ extension LCSelfSignerManager {
             )
 
             let key = LCSelfSignerKeychain.renewalKey(authResult.account.id)
-            if rememberPassword {
-                guard LCSelfSignerKeychain.saveString(password, forKey: key) else {
-                    throw LCSelfSignerError.authenticationFailed("Keychain could not save your password. Turn off automatic renewal and sign in again.")
-                }
-            } else {
-                LCSelfSignerKeychain.deleteData(forKey: key)
+            guard LCSelfSignerKeychain.saveString(password, forKey: key) else {
+                throw LCSelfSignerError.authenticationFailed("Keychain could not securely save the Developer Portal password, so automatic session renewal is unavailable. Check Keychain access and sign in again.")
             }
             var signedInAccount = authResult.account
             if let existing = accounts.first(where: { $0.id == signedInAccount.id }) {

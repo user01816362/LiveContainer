@@ -261,7 +261,8 @@ final class LCSelfSignerManager {
     func checkSigningSessionOnLaunch() async {
         guard !isSecondaryLiveContainer, !checkedLaunchSession else { return }
         checkedLaunchSession = true
-        guard UserDefaults.standard.bool(forKey: Self.refreshOnLaunchKey),
+        let refreshOnLaunch = (UserDefaults.standard.object(forKey: Self.refreshOnLaunchKey) as? Bool) ?? true
+        guard refreshOnLaunch,
               let account = activeAccount, !isSignInSheetPresented, !isBusy else { return }
         do {
             _ = try await LCSelfSignerAuthService.shared.loadValidSession(

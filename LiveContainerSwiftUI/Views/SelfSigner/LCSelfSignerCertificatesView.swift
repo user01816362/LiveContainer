@@ -10,7 +10,7 @@ import SwiftUI
 struct LCSelfSignerCertificatesView: View {
     private let signerManager = LCSelfSignerManager.shared
 
-    @AppStorage(LCSelfSignerManager.refreshOnLaunchKey) private var refreshSessionOnLaunch = false
+    @AppStorage(LCSelfSignerManager.refreshOnLaunchKey) private var refreshSessionOnLaunch = true
     @State private var certificateToRevoke: LCSignerCertificateRecord?
     @State private var isSyncingCert = false
     @State private var isRevokingCert = false
