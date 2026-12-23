@@ -131,7 +131,7 @@ enum LCLinuxRegistryCatalog {
     }
 
     private static func versionNumbers(_ tag: String) -> [Int]? {
-        let pattern = #"^(\d+(?:\.\d+)+)(?:-slim)?$"#
+        let pattern = #"^(\d+(?:\.\d+)+|[4-9]\d)(?:-slim)?$"#
         guard let match = try? NSRegularExpression(pattern: pattern).firstMatch(
             in: tag, range: NSRange(tag.startIndex..., in: tag)
         ), let range = Range(match.range(at: 1), in: tag) else { return nil }
