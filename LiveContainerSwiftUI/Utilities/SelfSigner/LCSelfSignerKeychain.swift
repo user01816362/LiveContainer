@@ -132,35 +132,12 @@ enum LCSelfSignerKeychain {
         }
     }
 
-    // MARK: - Per-Server ADI Isolation (Prevents -29004 / -45061 Cross-Library Corruption)
+    // MARK: - Per-Family ADI Isolation (Reuse Provisioned Identities)
 
     private static let adiKeyPrefix = "anisette.adi."
 
-    /// Anisette identities are bound to the ADI library and server that provisioned
-    /// them. Pool identities don't work on other servers at all, so each host keeps
-    /// its own blob instead of sharing one per coarse family.
-    static func adiKey(serverURL: URL) -> String? {
-        guard let host = serverURL.host?.lowercased(), !host.isEmpty else { return nil }
-        let port = serverURL.port
-        let identity = port == nil ? host : "\(host):\(port!)"
-        return "\(adiKeyPrefix)host.\(identity)"
-    }
-
-    static func saveADIBlob(_ data: Data, serverURL: URL) {
-        guard let key = adiKey(serverURL: serverURL) else { return }
-        _ = saveData(data, forKey: key)
-    }
-
-    static func loadADIBlob(serverURL: URL) -> Data? {
-        guard let key = adiKey(serverURL: serverURL) else { return nil }
-        return loadData(forKey: key)
-    }
-
-    static func clearADIBlob(serverURL: URL) {
-        guard let key = adiKey(serverURL: serverURL) else { return }
-        deleteData(forKey: key)
-    }
-
+    /// Keep the provisioned ADI identity per ADI library family. Reusing it avoids
+    /// local SPIM provisioning from the device, which Apple rejects with HTTP 403.
     static func saveADIBlob(_ data: Data, family: LCADIServerFamily) {
         _ = saveData(data, forKey: "\(adiKeyPrefix)\(family.rawValue)")
     }
@@ -173,8 +150,7 @@ enum LCSelfSignerKeychain {
         deleteData(forKey: "\(adiKeyPrefix)\(family.rawValue)")
     }
 
-    /// Removes all ADI identities, including ones provisioned by removed servers
-    /// or older per-family keys, so the next sign-in can re-provision cleanly.
+    /// Removes all ADI identities so the next sign-in can re-provision if needed.
     static func clearAllADIBlobs() {
         let groups: [String?] = hostAccessGroup != nil ? [hostAccessGroup, nil] : [nil]
         for group in groups {

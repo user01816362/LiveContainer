@@ -233,6 +233,14 @@ struct LCSelfSignerCertificatesView: View {
                 }
             }
 
+            Picker("Anisette Server", selection: anisetteServerBinding) {
+                Text("Auto").tag(LCAnisetteServerChoice.auto)
+                ForEach(LCAnisetteDefaults.defaultServers) { server in
+                    Text(server.name).tag(LCAnisetteServerChoice.server(server.url))
+                }
+                Text("Custom URL").tag(LCAnisetteServerChoice.custom)
+            }
+
             if signerManager.settings.anisetteStrategy == .remoteOnly {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "info.circle.fill")
@@ -321,20 +329,46 @@ struct LCSelfSignerCertificatesView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-
-            Button {
-                LCSelfSignerKeychain.clearAllADIBlobs()
-                errorMessage = nil
-                statusMessage = "Cleared stored Anisette identities. The next sign-in will provision a fresh device identity."
-            } label: {
-                Label("Reset Anisette Identity", systemImage: "arrow.triangle.2.circlepath")
-            }
         } header: {
             Text("Signing Preferences")
         }
     }
 
     // MARK: - Bindings & Actions
+
+    private enum LCAnisetteServerChoice: Hashable {
+        case auto
+        case server(String)
+        case custom
+    }
+
+    private var anisetteServerBinding: Binding<LCAnisetteServerChoice> {
+        Binding(
+            get: {
+                guard let preferred = signerManager.settings.preferredAnisetteServerURL,
+                      !preferred.isEmpty else { return .auto }
+                if LCAnisetteDefaults.defaultServers.contains(where: {
+                    $0.url.caseInsensitiveCompare(preferred) == .orderedSame
+                }) {
+                    return .server(preferred)
+                }
+                return .custom
+            },
+            set: { choice in
+                signerManager.updateSettings { settings in
+                    switch choice {
+                    case .auto:
+                        settings.preferredAnisetteServerURL = nil
+                    case .server(let url):
+                        settings.preferredAnisetteServerURL = url
+                    case .custom:
+                        settings.preferredAnisetteServerURL = settings.customAnisetteURL.isEmpty
+                            ? nil : settings.customAnisetteURL
+                    }
+                }
+            }
+        )
+    }
 
     private var preferProfileOnlyRefreshBinding: Binding<Bool> {
         Binding(
