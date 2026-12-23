@@ -47,6 +47,7 @@ struct LCLinuxSettingsTab: View {
     @State private var isCreatingShortcut = false
     @State private var errorMessage: String?
     @State private var statusToast: String?
+    @State private var keepAliveStatus = ""
 
     private var availableFontFamilies: [String] {
         var fonts = ["System Monospace", "SF Mono", "Menlo", "Courier New"]
@@ -65,7 +66,11 @@ struct LCLinuxSettingsTab: View {
             Form {
                 githubSection
                 appearanceSection
+                backgroundKeepAliveSection
                 shortcutsSection
+            }
+            .task {
+                keepAliveStatus = linuxManager.setBackgroundKeepAlive(LCLinuxBackgroundKeepAlive.shared.isEnabled)
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -450,6 +455,30 @@ struct LCLinuxSettingsTab: View {
     }
 
     // MARK: - Command Shortcuts
+
+    private var keepAliveBinding: Binding<Bool> {
+        Binding(
+            get: { LCLinuxBackgroundKeepAlive.shared.isEnabled },
+            set: { newValue in
+                keepAliveStatus = linuxManager.setBackgroundKeepAlive(newValue)
+            }
+        )
+    }
+
+    private var backgroundKeepAliveSection: some View {
+        Section {
+            Toggle("Keep Linux Running in Background", isOn: keepAliveBinding)
+            if !keepAliveStatus.isEmpty {
+                Text(keepAliveStatus)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Background Container")
+        } footer: {
+            Text("Uses low-precision location (no GPS) to keep a running Linux OS and its forwarded ports alive while you use Safari or other apps. Allow Location access when prompted; Always authorization is needed to continue in background.")
+        }
+    }
 
     private var shortcutsSection: some View {
         Section {

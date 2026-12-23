@@ -394,6 +394,7 @@ final class LCLinuxWorkspaceManager {
 
             runtimeState = .running(containerId: record.id)
             statusMessage = "\(record.name) running"
+            LCLinuxBackgroundKeepAlive.shared.updateContainerActive(true)
         } catch {
             if let rt = bootedRuntime, runtime !== rt {
                 await shutdownRuntime(rt)
@@ -422,6 +423,7 @@ final class LCLinuxWorkspaceManager {
         }
         let stopGen = bootGeneration
         isSuspendedByBackground = false
+        LCLinuxBackgroundKeepAlive.shared.updateContainerActive(false)
 
         guard runtime != nil || isRunning else {
             runtimeState = .stopped
@@ -469,11 +471,22 @@ final class LCLinuxWorkspaceManager {
 
     private func handleDidEnterBackground() {
         guard let rt = runtime, isRunning else { return }
+        if LCLinuxBackgroundKeepAlive.shared.isKeepingBackgroundAlive {
+            // Low-precision location keep-alive is active: leave the container
+            // running so forwarded ports stay reachable from other apps.
+            return
+        }
         isSuspendedByBackground = true
         lifecycleQueue.async {
             rt.suspend()
             rt.reclaimMemory()
         }
+    }
+
+    func setBackgroundKeepAlive(_ enabled: Bool) -> String {
+        LCLinuxBackgroundKeepAlive.shared.setEnabled(enabled, containerActive: isRunning)
+        let keep = LCLinuxBackgroundKeepAlive.shared
+        return "enabled=\(keep.isEnabled) active=\(keep.isKeepingBackgroundAlive) location_authorization=\(keep.authorizationDescription)"
     }
 
     private func handleWillEnterForeground() {

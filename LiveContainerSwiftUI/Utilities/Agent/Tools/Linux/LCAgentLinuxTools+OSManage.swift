@@ -36,6 +36,11 @@ extension LCAgentLinuxTools {
         case "versions":
             return await executeVersions(args: args)
 
+        case "keep_alive":
+            let enabled = args["enabled"]?.boolValue ?? !LCLinuxBackgroundKeepAlive.shared.isEnabled
+            let status = manager.setBackgroundKeepAlive(enabled)
+            return scrubbedOutcome("Linux background keep-alive: \(status)")
+
         case "status":
             return formatWorkspaceStatus(manager: manager)
 
@@ -310,7 +315,7 @@ extension LCAgentLinuxTools {
             return scrubbedOutcome(lines.joined(separator: "\n"))
 
         default:
-            return errorOutcome("Unknown linux_os_manage action '\(action)'. Allowed: list, catalog, status, create, update_container, start, stop, restart, delete, import_archive, export_archive, mounts, ports, get_preferences, update_preferences, list_themes, manage_shortcuts, open_cli.")
+            return errorOutcome("Unknown linux_os_manage action '\(action)'. Allowed: list, catalog, versions, status, create, update_container, start, stop, restart, delete, import_archive, export_archive, mounts, ports, keep_alive, get_preferences, update_preferences, list_themes, manage_shortcuts, open_cli.")
         }
     }
 
@@ -741,6 +746,7 @@ extension LCAgentLinuxTools {
             "- runtime_state: \(manager.runtimeState.statusText)",
             "- is_running: \(manager.isRunning)",
             "- network_status: \(formatNetworkStatus(manager.networkStatus))",
+            "- background_keep_alive: enabled=\(LCLinuxBackgroundKeepAlive.shared.isEnabled) active=\(LCLinuxBackgroundKeepAlive.shared.isKeepingBackgroundAlive) location_authorization=\(LCLinuxBackgroundKeepAlive.shared.authorizationDescription)",
             "- installed_containers: \(manager.containers.count)"
         ]
         if let active = manager.activeContainer {
