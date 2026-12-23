@@ -413,7 +413,7 @@ struct LCLinuxSystemsTab: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
 
-                Text("~\(distro.approximateDownloadMB) MB · \(distro.packageManagerName) · \(distro.defaultOCIReference)")
+                Text("~\(distro.approximateDownloadMB) MB · \(distro.packageManagerName) · default: \(distro.defaultOCIReference)")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
@@ -594,6 +594,30 @@ private struct LCLinuxInstallDistroSheet: View {
     @State private var preset: LCLinuxSoftwarePreset
     @State private var memoryLimitMB: Int = 1024
     @State private var cpuCount: Int = 2
+    @State private var availableTags: [LCLinuxImageTag] = []
+    @State private var isLoadingTags = false
+    @State private var tagSearch = ""
+    @State private var manualTag = ""
+    @State private var tagLoadError: String?
+    @State private var showAllTags = false
+    @State private var didEditName = false
+
+    private var supportsVersionPicker: Bool {
+        LCLinuxRegistryCatalog.dockerHubRepository(for: distro) != nil
+    }
+
+    private var familyName: String {
+        switch distro {
+        case .ubuntu: "Ubuntu"
+        case .debian: "Debian"
+        case .alpine: "Alpine"
+        case .arch: "Arch"
+        case .fedora: "Fedora"
+        case .kali: "Kali"
+        case .nixos: "NixOS"
+        default: distro.displayName
+        }
+    }
 
     init(
         distro: LCLinuxDistroID,
@@ -616,19 +640,123 @@ private struct LCLinuxInstallDistroSheet: View {
         return true
     }
 
+    private func loadTags() async {
+        guard supportsVersionPicker else { return }
+        isLoadingTags = true
+        tagLoadError = nil
+        let fetched = await LCLinuxRegistryCatalog.fetchTags(for: distro, search: tagSearch)
+        isLoadingTags = false
+        if fetched.isEmpty {
+            tagLoadError = tagSearch.isEmpty
+                ? "Could not fetch the version list. The default tag remains available."
+                : "No matching arm64 tags found for '\(tagSearch)'."
+        }
+        availableTags = fetched
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section("System Identity") {
                     TextField("Display Name", text: $name)
+                        .onChange(of: name) { _, _ in didEditName = true }
                     if distro == .customOCI {
-                        TextField("OCI Image (e.g. ubuntu:24.04)", text: $ociReference)
+                        TextField("OCI Image (e.g. ubuntu:26.04)", text: $ociReference)
                             .font(.system(.body, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     } else {
-                        LabeledContent("Image", value: distro.defaultOCIReference)
+                        LabeledContent("Image", value: ociReference)
                         LabeledContent("Approx. Size", value: "~\(distro.approximateDownloadMB) MB")
+                    }
+                }
+
+                if supportsVersionPicker {
+                    Section {
+                        HStack(spacing: 8) {
+                            TextField("Search version (e.g. 26)", text: $tagSearch)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .onSubmit { Task { await loadTags() } }
+                            Button {
+                                Task { await loadTags() }
+                            } label: {
+                                if isLoadingTags {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(isLoadingTags)
+                        }
+
+                        let visibleTags = showAllTags ? availableTags : Array(availableTags.prefix(12))
+                        ForEach(visibleTags) { tag in
+                            let ref = LCLinuxRegistryCatalog.reference(distro: distro, tag: tag.name)
+                            Button {
+                                ociReference = ref
+                                if !didEditName {
+                                    name = "\(familyName) \(tag.name)"
+                                }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(tag.name)
+                                            .font(.body.weight(.semibold))
+                                        if !tag.displaySubtitle.isEmpty {
+                                            Text(tag.displaySubtitle)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    if ociReference == ref {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if availableTags.count > 12 {
+                            Button(showAllTags ? "Show Fewer Versions" : "Show All \(availableTags.count) Versions") {
+                                showAllTags.toggle()
+                            }
+                            .font(.caption)
+                        }
+
+                        if let tagLoadError {
+                            Text(tagLoadError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    } header: {
+                        Text("Available Versions (arm64)")
+                    } footer: {
+                        Text("Versions are fetched from the public image registry. You can also enter a tag manually below if a server is unreachable.")
+                    }
+
+                    Section("Manual Tag Override") {
+                        TextField("Tag (e.g. 26.04 or 26.10)", text: $manualTag)
+                            .font(.system(.body, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        HStack {
+                            Button("Apply Tag") {
+                                let clean = manualTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !clean.isEmpty else { return }
+                                ociReference = LCLinuxRegistryCatalog.reference(distro: distro, tag: clean)
+                                if !didEditName {
+                                    name = "\(familyName) \(clean)"
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(manualTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Spacer()
+                        }
                     }
                 }
 
@@ -652,6 +780,7 @@ private struct LCLinuxInstallDistroSheet: View {
             }
             .navigationTitle(distro == .customOCI ? "Pull OCI Image" : "Install \(distro.displayName)")
             .navigationBarTitleDisplayMode(.inline)
+            .task { await loadTags() }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
