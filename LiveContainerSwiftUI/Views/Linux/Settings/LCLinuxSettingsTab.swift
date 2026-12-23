@@ -70,7 +70,7 @@ struct LCLinuxSettingsTab: View {
                 shortcutsSection
             }
             .task {
-                keepAliveStatus = linuxManager.setBackgroundKeepAlive(LCLinuxBackgroundKeepAlive.shared.isEnabled)
+                keepAliveStatus = linuxManager.setBackgroundKeepAlive(LCLinuxBackgroundKeepAlive.shared.method)
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -456,9 +456,9 @@ struct LCLinuxSettingsTab: View {
 
     // MARK: - Command Shortcuts
 
-    private var keepAliveBinding: Binding<Bool> {
+    private var keepAliveBinding: Binding<LCLinuxBackgroundKeepAlive.Method> {
         Binding(
-            get: { LCLinuxBackgroundKeepAlive.shared.isEnabled },
+            get: { LCLinuxBackgroundKeepAlive.shared.method },
             set: { newValue in
                 keepAliveStatus = linuxManager.setBackgroundKeepAlive(newValue)
             }
@@ -467,7 +467,11 @@ struct LCLinuxSettingsTab: View {
 
     private var backgroundKeepAliveSection: some View {
         Section {
-            Toggle("Keep Linux Running in Background", isOn: keepAliveBinding)
+            Picker("Keep Linux Running in Background", selection: keepAliveBinding) {
+                ForEach(LCLinuxBackgroundKeepAlive.Method.allCases) { method in
+                    Text(method.displayName).tag(method)
+                }
+            }
             if !keepAliveStatus.isEmpty {
                 Text(keepAliveStatus)
                     .font(.caption2)
@@ -476,7 +480,7 @@ struct LCLinuxSettingsTab: View {
         } header: {
             Text("Background Container")
         } footer: {
-            Text("Uses low-precision location (no GPS) to keep a running Linux OS and its forwarded ports alive while you use Safari or other apps. Allow Location access when prompted; Always authorization is needed to continue in background.")
+            Text("iOS has no supported background server mode. Low-precision location (3 km, no GPS, needs Always authorization) or a zero-volume silent audio loop keeps a running Linux OS and its forwarded ports alive while you use Safari or other apps.")
         }
     }
 

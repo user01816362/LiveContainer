@@ -37,8 +37,15 @@ extension LCAgentLinuxTools {
             return await executeVersions(args: args)
 
         case "keep_alive":
-            let enabled = args["enabled"]?.boolValue ?? !LCLinuxBackgroundKeepAlive.shared.isEnabled
-            let status = manager.setBackgroundKeepAlive(enabled)
+            let method: LCLinuxBackgroundKeepAlive.Method
+            if let raw = trimmedArg(args, "keep_alive_method"), let parsed = LCLinuxBackgroundKeepAlive.Method(rawValue: raw) {
+                method = parsed
+            } else if let enabled = args["enabled"]?.boolValue {
+                method = enabled ? .location : .off
+            } else {
+                method = LCLinuxBackgroundKeepAlive.shared.isEnabled ? .off : .location
+            }
+            let status = manager.setBackgroundKeepAlive(method)
             return scrubbedOutcome("Linux background keep-alive: \(status)")
 
         case "status":
@@ -746,7 +753,7 @@ extension LCAgentLinuxTools {
             "- runtime_state: \(manager.runtimeState.statusText)",
             "- is_running: \(manager.isRunning)",
             "- network_status: \(formatNetworkStatus(manager.networkStatus))",
-            "- background_keep_alive: enabled=\(LCLinuxBackgroundKeepAlive.shared.isEnabled) active=\(LCLinuxBackgroundKeepAlive.shared.isKeepingBackgroundAlive) location_authorization=\(LCLinuxBackgroundKeepAlive.shared.authorizationDescription)",
+            "- background_keep_alive: \(LCLinuxBackgroundKeepAlive.shared.statusDescription)",
             "- installed_containers: \(manager.containers.count)"
         ]
         if let active = manager.activeContainer {

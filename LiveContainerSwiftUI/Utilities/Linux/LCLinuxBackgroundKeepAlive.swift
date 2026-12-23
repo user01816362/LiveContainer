@@ -2,50 +2,83 @@
 //  LCLinuxBackgroundKeepAlive.swift
 //  LiveContainerSwiftUI
 //
-//  Optional low-precision location keep-alive so a running Linux OS container
-//  (and its forwarded ports) stays alive while LiveContainer is in background.
-//  Uses reduced/3 km accuracy with distanceFilter = max, so GPS is not activated.
+//  Optional background keep-alive so a running Linux OS container (and its
+//  forwarded ports) stays alive while LiveContainer is in background.
+//
+//  Two methods are supported (iOS has no supported background server mode):
+//  - Low-precision location: 3 km accuracy, max distance filter, no GPS.
+//  - Silent audio: looping zero-volume audio via the `audio` background mode.
 //
 
+import AVFoundation
 import CoreLocation
 import Foundation
 
 @MainActor
 final class LCLinuxBackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
+    enum Method: String, CaseIterable, Identifiable, Sendable {
+        case off
+        case location
+        case silentAudio = "silent_audio"
+
+        var id: String { rawValue }
+
+        var displayName: String {
+            switch self {
+            case .off: "Off (Suspend in Background)"
+            case .location: "Low-Precision Location"
+            case .silentAudio: "Silent Audio Loop"
+            }
+        }
+    }
+
     static let shared = LCLinuxBackgroundKeepAlive()
-    static let settingsKey = "lc.linux.keepAliveInBackground"
+    static let settingsKey = "lc.linux.keepAliveMethod"
 
     private let locationManager = CLLocationManager()
-    private(set) var isEnabled: Bool {
-        didSet { UserDefaults.standard.set(isEnabled, forKey: Self.settingsKey) }
+    private var silentPlayer: AVAudioPlayer?
+    private(set) var method: Method {
+        didSet { UserDefaults.standard.set(method.rawValue, forKey: Self.settingsKey) }
     }
     private(set) var isKeepingBackgroundAlive = false
     private var isContainerActive = false
-    private var isUpdating = false
+    private var isUpdatingLocation = false
+
+    private init() {
+        let stored = UserDefaults.standard.string(forKey: Self.settingsKey) ?? ""
+        self.method = Method(rawValue: stored) ?? .off
+        super.init()
+        locationManager.delegate = self
+        locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+        locationManager.distanceFilter = CLLocationDistanceMax
+        locationManager.pausesLocationUpdatesAutomatically = false
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: nil
+        )
+    }
+
+    var isEnabled: Bool { method != .off }
+
+    var statusDescription: String {
+        "method=\(method.rawValue) active=\(isKeepingBackgroundAlive) location_authorization=\(authorizationDescription)"
+    }
 
     var authorizationDescription: String {
         switch locationManager.authorizationStatus {
         case .authorizedAlways: "Always"
-        #if !os(macOS)
         case .authorizedWhenInUse: "While Using (background needs Always)"
-        #endif
         case .denied, .restricted: "Denied"
         case .notDetermined: "Not Requested"
         @unknown default: "Unknown"
         }
     }
 
-    private override init() {
-        self.isEnabled = UserDefaults.standard.bool(forKey: Self.settingsKey)
-        super.init()
-        locationManager.delegate = self
-        locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-        locationManager.distanceFilter = CLLocationDistanceMax
-        locationManager.pausesLocationUpdatesAutomatically = false
-    }
-
-    func setEnabled(_ enabled: Bool, containerActive: Bool) {
-        isEnabled = enabled
+    func setMethod(_ method: Method, containerActive: Bool) {
+        self.method = method
         isContainerActive = containerActive
         reconcile()
     }
@@ -58,55 +91,61 @@ final class LCLinuxBackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
 
     private func reconcile() {
         guard isEnabled && isContainerActive else {
-            stopUpdates()
+            stopLocation()
+            stopSilentAudio()
+            isKeepingBackgroundAlive = false
             return
         }
-        // Always authorization is required to keep updating after the app
-        // enters background; request it while LiveContainer is in foreground.
+        switch method {
+        case .off:
+            stopLocation()
+            stopSilentAudio()
+            isKeepingBackgroundAlive = false
+        case .location:
+            stopSilentAudio()
+            startLocation()
+        case .silentAudio:
+            stopLocation()
+            startSilentAudio()
+        }
+    }
+
+    // MARK: - Low-Precision Location
+
+    private func startLocation() {
+        // Always authorization is required to continue after entering background.
         switch locationManager.authorizationStatus {
         case .notDetermined:
-            #if !os(macOS)
             locationManager.requestWhenInUseAuthorization()
-            #endif
-        #if !os(macOS)
         case .authorizedWhenInUse:
             locationManager.requestAlwaysAuthorization()
-        #endif
         default:
             break
         }
-        guard hasBackgroundAuthorization else {
-            stopUpdates()
+        guard locationManager.authorizationStatus == .authorizedAlways
+                || locationManager.authorizationStatus == .authorizedWhenInUse else {
+            stopLocation()
+            isKeepingBackgroundAlive = false
             return
         }
         if !locationManager.allowsBackgroundLocationUpdates {
             locationManager.allowsBackgroundLocationUpdates = true
         }
-        if !isUpdating {
+        if !isUpdatingLocation {
             locationManager.startUpdatingLocation()
-            isUpdating = true
+            isUpdatingLocation = true
         }
         isKeepingBackgroundAlive = true
     }
 
-    private var hasBackgroundAuthorization: Bool {
-        #if os(macOS)
-        locationManager.authorizationStatus == .authorizedAlways
-        #else
-        locationManager.authorizationStatus == .authorizedAlways
-            || locationManager.authorizationStatus == .authorizedWhenInUse
-        #endif
-    }
-
-    private func stopUpdates() {
-        if isUpdating {
+    private func stopLocation() {
+        if isUpdatingLocation {
             locationManager.stopUpdatingLocation()
-            isUpdating = false
+            isUpdatingLocation = false
         }
         if locationManager.allowsBackgroundLocationUpdates {
             locationManager.allowsBackgroundLocationUpdates = false
         }
-        isKeepingBackgroundAlive = false
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
@@ -116,8 +155,74 @@ final class LCLinuxBackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: any Error) {
         MainActor.assumeIsolated {
             if let clError = error as? CLError, clError.code == .denied {
-                stopUpdates()
+                stopLocation()
+                isKeepingBackgroundAlive = false
             }
         }
+    }
+
+    // MARK: - Silent Audio Loop
+
+    private func startSilentAudio() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            if silentPlayer == nil {
+                silentPlayer = try AVAudioPlayer(data: Self.silentWAVData)
+                silentPlayer?.numberOfLoops = -1
+            }
+            silentPlayer?.volume = 0
+            silentPlayer?.prepareToPlay()
+            silentPlayer?.play()
+            isKeepingBackgroundAlive = silentPlayer?.isPlaying == true
+        } catch {
+            try? session.setActive(false)
+            silentPlayer = nil
+            isKeepingBackgroundAlive = false
+        }
+    }
+
+    private func stopSilentAudio() {
+        silentPlayer?.stop()
+        silentPlayer = nil
+        try? AVAudioSession.sharedInstance().setActive(false)
+    }
+
+    @objc private nonisolated func handleAudioInterruption(_ note: Notification) {
+        guard let typeValue = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
+        MainActor.assumeIsolated {
+            guard method == .silentAudio, isContainerActive else { return }
+            if type == .ended {
+                reconcile()
+            } else {
+                isKeepingBackgroundAlive = false
+            }
+        }
+    }
+
+    /// A tiny valid PCM WAV whose samples are all zero. Playing it at volume 0
+    /// keeps the `audio` background mode active without producing sound.
+    private static var silentWAVData: Data {
+        let sampleRate: UInt32 = 8000
+        let samples: UInt32 = 800 // 0.1 s loop
+        let dataSize = samples * 2 // 16-bit mono
+        var wav = Data()
+        wav.append(contentsOf: Array("RIFF".utf8))
+        wav.append(contentsOf: withUnsafeBytes(of: (36 + dataSize).littleEndian) { Array($0) })
+        wav.append(contentsOf: Array("WAVE".utf8))
+        wav.append(contentsOf: Array("fmt ".utf8))
+        wav.append(contentsOf: withUnsafeBytes(of: UInt32(16).littleEndian) { Array($0) })
+        wav.append(contentsOf: withUnsafeBytes(of: UInt16(1).littleEndian) { Array($0) }) // PCM
+        wav.append(contentsOf: withUnsafeBytes(of: UInt16(1).littleEndian) { Array($0) }) // mono
+        wav.append(contentsOf: withUnsafeBytes(of: sampleRate.littleEndian) { Array($0) })
+        wav.append(contentsOf: withUnsafeBytes(of: (sampleRate * 2).littleEndian) { Array($0) })
+        wav.append(contentsOf: withUnsafeBytes(of: UInt16(2).littleEndian) { Array($0) })
+        wav.append(contentsOf: withUnsafeBytes(of: UInt16(16).littleEndian) { Array($0) })
+        wav.append(contentsOf: Array("data".utf8))
+        wav.append(contentsOf: withUnsafeBytes(of: dataSize.littleEndian) { Array($0) })
+        wav.append(Data(repeating: 0, count: Int(dataSize)))
+        return wav
     }
 }

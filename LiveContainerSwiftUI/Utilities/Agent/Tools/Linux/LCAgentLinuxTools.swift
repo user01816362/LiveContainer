@@ -42,7 +42,7 @@ enum LCAgentLinuxTools {
 
     private static let linuxOSManageDefinition = LCAgentToolDefinition(
         name: "linux_os_manage",
-        description: "Manage LiveContainer's on-device Linux OS containers and Linux CLI Workspace: list installed systems, inspect the optional distro & preset catalog (Alpine & Debian recommended), discover available arm64 release tags with 'versions' (e.g. ubuntu 26.04), inspect runtime/network/mount/GitHub-bridge status, create & install a Linux OS (pass oci_reference for a specific version), update container settings (name, RAM, vCPU, default shell, active selection), start/stop/restart/delete containers, import/export OS archives, toggle host mounts (/mnt/projects, /mnt/shared, /mnt/dumps, /mnt/modules), manage port forwarding, toggle background keep-alive with 'keep_alive' (low-precision location so forwarded ports stay reachable from Safari), inspect/update terminal preferences & Ghostty themes, manage quick command shortcuts, or open the Linux CLI Workspace UI.",
+        description: "Manage LiveContainer's on-device Linux OS containers and Linux CLI Workspace: list installed systems, inspect the optional distro & preset catalog (Alpine & Debian recommended), discover available arm64 release tags with 'versions' (e.g. ubuntu 26.04), inspect runtime/network/mount/GitHub-bridge status, create & install a Linux OS (pass oci_reference for a specific version), update container settings (name, RAM, vCPU, default shell, active selection), start/stop/restart/delete containers, import/export OS archives, toggle host mounts (/mnt/projects, /mnt/shared, /mnt/dumps, /mnt/modules), manage port forwarding, set background keep-alive with 'keep_alive' (low-precision location or silent audio so forwarded ports stay reachable from Safari), inspect/update terminal preferences & Ghostty themes, manage quick command shortcuts, or open the Linux CLI Workspace UI.",
         inputSchema: schema(
             properties: [
                 "action": enumProp(
@@ -117,7 +117,11 @@ enum LCAgentLinuxTools {
                 "mount_id": prop("string", "Host mount ID (or guest_path/label) to toggle on 'mounts'."),
                 "port": prop("integer", "Guest/host port number (1-65535) for 'ports'."),
                 "protocol": enumProp(["tcp", "udp"], "Transport protocol for 'ports' (default 'tcp')."),
-                "enabled": prop("boolean", "Enable or disable the specified mount ('mounts'), forwarded port ('ports'), or background keep-alive ('keep_alive')."),
+                "enabled": prop("boolean", "Enable or disable the specified mount ('mounts') or forwarded port ('ports')."),
+                "keep_alive_method": enumProp(
+                    ["off", "location", "silent_audio"],
+                    "Background keep-alive mode for 'keep_alive': 'off', 'location' (low-precision), or 'silent_audio'."
+                ),
                 "tab": enumProp(["terminal", "browser", "files", "systems", "settings"], "Target Linux CLI Workspace tab for 'open_cli' (default 'terminal', or 'browser' when 'url' is provided)."),
                 "working_directory": prop("string", "Optional guest working directory for 'open_cli' or 'manage_shortcuts(shortcut_action: \"add\")' (e.g. '/mnt/projects')."),
                 "command": prop("string", "Optional command to queue in the terminal for 'open_cli', or command string for 'manage_shortcuts(shortcut_action: \"add\")'."),

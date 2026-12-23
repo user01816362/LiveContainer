@@ -483,10 +483,9 @@ final class LCLinuxWorkspaceManager {
         }
     }
 
-    func setBackgroundKeepAlive(_ enabled: Bool) -> String {
-        LCLinuxBackgroundKeepAlive.shared.setEnabled(enabled, containerActive: isRunning)
-        let keep = LCLinuxBackgroundKeepAlive.shared
-        return "enabled=\(keep.isEnabled) active=\(keep.isKeepingBackgroundAlive) location_authorization=\(keep.authorizationDescription)"
+    func setBackgroundKeepAlive(_ method: LCLinuxBackgroundKeepAlive.Method) -> String {
+        LCLinuxBackgroundKeepAlive.shared.setMethod(method, containerActive: isRunning)
+        return LCLinuxBackgroundKeepAlive.shared.statusDescription
     }
 
     private func handleWillEnterForeground() {
