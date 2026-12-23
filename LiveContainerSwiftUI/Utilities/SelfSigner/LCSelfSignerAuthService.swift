@@ -180,6 +180,8 @@ actor LCSelfSignerAuthService {
         password: String,
         settings: LCSelfSignerSettings,
         renewing: (id: String, session: Data)? = nil,
+        challengeOverride: (id: String, mode: String)? = nil,
+        retryAttempt: Int = 0,
         twoFactorHandler: @escaping @Sendable (LCTwoFactorPromptKind) async -> LCTwoFactorUserReply
     ) async throws -> (account: LCSignerAccountRecord, session: LCPortalSession) {
         let normalizedAppleID = appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -188,7 +190,7 @@ actor LCSelfSignerAuthService {
         }
 
         let anisette = try await fetchAnisetteData(settings: settings)
-        let verificationHandler = Self.makeVerificationHandler(twoFactorHandler)
+        let verificationHandler = Self.makeVerificationHandler(twoFactorHandler, challengeOverride: challengeOverride)
 
         let authSession: LCPortalAuthSession
         do {
@@ -201,32 +203,33 @@ actor LCSelfSignerAuthService {
             )
         } catch let authError {
             if renewing != nil, authError is URLError { throw authError }
+            // HTTP 412 with a live challenge means Apple already sent a code to a
+            // different trusted number. Ask once for Apple's own number so the
+            // code already sent can be verified instead of ending sign-in.
+            if renewing == nil, challengeOverride == nil, retryAttempt < 2,
+               let override = Self.parseLiveChallenge(from: authError) {
+                return try await authenticate(
+                    appleID: appleID, password: password, settings: settings,
+                    challengeOverride: override, retryAttempt: retryAttempt + 1,
+                    twoFactorHandler: twoFactorHandler
+                )
+            }
             // Apple can refuse the device details sent by one Anisette server
             // (-29004 / -80045) or reject an Android ADI token (-80046) before
             // checking the password. Retry once through another remote server
-            // while reusing the saved ADI identity; never force local SPIM
-            // provisioning from the device, which Apple rejects with HTTP 403.
-            if renewing == nil && Self.isAnisetteEnvironmentMismatch(authError),
+            // while reusing the saved ADI identity.
+            if renewing == nil && retryAttempt < 2 && Self.isAnisetteEnvironmentMismatch(authError),
                let alternate = Self.alternateServerURL(to: anisette.serverURL) {
                 var retrySettings = settings
                 retrySettings.anisetteStrategy = .remoteOnly
                 retrySettings.preferredAnisetteServerURL = alternate.absoluteString
-                do {
-                    let retryAnisette = try await fetchAnisetteData(settings: retrySettings)
-                    authSession = try await LCPortal.shared.authenticate(
-                        appleID: normalizedAppleID,
-                        password: password,
-                        anisetteData: retryAnisette.data,
-                        xcodeVersion: Self.defaultXcodeVersion,
-                        verificationHandler: verificationHandler
-                    )
-                } catch {
-                    if renewing != nil, error is URLError { throw error }
-                    throw Self.mapAuthError(error)
-                }
-            } else {
-                throw Self.mapAuthError(authError)
+                return try await authenticate(
+                    appleID: appleID, password: password, settings: retrySettings,
+                    challengeOverride: challengeOverride, retryAttempt: retryAttempt + 1,
+                    twoFactorHandler: twoFactorHandler
+                )
             }
+            throw Self.mapAuthError(authError)
         }
 
         let portalTeams: [LCPortalTeam]
@@ -488,10 +491,19 @@ actor LCSelfSignerAuthService {
 
             let existingBlob = LCSelfSignerKeychain.loadADIBlob(family: server.family)
             do {
+                let blob: Data
+                if let existingBlob {
+                    blob = existingBlob
+                } else {
+                    blob = try await LCSelfSignerAnisetteProvisioner.provision(
+                        serverURL: serverURL, deviceUUID: deviceUUID
+                    )
+                    LCSelfSignerKeychain.saveADIBlob(blob, family: server.family)
+                }
                 let result = try await anisetteManager.fetchAnisetteData(
                     mode: .remote(server: serverURL),
                     identifier: deviceUUID,
-                    existingAdiBlob: existingBlob,
+                    existingAdiBlob: blob,
                     headers: overrideHeaders
                 )
                 if let newBlob = result.newAdiBlob, !newBlob.isEmpty {
@@ -500,14 +512,20 @@ actor LCSelfSignerAuthService {
                 let sanitized = Self.enforceRequiredClientHeaders(result.data)
                 return (sanitized, server.name, serverURL.absoluteString)
             } catch {
-                // If an existing ADI blob failed on this family, retry once with a fresh provisioning blob.
+                // If an existing ADI blob was rejected, provision a fresh identity
+                // through the server's WebSocket session rather than AnisetteKit's
+                // direct SPIM request, which Apple rejects with HTTP 403.
                 if existingBlob != nil {
-                    anisetteManager.clearCache()
                     do {
+                        let freshBlob = try await LCSelfSignerAnisetteProvisioner.provision(
+                            serverURL: serverURL, deviceUUID: deviceUUID
+                        )
+                        LCSelfSignerKeychain.saveADIBlob(freshBlob, family: server.family)
+                        anisetteManager.clearCache()
                         let retryResult = try await anisetteManager.fetchAnisetteData(
                             mode: .remote(server: serverURL),
                             identifier: deviceUUID,
-                            existingAdiBlob: nil,
+                            existingAdiBlob: freshBlob,
                             headers: overrideHeaders
                         )
                         if let newBlob = retryResult.newAdiBlob, !newBlob.isEmpty {
@@ -601,10 +619,26 @@ actor LCSelfSignerAuthService {
 
     // MARK: - Private Auth Mapping Helpers
 
+    /// An HTTP 412 body carrying a live phone challenge names the number Apple
+    /// already sent a code to. Extract it so sign-in can ask for that one.
+    private static func parseLiveChallenge(from error: Error) -> (id: String, mode: String)? {
+        guard case LCPortalServerError.badServerResponse(_, let payload) = error,
+              let data = payload.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["securityCode"] is [String: Any],
+              let phone = json["trustedPhoneNumber"] as? [String: Any],
+              let id = (phone["id"] as? NSNumber)?.stringValue ?? (phone["id"] as? String),
+              !id.isEmpty else {
+            return nil
+        }
+        return (id, (json["mode"] as? String) ?? "sms")
+    }
+
     private static func makeVerificationHandler(
-        _ twoFactorHandler: @escaping @Sendable (LCTwoFactorPromptKind) async -> LCTwoFactorUserReply
+        _ twoFactorHandler: @escaping @Sendable (LCTwoFactorPromptKind) async -> LCTwoFactorUserReply,
+        challengeOverride: (id: String, mode: String)? = nil
     ) -> LCPortal.VerificationHandler {
-        { request in
+        let base: LCPortal.VerificationHandler = { request in
             let promptKind: LCTwoFactorPromptKind
             switch request {
             case .selectDeliveryMethod(_, let phoneNumbers):
@@ -640,6 +674,15 @@ actor LCSelfSignerAuthService {
             case .cancel:
                 return .cancel
             }
+        }
+        guard let override = challengeOverride else { return base }
+        return { request in
+            if case .selectDeliveryMethod = request {
+                return override.mode.lowercased() == "voice"
+                    ? .requestVoice(phoneID: override.id)
+                    : .requestSMS(phoneID: override.id)
+            }
+            return try await base(request)
         }
     }
 
