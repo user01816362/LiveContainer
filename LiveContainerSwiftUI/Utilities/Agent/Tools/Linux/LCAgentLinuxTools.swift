@@ -42,13 +42,14 @@ enum LCAgentLinuxTools {
 
     private static let linuxOSManageDefinition = LCAgentToolDefinition(
         name: "linux_os_manage",
-        description: "Manage LiveContainer's on-device Linux OS containers and Linux CLI Workspace: list installed systems, inspect the optional distro & preset catalog (Alpine & Debian recommended), inspect runtime/network/mount/GitHub-bridge status, create & install a Linux OS, update container settings (name, RAM, vCPU, default shell, active selection), start/stop/restart/delete containers, import/export OS archives, toggle host mounts (/mnt/projects, /mnt/shared, /mnt/dumps, /mnt/modules), manage port forwarding, inspect/update terminal preferences & Ghostty themes, manage quick command shortcuts, or open the Linux CLI Workspace UI.",
+        description: "Manage LiveContainer's on-device Linux OS containers and Linux CLI Workspace: list installed systems, inspect the optional distro & preset catalog (Alpine & Debian recommended), discover available arm64 release tags with 'versions' (e.g. ubuntu 26.04), inspect runtime/network/mount/GitHub-bridge status, create & install a Linux OS (pass oci_reference for a specific version), update container settings (name, RAM, vCPU, default shell, active selection), start/stop/restart/delete containers, import/export OS archives, toggle host mounts (/mnt/projects, /mnt/shared, /mnt/dumps, /mnt/modules), manage port forwarding, inspect/update terminal preferences & Ghostty themes, manage quick command shortcuts, or open the Linux CLI Workspace UI.",
         inputSchema: schema(
             properties: [
                 "action": enumProp(
                     [
                         "list",
                         "catalog",
+                        "versions",
                         "status",
                         "create",
                         "update_container",
@@ -85,7 +86,7 @@ enum LCAgentLinuxTools {
                     ],
                     "Linux distribution ID for 'create' or 'import_archive' (default 'alpine' for create, 'customArchive' for import_archive)."
                 ),
-                "oci_reference": prop("string", "Optional OCI image reference for 'create' (required when distro='customOCI'; defaults to the distro's built-in OCI image)."),
+                "oci_reference": prop("string", "Optional OCI image reference for 'create' (required when distro='customOCI'; defaults to the distro's built-in OCI image). Use 'versions' to discover release tags such as docker.io/library/ubuntu:26.04."),
                 "software_preset": enumProp(
                     ["minimal", "devGitHub", "fullPolyglot"],
                     "Optional first-boot software preset for 'create': 'minimal', 'devGitHub' (default: git, gh, python3, curl, jq, openssh), or 'fullPolyglot' (adds node, clang, cmake, build tools)."
@@ -101,7 +102,7 @@ enum LCAgentLinuxTools {
                 "font_size": prop("number", "Terminal font size in points for 'update_preferences' (clamped 8-28)."),
                 "confirm_multiline_paste": prop("boolean", "Enable or disable multiline paste confirmation guard for 'update_preferences'."),
                 "show_accessory_bar": prop("boolean", "Show or hide the terminal accessory bar for 'update_preferences'."),
-                "query": prop("string", "Optional search filter for 'list_themes'."),
+                "query": prop("string", "Optional search filter for 'list_themes' or 'versions' (e.g. '26')."),
                 "appearance": enumProp(["all", "light", "dark"], "Optional theme brightness filter for 'list_themes' (default 'all')."),
                 "limit": prop("integer", "Maximum themes to return for 'list_themes' (default 50, max 200)."),
                 "shortcut_action": enumProp(

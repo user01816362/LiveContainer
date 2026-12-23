@@ -33,6 +33,9 @@ extension LCAgentLinuxTools {
         case "catalog":
             return formatCatalog()
 
+        case "versions":
+            return await executeVersions(args: args)
+
         case "status":
             return formatWorkspaceStatus(manager: manager)
 
@@ -704,6 +707,29 @@ extension LCAgentLinuxTools {
         for preset in LCLinuxSoftwarePreset.allCases {
             lines.append("- \(preset.displayName) (id='\(preset.rawValue)'): \(preset.subtitle)")
         }
+        return scrubbedOutcome(lines.joined(separator: "\n"))
+    }
+
+    private static func executeVersions(args: [String: LCJSONValue]) async -> LCAgentToolExecutionOutcome {
+        let distroRaw = trimmedArg(args, "distro")
+        guard let distro = parseDistroID(distroRaw) else {
+            return errorOutcome("Provide a valid 'distro' for 'versions'. Allowed: \(LCLinuxDistroID.allCases.map(\.rawValue).joined(separator: ", ")).")
+        }
+        guard LCLinuxRegistryCatalog.dockerHubRepository(for: distro) != nil else {
+            return errorOutcome("Dynamic version listing is not available for '\(distro.rawValue)'; pass an explicit 'oci_reference' to 'create'.")
+        }
+        let query = trimmedArg(args, "query")
+        let tags = await LCLinuxRegistryCatalog.fetchTags(for: distro, search: query)
+        guard !tags.isEmpty else {
+            return errorOutcome("No arm64 version tags found for '\(distro.rawValue)'\(query.isEmpty ? "" : " matching '\(query)'"). The registry may be unreachable or rate-limited; you can still pass an 'oci_reference' directly.")
+        }
+        var lines = ["Available arm64 versions for \(distro.displayName) (max 30 shown):"]
+        for tag in tags.prefix(30) {
+            let ref = LCLinuxRegistryCatalog.reference(distro: distro, tag: tag.name)
+            let subtitle = tag.displaySubtitle.isEmpty ? "" : " [\(tag.displaySubtitle)]"
+            lines.append("- \(tag.name): \(ref)\(subtitle)")
+        }
+        lines.append("Use linux_os_manage(action: 'create', distro: '\(distro.rawValue)', oci_reference: '<ref>') to install one.")
         return scrubbedOutcome(lines.joined(separator: "\n"))
     }
 
