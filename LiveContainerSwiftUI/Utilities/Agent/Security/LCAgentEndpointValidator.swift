@@ -71,6 +71,29 @@ enum LCAgentEndpointValidator {
         throw LCAgentError.invalidEndpointURL("Unsupported scheme '\(scheme)'. Use https:// (or http:// for local endpoints).")
     }
 
+    /// True for loopback, RFC1918 private LAN, Tailscale/CGNAT, link-local,
+    /// IPv6 ULA/link-local, and local domain suffixes — i.e. any non-public host
+    /// that the Local Network privacy gate protects.
+    static func isLocalOrPrivateHost(_ rawHost: String) -> Bool {
+        let host = normalizeHost(rawHost)
+        if host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1" {
+            return true
+        }
+        for suffix in permittedLocalSuffixes {
+            if host.hasSuffix(suffix) {
+                let prefix = host.dropLast(suffix.count)
+                return !prefix.isEmpty && !prefix.hasPrefix(".") && !prefix.hasSuffix(".")
+            }
+        }
+        if let ipv4 = parseIPv4(host) {
+            return isPermittedLocalIPv4(ipv4)
+        }
+        if host.contains(":"), isPermittedLocalIPv6(host) {
+            return true
+        }
+        return false
+    }
+
     /// Returns `nil` when `rawURL` is empty or valid, or a concise user-facing validation error message.
     static func validationMessage(for rawURL: String) -> String? {
         let cleaned = stripInvisibleAndTrim(rawURL)

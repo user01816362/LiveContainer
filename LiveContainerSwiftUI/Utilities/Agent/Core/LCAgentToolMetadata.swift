@@ -31,6 +31,7 @@ enum LCAgentToolMetadata {
         "mcp_read_resource": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "agent_settings": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
         "network_inspect": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
+        "lan_devices": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "generate_image": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
         "skills_manage": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
         "agent_memory": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),

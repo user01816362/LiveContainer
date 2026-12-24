@@ -24,6 +24,10 @@ extension LCAgentWebTools {
             return errorOutcome(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))
         }
 
+        if let blocked = await LCAgentNetworkTools.gateLocalURL(validatedURL, tool: "web_fetch") {
+            return blocked
+        }
+
         let methodRaw = trimmedArg(args, "method").uppercased()
         let method = methodRaw.isEmpty ? "GET" : methodRaw
         guard method == "GET" || method == "HEAD" else {
@@ -113,6 +117,10 @@ extension LCAgentWebTools {
             validatedURL = try validateSafeExternalURL(rawURL)
         } catch {
             return errorOutcome(LCAgentKeychain.scrubSecrets(from: error.localizedDescription))
+        }
+
+        if let blocked = await LCAgentNetworkTools.gateLocalURL(validatedURL, tool: "download_file") {
+            return blocked
         }
 
         guard !LCStoreCatalog.isStorePage(validatedURL) else {

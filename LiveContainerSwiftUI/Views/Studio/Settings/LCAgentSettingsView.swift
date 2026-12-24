@@ -255,7 +255,7 @@ struct LCAgentSettingsView: View {
                 } header: {
                     Text("Agent Privacy")
                 } footer: {
-                    Text("Off by default. When on, the AI agent can read LiveContainer's host iOS/Wi-Fi/cellular interface addresses, NWPathMonitor path state, and the Linux container's forwarded ports via network_inspect.")
+                    Text("Off by default. When on, the AI agent can inspect host iOS/Wi-Fi/cellular addresses (network_inspect), discover Bonjour devices on your LAN (lan_devices), and reach local/LAN URLs via web_fetch or download_file. Public HTTPS is always allowed; commands run through linux_exec are not gated by this switch.")
                 }
 
                 LCAgentMCPServersSection()

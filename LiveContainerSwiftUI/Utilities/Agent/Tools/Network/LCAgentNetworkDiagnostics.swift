@@ -33,7 +33,7 @@ struct LCAgentHostNetworkReport: Sendable {
     let supportsIPv4: Bool
     let supportsIPv6: Bool
     let hostInterfaces: [Interface]
-    let linuxNetwork: String?
+    var linuxNetwork: String?
 }
 
 enum LCAgentNetworkDiagnostics {
@@ -43,12 +43,12 @@ enum LCAgentNetworkDiagnostics {
         monitor.cancel()
 
         let available = path.availableInterfaces.map { iface in
-            "\(iface.name) (\(iface.type.rawValue), index \(iface.index))"
+            "\(iface.name) (\(String(describing: iface.type)), index \(iface.index))"
         }
         let interfaces = readHostInterfaces()
 
         return LCAgentHostNetworkReport(
-            pathStatus: path.status.description,
+            pathStatus: Self.pathStatusText(path.status),
             interfacesAvailable: available,
             isExpensive: path.isExpensive,
             isConstrained: path.isConstrained,
@@ -86,6 +86,15 @@ enum LCAgentNetworkDiagnostics {
         lines.append("- The Linux OS uses its own NAT network (100.64.0.0/10) and host port mirroring; its guest IP is not the iOS LAN IP.")
         lines.append("- iOS Local Network permission controls whether other apps (e.g. Safari) can reach LiveContainer's mirrored ports.")
         return lines.joined(separator: "\n")
+    }
+
+    private static func pathStatusText(_ status: NWPath.Status) -> String {
+        switch status {
+        case .satisfied: "satisfied"
+        case .unsatisfied: "unsatisfied"
+        case .requiresConnection: "requires_connection"
+        @unknown default: "unknown"
+        }
     }
 
     private static func readHostInterfaces() -> [LCAgentHostNetworkReport.Interface] {
@@ -148,6 +157,6 @@ enum LCAgentNetworkDiagnostics {
             var addr = sin6.sin6_addr
             guard inet_ntop(AF_INET6, &addr, &buffer, socklen_t(buffer.count)) != nil else { return nil }
         }
-        return String(cString: buffer)
+        return String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 }
