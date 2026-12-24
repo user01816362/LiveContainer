@@ -22,7 +22,7 @@ enum LCAgentNetworkTools {
         ),
         LCAgentToolDefinition(
             name: "lan_devices",
-            description: "Discover devices and services on the local Wi-Fi network via Bonjour/mDNS (HomeKit, Google Cast, AirPlay, Sonos, Roku, printers, etc.) with resolved hostnames, IPv4 addresses, ports and TXT metadata. Privacy-gated by the same off-by-default 'Allow Local Network Inspection' setting.",
+            description: "Discover devices and services on the local Wi-Fi network via Bonjour/mDNS (HomeKit, Google Cast, AirPlay, Sonos, Roku, printers, ADB / Android TV wireless debugging, etc.) with resolved hostnames, IPv4 addresses, ports and TXT metadata. Privacy-gated by the same off-by-default 'Allow Local Network Inspection' setting.",
             inputSchema: schema(
                 properties: [
                     "service_types": prop("string", "Optional comma-separated Bonjour service types (e.g. '_homekit._tcp,_googlecast._tcp'); defaults to the types declared in Info.plist NSBonjourServices."),

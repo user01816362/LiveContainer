@@ -49,7 +49,10 @@ final class LCLANDiscoverySession: NSObject, NetServiceBrowserDelegate, NetServi
         "_roku-rcp._tcp",
         "_daap._tcp",
         "_printer._tcp",
-        "_companion-link._tcp"
+        "_companion-link._tcp",
+        "_adb._tcp",
+        "_adb-tls-pairing._tcp",
+        "_adb-tls-connect._tcp"
     ]
 
     private let browser = NetServiceBrowser()
