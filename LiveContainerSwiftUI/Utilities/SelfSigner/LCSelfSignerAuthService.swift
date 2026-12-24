@@ -216,11 +216,11 @@ actor LCSelfSignerAuthService {
             // Since 2026-12-20 Apple refuses roughly half of freshly provisioned
             // macOS-ADI identities at first sign-in with -29004 ("possible
             // environment mismatch"), while another identity from the same server
-            // works. Discard the refused identity and provision a fresh one up to
-            // twice before falling back to another macOS-ADI server (the exact
-            // SideInstaller 2.7.0 recovery strategy).
-            if renewing == nil && retryAttempt < 5 && Self.isAnisetteEnvironmentMismatch(authError) {
-                if freshIdentityAttempt < 2,
+            // works. Discard the refused identity and provision up to four fresh
+            // identities per server before falling back to another macOS-ADI
+            // server (the SideInstaller 2.7.0 recovery strategy).
+            if renewing == nil && retryAttempt < 7 && Self.isAnisetteEnvironmentMismatch(authError) {
+                if freshIdentityAttempt < 3,
                    let serverURL = anisette.serverURL,
                    let host = Self.normalizedServerURL(from: serverURL)?.host?.lowercased() {
                     LCSelfSignerKeychain.clearADIBlob(host: host)

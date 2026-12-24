@@ -66,11 +66,12 @@ enum LCAnisetteDefaults {
     /// (SideInstaller's CURRENT_MAC_CLIENT_INFO, which Apple accepts; `<macOS;`
     /// triggers HTTP 503 and older Mac OS X versions trigger -22410/-23782).
     static let defaultServers: [LCAnisetteServerConfig] = [
-        LCAnisetteServerConfig(name: "Mac Anisette 1", url: "https://new.ani.sidestore.io", family: .mac),
-        LCAnisetteServerConfig(name: "Mac Anisette 2", url: "https://mac-ani.jkcoxson.com", family: .mac),
-        LCAnisetteServerConfig(name: "Mac Anisette 3", url: "https://ani.iloader.app", family: .mac),
-        LCAnisetteServerConfig(name: "Mac Anisette 4", url: "https://ani3.stikstore.app", family: .mac),
-        LCAnisetteServerConfig(name: "Mac Anisette 5", url: "https://ani2.stikstore.app", family: .mac),
+        LCAnisetteServerConfig(name: "Mac Anisette 1", url: "https://ani.iloader.app", family: .mac),
+        LCAnisetteServerConfig(name: "Mac Anisette 2", url: "https://new.ani.sidestore.io", family: .mac),
+        LCAnisetteServerConfig(name: "Mac Anisette 3", url: "https://mac-ani.jkcoxson.com", family: .mac),
+        LCAnisetteServerConfig(name: "Mac Anisette 4", url: "https://ani.jkcoxson.com", family: .mac),
+        LCAnisetteServerConfig(name: "Mac Anisette 5", url: "https://ani3.stikstore.app", family: .mac),
+        LCAnisetteServerConfig(name: "Mac Anisette 6", url: "https://ani2.stikstore.app", family: .mac),
         LCAnisetteServerConfig(name: "Mac Anisette Pool (offline)", url: "https://anisette.lillq.me", family: .mac, isEnabled: false),
         LCAnisetteServerConfig(name: "Mac Anisette 6 (offline)", url: "https://ani2.iloader.app", family: .mac, isEnabled: false),
         LCAnisetteServerConfig(name: "Windows Anisette (offline)", url: "https://win.ani.sidestore.io", family: .windows, isEnabled: false)
