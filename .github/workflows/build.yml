@@ -17,6 +17,7 @@ jobs:
     permissions:
       contents: read
     runs-on: xcode-27
+    timeout-minutes: 1440
     env:
       scheme: LiveContainer
       archive_path: archive
