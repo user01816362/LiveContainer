@@ -106,17 +106,4 @@ enum LCSelfSignerCertificateBridge {
         return preview.isValid ? preview.fingerprint : nil
     }
 
-    @MainActor
-    static func currentHostCertificateSummary() -> (present: Bool, teamID: String?, expiresAt: Date?) {
-        guard let data = LCUtils.certificateData(),
-              let password = LCSharedUtils.certificatePassword() else {
-            return (false, nil, nil)
-        }
-        guard (try? LiveContainerSwiftUI.PKCS12Parser.identity(with: data, password: password)) != nil else {
-            return (false, nil, nil)
-        }
-        let teamID = LCUtils.getCertTeamId(withKeyData: data, password: password)
-        let expiry = (try? SideSign.KeyStore(p12Data: data, password: password))?.certificate.notAfter
-        return (true, teamID, expiry)
-    }
 }

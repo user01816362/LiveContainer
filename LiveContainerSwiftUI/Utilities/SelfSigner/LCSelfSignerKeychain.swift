@@ -163,6 +163,10 @@ enum LCSelfSignerKeychain {
         loadData(forKey: "\(adiKeyPrefix)\(family.rawValue)")
     }
 
+    static func saveADIBlob(_ data: Data, family: LCADIServerFamily) {
+        _ = saveData(data, forKey: "\(adiKeyPrefix)\(family.rawValue)")
+    }
+
     static func clearADIBlob(family: LCADIServerFamily) {
         deleteData(forKey: "\(adiKeyPrefix)\(family.rawValue)")
     }

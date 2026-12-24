@@ -853,8 +853,8 @@ struct LCSettingsView: View {
             errorShow = true
             return
         }
-        guard let expectedTeam = LCSharedUtils.teamIdentifier(),
-              preview.teamID == expectedTeam else {
+        let expectedTeam = LCSharedUtils.teamIdentifier()
+        guard let expectedTeam, preview.teamID == expectedTeam else {
             errorInfo = "Certificate team \(preview.teamID ?? "unknown") does not match LiveContainer's team \(expectedTeam ?? "unknown"). Only a certificate from the same team that signed LiveContainer can be imported."
             errorShow = true
             return

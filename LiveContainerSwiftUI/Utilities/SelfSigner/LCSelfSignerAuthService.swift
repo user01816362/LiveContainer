@@ -586,7 +586,7 @@ actor LCSelfSignerAuthService {
             fallbackURL: LCAnisetteDefaults.fallbackODASourceURL
         )
         let overrideHeaders = Self.makeAnisetteOverrideHeaders(deviceUUID: deviceUUID)
-        let existingBlob = LCSelfSignerKeychain.loadADIBlob(family: .oda)
+        let existingBlob = LCSelfSignerKeychain.loadLegacyADIBlob(family: .oda)
 
         do {
             let result = try await anisetteManager.fetchAnisetteData(

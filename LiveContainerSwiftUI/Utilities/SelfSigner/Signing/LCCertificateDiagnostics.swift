@@ -14,6 +14,7 @@
 import CryptoKit
 import Foundation
 import Security
+import SideSign
 
 /// Certificate family inferred from the Apple-issued subject Common Name
 /// (same heuristic used by zsign's DetectCertType) and the profile flags.
@@ -73,9 +74,8 @@ struct LCCertificateDiagnosticReport: Sendable {
 
 enum LCCertificateDiagnostics {
     /// 129 groups for LiveContainer main (host + 128 shared); 128 for LiveProcess.
-    static var requiredKeychainGroupCount: Int {
-        SharedModel.keychainAccessGroupCount + 1
-    }
+    /// 128 shared container groups + 1 host group from entitlements.xml.
+    static let requiredKeychainGroupCount = 129
 
     /// Reads the XML plist embedded inside CMS-wrapped `embedded.mobileprovision`.
     static func profileDictionary(at url: URL) -> [String: Any]? {
@@ -111,8 +111,7 @@ enum LCCertificateDiagnostics {
                 errorMessage: "Could not read the PKCS#12 identity. Check the password and try again."
             )
         }
-        let cert = SecCertificateCreateWithData(nil, identity.leafCertDER as CFData)
-        let expiresAt = cert.map { SecCertificateNotValidAfter($0) as Date }
+        let expiresAt = (try? SideSign.KeyStore(p12Data: p12Data, password: password))?.certificate.notAfter
         let isExpired = expiresAt.map { $0 < Date() } ?? false
         let serialHex = identity.serialDER.map { String(format: "%02x", $0) }.joined()
         let fingerprint = SHA256.hash(data: identity.leafCertDER)
@@ -252,7 +251,7 @@ enum LCCertificateDiagnostics {
     /// every guest app launch. Used to detect certificate switches and force a
     /// fresh guest signature instead of trusting `checkCodeSignature` alone.
     static func currentHostCertificateFingerprint() -> String? {
-        let defaults = UserDefaults.lcShared()
+        let defaults = UserDefaults.lcShared() ?? LCUtils.appGroupUserDefault
         let updateDate = defaults.object(forKey: "LCCertificateUpdateDate") as? Date
         let cachedDate = defaults.object(forKey: "LCCertFingerprintSourceDate") as? Date
         if let cached = defaults.string(forKey: "LCCertFingerprint"),
