@@ -63,7 +63,7 @@ enum LCAgentSelfConfigTools {
                     ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
                     "Reasoning effort level ('update': auto, off, minimal, low, medium, high, xhigh, max; 'none' aliases 'off')."
                 ),
-                "max_turns": prop("integer", "Maximum autonomous tool turns per run, clamped 1...100 ('update')."),
+                "max_turns": prop("integer", "Maximum autonomous tool turns per run, 0 = unlimited, otherwise clamped 1...1000 ('update')."),
                 "auto_checkpoint": prop("boolean", "Automatically create APFS project checkpoints before edits ('update')."),
                 "allow_local_network_inspection": prop("boolean", "Allow the agent to read host iOS/LAN network interfaces via 'network_inspect' ('update'; off by default)."),
                 "openai_use_responses_api": prop("boolean", "Use OpenAI Responses API instead of Chat Completions ('update')."),
@@ -366,13 +366,13 @@ enum LCAgentSelfConfigTools {
 
         if let val = args["max_turns"] {
             if let raw = val.intValue {
-                let clamped = min(max(1, raw), 100)
+                let clamped = min(max(0, raw), 1000)
                 let before = updated.maxTurns
                 updated.maxTurns = clamped
                 let note = clamped != raw ? " (clamped from \(raw))" : ""
-                changes.append("max_turns: \(before) -> \(clamped)\(note)")
+                changes.append("max_turns: \(before) -> \(clamped == 0 ? "unlimited" : "\(clamped)")\(note)")
             } else {
-                errors.append("max_turns: expected integer (1...100).")
+                errors.append("max_turns: expected integer (0...1000; 0 = unlimited).")
             }
         }
 

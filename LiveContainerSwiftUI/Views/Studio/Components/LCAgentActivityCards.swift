@@ -685,6 +685,7 @@ private struct LCAgentToolPayloadBlock: View {
 
     @State private var copyTick = 0
     @State private var copied = false
+    @State private var showFullPayload = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -709,18 +710,42 @@ private struct LCAgentToolPayloadBlock: View {
                 .accessibilityLabel("Copy \(title)")
             }
 
-            ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text(payload)
                     .font(.caption2.monospaced())
                     .foregroundStyle(tint)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
+                    .lineLimit(12)
+                if payload.count > 600 {
+                    Button("View Full \(title)") { showFullPayload = true }
+                        .font(.caption2.weight(.semibold))
+                        .frame(minHeight: 44)
+                }
             }
-            .frame(maxHeight: 160)
             .padding(8)
             .background {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color(uiColor: .tertiarySystemGroupedBackground))
+            }
+        }
+        .sheet(isPresented: $showFullPayload) {
+            NavigationStack {
+                ScrollView {
+                    Text(payload)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(tint)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding()
+                }
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done") { showFullPayload = false }
+                    }
+                }
             }
         }
         .task(id: copyTick) {

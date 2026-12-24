@@ -357,7 +357,7 @@ private struct LCAgentLiveStreamingSection: View {
                             Spacer(minLength: 4)
 
                             TimelineView(.periodic(from: startedAt, by: 1)) { context in
-                                Text("\(LCAgentDisplayHelpers.formatElapsed(from: startedAt, to: context.date)) · Turn \(turnIndex)/\(maxTurns)")
+                                Text("\(LCAgentDisplayHelpers.formatElapsed(from: startedAt, to: context.date)) · \(maxTurns > 0 ? "Turn \(turnIndex)/\(maxTurns)" : "Turn \(turnIndex)")")
                                     .font(.caption2.monospacedDigit().weight(.medium))
                                     .foregroundStyle(.secondary)
                                     .fixedSize()

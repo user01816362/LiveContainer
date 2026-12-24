@@ -15,6 +15,7 @@ struct LCAgentThinkingCard: View {
     let isStreaming: Bool
 
     @State private var isExpanded = false
+    @State private var showFullText = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -55,15 +56,17 @@ struct LCAgentThinkingCard: View {
             .accessibilityHint(isExpanded ? "Collapses reasoning text." : "Expands reasoning text.")
 
             if isExpanded {
-                ScrollView(.vertical) {
-                    Text(thinkingText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                }
-                .frame(maxHeight: 180)
-                .padding(.bottom, 6)
+                Text(thinkingText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .lineLimit(12)
+                    .padding(.bottom, 2)
+
+                Button("View Full Thought Process") { showFullText = true }
+                    .font(.caption2.weight(.semibold))
+                    .frame(minHeight: 44)
             }
         }
         .padding(.horizontal, 12)
@@ -75,6 +78,24 @@ struct LCAgentThinkingCard: View {
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        }
+        .sheet(isPresented: $showFullText) {
+            NavigationStack {
+                ScrollView {
+                    Text(thinkingText)
+                        .font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding()
+                }
+                .navigationTitle("Thought Process")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done") { showFullText = false }
+                    }
+                }
+            }
         }
     }
 }

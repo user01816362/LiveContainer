@@ -182,8 +182,16 @@ extension LCAgentSessionManager {
                 }
             }
 
-            let maxTurns = max(1, min(runConfig.maxTurns, 100))
+            // 0 means unlimited (bounded by provider errors, context compaction,
+            // and the user's Interrupt button rather than an arbitrary step count).
+            let configuredMaxTurns = max(0, runConfig.maxTurns)
+            let hasTurnLimit = configuredMaxTurns > 0
+            let maxTurns = hasTurnLimit ? configuredMaxTurns : Int.max
             var consecutiveEmptyReplies = 0
+            var lastToolBatchSignature: String?
+            var repeatedToolBatchCount = 0
+            var loopGuardInjections = 0
+            var finishedByModel = false
 
             for turnIndex in 1...maxTurns {
                 try Task.checkCancellation()
@@ -252,6 +260,28 @@ extension LCAgentSessionManager {
                     return (dumpSummary, instructions)
                 }.value
 
+                let isLastBudgetTurn = hasTurnLimit && turnIndex == maxTurns
+                let remainingTurns = hasTurnLimit ? maxTurns - turnIndex : Int.max
+                if hasTurnLimit && (remainingTurns == 3 || remainingTurns == 2) {
+                    currentThread.messages.append(
+                        LCAgentMessage(
+                            role: .user,
+                            blocks: [.text("[Budget notice] Approximately \(remainingTurns) step(s) remain in this run. Wrap up now: summarize what you did, what is left, and what to do next. Do not start new large tasks.")]
+                        )
+                    )
+                    currentThread.updatedAt = Date()
+                    persistCurrentThread(saveEvenIfEmpty: true)
+                } else if isLastBudgetTurn {
+                    currentThread.messages.append(
+                        LCAgentMessage(
+                            role: .user,
+                            blocks: [.text("[System] This is your last step: tools are disabled. Reply with what you did, what's left, and what to do next.")]
+                        )
+                    )
+                    currentThread.updatedAt = Date()
+                    persistCurrentThread(saveEvenIfEmpty: true)
+                }
+
                 let systemPrompt = buildSystemPrompt(
                     compactForOnDevice: isAppleOnDevice,
                     dumpREMemorySummary: dumpREMemorySummary,
@@ -259,7 +289,7 @@ extension LCAgentSessionManager {
                 )
                 let dynamicMCPTools = LCMCPClientManager.shared.activeToolDefinitions()
                 let combinedTools = LCAgentToolRegistry.allDefinitions + dynamicMCPTools
-                let toolsToSend = LCAgentToolsetRouter.selectToolsForTurn(
+                let toolsToSend = isLastBudgetTurn ? [] : LCAgentToolsetRouter.selectToolsForTurn(
                     allTools: combinedTools,
                     config: runConfig,
                     loadedGroups: currentThread.loadedToolGroups,
@@ -281,7 +311,7 @@ extension LCAgentSessionManager {
                 var usedFallbackThisTurn = false
 
                 let fallbackConfig = resolvedFallbackConfigIfReady(for: runConfig)
-                let fallbackToolsToSend: [LCAgentToolDefinition]? = fallbackConfig.map { fbConfig in
+                let fallbackToolsToSend: [LCAgentToolDefinition]? = isLastBudgetTurn ? [] : fallbackConfig.map { fbConfig in
                     LCAgentToolsetRouter.selectToolsForTurn(
                         allTools: combinedTools,
                         config: fbConfig,
@@ -408,12 +438,37 @@ extension LCAgentSessionManager {
                     if !queuedSteers.isEmpty {
                         continue
                     }
+                    finishedByModel = true
                     break
                 }
 
                 var turnToolResults: [LCAgentContentBlock] = []
                 turnToolResults.reserveCapacity(toolCalls.count)
                 pendingPartialToolResults = []
+
+                // Corrective loop guard: detect the same canonical tool-call batch
+                // repeated 5 times in a row and steer the model to change approach.
+                let batchSignature = toolCalls.map { "\($0.name)(\($0.inputJSON))" }.joined(separator: "|")
+                if batchSignature == lastToolBatchSignature {
+                    repeatedToolBatchCount += 1
+                } else {
+                    lastToolBatchSignature = batchSignature
+                    repeatedToolBatchCount = 1
+                }
+                if repeatedToolBatchCount >= 5 && loopGuardInjections < 2 {
+                    loopGuardInjections += 1
+                    repeatedToolBatchCount = 0
+                    currentThread.messages.append(
+                        LCAgentMessage(
+                            role: .user,
+                            blocks: [.text("[Loop guard] You repeated the same tool call pattern 5 times. Change the operation or choose a different tool; summarize findings and yield if the task is complete.")]
+                        )
+                    )
+                    currentThread.updatedAt = Date()
+                    persistCurrentThread(saveEvenIfEmpty: true)
+                    detailText = "Repeated tool call detected — steering model…"
+                    refreshStatusSummary()
+                }
 
                 if let pausedForQuestions = await executeToolCallBatch(
                     toolCalls,
@@ -439,22 +494,32 @@ extension LCAgentSessionManager {
             activeRunProjectId = nil
             pendingPartialToolResults = []
             runStartedAt = nil
+            let hitTurnLimit = hasTurnLimit && !finishedByModel && currentTurnIndex >= maxTurns
             currentTurnIndex = 0
             activeRunTask = nil
-            currentThread.wasInterrupted = false
+            currentThread.wasInterrupted = hitTurnLimit
+            if hitTurnLimit {
+                let notice = "Step limit reached (\(maxTurns)/\(maxTurns)). Resume to continue the task, or raise Max Turns in Agent Settings (0 = unlimited)."
+                currentThread.lastError = notice
+                lastErrorKind = .other
+                detailText = notice
+                phaseText = "Step Limit"
+            }
             currentThread.updatedAt = Date()
             resetLiveStreamingBuffers()
             liveText = ""
             liveThinking = ""
             liveWritePreview = nil
-            phaseText = "Ready"
-            detailText = ""
+            if !hitTurnLimit {
+                phaseText = "Ready"
+                detailText = ""
+            }
             persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
             refreshStatusSummary()
-            finishContinuedProcessingTask(success: true)
+            finishContinuedProcessingTask(success: !hitTurnLimit)
 
             postLocalNotificationIfBackgrounded(
-                title: "LiveContainer Agent Finished",
+                title: hitTurnLimit ? "LiveContainer Agent Step Limit" : "LiveContainer Agent Finished",
                 body: currentThread.title.isEmpty ? "Your agent task completed." : "Completed: \(currentThread.title)"
             )
         } catch is CancellationError {

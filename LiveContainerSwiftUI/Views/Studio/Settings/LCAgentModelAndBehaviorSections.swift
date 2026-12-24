@@ -355,9 +355,9 @@ struct LCAgentBehaviorSettingsSection: View {
                 .foregroundStyle(.secondary)
             }
 
-            Stepper(value: $maxTurns, in: 1...100, step: 5) {
+            Stepper(value: $maxTurns, in: 0...500, step: 5) {
                 LabeledContent("Max Turns") {
-                    Text("\(maxTurns)")
+                    Text(maxTurns == 0 ? "Unlimited" : "\(maxTurns)")
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -365,7 +365,7 @@ struct LCAgentBehaviorSettingsSection: View {
         } header: {
             Text("Agent Loop & Safety")
         } footer: {
-            Text("When Auto-Checkpoint is enabled, LiveContainer snapshots the active project using APFS copy-on-write before the agent modifies files.")
+            Text("0 = unlimited (stop anytime with Interrupt). With a finite limit, the agent gets budget notices, a final summary step with tools disabled, and a Resume prompt. When Auto-Checkpoint is enabled, LiveContainer snapshots the active project using APFS copy-on-write before the agent modifies files.")
         }
     }
 }
