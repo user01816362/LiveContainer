@@ -915,6 +915,7 @@
 /* Begin PBXShellScriptBuildPhase section */
 		17D4DA692D9C495E008E7396 /* Run Script */ = {
 			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);

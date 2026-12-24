@@ -173,19 +173,17 @@ enum LCAgentLLMClient {
 
         if wireFormat == .appleOnDevice || provider == .appleFoundationModels {
             #if canImport(FoundationModels)
-            if #available(iOS 26.0, macOS 26.0, *) {
-                let model = SystemLanguageModel.default
-                switch model.availability {
-                case .available:
-                    return LCAgentConnectionTestResult(
-                        message: "Apple On-Device Foundation Models ready.",
-                        fetchedModels: LCAgentProviderKind.appleFoundationModels.fallbackModels,
-                        probeUsedFallback: false,
-                        latencyMs: elapsedMs()
-                    )
-                case .unavailable(let reason):
-                    throw LCAgentError.appleOnDeviceUnavailable(appleUnavailableDescription(for: reason))
-                }
+            let model = SystemLanguageModel.default
+            switch model.availability {
+            case .available:
+                return LCAgentConnectionTestResult(
+                    message: "Apple On-Device Foundation Models ready.",
+                    fetchedModels: LCAgentProviderKind.appleFoundationModels.fallbackModels,
+                    probeUsedFallback: false,
+                    latencyMs: elapsedMs()
+                )
+            case .unavailable(let reason):
+                throw LCAgentError.appleOnDeviceUnavailable(appleUnavailableDescription(for: reason))
             }
             #endif
             throw LCAgentError.appleOnDeviceUnavailable("Apple FoundationModels is unavailable on this OS.")

@@ -24,7 +24,7 @@ enum LCSelfSignerAnisetteProvisioner {
         // The remote provider owns the /v3/provisioning_session WebSocket:
         // GiveIdentifier -> GiveStartProvisioningData -> GiveEndProvisioningData.
         let provider = SideSign.RemoteAnisetteDataProvider(serverURL: serverURL)
-        let identifier = deviceUUID.uuidBytes
+        let identifier = withUnsafeBytes(of: deviceUUID.uuid) { Array($0) }
         let (cpim, session) = try await provider.startProvision(
             libDir: "",
             provisioningDir: "",

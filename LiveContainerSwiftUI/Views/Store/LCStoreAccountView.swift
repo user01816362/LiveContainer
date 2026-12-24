@@ -41,13 +41,13 @@ final class LCStoreAccountController: ObservableObject {
         waitingForCode = false
         verificationCode = ""
         let submittedPassword = password
-        loginTask = Task {
+        loginTask = Task { [weak self] in
+            guard let self else { return }
             do {
                 let native = try await LCStoreAccountService.signIn(
                     accountIdentifier: cleanIdentifier,
                     password: submittedPassword,
-                    verificationCode: { [weak self] in
-                        guard let self else { throw CancellationError() }
+                    verificationCode: {
                         return try await self.requestVerificationCode()
                     }
                 )

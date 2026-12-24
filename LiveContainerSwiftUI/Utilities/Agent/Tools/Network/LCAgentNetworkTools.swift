@@ -13,9 +13,9 @@ enum LCAgentNetworkTools {
         LCAgentToolDefinition(
             name: "network_inspect",
             description: "Inspect LiveContainer's host iOS network interfaces, NWPathMonitor path state, and (when running) the Linux container's forwarded ports. Privacy-gated: disabled unless 'Allow Local Network Inspection' is enabled in Agent Settings (off by default).",
-            inputSchema: schema(
+            inputSchema: LCAgentToolHelpers.schema(
                 properties: [
-                    "include_linux": prop("boolean", "Include the active Linux container network status when a container is running (default true).")
+                    "include_linux": LCAgentToolHelpers.prop("boolean", "Include the active Linux container network status when a container is running (default true).")
                 ],
                 required: []
             )
@@ -23,11 +23,11 @@ enum LCAgentNetworkTools {
         LCAgentToolDefinition(
             name: "lan_devices",
             description: "Discover devices and services on the local Wi-Fi network via Bonjour/mDNS (HomeKit, Google Cast, AirPlay, Sonos, Roku, printers, ADB / Android TV wireless debugging, etc.) with resolved hostnames, IPv4 addresses, ports and TXT metadata. Privacy-gated by the same off-by-default 'Allow Local Network Inspection' setting.",
-            inputSchema: schema(
+            inputSchema: LCAgentToolHelpers.schema(
                 properties: [
-                    "service_types": prop("string", "Optional comma-separated Bonjour service types (e.g. '_homekit._tcp,_googlecast._tcp'); defaults to the types declared in Info.plist NSBonjourServices."),
-                    "timeout_seconds": prop("number", "Discovery duration in seconds (0.5-8, default 2)."),
-                    "query": prop("string", "Optional case-insensitive filter on name, service, host or IP.")
+                    "service_types": LCAgentToolHelpers.prop("string", "Optional comma-separated Bonjour service types (e.g. '_homekit._tcp,_googlecast._tcp'); defaults to the types declared in Info.plist NSBonjourServices."),
+                    "timeout_seconds": LCAgentToolHelpers.prop("number", "Discovery duration in seconds (0.5-8, default 2)."),
+                    "query": LCAgentToolHelpers.prop("string", "Optional case-insensitive filter on name, service, host or IP.")
                 ],
                 required: []
             )

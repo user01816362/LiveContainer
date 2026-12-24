@@ -23,76 +23,69 @@ extension LCAgentLLMClient {
         outerTracker: StreamDeltaTracker? = nil
     ) async throws {
         #if canImport(FoundationModels)
-        if #available(iOS 26.0, macOS 26.0, *) {
-            let model = SystemLanguageModel.default
-            switch model.availability {
-            case .available:
-                break
-            case .unavailable(let reason):
-                throw LCAgentError.appleOnDeviceUnavailable(appleUnavailableDescription(for: reason))
-            }
-
-            let instructionsText = buildAppleInstructions(systemPrompt: splitSystemPrompt(systemPrompt).joinedPlain, tools: tools)
-            let promptText = buildAppleTranscriptPrompt(messages: messages)
-
-            let session = LanguageModelSession(
-                model: model,
-                instructions: Instructions(instructionsText)
-            )
-
-            var accumulated = ""
-            var usage = LCAgentTokenUsage()
-
-            do {
-                let responseStream = session.streamResponse(to: Prompt(promptText))
-                for try await snapshot in responseStream {
-                    try Task.checkCancellation()
-                    let current = snapshot.content
-                    if current.count > accumulated.count && current.hasPrefix(accumulated) {
-                        let delta = String(current.dropFirst(accumulated.count))
-                        if !delta.isEmpty {
-                            outerTracker?.markVisibleDelta()
-                            continuation.yield(.textDelta(delta))
-                        }
-                    } else if current != accumulated {
-                        let shared = current.commonPrefix(with: accumulated)
-                        let delta = String(current.dropFirst(shared.count))
-                        if !delta.isEmpty {
-                            outerTracker?.markVisibleDelta()
-                            continuation.yield(.textDelta(delta))
-                        }
-                    }
-                    accumulated = current
-
-                    if #available(iOS 27.0, macOS 27.0, *) {
-                        usage = LCAgentTokenUsage(
-                            inputTokens: snapshot.usage.input.totalTokenCount,
-                            outputTokens: snapshot.usage.output.totalTokenCount,
-                            cachedTokens: snapshot.usage.input.cachedTokenCount
-                        )
-                    }
-                }
-            } catch is CancellationError {
-                throw LCAgentError.cancelled
-            } catch {
-                if #available(iOS 27.0, macOS 27.0, *) {
-                    if let lmError = error as? LanguageModelError, case .contextSizeExceeded = lmError {
-                        throw LCAgentError.contextWindowExceeded
-                    }
-                }
-                throw LCAgentError.appleOnDeviceUnavailable(error.localizedDescription)
-            }
-
-            let blocks: [LCAgentContentBlock] = accumulated.isEmpty ? [] : [.text(accumulated)]
-            continuation.yield(.completedTurn(blocks: blocks, usage: usage, stopReason: "end_turn"))
-            return
+        let model = SystemLanguageModel.default
+        switch model.availability {
+        case .available:
+            break
+        case .unavailable(let reason):
+            throw LCAgentError.appleOnDeviceUnavailable(appleUnavailableDescription(for: reason))
         }
+
+        let instructionsText = buildAppleInstructions(systemPrompt: splitSystemPrompt(systemPrompt).joinedPlain, tools: tools)
+        let promptText = buildAppleTranscriptPrompt(messages: messages)
+
+        let session = LanguageModelSession(
+            model: model,
+            instructions: Instructions(instructionsText)
+        )
+
+        var accumulated = ""
+        var usage = LCAgentTokenUsage()
+
+        do {
+            let responseStream = session.streamResponse(to: Prompt(promptText))
+            for try await snapshot in responseStream {
+                try Task.checkCancellation()
+                let current = snapshot.content
+                if current.count > accumulated.count && current.hasPrefix(accumulated) {
+                    let delta = String(current.dropFirst(accumulated.count))
+                    if !delta.isEmpty {
+                        outerTracker?.markVisibleDelta()
+                        continuation.yield(.textDelta(delta))
+                    }
+                } else if current != accumulated {
+                    let shared = current.commonPrefix(with: accumulated)
+                    let delta = String(current.dropFirst(shared.count))
+                    if !delta.isEmpty {
+                        outerTracker?.markVisibleDelta()
+                        continuation.yield(.textDelta(delta))
+                    }
+                }
+                accumulated = current
+
+                usage = LCAgentTokenUsage(
+                    inputTokens: snapshot.usage.input.totalTokenCount,
+                    outputTokens: snapshot.usage.output.totalTokenCount,
+                    cachedTokens: snapshot.usage.input.cachedTokenCount
+                )
+            }
+        } catch is CancellationError {
+            throw LCAgentError.cancelled
+        } catch {
+            if let lmError = error as? LanguageModelError, case .contextSizeExceeded = lmError {
+                throw LCAgentError.contextWindowExceeded
+            }
+            throw LCAgentError.appleOnDeviceUnavailable(error.localizedDescription)
+        }
+
+        let blocks: [LCAgentContentBlock] = accumulated.isEmpty ? [] : [.text(accumulated)]
+        continuation.yield(.completedTurn(blocks: blocks, usage: usage, stopReason: "end_turn"))
+        return
         #endif
-        throw LCAgentError.appleOnDeviceUnavailable("Apple FoundationModels requires iOS 26.0+ on an Apple Intelligence-capable device.")
+        throw LCAgentError.appleOnDeviceUnavailable("Apple FoundationModels requires an Apple Intelligence-capable device.")
     }
 
     #if canImport(FoundationModels)
-    @available(iOS 26.0, macOS 26.0, *)
     static func appleUnavailableDescription(
         for reason: SystemLanguageModel.Availability.UnavailableReason
     ) -> String {

@@ -44,7 +44,7 @@ final class LCLinuxBackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     private var isContainerActive = false
     private var isUpdatingLocation = false
 
-    private init() {
+    private override init() {
         let stored = UserDefaults.standard.string(forKey: Self.settingsKey) ?? ""
         self.method = Method(rawValue: stored) ?? .off
         super.init()
@@ -53,10 +53,17 @@ final class LCLinuxBackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         locationManager.distanceFilter = CLLocationDistanceMax
         locationManager.pausesLocationUpdatesAutomatically = false
 
-        NotificationCenter.default.addObserver(
+        let center = NotificationCenter.default
+        center.addObserver(
             self,
-            selector: #selector(handleAudioInterruption(_:)),
-            name: AVAudioSession.interruptionNotification,
+            selector: #selector(handleAudioDeactivation(_:)),
+            name: AVAudioSession.didBecomeInactiveNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleAudioResumptionRecommendation(_:)),
+            name: AVAudioSession.resumptionRecommendationNotification,
             object: nil
         )
     }
@@ -189,15 +196,22 @@ final class LCLinuxBackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
         try? AVAudioSession.sharedInstance().setActive(false)
     }
 
-    @objc private nonisolated func handleAudioInterruption(_ note: Notification) {
-        guard let typeValue = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
+    @objc private nonisolated func handleAudioDeactivation(_ note: Notification) {
         MainActor.assumeIsolated {
             guard method == .silentAudio, isContainerActive else { return }
-            if type == .ended {
-                reconcile()
-            } else {
+            let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
+            if context?.source != .app {
                 isKeepingBackgroundAlive = false
+            }
+        }
+    }
+
+    @objc private nonisolated func handleAudioResumptionRecommendation(_ note: Notification) {
+        MainActor.assumeIsolated {
+            guard method == .silentAudio, isContainerActive else { return }
+            let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
+            if context?.recommendation != .shouldNotResume {
+                reconcile()
             }
         }
     }

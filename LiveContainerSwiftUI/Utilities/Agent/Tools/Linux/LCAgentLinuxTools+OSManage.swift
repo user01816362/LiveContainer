@@ -38,7 +38,8 @@ extension LCAgentLinuxTools {
 
         case "keep_alive":
             let method: LCLinuxBackgroundKeepAlive.Method
-            if let raw = trimmedArg(args, "keep_alive_method"), let parsed = LCLinuxBackgroundKeepAlive.Method(rawValue: raw) {
+            let rawMethod = trimmedArg(args, "keep_alive_method")
+            if !rawMethod.isEmpty, let parsed = LCLinuxBackgroundKeepAlive.Method(rawValue: rawMethod) {
                 method = parsed
             } else if let enabled = args["enabled"]?.boolValue {
                 method = enabled ? .location : .off

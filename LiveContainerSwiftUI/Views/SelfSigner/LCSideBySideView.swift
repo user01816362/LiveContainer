@@ -31,7 +31,8 @@ private final class LCNearbyInstall: ObservableObject {
         let destination = peer
         status = destination == nil ? "lc.nearby.waiting".loc : "lc.nearby.preparing".loc
         manager.beginBusy(status, progress: 0)
-        task = Task {
+        task = Task { [weak self] in
+            guard let self else { return }
             defer {
                 pin = ""
                 manager.endBusy()
@@ -39,9 +40,9 @@ private final class LCNearbyInstall: ObservableObject {
             }
             do {
                 guard let destination else {
-                    let paired = try await LCSelfSignerDeviceBridge.shared.pairNearby { [weak self] code in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.generation == token, self.task != nil else { return }
+                    let paired = try await LCSelfSignerDeviceBridge.shared.pairNearby { code in
+                        Task { @MainActor in
+                            guard self.generation == token, self.task != nil else { return }
                             self.pin = code
                         }
                     }
@@ -66,9 +67,9 @@ private final class LCNearbyInstall: ObservableObject {
                     rpPairingData: destination.pairing, cachedPort: nil,
                     deviceUDID: destination.udid, deviceName: destination.name,
                     deviceModel: destination.model, peerHost: destination.address,
-                    progress: { [weak self] fraction, message in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.generation == token, self.task != nil else { return }
+                    progress: { fraction, message in
+                        Task { @MainActor in
+                            guard self.generation == token, self.task != nil else { return }
                             self.progress = fraction
                             self.status = message
                             self.manager.updateBusy(message, progress: fraction)
