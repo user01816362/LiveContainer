@@ -235,7 +235,7 @@ struct LCSelfSignerCertificatesView: View {
 
             Picker("Anisette Server", selection: anisetteServerBinding) {
                 Text("Auto").tag(LCAnisetteServerChoice.auto)
-                ForEach(LCAnisetteDefaults.defaultServers) { server in
+                ForEach(LCAnisetteDefaults.defaultServers.filter(\.isEnabled)) { server in
                     Text(server.name).tag(LCAnisetteServerChoice.server(server.url))
                 }
                 Text("Custom URL").tag(LCAnisetteServerChoice.custom)

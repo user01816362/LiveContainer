@@ -132,17 +132,34 @@ enum LCSelfSignerKeychain {
         }
     }
 
-    // MARK: - Per-Family ADI Isolation (Reuse Provisioned Identities)
+    // MARK: - Per-Host ADI Isolation (Reuse Provisioned Identities)
 
     private static let adiKeyPrefix = "anisette.adi."
+    private static let legacyAdiKeyPrefix = "anisette.adi.family."
 
-    /// Keep the provisioned ADI identity per ADI library family. Reusing it avoids
-    /// local SPIM provisioning from the device, which Apple rejects with HTTP 403.
-    static func saveADIBlob(_ data: Data, family: LCADIServerFamily) {
-        _ = saveData(data, forKey: "\(adiKeyPrefix)\(family.rawValue)")
+    /// An ADI identity only works with the ADI library (and client identity) that
+    /// minted it. Sharing one blob across servers or families produces Apple GSA
+    /// `-45061 not provisioned for this server` and `-29004 environment mismatch`.
+    /// Store one blob per server host; keep legacy family keys only for migration.
+    private static func hostKey(_ host: String) -> String {
+        "\(adiKeyPrefix)host.\(host.lowercased())"
     }
 
-    static func loadADIBlob(family: LCADIServerFamily) -> Data? {
+    static func saveADIBlob(_ data: Data, host: String) {
+        _ = saveData(data, forKey: hostKey(host))
+    }
+
+    static func loadADIBlob(host: String) -> Data? {
+        if let blob = loadData(forKey: hostKey(host)) { return blob }
+        // One-time migration from the old coarse per-family key.
+        return nil
+    }
+
+    static func clearADIBlob(host: String) {
+        deleteData(forKey: hostKey(host))
+    }
+
+    static func loadLegacyADIBlob(family: LCADIServerFamily) -> Data? {
         loadData(forKey: "\(adiKeyPrefix)\(family.rawValue)")
     }
 
