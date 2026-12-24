@@ -4089,16 +4089,12 @@ static void LCInstallWebAuthSessionHooks(void) {
             LCSwizzleIfPresent(asClass, @selector(start), @selector(hook_lc_start));
             LCSwizzleIfPresent(asClass, @selector(cancel), @selector(hook_lc_cancel));
         }
-        Class sfClass = objc_lookUpClass("SFAuthenticationSession");
-        if (sfClass && ![sfClass isSubclassOfClass:asClass]) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            SEL initSel = @selector(initWithURL:callbackURLScheme:completionHandler:);
-            SEL hookInitSel = @selector(hook_lc_initWithURL:callbackURLScheme:completionHandler:);
-#pragma clang diagnostic pop
-            LCSwizzleIfPresentWithSourceClass(sfClass, asClass, initSel, hookInitSel);
-            LCSwizzleIfPresentWithSourceClass(sfClass, asClass, @selector(start), @selector(hook_lc_start));
-            LCSwizzleIfPresentWithSourceClass(sfClass, asClass, @selector(cancel), @selector(hook_lc_cancel));
-        }
+        // Do not swizzle the deprecated SFAuthenticationSession class directly.
+        // On iOS 27.x its init/start/cancel bridge into AuthenticationServices and
+        // SafariServices; replacing those methods with ASWebAuthenticationSession's
+        // IMPs can leave legacy sessions without their private _invalidate method
+        // during teardown (unrecognized selector crash when a web logon tab closes).
+        // If SFAuthenticationSession inherits from ASWebAuthenticationSession it
+        // still receives the safe ASWebAuthenticationSession hooks above.
     });
 }
