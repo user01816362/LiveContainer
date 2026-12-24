@@ -71,7 +71,7 @@ enum LCAnisetteDefaults {
         LCAnisetteServerConfig(name: "Mac Anisette 3", url: "https://ani.iloader.app", family: .mac),
         LCAnisetteServerConfig(name: "Mac Anisette 4", url: "https://ani3.stikstore.app", family: .mac),
         LCAnisetteServerConfig(name: "Mac Anisette 5", url: "https://ani2.stikstore.app", family: .mac),
-        LCAnisetteServerConfig(name: "Mac Anisette Pool (offline)", url: "https://anisette.lillq.me", family: .pool, isEnabled: false),
+        LCAnisetteServerConfig(name: "Mac Anisette Pool (offline)", url: "https://anisette.lillq.me", family: .mac, isEnabled: false),
         LCAnisetteServerConfig(name: "Mac Anisette 6 (offline)", url: "https://ani2.iloader.app", family: .mac, isEnabled: false),
         LCAnisetteServerConfig(name: "Windows Anisette (offline)", url: "https://win.ani.sidestore.io", family: .windows, isEnabled: false)
     ]
