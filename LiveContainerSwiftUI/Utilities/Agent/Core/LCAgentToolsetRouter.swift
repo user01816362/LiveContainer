@@ -103,10 +103,16 @@ enum LCAgentToolsetRouter {
     ) -> [LCAgentToolDefinition] {
         guard !isAppleOnDevice else { return [] }
 
+        // Plan mode enforces read-only at the registry level: mutating tools are
+        // never transmitted, so even shell execution cannot alter the workspace.
+        let effectiveTools = config.agentMode.allowsMutatingTools
+            ? allTools
+            : allTools.filter { $0.executionMode != .serialMutating }
+
         if supportsAnthropicToolSearch(config: config) {
             // Anthropic native BM25 tool search: send core tools + pre-activated groups eagerly,
             // and all remaining domain tools with `deferLoading = true` (omitting `load_toolset`).
-            let filtered = allTools.filter { $0.name != toolDefinition.name }
+            let filtered = effectiveTools.filter { $0.name != toolDefinition.name }
             return filtered.map { tool in
                 let shouldDefer = tool.deferLoading && !loadedGroups.contains(tool.group)
                 guard shouldDefer != tool.deferLoading else { return tool }
@@ -125,10 +131,10 @@ enum LCAgentToolsetRouter {
         // Send core tools (including `load_toolset`) + sticky loaded domain groups in deterministic sorted order.
         let orderedGroups: [LCAgentToolGroup] = [.core] + domainGroups.filter { loadedGroups.contains($0) }
         var selected: [LCAgentToolDefinition] = []
-        selected.reserveCapacity(allTools.count)
+        selected.reserveCapacity(effectiveTools.count)
 
         for group in orderedGroups {
-            let groupTools = allTools
+            let groupTools = effectiveTools
                 .filter { $0.group == group }
                 .sorted { $0.name < $1.name }
             for tool in groupTools {

@@ -247,7 +247,8 @@ struct LCAgentSettingsView: View {
                     enableThinking: $draftConfig.enableThinking,
                     reasoningEffort: $draftConfig.reasoningEffort,
                     autoCheckpoint: $draftConfig.autoCheckpoint,
-                    maxTurns: $draftConfig.maxTurns
+                    maxTurns: $draftConfig.maxTurns,
+                    agentMode: $draftConfig.agentMode
                 )
 
                 Section {
@@ -440,6 +441,10 @@ struct LCAgentSettingsView: View {
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }
             .onChange(of: draftConfig.allowLocalNetworkInspection) { _, _ in
+                guard hasAppeared else { return }
+                manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
+            }
+            .onChange(of: draftConfig.agentMode) { _, _ in
                 guard hasAppeared else { return }
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }

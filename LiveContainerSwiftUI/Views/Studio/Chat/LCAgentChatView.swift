@@ -509,6 +509,21 @@ struct LCAgentChatView: View {
                         .accessibilityLabel("Session changes, \(manager.uniqueEditedFileCount) edited files")
                     }
 
+                    Menu {
+                        ForEach(LCAgentMode.allCases) { mode in
+                            Button {
+                                setAgentMode(mode)
+                            } label: {
+                                Label(mode.displayName, systemImage: mode.iconName)
+                            }
+                        }
+                    } label: {
+                        Label(manager.config.agentMode.displayName, systemImage: manager.config.agentMode.iconName)
+                            .font(.caption.weight(.semibold))
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityLabel("Agent mode: \(manager.config.agentMode.displayName)")
+
                     Button {
                         manager.createNewSession(projectId: manager.activeProjectId)
                     } label: {

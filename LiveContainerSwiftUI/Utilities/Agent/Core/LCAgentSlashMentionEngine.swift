@@ -26,6 +26,11 @@ enum LCAgentBuiltinSlashCommand: String, CaseIterable, Identifiable, Hashable, S
     case context
     case mcp
     case sessions
+    case planMode = "plan"
+    case buildMode = "build"
+    case autoMode = "auto"
+    case permissions
+    case resume
     case help
 
     var id: String { rawValue }
@@ -43,6 +48,11 @@ enum LCAgentBuiltinSlashCommand: String, CaseIterable, Identifiable, Hashable, S
         case .context: return "/context"
         case .mcp: return "/mcp"
         case .sessions: return "/sessions"
+        case .planMode: return "/plan"
+        case .buildMode: return "/build"
+        case .autoMode: return "/auto"
+        case .permissions: return "/permissions"
+        case .resume: return "/resume"
         case .help: return "/help"
         }
     }
@@ -60,6 +70,11 @@ enum LCAgentBuiltinSlashCommand: String, CaseIterable, Identifiable, Hashable, S
         case .context: return ["tokens", "usage"]
         case .mcp: return ["tools", "servers"]
         case .sessions: return ["history", "chats"]
+        case .planMode: return ["plan-mode", "readonly"]
+        case .buildMode: return ["build-mode"]
+        case .autoMode: return ["auto-mode"]
+        case .permissions: return ["mode", "approval"]
+        case .resume: return ["continue"]
         case .help: return ["commands", "?"]
         }
     }
@@ -77,6 +92,11 @@ enum LCAgentBuiltinSlashCommand: String, CaseIterable, Identifiable, Hashable, S
         case .context: return "Context Usage"
         case .mcp: return "MCP Servers"
         case .sessions: return "Past Sessions"
+        case .planMode: return "Plan Mode (Read-Only)"
+        case .buildMode: return "Build Mode"
+        case .autoMode: return "Auto Mode"
+        case .permissions: return "Current Permissions"
+        case .resume: return "Resume Interrupted Run"
         case .help: return "Slash Commands Help"
         }
     }
@@ -94,6 +114,11 @@ enum LCAgentBuiltinSlashCommand: String, CaseIterable, Identifiable, Hashable, S
         case .context: return "Inspect token usage, cache hits, and context window"
         case .mcp: return "Inspect connected MCP tool servers"
         case .sessions: return "Browse or search previous saved chat sessions"
+        case .planMode: return "Read-only exploration and planning (mutating tools disabled)"
+        case .buildMode: return "Full tools with confirmation on destructive actions"
+        case .autoMode: return "Run allowed tools autonomously; explicit confirm gates remain"
+        case .permissions: return "Show active mode, step budget, and local network privacy gate"
+        case .resume: return "Resume an interrupted run or step-limit pause"
         case .help: return "Show available /commands and @mentions"
         }
     }
@@ -111,6 +136,11 @@ enum LCAgentBuiltinSlashCommand: String, CaseIterable, Identifiable, Hashable, S
         case .context: return "gauge.with.dots.needle.67percent"
         case .mcp: return "puzzlepiece.extension"
         case .sessions: return "clock.arrow.circlepath"
+        case .planMode: return "map"
+        case .buildMode: return "hammer"
+        case .autoMode: return "bolt"
+        case .permissions: return "shield.checkered"
+        case .resume: return "play.circle"
         case .help: return "questionmark.circle"
         }
     }

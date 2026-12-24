@@ -240,6 +240,7 @@ struct LCAgentBehaviorSettingsSection: View {
     @Binding var reasoningEffort: LCAgentReasoningEffort
     @Binding var autoCheckpoint: Bool
     @Binding var maxTurns: Int
+    @Binding var agentMode: LCAgentMode
 
     private var isAppleOnDevice: Bool {
         activeProvider == .appleFoundationModels
@@ -354,6 +355,13 @@ struct LCAgentBehaviorSettingsSection: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
+
+            Picker("Agent Mode", selection: $agentMode) {
+                ForEach(LCAgentMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
 
             Stepper(value: $maxTurns, in: 0...500, step: 5) {
                 LabeledContent("Max Turns") {

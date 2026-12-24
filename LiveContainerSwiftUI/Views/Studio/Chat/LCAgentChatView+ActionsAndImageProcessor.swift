@@ -192,9 +192,37 @@ extension LCAgentChatView {
                 invokedSkillName: pendingSkillName
             )
 
+        case .planMode, .buildMode, .autoMode:
+            let mode: LCAgentMode = command == .planMode ? .plan : (command == .autoMode ? .auto : .build)
+            setAgentMode(mode)
+
+        case .permissions:
+            let config = manager.config
+            let budget = config.maxTurns == 0 ? "unlimited" : "\(config.maxTurns)"
+            composerNotice = "Mode: \(config.agentMode.displayName) • Step budget: \(budget) • Local network inspection: \(config.allowLocalNetworkInspection ? "on" : "off")"
+
+        case .resume:
+            if manager.currentThread.wasInterrupted || manager.currentThread.lastError != nil {
+                manager.resumeInterruptedRun()
+                composerNotice = "Resuming the previous run…"
+            } else {
+                composerNotice = "No interrupted run to resume."
+            }
+
         case .help:
-            composerNotice = "Commands: /compact, /new, /incognito, /skills, /memory, /model, /effort, /search, /context, /mcp, /sessions • Type @ to attach project files, apps, dumps, @memory, or @linux."
+            composerNotice = "Commands: /compact, /new, /incognito, /skills, /memory, /model, /effort, /search, /context, /mcp, /sessions, /plan, /build, /auto, /permissions, /resume • Type @ to attach project files, apps, dumps, @memory, or @linux."
         }
+    }
+
+    func setAgentMode(_ mode: LCAgentMode) {
+        guard manager.config.agentMode != mode else {
+            composerNotice = "Already in \(mode.displayName) mode."
+            return
+        }
+        var updated = manager.config
+        updated.agentMode = mode
+        manager.saveConfig(updated, refreshCatalogIfChanged: false)
+        composerNotice = "\(mode.displayName) mode: \(mode.subtitle)"
     }
 
     private func parseReasoningEffortArgument(_ raw: String) -> LCAgentReasoningEffort? {

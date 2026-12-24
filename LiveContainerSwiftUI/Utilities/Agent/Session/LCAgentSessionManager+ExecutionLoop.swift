@@ -286,7 +286,7 @@ extension LCAgentSessionManager {
                     compactForOnDevice: isAppleOnDevice,
                     dumpREMemorySummary: dumpREMemorySummary,
                     agentsInstructions: agentsInstructions
-                )
+                ) + "\n\n\(runConfig.agentMode.systemDirective)"
                 let dynamicMCPTools = LCMCPClientManager.shared.activeToolDefinitions()
                 let combinedTools = LCAgentToolRegistry.allDefinitions + dynamicMCPTools
                 let toolsToSend = isLastBudgetTurn ? [] : LCAgentToolsetRouter.selectToolsForTurn(
