@@ -65,6 +65,7 @@ enum LCAgentSelfConfigTools {
                 ),
                 "max_turns": prop("integer", "Maximum autonomous tool turns per run, clamped 1...100 ('update')."),
                 "auto_checkpoint": prop("boolean", "Automatically create APFS project checkpoints before edits ('update')."),
+                "allow_local_network_inspection": prop("boolean", "Allow the agent to read host iOS/LAN network interfaces via 'network_inspect' ('update'; off by default)."),
                 "openai_use_responses_api": prop("boolean", "Use OpenAI Responses API instead of Chat Completions ('update')."),
                 "openai_organization": prop("string", "Optional OpenAI Organization ID header ('update'; '' clears)."),
                 "openai_project": prop("string", "Optional OpenAI Project ID header ('update'; '' clears)."),
@@ -228,6 +229,7 @@ enum LCAgentSelfConfigTools {
             "reasoning_effort": effectiveConfig.reasoningEffort.rawValue,
             "max_turns": effectiveConfig.maxTurns,
             "auto_checkpoint": effectiveConfig.autoCheckpoint,
+            "allow_local_network_inspection": effectiveConfig.allowLocalNetworkInspection,
             "openai_use_responses_api": effectiveConfig.openAIUseResponsesAPI,
             "openai_organization": effectiveConfig.openAIOrganization,
             "openai_project": effectiveConfig.openAIProject,
@@ -381,6 +383,16 @@ enum LCAgentSelfConfigTools {
                 changes.append("auto_checkpoint: \(before) -> \(flag)")
             } else {
                 errors.append("auto_checkpoint: expected boolean.")
+            }
+        }
+
+        if let val = args["allow_local_network_inspection"] {
+            if let flag = val.boolValue {
+                let before = updated.allowLocalNetworkInspection
+                updated.allowLocalNetworkInspection = flag
+                changes.append("allow_local_network_inspection: \(before) -> \(flag)")
+            } else {
+                errors.append("allow_local_network_inspection: expected boolean.")
             }
         }
 

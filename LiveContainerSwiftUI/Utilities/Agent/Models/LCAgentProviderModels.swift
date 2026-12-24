@@ -486,6 +486,8 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
     var extraHeadersByProvider: [String: [LCAgentExtraHeader]] = [:]
     var fallbackProvider: LCAgentProviderKind? = nil
     var fallbackModelId: String = ""
+    /// Privacy gate for host/LAN network inspection by the AI agent. Off by default.
+    var allowLocalNetworkInspection: Bool = false
 
     init(
         activeProvider: LCAgentProviderKind = .anthropic,
@@ -561,6 +563,7 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         case extraHeadersByProvider
         case fallbackProvider
         case fallbackModelId
+        case allowLocalNetworkInspection
     }
 
     init(from decoder: Decoder) throws {
@@ -588,6 +591,7 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         self.extraHeadersByProvider = try container.decodeIfPresent([String: [LCAgentExtraHeader]].self, forKey: .extraHeadersByProvider) ?? [:]
         self.fallbackProvider = try container.decodeIfPresent(LCAgentProviderKind.self, forKey: .fallbackProvider)
         self.fallbackModelId = try container.decodeIfPresent(String.self, forKey: .fallbackModelId) ?? ""
+        self.allowLocalNetworkInspection = try container.decodeIfPresent(Bool.self, forKey: .allowLocalNetworkInspection) ?? false
     }
 
     func resolvedForFallback() -> LCAgentProviderConfig? {

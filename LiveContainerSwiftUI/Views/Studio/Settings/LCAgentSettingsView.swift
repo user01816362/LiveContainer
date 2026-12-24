@@ -250,6 +250,14 @@ struct LCAgentSettingsView: View {
                     maxTurns: $draftConfig.maxTurns
                 )
 
+                Section {
+                    Toggle("Allow Local Network Inspection", isOn: $draftConfig.allowLocalNetworkInspection)
+                } header: {
+                    Text("Agent Privacy")
+                } footer: {
+                    Text("Off by default. When on, the AI agent can read LiveContainer's host iOS/Wi-Fi/cellular interface addresses, NWPathMonitor path state, and the Linux container's forwarded ports via network_inspect.")
+                }
+
                 LCAgentMCPServersSection()
 
                 LCAgentWebSearchSection()
@@ -428,6 +436,10 @@ struct LCAgentSettingsView: View {
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }
             .onChange(of: draftConfig.autoCheckpoint) { _, _ in
+                guard hasAppeared else { return }
+                manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
+            }
+            .onChange(of: draftConfig.allowLocalNetworkInspection) { _, _ in
                 guard hasAppeared else { return }
                 manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
             }

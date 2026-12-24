@@ -61,6 +61,7 @@ enum LCAgentToolRegistry {
       + LCAgentARM64RETools.toolDefinitions
       + LCAgentForensicsTools.toolDefinitions
       + LCAgentWebTools.toolDefinitions
+      + [LCAgentNetworkTools.toolDefinition]
       + LCAgentLinuxTools.toolDefinitions
       + LCAgentSignerTools.toolDefinitions
     ).map(LCAgentToolMetadata.classify(tool:))
@@ -119,6 +120,10 @@ enum LCAgentToolRegistry {
             return await executeDebugViewHierarchy(args: args)
         case "debug_read_tests":
             return await executeDebugReadTests()
+
+        // Host iOS Network Diagnostics (privacy-gated)
+        case "network_inspect":
+            return await LCAgentNetworkTools.execute(args: args)
 
         // Binary Dump Manager
         case "dump_create_from_app":
