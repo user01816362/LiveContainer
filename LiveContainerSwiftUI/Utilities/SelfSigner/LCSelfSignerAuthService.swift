@@ -219,7 +219,12 @@ actor LCSelfSignerAuthService {
             // works. Discard the refused identity and provision up to four fresh
             // identities per server before falling back to another macOS-ADI
             // server (the SideInstaller 2.7.0 recovery strategy).
-            if renewing == nil && retryAttempt < 7 && Self.isAnisetteEnvironmentMismatch(authError) {
+            // A freshly issued GS token can also be refused with "Your session
+            // has expired. Please log in. (-1)" when Apple rejected the ADI
+            // identity used to mint it. Treat that the same as -29004: discard
+            // the refused identity and provision another.
+            if renewing == nil && retryAttempt < 7 &&
+                (Self.isAnisetteEnvironmentMismatch(authError) || Self.isPortalExpiry(authError)) {
                 if freshIdentityAttempt < 3,
                    let serverURL = anisette.serverURL,
                    let host = Self.normalizedServerURL(from: serverURL)?.host?.lowercased() {
@@ -306,11 +311,12 @@ actor LCSelfSignerAuthService {
     func loadValidSession(
         accountID: String,
         settings: LCSelfSignerSettings,
-        appleID: String? = nil
+        appleID: String? = nil,
+        forceRefresh: Bool = false
     ) async throws -> LCPortalSession {
         try Task.checkCancellation()
         let check: Task<LCPortalSession, Error>
-        if let pending = sessionChecks[accountID] {
+        if let pending = sessionChecks[accountID], !forceRefresh {
             check = pending
         } else {
             check = Task {
@@ -319,7 +325,9 @@ actor LCSelfSignerAuthService {
                     self.sessionChecks[accountID] = nil
                     self.releaseAuthentication()
                 }
-                return try await self.validateOrRenew(accountID: accountID, settings: settings, appleID: appleID)
+                return try await self.validateOrRenew(
+                    accountID: accountID, settings: settings, appleID: appleID, forceRefresh: forceRefresh
+                )
             }
             sessionChecks[accountID] = check
         }
@@ -332,7 +340,8 @@ actor LCSelfSignerAuthService {
     private func validateOrRenew(
         accountID: String,
         settings: LCSelfSignerSettings,
-        appleID: String?
+        appleID: String?,
+        forceRefresh: Bool
     ) async throws -> LCPortalSession {
         let trimmedAppleID = appleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedAppleID = trimmedAppleID.isEmpty ? accountID : trimmedAppleID
@@ -354,9 +363,12 @@ actor LCSelfSignerAuthService {
             && LCSelfSignerKeychain.loadSessionData(accountID: accountID) == rawSessionData
             && LCSelfSignerKeychain.loadString(forKey: LCSelfSignerKeychain.renewalKey(accountID))?.isEmpty == false
 
-        if storedSession.isValid && !renewEarly {
-            storedSession.anisetteData = try await fetchAnisetteData(settings: settings).data
-            // Check server validity before any signing operation can mutate the portal.
+        // Apple binds X-Apple-GS-Token to the Anisette identity (device ID,
+        // machine ID, client info) that minted it. Never swap anisette data on a
+        // live token: that produces Apple's "Your session has expired. Please
+        // log in. (-1)" moments after a successful sign-in. Re-authenticate
+        // instead so the new token and anisette data are minted together.
+        if storedSession.isValid && !renewEarly && !forceRefresh {
             let account = LCPortalAccount(appleID: resolvedAppleID, identifier: storedSession.dsid)
             do {
                 _ = try await LCPortal.shared.fetchTeams(for: account, session: storedSession)
