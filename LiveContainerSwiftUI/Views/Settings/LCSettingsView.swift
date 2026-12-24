@@ -7,6 +7,7 @@
 
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 import UserNotifications
 
 enum JITEnablerType : Int, CaseIterable, Identifiable, Sendable {
@@ -54,6 +55,7 @@ struct LCSettingsView: View {
     @State var successInfo = ""
 
     @State private var certificateDataFound: Bool
+    @State private var certImportConfirmMessage = "lc.settings.importCertificateDesc".loc
     @State private var isSelfSignerHubPresented = false
 
     @StateObject private var certificateImportAlert = YesNoHelper()
@@ -225,11 +227,13 @@ struct LCSettingsView: View {
                                     Text("lc.settings.importCertificateFromStore %@".localizeWithFormat(storeName))
                                 }
                             }
-                        } else if !certificateDataFound {
+                        } else {
                             Button {
                                 Task { await importCertificate() }
                             } label: {
-                                Text("lc.settings.importCertificate".loc)
+                                Text(certificateDataFound
+                                     ? "Replace Certificate (.p12/.pfx)"
+                                     : "lc.settings.importCertificate".loc)
                             }
                         }
 
@@ -250,7 +254,10 @@ struct LCSettingsView: View {
                     } header: {
                         Text("JIT-less Certificate")
                     } footer: {
-                        Text("lc.settings.jitLessDesc".loc)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("lc.settings.jitLessDesc".loc)
+                            Text("A Development certificate/profile (get-task-allow=true) is required for JIT-less mode. Paid Developer accounts remove Apple's free 3-app / 7-day limits. For full 128-container keychain separation, the signing profile must also authorize all 129 keychain access groups from entitlements.xml (or a wildcard team group); see JIT-less Diagnose for details.")
+                        }
                     }
                 }
                 if (store != .Unknown && store != .ADP) || LCUtils.isAppGroupAltStoreLike() {
@@ -600,7 +607,7 @@ struct LCSettingsView: View {
                     certificateImportAlert.close(result: false)
                 }
             } message: {
-                Text("lc.settings.importCertificateDesc".loc)
+                Text(certImportConfirmMessage)
             }
             .alert("lc.settings.removeCertificate".loc, isPresented: $certificateRemoveAlert.show) {
                 Button(role: .destructive) {
@@ -640,7 +647,9 @@ struct LCSettingsView: View {
             } message: {
                 Text("lc.settings.importCertFromBuiltinSideStoreDesc".loc)
             }
-            .betterFileImporter(isPresented: $certificateImportFileAlert.show, types: [.p12], multiple: false, callback: { fileUrls in
+            .betterFileImporter(isPresented: $certificateImportFileAlert.show,
+                                types: [UTType(filenameExtension: "p12"), UTType(filenameExtension: "pfx")].compactMap { $0 },
+                                multiple: false, callback: { fileUrls in
                 certificateImportFileAlert.close(result: fileUrls.first)
             }, onDismiss: {
                 certificateImportFileAlert.close(result: nil)
@@ -821,16 +830,15 @@ struct LCSettingsView: View {
     }
 
     func importCertificate() async {
-        guard let doImport = await certificateImportAlert.open(), doImport else {
-            return
-        }
         guard let certificateURL = await certificateImportFileAlert.open() else {
             return
         }
+        let scoped = certificateURL.startAccessingSecurityScopedResource()
+        defer { if scoped { certificateURL.stopAccessingSecurityScopedResource() } }
         guard let certificatePassword = await certificateImportPasswordAlert.open() else {
             return
         }
-        let certificateData : Data
+        let certificateData: Data
         do {
             certificateData = try Data(contentsOf: certificateURL)
         } catch {
@@ -839,16 +847,36 @@ struct LCSettingsView: View {
             return
         }
 
-        guard let certTeamId = LCUtils.getCertTeamId(withKeyData: certificateData, password: certificatePassword),
-              certTeamId == LCSharedUtils.teamIdentifier() else {
-            errorInfo = "lc.settings.invalidCertError".loc
+        let preview = LCCertificateDiagnostics.preview(p12Data: certificateData, password: certificatePassword)
+        guard preview.isValid else {
+            errorInfo = preview.errorMessage ?? "lc.settings.invalidCertError".loc
             errorShow = true
+            return
+        }
+        guard let expectedTeam = LCSharedUtils.teamIdentifier(),
+              preview.teamID == expectedTeam else {
+            errorInfo = "Certificate team \(preview.teamID ?? "unknown") does not match LiveContainer's team \(expectedTeam ?? "unknown"). Only a certificate from the same team that signed LiveContainer can be imported."
+            errorShow = true
+            return
+        }
+
+        let dateText = preview.expiresAt.map { DateFormatter.localizedString(from: $0, dateStyle: .medium, timeStyle: .short) } ?? "unknown"
+        let replacing = LCSelfSignerCertificateBridge.currentHostCertificateFingerprint() != nil
+        let keychainNote = LCCertificateDiagnostics.inspectInstalledApp().keychainSeparationReady
+            ? "129/129 keychain groups present."
+            : "Keychain separation is off (the installed profile lacks some of the 129 groups); guest apps still work."
+        certImportConfirmMessage = """
+        \(preview.commonName) (\(preview.kind.rawValue))
+        Team: \(preview.teamID ?? "unknown") · Expires: \(dateText)
+        \(replacing ? "This replaces the current signing certificate; guest apps will re-sign on next launch." : "Import this certificate for JIT-less guest app signing?")
+        \(keychainNote)
+        """
+        guard let doImport = await certificateImportAlert.open(), doImport else {
             return
         }
 
         LCSharedUtils.saveCertificateData(certificateData, password: certificatePassword)
         certificateDataFound = true
-
         UserDefaults.standard.set(LCSharedUtils.appGroupID(), forKey: "LCAppGroupID")
     }
 
@@ -893,7 +921,9 @@ struct LCSettingsView: View {
 
         LCSharedUtils.clearCertificateData()
         certificateDataFound = false
-
+        // Otherwise Self-Signer's auto-sync re-pushes the Portal p12 on the next
+        // launch/foreground, immediately undoing the removal.
+        signerManager.updateSettings { $0.autoSyncJITLessCertificate = false }
         UserDefaults.standard.set(nil, forKey: "LCAppGroupID")
     }
 

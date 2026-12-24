@@ -615,6 +615,15 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
     }
 
     func signApp(force: Bool = false) async throws {
+        var forceSign = force
+        // A replaced/rotated signing certificate must re-sign every guest app,
+        // even when the old signature still passes F_CHECK_LV within the team.
+        if let fingerprint = LCCertificateDiagnostics.currentHostCertificateFingerprint(),
+           appInfo.info()["LCSigningCertFingerprint"] as? String != fingerprint {
+            forceSign = true
+            appInfo.info()["LCSigningCertFingerprint"] = fingerprint
+            appInfo.save()
+        }
         defer {
             self.observer?.invalidate()
             self.observer = nil
@@ -637,7 +646,7 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
                         }
                     }
                 }
-            }, forceSign: force)
+            }, forceSign: forceSign)
         }
         if let signError, !signSuccess {
             throw signError.loc
@@ -649,7 +658,7 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
         }
 
         let activeGlobalModulePath = appInfo.isShared ? LCPath.lcGroupModulePath : LCPath.modulePath
-        try await LCUtils.signModules(moduleFolderUrl: activeGlobalModulePath, force: force) { [weak self] _ in
+        try await LCUtils.signModules(moduleFolderUrl: activeGlobalModulePath, force: forceSign) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.isSigningInProgress = true
             }
@@ -657,7 +666,7 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
 
         if let moduleFolder = appInfo.moduleFolder, !moduleFolder.isEmpty {
             let moduleFolderUrl = activeGlobalModulePath.appendingPathComponent(moduleFolder)
-            try await LCUtils.signModules(moduleFolderUrl: moduleFolderUrl, force: force) { [weak self] _ in
+            try await LCUtils.signModules(moduleFolderUrl: moduleFolderUrl, force: forceSign) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.isSigningInProgress = true
                 }

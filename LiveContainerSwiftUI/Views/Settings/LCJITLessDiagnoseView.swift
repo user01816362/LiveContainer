@@ -174,6 +174,7 @@ struct LCJITLessDiagnoseView : View {
     @State var certLastUpdateDateStr : String? = nil
     @State var certificateStatus : Int = -1
     @State var certificateValidateUntil : String? = nil
+    @State var diagnosticReport: LCCertificateDiagnosticReport? = nil
     
     @State var isJITLessTestInProgress = false
     
@@ -300,7 +301,67 @@ struct LCJITLessDiagnoseView : View {
                                 .foregroundStyle(certificateStatus == 0 ? .green : .red)
                         }
                     }
-                    
+
+                    if let report = diagnosticReport {
+                        Section {
+                            HStack {
+                                Text("Certificate Type")
+                                Spacer()
+                                Text(report.certificateCommonName.map { "\($0) · \(report.certificateKind.rawValue)" }
+                                     ?? report.profileKind.rawValue)
+                                    .foregroundStyle(report.getTaskAllow == true ? .green : .red)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.trailing)
+                            }
+                            HStack {
+                                Text("get-task-allow (JIT)")
+                                Spacer()
+                                Text(report.getTaskAllow == true ? "lc.common.yes".loc : "lc.common.no".loc)
+                                    .foregroundStyle(report.getTaskAllow == true ? .green : .red)
+                            }
+                            HStack {
+                                Text("Keychain Groups")
+                                Spacer()
+                                Text("\(report.presentKeychainGroups)/\(report.requiredKeychainGroups)")
+                                    .foregroundStyle(report.keychainSeparationReady ? .green : .orange)
+                            }
+                            HStack {
+                                Text("Profile App ID")
+                                Spacer()
+                                Text(report.profileAppID ?? "lc.common.unknown".loc)
+                                    .foregroundStyle(report.bundleIDMatchesProfile ? .green : .red)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            HStack {
+                                Text("Profile Expires")
+                                Spacer()
+                                Text(report.profileExpiration.map {
+                                    DateFormatter.localizedString(from: $0, dateStyle: .medium, timeStyle: .short)
+                                } ?? "lc.common.unknown".loc)
+                                    .foregroundStyle(report.isProfileExpired ? .red : .green)
+                            }
+                            Text(report.appLimitPolicy)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } header: {
+                            Text("Signing Profile Capabilities")
+                        } footer: {
+                            Text("Apple's profile is an allowlist: entitlements in the app's signature must be authorized by embedded.mobileprovision (TN3125). Guest apps inside LiveContainer inherit the host's entitlements and are not subject to Apple's free 3-app limit.")
+                        }
+
+                        if !report.warnings.isEmpty {
+                            Section {
+                                ForEach(report.warnings, id: \.self) { warning in
+                                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                }
+                            } header: {
+                                Text("Signing Diagnostics")
+                            }
+                        }
+                    }
                 }
                                 
                 Section {
@@ -380,6 +441,7 @@ struct LCJITLessDiagnoseView : View {
         }
 
         appGroupAccessible = LCSharedUtils.appGroupPath() != nil
+        diagnosticReport = LCCertificateDiagnostics.inspectInstalledApp()
         certificateDataFound = LCUtils.certificateData() != nil
         certificatePasswordFound = LCSharedUtils.certificatePassword() != nil
         certLastUpdateDateStr = nil
