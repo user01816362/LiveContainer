@@ -402,13 +402,38 @@ actor LCSelfSignerPortalService {
         var workingAppID = appID
 
         if workingAppID.features[.appGroups]?.lowercased() != "true" {
-            workingAppID.features[.appGroups] = "true"
+            var candidate = workingAppID
+            candidate.features[.appGroups] = "true"
             if let updated = try? await SideSign.DeveloperPortal.shared.updateAppID(
-                workingAppID,
+                candidate,
                 team: team,
                 session: session
             ) {
-                workingAppID = updated
+                for (feature, value) in updated.features {
+                    workingAppID.features[feature] = value
+                }
+            }
+        }
+
+        // Best-effort memory entitlements (Apple decides what each team may
+        // enable). Each call is independent so one refusal doesn't block the
+        // rest or the provisioning profile download.
+        let memoryFeatures: [SideSign.Feature] = [
+            .increasedMemoryLimit,
+            .extendedVirtualAddressing,
+            .increasedDebuggingMemoryLimit
+        ]
+        for feature in memoryFeatures where workingAppID.features[feature]?.lowercased() != "true" {
+            var candidate = workingAppID
+            candidate.features[feature] = "true"
+            if let updated = try? await SideSign.DeveloperPortal.shared.updateAppID(
+                candidate,
+                team: team,
+                session: session
+            ) {
+                for (returned, value) in updated.features {
+                    workingAppID.features[returned] = value
+                }
             }
         }
 

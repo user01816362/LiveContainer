@@ -50,6 +50,7 @@ struct LCCertificateDiagnosticReport: Sendable {
     let isFreePersonalTeam: Bool
     let isProfileExpired: Bool
     let appGroups: [String]
+    let memoryEntitlements: [String: Bool]
     let requiredKeychainGroups: Int
     let presentKeychainGroups: Int
     let bundleIDMatchesProfile: Bool
@@ -138,6 +139,11 @@ enum LCCertificateDiagnostics {
         let hasProvisionedDevices = (profile?["ProvisionedDevices"] as? [String])?.isEmpty == false
         let provisionsAllDevices = (profile?["ProvisionsAllDevices"] as? Bool) ?? false
         let appGroups = entitlements?["com.apple.security.application-groups"] as? [String] ?? []
+        let memoryEntitlements: [String: Bool] = [
+            "com.apple.developer.kernel.increased-memory-limit": entitlements?["com.apple.developer.kernel.increased-memory-limit"] as? Bool ?? false,
+            "com.apple.developer.kernel.extended-virtual-addressing": entitlements?["com.apple.developer.kernel.extended-virtual-addressing"] as? Bool ?? false,
+            "com.apple.developer.kernel.increased-debugging-memory-limit": entitlements?["com.apple.developer.kernel.increased-debugging-memory-limit"] as? Bool ?? false
+        ]
         let profileKeychainPatterns = entitlements?["keychain-access-groups"] as? [String] ?? []
 
         let profileKind = kind(
@@ -229,6 +235,7 @@ enum LCCertificateDiagnostics {
             isFreePersonalTeam: isFree,
             isProfileExpired: isExpired,
             appGroups: appGroups,
+            memoryEntitlements: memoryEntitlements,
             requiredKeychainGroups: required,
             presentKeychainGroups: presentGroups,
             bundleIDMatchesProfile: bundleMatches,

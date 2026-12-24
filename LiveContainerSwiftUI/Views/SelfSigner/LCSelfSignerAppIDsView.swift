@@ -12,6 +12,8 @@ struct LCSelfSignerAppIDsView: View {
 
     @State private var searchText = ""
     @State private var errorMessage: String?
+    @State private var capabilityResults: [LCPortalCapabilityResult] = []
+    @State private var capabilityBusy = false
 
     private let freeTeamAppIDLimit = 10
 
@@ -63,6 +65,7 @@ struct LCSelfSignerAppIDsView: View {
             }
 
             quotaSection
+            portalCapabilitiesSection
             registeredAppIDsSection
         }
         .listStyle(.insetGrouped)
@@ -128,6 +131,54 @@ struct LCSelfSignerAppIDsView: View {
             }
         } header: {
             Text("Quota & Optimization")
+        }
+    }
+
+    private var portalCapabilitiesSection: some View {
+        Section {
+            Button {
+                Task { await enableRecommendedCapabilities() }
+            } label: {
+                HStack {
+                    if capabilityBusy {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text("Enable Recommended Capabilities")
+                }
+            }
+            .disabled(capabilityBusy || signerManager.activeAccount == nil || signerManager.isBusy)
+
+            ForEach(capabilityResults) { result in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: result.enabled ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .foregroundStyle(result.enabled ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(result.capability.displayName)
+                            .font(.subheadline)
+                        if let message = result.message {
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("Portal Capabilities")
+        } footer: {
+            Text("Enables Increased Memory Limit, Extended Virtual Addressing, Increased Debugging Memory Limit, and App Groups on LiveContainer's App ID via Apple's Developer Portal. Capabilities only appear in newly issued provisioning profiles, so refresh/re-sign LiveContainer afterward and verify in JIT-less Diagnose. Full 128-container keychain separation additionally requires the 129 keychain access groups from entitlements.xml (or a wildcard Team ID App ID); Apple's profile is an allowlist, never a wildcard code signature.")
+        }
+    }
+
+    private func enableRecommendedCapabilities() async {
+        errorMessage = nil
+        capabilityBusy = true
+        defer { capabilityBusy = false }
+        do {
+            let bundleID = Bundle.main.bundleIdentifier ?? ""
+            capabilityResults = try await signerManager.enablePortalCapabilities(bundleID: bundleID)
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 

@@ -372,7 +372,7 @@ extension LCSelfSignerManager {
 
     // MARK: - Portal Team Mapping
 
-    private static func makePortalTeam(from account: LCSignerAccountRecord) throws -> SideSign.Team {
+    static func makePortalTeam(from account: LCSignerAccountRecord) throws -> SideSign.Team {
         guard let selected = account.selectedTeam else {
             throw LCSelfSignerError.missingTeam
         }

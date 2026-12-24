@@ -325,6 +325,16 @@ struct LCJITLessDiagnoseView : View {
                                 Text("\(report.presentKeychainGroups)/\(report.requiredKeychainGroups)")
                                     .foregroundStyle(report.keychainSeparationReady ? .green : .orange)
                             }
+                            ForEach(report.memoryEntitlements.sorted(by: { $0.key < $1.key }), id: \.key) { key, value in
+                                HStack {
+                                    Text(key.replacingOccurrences(of: "com.apple.developer.kernel.", with: ""))
+                                        .font(.caption)
+                                    Spacer()
+                                    Text(value ? "lc.common.yes".loc : "lc.common.no".loc)
+                                        .font(.caption)
+                                        .foregroundStyle(value ? .green : .secondary)
+                                }
+                            }
                             HStack {
                                 Text("Profile App ID")
                                 Spacer()
