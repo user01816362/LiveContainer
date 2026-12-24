@@ -36,6 +36,12 @@ struct LCLANDiscoveredDevice: Sendable, Identifiable {
     }
 }
 
+/// Foundation delivers NetServiceBrowser/NetService delegate callbacks on the main run loop,
+/// but NetService itself is not marked Sendable.
+private struct LCUncheckedSendable<Value>: @unchecked Sendable {
+    let value: Value
+}
+
 @MainActor
 final class LCLANDiscoverySession: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
     /// Service types already listed in Info.plist NSBonjourServices.
@@ -98,7 +104,9 @@ final class LCLANDiscoverySession: NSObject, NetServiceBrowserDelegate, NetServi
     nonisolated func netServiceBrowserWillSearch(_ browser: NetServiceBrowser) {}
 
     nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        let box = LCUncheckedSendable(value: service)
         MainActor.assumeIsolated {
+            let service = box.value
             guard !finished else { return }
             let key = "\(service.type)|\(service.name)"
             guard resolved[key] == nil else { return }
@@ -113,7 +121,9 @@ final class LCLANDiscoverySession: NSObject, NetServiceBrowserDelegate, NetServi
     }
 
     nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
+        let box = LCUncheckedSendable(value: sender)
         MainActor.assumeIsolated {
+            let sender = box.value
             pending.remove(sender)
             guard !finished else { return }
             let key = "\(sender.type)|\(sender.name)"
@@ -139,7 +149,9 @@ final class LCLANDiscoverySession: NSObject, NetServiceBrowserDelegate, NetServi
     }
 
     nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        let box = LCUncheckedSendable(value: sender)
         MainActor.assumeIsolated {
+            let sender = box.value
             pending.remove(sender)
             // Keep the service name even if resolving the address failed.
             let key = "\(sender.type)|\(sender.name)"

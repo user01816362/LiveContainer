@@ -80,9 +80,9 @@ extension LCAgentLLMClient {
 
         let blocks: [LCAgentContentBlock] = accumulated.isEmpty ? [] : [.text(accumulated)]
         continuation.yield(.completedTurn(blocks: blocks, usage: usage, stopReason: "end_turn"))
-        return
-        #endif
+        #else
         throw LCAgentError.appleOnDeviceUnavailable("Apple FoundationModels requires an Apple Intelligence-capable device.")
+        #endif
     }
 
     #if canImport(FoundationModels)

@@ -197,20 +197,22 @@ final class LCLinuxBackgroundKeepAlive: NSObject, CLLocationManagerDelegate {
     }
 
     @objc private nonisolated func handleAudioDeactivation(_ note: Notification) {
+        let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
+        let deactivatedByApp = context?.source == .app
         MainActor.assumeIsolated {
             guard method == .silentAudio, isContainerActive else { return }
-            let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
-            if context?.source != .app {
+            if !deactivatedByApp {
                 isKeepingBackgroundAlive = false
             }
         }
     }
 
     @objc private nonisolated func handleAudioResumptionRecommendation(_ note: Notification) {
+        let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
+        let shouldNotResume = context?.recommendation == .shouldNotResume
         MainActor.assumeIsolated {
             guard method == .silentAudio, isContainerActive else { return }
-            let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
-            if context?.recommendation != .shouldNotResume {
+            if !shouldNotResume {
                 reconcile()
             }
         }

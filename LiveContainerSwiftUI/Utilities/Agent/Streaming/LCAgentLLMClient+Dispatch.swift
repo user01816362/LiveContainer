@@ -185,8 +185,9 @@ enum LCAgentLLMClient {
             case .unavailable(let reason):
                 throw LCAgentError.appleOnDeviceUnavailable(appleUnavailableDescription(for: reason))
             }
-            #endif
+            #else
             throw LCAgentError.appleOnDeviceUnavailable("Apple FoundationModels is unavailable on this OS.")
+            #endif
         }
 
         if wireFormat == .awsBedrockConverse || provider == .awsBedrock {
