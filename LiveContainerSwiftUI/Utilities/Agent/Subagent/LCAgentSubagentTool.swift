@@ -76,12 +76,25 @@ enum LCAgentSubagentTool {
                     isError: true
                 )
             }
+            guard let resumeID = UUID(uuidString: rawSession) else {
+                return LCAgentToolExecutionOutcome(
+                    content: "Session \(rawSession) is not a valid session id.",
+                    isError: true
+                )
+            }
+            if LCAgentSubagentRunner.isRunning(resumeID) {
+                return LCAgentToolExecutionOutcome(
+                    content: "Session \(rawSession) is still running. Wait for its <background-result> before sending a follow-up.",
+                    isError: true
+                )
+            }
             return launch(
                 kind: existing,
                 description: description,
                 prompt: prompt,
                 parent: parent,
-                parentSessionID: parentSessionID
+                parentSessionID: parentSessionID,
+                resume: resumeID
             )
         }
 
@@ -113,7 +126,8 @@ enum LCAgentSubagentTool {
         description: String,
         prompt: String,
         parent: LCAgentSessionManager,
-        parentSessionID: UUID
+        parentSessionID: UUID,
+        resume: UUID? = nil
     ) -> LCAgentToolExecutionOutcome {
         let request = LCAgentSubagentRequest(
             kind: kind,
@@ -126,7 +140,7 @@ enum LCAgentSubagentTool {
             config: parent.activeRunEffectiveConfig ?? parent.config,
             isIncognito: parent.isIncognito
         )
-        guard let started = LCAgentSubagentRunner.start(request, onComplete: { result in
+        guard let started = LCAgentSubagentRunner.start(request, resume: resume, onComplete: { result in
             Task { @MainActor in
                 LCAgentSessionManager.shared.deliverSubagentResult(
                     result,

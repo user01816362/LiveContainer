@@ -41,28 +41,39 @@ enum LCAgentSubagentRunner {
     static let childStepLimit = 12
 
     private static let gate = LCAgentSubagentGate()
+    private static let transcripts = LCAgentSubagentTranscripts()
 
     static func runningCount() -> Int {
         gate.runningCount()
     }
 
-    /// Starts a child and returns as soon as the slot is taken. The result is
-    /// delivered exactly once, through `onComplete`, including on cancel.
+    static func isRunning(_ sessionID: UUID) -> Bool {
+        gate.isRunning(sessionID)
+    }
+
+    /// Starts a child and returns as soon as the slot is taken. Pass `resume` to
+    /// keep the same session id and its transcript; the new prompt is appended.
+    /// The result is delivered exactly once, through `onComplete`, including on cancel.
     static func start(
         _ request: LCAgentSubagentRequest,
+        resume sessionID: UUID? = nil,
         onComplete: @escaping @Sendable (LCAgentSubagentResult) -> Void
     ) -> LCAgentSubagentResult? {
         guard request.parentDepth < maxDepth else { return nil }
         guard gate.tryAcquire() else { return nil }
 
-        let sessionID = UUID()
+        let resolvedID = sessionID ?? UUID()
+        let prior = sessionID.flatMap { transcripts.take($0) } ?? []
         let task = Task.detached(priority: .userInitiated) {
-            let result = await run(request, sessionID: sessionID)
-            gate.release()
-            onComplete(result)
+            let outcome = await run(request, sessionID: resolvedID, priorMessages: prior)
+            transcripts.store(resolvedID, outcome.messages)
+            // Drop the running entry before the slot, so a follow-up that sees the
+            // child as idle also finds its transcript already stored.
+            gate.finish(resolvedID)
+            onComplete(outcome.result)
         }
-        gate.track(sessionID, parent: request.parentSessionID, task: task)
-        return LCAgentSubagentResult(sessionID: sessionID, state: "running", text: "")
+        gate.track(resolvedID, parent: request.parentSessionID, task: task)
+        return LCAgentSubagentResult(sessionID: resolvedID, state: "running", text: "")
     }
 
     static func cancelChildren(of parentSessionID: UUID) {
@@ -71,22 +82,37 @@ enum LCAgentSubagentRunner {
 
     // MARK: - Child loop
 
-    private static func run(_ request: LCAgentSubagentRequest, sessionID: UUID) async -> LCAgentSubagentResult {
-        var messages: [LCAgentMessage] = [
-            LCAgentMessage(
-                role: .user,
-                blocks: [.text("You are a subagent spawned by another session.\n\n\(request.prompt)")]
-            )
-        ]
+    private struct ChildOutcome {
+        let result: LCAgentSubagentResult
+        let messages: [LCAgentMessage]
+    }
+
+    private static func run(
+        _ request: LCAgentSubagentRequest,
+        sessionID: UUID,
+        priorMessages: [LCAgentMessage]
+    ) async -> ChildOutcome {
+        let opening = priorMessages.isEmpty
+            ? "You are a subagent spawned by another session.\n\n\(request.prompt)"
+            : request.prompt
+        var messages = priorMessages
+        messages.append(LCAgentMessage(role: .user, blocks: [.text(opening)]))
         let tools = toolsForChild(request)
         let systemPrompt = systemPrompt(for: request)
         var lastText = ""
         var repeatedSignature = ""
         var repeatedCount = 0
 
+        func finish(_ state: String, _ fallback: String) -> ChildOutcome {
+            ChildOutcome(
+                result: LCAgentSubagentResult(sessionID: sessionID, state: state, text: partialOr(lastText, fallback)),
+                messages: messages
+            )
+        }
+
         for step in 1...childStepLimit {
             if Task.isCancelled {
-                return LCAgentSubagentResult(sessionID: sessionID, state: "cancelled", text: partialOr(lastText, "Subagent cancelled."))
+                return finish("cancelled", "Subagent cancelled.")
             }
 
             let remaining = childStepLimit - step
@@ -125,10 +151,10 @@ enum LCAgentSubagentRunner {
                     tools: isLastStep ? [] : tools
                 )
             } catch is CancellationError {
-                return LCAgentSubagentResult(sessionID: sessionID, state: "cancelled", text: partialOr(lastText, "Subagent cancelled."))
+                return finish("cancelled", "Subagent cancelled.")
             } catch {
-                let note = partialOr(lastText, error.localizedDescription)
-                return LCAgentSubagentResult(sessionID: sessionID, state: "error", text: note)
+                lastText = partialOr(lastText, error.localizedDescription)
+                return finish("error", "Subagent failed.")
             }
 
             if let text = finalText(in: turn.blocks) {
@@ -141,11 +167,7 @@ enum LCAgentSubagentRunner {
                 return nil
             }
             if calls.isEmpty {
-                return LCAgentSubagentResult(
-                    sessionID: sessionID,
-                    state: "completed",
-                    text: partialOr(lastText, "Subagent finished without a written answer.")
-                )
+                return finish("completed", "Subagent finished without a written answer.")
             }
 
             let signature = calls.map { "\($0.name)(\($0.inputJSON))" }.joined(separator: "|")
@@ -165,11 +187,7 @@ enum LCAgentSubagentRunner {
             messages.append(LCAgentMessage(role: .tool, blocks: results))
         }
 
-        return LCAgentSubagentResult(
-            sessionID: sessionID,
-            state: "completed",
-            text: partialOr(lastText, "Step limit reached before the subagent wrote an answer.")
-        )
+        return finish("completed", "Step limit reached before the subagent wrote an answer.")
     }
 
     private struct ChildTurn {
@@ -343,6 +361,26 @@ enum LCAgentSubagentRunner {
     }
 }
 
+/// Keeps a finished child's transcript so a follow-up with its session id
+/// continues the same conversation instead of starting a blank one. `take`
+/// removes it, so two follow-ups cannot both resume from the same point.
+private final class LCAgentSubagentTranscripts: @unchecked Sendable {
+    private let lock = NSLock()
+    private var messages: [UUID: [LCAgentMessage]] = [:]
+
+    func store(_ sessionID: UUID, _ transcript: [LCAgentMessage]) {
+        lock.lock()
+        messages[sessionID] = transcript
+        lock.unlock()
+    }
+
+    func take(_ sessionID: UUID) -> [LCAgentMessage]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return messages.removeValue(forKey: sessionID)
+    }
+}
+
 /// Process-wide cap. Slots are released by the runner when a child finishes,
 /// so a completed child cannot leak one the way an unclosed agent does.
 private final class LCAgentSubagentGate: @unchecked Sendable {
@@ -370,6 +408,24 @@ private final class LCAgentSubagentGate: @unchecked Sendable {
         running = max(0, running - 1)
     }
 
+    /// The child finished on its own. Removes its running entry and frees the
+    /// slot exactly once. A child removed by `cancelChildren` already freed its
+    /// slot there, so this does not free it again.
+    func finish(_ sessionID: UUID) {
+        lock.lock()
+        let removed = tasks.removeValue(forKey: sessionID) != nil
+        if removed {
+            running = max(0, running - 1)
+        }
+        lock.unlock()
+    }
+
+    func isRunning(_ sessionID: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return tasks[sessionID] != nil
+    }
+
     func track(_ sessionID: UUID, parent: UUID, task: Task<Void, Never>) {
         lock.lock()
         tasks[sessionID] = (parent, task)
@@ -380,6 +436,9 @@ private final class LCAgentSubagentGate: @unchecked Sendable {
         lock.lock()
         let matched = tasks.filter { $0.value.parent == parent }.map(\.key)
         let taken = matched.compactMap { tasks.removeValue(forKey: $0)?.task }
+        // Freed here, not when the cancelled task later reaches `finish`,
+        // because `finish` finds the entry already gone.
+        running = max(0, running - taken.count)
         lock.unlock()
         taken.forEach { $0.cancel() }
     }

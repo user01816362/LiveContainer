@@ -457,7 +457,6 @@ extension LCAgentSessionManager {
     func discardSubagents() {
         LCAgentSubagentRunner.cancelChildren(of: currentThread.id)
         subagentChildren.removeAll()
-        deliveredSubagentResults.removeAll()
     }
 
     /// One report per finished child. Injected as a user message, then the parent
@@ -471,7 +470,6 @@ extension LCAgentSessionManager {
         parentSessionID: UUID
     ) {
         guard currentThread.id == parentSessionID else { return }
-        guard deliveredSubagentResults.insert(result.sessionID).inserted else { return }
         guard result.sessionID != currentThread.id else { return }
         guard subagentChildren[result.sessionID.uuidString.lowercased()] != nil else { return }
 

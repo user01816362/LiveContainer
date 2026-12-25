@@ -84,7 +84,6 @@ final class LCAgentSessionManager {
     /// for the visible thread; the cap is enforced by not giving a child the tool.
     @ObservationIgnored var subagentDepth: Int = 0
     @ObservationIgnored var subagentChildren: [String: LCAgentSubagentKind] = [:]
-    @ObservationIgnored var deliveredSubagentResults: Set<UUID> = []
 
     @ObservationIgnored var activeRunTask: Task<Void, Never>? = nil
     @ObservationIgnored var activeRunProjectId: String? = nil
