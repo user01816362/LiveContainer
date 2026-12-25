@@ -13,6 +13,9 @@
 #import "../codesign/CodeSigner.h"
 #import "LiveContainerSwiftUI-Swift.h"
 
+void* SecTaskCreateFromSelf(CFAllocatorRef allocator);
+CFTypeRef SecTaskCopyValueForEntitlement(void *task, CFStringRef key, CFErrorRef *error);
+
 @interface SecuritySigner (LCPrivateForceSign)
 + (NSProgress *)signWithAppURL:(NSURL *)appURL key:(nullable NSData *)key pass:(nullable NSString *)pass forceSign:(BOOL)forceSign completionHandler:(void (^)(BOOL success, NSError * _Nullable error))completionHandler;
 @end
@@ -284,7 +287,7 @@ static UIWindow * _Nullable LCPrimaryHostWindowInScene(UIWindowScene * _Nullable
             [cachedGroup isEqualToString:selfSignerGroup];
         if (!hasSelfSignerGroup && selfSignerGroup.length > 0) {
             CFErrorRef entitlementError = NULL;
-            SecTaskRef task = SecTaskCreateFromSelf(NULL);
+            void *task = SecTaskCreateFromSelf(NULL);
             if (task) {
                 CFTypeRef groups = SecTaskCopyValueForEntitlement(
                     task, CFSTR("com.apple.security.application-groups"), &entitlementError
