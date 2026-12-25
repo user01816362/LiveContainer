@@ -63,8 +63,8 @@ enum LCAnisetteDefaults {
     /// but disabled so a user's saved selection never silently pins a dead host.
     /// All enabled servers run Apple's macOS ADI library, so identities must be
     /// keyed per host and provisioned with `clientInfo`/`userAgent` above
-    /// (SideInstaller's CURRENT_MAC_CLIENT_INFO, which Apple accepts; `<macOS;`
-    /// triggers HTTP 503 and older Mac OS X versions trigger -22410/-23782).
+    /// (`Mac OS X;26.6`, which Apple accepts; `<macOS;` triggers HTTP 503 and
+    /// older Mac OS X versions trigger -22410/-23782).
     static let defaultServers: [LCAnisetteServerConfig] = [
         LCAnisetteServerConfig(name: "Mac Anisette 1", url: "https://ani.iloader.app", family: .mac),
         LCAnisetteServerConfig(name: "Mac Anisette 2", url: "https://new.ani.sidestore.io", family: .mac),

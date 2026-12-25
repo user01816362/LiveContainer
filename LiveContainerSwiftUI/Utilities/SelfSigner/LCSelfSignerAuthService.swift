@@ -44,6 +44,23 @@ private final class LCAnisetteCallbackBox: @unchecked Sendable {
     }
 }
 
+private final class LCPhoneCandidateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ids: [String] = []
+
+    func record(_ phoneIDs: [String]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for id in phoneIDs where !ids.contains(id) { ids.append(id) }
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return ids
+    }
+}
+
 actor LCSelfSignerAuthService {
     static let shared = LCSelfSignerAuthService()
 
@@ -177,6 +194,7 @@ actor LCSelfSignerAuthService {
         challengeOverride: (id: String, mode: String)? = nil,
         retryAttempt: Int = 0,
         freshIdentityAttempt: Int = 0,
+        triedPhoneIDs: Set<String> = [],
         twoFactorHandler: @escaping @Sendable (LCTwoFactorPromptKind) async -> LCTwoFactorUserReply
     ) async throws -> (account: LCSignerAccountRecord, session: LCPortalSession) {
         let normalizedAppleID = appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -188,7 +206,12 @@ actor LCSelfSignerAuthService {
             settings: settings,
             forceFreshBlob: freshIdentityAttempt > 0
         )
-        let verificationHandler = Self.makeVerificationHandler(twoFactorHandler, challengeOverride: challengeOverride)
+        let phoneCandidates = LCPhoneCandidateBox()
+        let verificationHandler = Self.makeVerificationHandler(
+            twoFactorHandler,
+            challengeOverride: challengeOverride,
+            phoneCandidates: phoneCandidates
+        )
 
         let authSession: LCPortalAuthSession
         do {
@@ -209,16 +232,39 @@ actor LCSelfSignerAuthService {
                 return try await authenticate(
                     appleID: appleID, password: password, settings: settings,
                     challengeOverride: override, retryAttempt: retryAttempt + 1,
-                    freshIdentityAttempt: freshIdentityAttempt,
+                    freshIdentityAttempt: freshIdentityAttempt, triedPhoneIDs: triedPhoneIDs,
                     twoFactorHandler: twoFactorHandler
                 )
+            }
+            // Apple returns "Verification codes can't be sent to this phone
+            // number at this time" when a code is requested for a stale phone
+            // ID (e.g. "1" on an account whose trusted phone now has ID 2).
+            // Carry Apple's actual ID from a 412 challenge when present, or try
+            // the other trusted phone IDs Apple supplied during this sign-in,
+            // instead of failing on a hardcoded first number.
+            if renewing == nil, retryAttempt < 6, Self.isSMSDeliveryFailure(authError) {
+                var nextTried = triedPhoneIDs
+                if let current = challengeOverride?.id { nextTried.insert(current) }
+                let liveID = Self.parseLiveChallenge(from: authError)?.id
+                let nextID = liveID.map { !nextTried.contains($0) ? $0 : nil }
+                    ?? phoneCandidates.snapshot().first { !nextTried.contains($0) }
+                if let nextID {
+                    return try await authenticate(
+                        appleID: appleID, password: password, settings: settings,
+                        challengeOverride: (id: nextID, mode: challengeOverride?.mode ?? "sms"),
+                        retryAttempt: retryAttempt + 1,
+                        freshIdentityAttempt: freshIdentityAttempt,
+                        triedPhoneIDs: nextTried,
+                        twoFactorHandler: twoFactorHandler
+                    )
+                }
             }
             // Since 2026-12-20 Apple refuses roughly half of freshly provisioned
             // macOS-ADI identities at first sign-in with -29004 ("possible
             // environment mismatch"), while another identity from the same server
             // works. Discard the refused identity and provision up to four fresh
             // identities per server before falling back to another macOS-ADI
-            // server (the SideInstaller 2.7.0 recovery strategy).
+            // server before failing sign-in.
             // A freshly issued GS token can also be refused with "Your session
             // has expired. Please log in. (-1)" when Apple rejected the ADI
             // identity used to mint it. Treat that the same as -29004: discard
@@ -234,6 +280,7 @@ actor LCSelfSignerAuthService {
                         appleID: appleID, password: password, settings: settings,
                         challengeOverride: challengeOverride, retryAttempt: retryAttempt + 1,
                         freshIdentityAttempt: freshIdentityAttempt + 1,
+                        triedPhoneIDs: triedPhoneIDs,
                         twoFactorHandler: twoFactorHandler
                     )
                 }
@@ -245,6 +292,7 @@ actor LCSelfSignerAuthService {
                         appleID: appleID, password: password, settings: retrySettings,
                         challengeOverride: challengeOverride, retryAttempt: retryAttempt + 1,
                         freshIdentityAttempt: 0,
+                        triedPhoneIDs: triedPhoneIDs,
                         twoFactorHandler: twoFactorHandler
                     )
                 }
@@ -653,41 +701,66 @@ actor LCSelfSignerAuthService {
 
     // MARK: - Private Auth Mapping Helpers
 
+    private static func isSMSDeliveryFailure(_ error: Error) -> Bool {
+        if case LCPortalError.tooManyAttempts = error { return true }
+        let text = error.localizedDescription.lowercased()
+        return text.contains("verification codes can") && text.contains("sent to this phone number")
+    }
+
     /// An HTTP 412 body carrying a live phone challenge names the number Apple
-    /// already sent a code to. Extract it so sign-in can ask for that one.
+    /// already sent a code to (e.g. ID 2 for an account whose phone changed).
+    /// Accept the singular `trustedPhoneNumber` or the `trustedPhoneNumbers`
+    /// array without requiring optional challenge fields.
     private static func parseLiveChallenge(from error: Error) -> (id: String, mode: String)? {
-        guard case LCPortalServerError.badServerResponse(_, let payload) = error,
-              let data = payload.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              json["securityCode"] is [String: Any],
-              let phone = json["trustedPhoneNumber"] as? [String: Any],
-              let id = (phone["id"] as? NSNumber)?.stringValue ?? (phone["id"] as? String),
-              !id.isEmpty else {
+        var payload: String?
+        if case LCPortalServerError.badServerResponse(_, let body) = error {
+            payload = body
+        } else if case LCPortalError.tooManyAttempts(let cause) = error {
+            payload = cause
+        }
+        guard let text = payload ?? (error.localizedDescription.contains("{") ? error.localizedDescription : nil),
+              let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        return (id, (json["mode"] as? String) ?? "sms")
+        var id: String?
+        if let phone = json["trustedPhoneNumber"] as? [String: Any] {
+            id = (phone["id"] as? NSNumber)?.stringValue ?? (phone["id"] as? String)
+        }
+        if (id ?? "").isEmpty,
+           let phones = json["trustedPhoneNumbers"] as? [[String: Any]],
+           let first = phones.first {
+            id = (first["id"] as? NSNumber)?.stringValue ?? (first["id"] as? String)
+        }
+        guard let id, !id.isEmpty else { return nil }
+        let mode = (json["mode"] as? String) ?? "sms"
+        return (id, mode)
     }
 
     private static func makeVerificationHandler(
         _ twoFactorHandler: @escaping @Sendable (LCTwoFactorPromptKind) async -> LCTwoFactorUserReply,
-        challengeOverride: (id: String, mode: String)? = nil
+        challengeOverride: (id: String, mode: String)? = nil,
+        phoneCandidates: LCPhoneCandidateBox? = nil
     ) -> LCPortal.VerificationHandler {
         let base: LCPortal.VerificationHandler = { request in
             let promptKind: LCTwoFactorPromptKind
             switch request {
             case .selectDeliveryMethod(_, let phoneNumbers):
+                phoneCandidates?.record(phoneNumbers.map(\.id))
                 promptKind = .chooseMethod(
                     phones: phoneNumbers.map { LCTwoFactorPhoneOption(id: $0.id, number: $0.number) }
                 )
             case .trustedDevice(let error):
                 promptKind = .trustedDeviceCode(errorMessage: error)
             case .sms(let phoneNumbers, let activeID, let error):
+                phoneCandidates?.record(phoneNumbers.map(\.id) + [activeID])
                 promptKind = .smsCode(
                     phones: phoneNumbers.map { LCTwoFactorPhoneOption(id: $0.id, number: $0.number) },
                     activePhoneID: activeID,
                     errorMessage: error
                 )
             case .voice(let phoneNumbers, let activeID, let error):
+                phoneCandidates?.record(phoneNumbers.map(\.id) + [activeID])
                 promptKind = .voiceCode(
                     phones: phoneNumbers.map { LCTwoFactorPhoneOption(id: $0.id, number: $0.number) },
                     activePhoneID: activeID,

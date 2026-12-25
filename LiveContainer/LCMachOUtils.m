@@ -870,7 +870,6 @@ struct code_signature_command {
     uint32_t    datasize;
 };
 
-// from zsign
 struct ui_CS_BlobIndex {
     uint32_t type;                    /* type of entry */
     uint32_t offset;                /* offset of entry */

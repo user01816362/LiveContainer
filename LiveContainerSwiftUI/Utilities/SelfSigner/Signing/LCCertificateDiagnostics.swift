@@ -17,7 +17,7 @@ import Security
 import SideSign
 
 /// Certificate family inferred from the Apple-issued subject Common Name
-/// (same heuristic used by zsign's DetectCertType) and the profile flags.
+/// and the profile flags.
 enum LCCertificateKind: String, Sendable {
     case development = "Development"
     case adHoc = "Ad Hoc Distribution"
