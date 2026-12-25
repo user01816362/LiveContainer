@@ -271,6 +271,42 @@ static UIWindow * _Nullable LCPrimaryHostWindowInScene(UIWindowScene * _Nullable
     static Store staticStore = Unknown;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        // Self-Signer installs LiveContainer with its own app group
+        // (group.com.kdt.livecontainer.<TeamID>) and records a certificate sync
+        // timestamp. Check these before store UTIs and SideStore/AltStore group
+        // heuristics: when SideStore is also installed, appGroupID() can resolve
+        // to the SideStore group and mislabel a Self-Signer installation.
+        NSString *teamId = [LCSharedUtils teamIdentifier];
+        NSString *selfSignerGroup = teamId.length > 0
+            ? [@"group.com.kdt.livecontainer." stringByAppendingString:teamId] : nil;
+        NSString *cachedGroup = [NSUserDefaults.standardUserDefaults stringForKey:@"LCAppGroupID"];
+        BOOL hasSelfSignerGroup = selfSignerGroup.length > 0 &&
+            [cachedGroup isEqualToString:selfSignerGroup];
+        if (!hasSelfSignerGroup && selfSignerGroup.length > 0) {
+            CFErrorRef entitlementError = NULL;
+            SecTaskRef task = SecTaskCreateFromSelf(NULL);
+            if (task) {
+                CFTypeRef groups = SecTaskCopyValueForEntitlement(
+                    task, CFSTR("com.apple.security.application-groups"), &entitlementError
+                );
+                if (entitlementError) {
+                    CFRelease(entitlementError);
+                }
+                if (groups && CFGetTypeID(groups) == CFArrayGetTypeID()) {
+                    hasSelfSignerGroup = [(__bridge NSArray *)groups containsObject:selfSignerGroup];
+                }
+                if (groups) {
+                    CFRelease(groups);
+                }
+                CFRelease(task);
+            }
+        }
+        if (hasSelfSignerGroup ||
+            [NSUserDefaults.standardUserDefaults doubleForKey:@"LCSelfSignerLastCertSyncAt"] > 0) {
+            staticStore = SelfSigner;
+            return;
+        }
+
         // use uttype to accurately detect store
         if ([UTType typeWithIdentifier:[NSString stringWithFormat:@"io.sidestore.Installed.%@", NSBundle.mainBundle.bundleIdentifier]]) {
             staticStore = SideStore;
