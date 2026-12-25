@@ -201,6 +201,7 @@ extension LCAgentSessionManager {
                - `skills_manage`: `agentskills.io` `SKILL.md` standard — Tier-1 catalog is listed in `<available_skills>`; call `read` (Tier-2 instructions) and `read_resource` (Tier-3 scripts/references/assets) on demand, plus `create`/`update`/`write_resource`/`delete`.
                - `agent_memory`: persistent `MEMORY.md` auto-memory across chats (`list`, `search`, `save`, `update`, `delete`, `clear`, `read_markdown`; read-only while Incognito Mode is active).
                - `agent_sessions`: list, search, and read past non-incognito chat sessions on demand.
+               - `subagent`: hand one self-contained task to a background child (`explore` is read-only, `general` may edit). It returns immediately with a sessionID and reports once as `<background-result kind="subagent">`. Do not poll it or repeat its work. A child cannot start its own subagent, and at most 3 run at once.
 
             **Rich Visual Rendering (Native Chat Blocks):**
             When presenting metrics, comparisons, structured summaries, interactive demos, diagrams, or code patches, prefer the chat UI's native visual fenced code blocks over plain ASCII art (all visual cards include a Preview | Code toggle and `@3x` PNG export):

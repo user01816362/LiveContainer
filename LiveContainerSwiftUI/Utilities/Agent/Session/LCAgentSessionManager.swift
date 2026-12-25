@@ -80,6 +80,12 @@ final class LCAgentSessionManager {
 
     // MARK: - Internal Engine State (Non-Observed)
 
+    /// 0 on a chat the user opened. A child session is never shown, so this stays 0
+    /// for the visible thread; the cap is enforced by not giving a child the tool.
+    @ObservationIgnored var subagentDepth: Int = 0
+    @ObservationIgnored var subagentChildren: [String: LCAgentSubagentKind] = [:]
+    @ObservationIgnored var deliveredSubagentResults: Set<UUID> = []
+
     @ObservationIgnored var activeRunTask: Task<Void, Never>? = nil
     @ObservationIgnored var activeRunProjectId: String? = nil
     @ObservationIgnored var activeTurnUserMessageID: UUID? = nil

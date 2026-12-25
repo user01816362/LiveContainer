@@ -44,6 +44,7 @@ extension LCAgentSessionManager {
         if !currentThread.messages.isEmpty {
             persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
         }
+        discardSubagents()
         preIncognitoSessionId = previousThreadId
 
         reviewFindings = []
@@ -79,6 +80,7 @@ extension LCAgentSessionManager {
         clearPendingQuestionsState()
 
         // Wipe ephemeral incognito messages from memory immediately.
+        discardSubagents()
         currentThread.messages = []
         currentThread.fileChanges = []
         currentThread.turnVariantGroups = [:]
@@ -177,6 +179,7 @@ extension LCAgentSessionManager {
         currentTurnIndex = 0
         lastErrorKind = nil
 
+        discardSubagents()
         let targetProjectId = projectId ?? activeProjectId
         if isIncognito {
             currentThread = LCAgentSessionThread(title: "Incognito Chat", projectId: targetProjectId)
@@ -234,6 +237,7 @@ extension LCAgentSessionManager {
         runStartedAt = nil
         currentTurnIndex = 0
 
+        discardSubagents()
         sessionSwitchGeneration &+= 1
         let generation = sessionSwitchGeneration
         let persistence = persistenceActor
@@ -269,6 +273,7 @@ extension LCAgentSessionManager {
                 pendingRegenerationAnchorID = nil
                 resetTransientRunTrackingState()
             }
+            discardSubagents()
         }
         if id == currentThread.id || id == reviewThreadID {
             cancelActiveReview()
@@ -450,6 +455,7 @@ extension LCAgentSessionManager {
         if !isIncognito && !currentThread.messages.isEmpty {
             persistCurrentThread(saveEvenIfEmpty: false, immediate: true)
         }
+        discardSubagents()
 
         cancelActiveReview()
         clearPendingQuestionsState()

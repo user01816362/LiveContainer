@@ -50,7 +50,8 @@ enum LCAgentToolRegistry {
         LCAgentImageGenTool.generateImageToolDefinition,
         LCAgentSkillManager.skillsManageToolDefinition,
         LCAgentMemoryManager.agentMemoryToolDefinition,
-        LCAgentMemoryManager.agentSessionsToolDefinition
+        LCAgentMemoryManager.agentSessionsToolDefinition,
+        LCAgentSubagentTool.definition
     ] + LCStoreAgentToolDecrypt.definitions
       + LCStoreAgentToolDownload.definitions
       + LCAgentSelfConfigTools.toolDefinitions
@@ -238,6 +239,10 @@ enum LCAgentToolRegistry {
                 activeProjectId: activeProjectId,
                 isIncognito: isIncognito
             )
+        case "subagent":
+            return await MainActor.run {
+                LCAgentSubagentTool.execute(args: args, parent: LCAgentSessionManager.shared)
+            }
         case "agent_sessions":
             let activeSessionId = await MainActor.run { LCAgentSessionManager.shared.currentThread.id }
             let sessionsDir = LCPath.agentDataPath.appendingPathComponent("sessions", isDirectory: true)

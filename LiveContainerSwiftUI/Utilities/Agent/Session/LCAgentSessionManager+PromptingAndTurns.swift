@@ -320,6 +320,7 @@ extension LCAgentSessionManager {
     }
 
     func cancelRun() {
+        LCAgentSubagentRunner.cancelChildren(of: currentThread.id)
         activeRunTask?.cancel()
         activeRunTask = nil
         activeRunProjectId = nil
@@ -438,6 +439,57 @@ extension LCAgentSessionManager {
 
         currentThread.updatedAt = Date()
         persistCurrentThread(saveEvenIfEmpty: false)
+        startAgentLoop()
+    }
+
+    func subagentChild(sessionID raw: String) -> LCAgentSubagentKind? {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return subagentChildren[key]
+    }
+
+    func noteSubagentChild(_ sessionID: UUID, kind: LCAgentSubagentKind) {
+        subagentChildren[sessionID.uuidString.lowercased()] = kind
+    }
+
+    /// The visible thread is about to be replaced. Children belong to the thread
+    /// that spawned them, so they are cancelled and then forgotten: a late result
+    /// no longer matches `currentThread.id` and is dropped.
+    func discardSubagents() {
+        LCAgentSubagentRunner.cancelChildren(of: currentThread.id)
+        subagentChildren.removeAll()
+        deliveredSubagentResults.removeAll()
+    }
+
+    /// One report per finished child. Injected as a user message, then the parent
+    /// takes a turn only when it is idle — a running parent picks it up with the
+    /// messages it already re-reads at the start of its next step. A result only
+    /// lands on the thread that spawned it; switching chats drops it rather than
+    /// writing it into the thread now on screen.
+    func deliverSubagentResult(
+        _ result: LCAgentSubagentResult,
+        description: String,
+        parentSessionID: UUID
+    ) {
+        guard currentThread.id == parentSessionID else { return }
+        guard deliveredSubagentResults.insert(result.sessionID).inserted else { return }
+        guard result.sessionID != currentThread.id else { return }
+        guard subagentChildren[result.sessionID.uuidString.lowercased()] != nil else { return }
+
+        currentThread.messages.append(
+            LCAgentMessage(
+                role: .user,
+                blocks: [.text(LCAgentSubagentTool.backgroundResult(
+                    sessionID: result.sessionID,
+                    state: result.state,
+                    description: description,
+                    body: result.text
+                ))]
+            )
+        )
+        currentThread.updatedAt = Date()
+        persistCurrentThread(saveEvenIfEmpty: true)
+
+        guard !isRunning else { return }
         startAgentLoop()
     }
 

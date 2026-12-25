@@ -36,6 +36,7 @@ enum LCAgentToolMetadata {
         "skills_manage": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
         "agent_memory": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
         "agent_sessions": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
+        "subagent": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
         "lc_file_manager": Classification(executionMode: .serialMutating, group: .core, deferLoading: false),
         "list_installed_apps": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
         "app_get_details": Classification(executionMode: .parallelReadOnly, group: .core, deferLoading: false),
