@@ -91,7 +91,8 @@ actor LCSelfSignerAuthService {
 
     func fetchAnisetteData(
         settings: LCSelfSignerSettings,
-        forceFreshBlob: Bool = false
+        forceFreshBlob: Bool = false,
+        keepExistingIdentity: Bool = false
     ) async throws -> (data: LCAnisetteData, sourceLabel: String, serverURL: String?) {
         let deviceUUID = LCSelfSignerKeychain.loadOrCreateAnisetteDeviceUUID()
 
@@ -102,7 +103,8 @@ actor LCSelfSignerAuthService {
                 result = try await fetchFromRemotePool(
                     settings: settings,
                     deviceUUID: deviceUUID,
-                    forceFreshBlob: forceFreshBlob
+                    forceFreshBlob: forceFreshBlob,
+                    keepExistingIdentity: keepExistingIdentity
                 )
             } catch let remoteError {
                 do {
@@ -120,7 +122,8 @@ actor LCSelfSignerAuthService {
             result = try await fetchFromRemotePool(
                 settings: settings,
                 deviceUUID: deviceUUID,
-                forceFreshBlob: forceFreshBlob
+                forceFreshBlob: forceFreshBlob,
+                keepExistingIdentity: keepExistingIdentity
             )
 
         case .odaFirst:
@@ -131,7 +134,8 @@ actor LCSelfSignerAuthService {
                     result = try await fetchFromRemotePool(
                         settings: settings,
                         deviceUUID: deviceUUID,
-                        forceFreshBlob: forceFreshBlob
+                        forceFreshBlob: forceFreshBlob,
+                        keepExistingIdentity: keepExistingIdentity
                     )
                 } catch let remoteError {
                     let odaMsg = LCSelfSignerKeychain.scrubSensitiveTokens(odaError.localizedDescription)
@@ -204,7 +208,8 @@ actor LCSelfSignerAuthService {
 
         let anisette = try await fetchAnisetteData(
             settings: settings,
-            forceFreshBlob: freshIdentityAttempt > 0
+            forceFreshBlob: freshIdentityAttempt > 0,
+            keepExistingIdentity: renewing != nil
         )
         let phoneCandidates = LCPhoneCandidateBox()
         let verificationHandler = Self.makeVerificationHandler(
@@ -265,12 +270,12 @@ actor LCSelfSignerAuthService {
             // works. Discard the refused identity and provision up to four fresh
             // identities per server before falling back to another macOS-ADI
             // server before failing sign-in.
-            // A freshly issued GS token can also be refused with "Your session
-            // has expired. Please log in. (-1)" when Apple rejected the ADI
-            // identity used to mint it. Treat that the same as -29004: discard
-            // the refused identity and provision another.
+            // "Your session has expired" is not one of those codes. It means the
+            // token was rejected, and the identity that minted it is still the
+            // right one. Replacing it makes Apple check the password against an
+            // unbound identity and answer -20970, so a renewal keeps its blob.
             if renewing == nil && retryAttempt < 7 &&
-                (Self.isAnisetteEnvironmentMismatch(authError) || Self.isPortalExpiry(authError)) {
+                Self.isAnisetteEnvironmentMismatch(authError) {
                 if freshIdentityAttempt < 3,
                    let serverURL = anisette.serverURL,
                    let host = Self.normalizedServerURL(from: serverURL)?.host?.lowercased() {
@@ -432,6 +437,20 @@ actor LCSelfSignerAuthService {
               !password.isEmpty else {
             throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
         }
+        // The token is bound to the identity that minted it. Pin renewal to the
+        // server that holds that identity so the password is replayed with it,
+        // not with a blob provisioned by whichever server answers first.
+        var renewalSettings = settings
+        if renewalSettings.preferredAnisetteServerURL?.isEmpty != false,
+           let bound = settings.lastWorkingAnisetteURL, !bound.isEmpty {
+            renewalSettings.preferredAnisetteServerURL = bound
+        }
+        // A renewal must not fall through to On-Device Anisette. That path
+        // provisions a different identity, and the password would then be
+        // checked against one Apple never bound to the account.
+        if renewalSettings.anisetteStrategy != .remoteOnly {
+            renewalSettings.anisetteStrategy = .remoteOnly
+        }
         if let newer = LCSelfSignerKeychain.loadSessionData(accountID: accountID), newer != rawSessionData,
            let refreshed = try? JSONDecoder().decode(LCPortalSession.self, from: newer),
            refreshed.dsid == storedSession.dsid, refreshed.isValid {
@@ -442,7 +461,7 @@ actor LCSelfSignerAuthService {
         }
         do {
             let result = try await authenticate(
-                appleID: resolvedAppleID, password: password, settings: settings,
+                appleID: resolvedAppleID, password: password, settings: renewalSettings,
                 renewing: (accountID, rawSessionData),
                 twoFactorHandler: { _ in .cancel }
             )
@@ -543,15 +562,21 @@ actor LCSelfSignerAuthService {
             return []
         }
         if let match = LCAnisetteDefaults.defaultServers.first(where: {
-            $0.isEnabled && $0.url.caseInsensitiveCompare(url.absoluteString) == .orderedSame
+            $0.url.caseInsensitiveCompare(url.absoluteString) == .orderedSame
         }) {
             return [match]
         }
-        guard let customURL = Self.normalizedServerURL(from: settings.customAnisetteURL) else {
-            return []
+        if let customURL = Self.normalizedServerURL(from: settings.customAnisetteURL),
+           customURL.absoluteString.caseInsensitiveCompare(url.absoluteString) == .orderedSame {
+            let hostLabel = customURL.host(percentEncoded: false) ?? customURL.absoluteString
+            return [LCAnisetteServerConfig(name: "Selected (\(hostLabel))", url: customURL.absoluteString, family: .custom, isEnabled: true)]
         }
-        let hostLabel = customURL.host(percentEncoded: false) ?? customURL.absoluteString
-        return [LCAnisetteServerConfig(name: "Selected (\(hostLabel))", url: customURL.absoluteString, family: .custom, isEnabled: true)]
+        // A renewal pins the server that minted the session even when it is no
+        // longer in the enabled list. Returning nothing here would make
+        // fetchFromRemotePool walk every other server and provision a new
+        // identity, so the bound server is used on its own instead.
+        let hostLabel = url.host(percentEncoded: false) ?? url.absoluteString
+        return [LCAnisetteServerConfig(name: "Bound (\(hostLabel))", url: url.absoluteString, family: .custom, isEnabled: true)]
     }
 
     private static func alternateServerURL(to failedURL: String?) -> URL? {
@@ -567,7 +592,8 @@ actor LCSelfSignerAuthService {
     private func fetchFromRemotePool(
         settings: LCSelfSignerSettings,
         deviceUUID: UUID,
-        forceFreshBlob: Bool
+        forceFreshBlob: Bool,
+        keepExistingIdentity: Bool = false
     ) async throws -> (data: LCAnisetteData, sourceLabel: String, serverURL: String?) {
         let pinned = buildPinnedServerOrder(settings: settings)
         let servers = pinned.isEmpty ? buildRemoteServerOrder(settings: settings) : pinned
@@ -607,9 +633,21 @@ actor LCSelfSignerAuthService {
                 }
                 return (result.data, server.name, serverURL.absoluteString)
             } catch {
+                // A session-expiry answer means Apple rejected the token, not the
+                // identity. The saved blob is still the one that minted it, so
+                // keep it: provisioning a new one here makes the next sign-in
+                // present a correct password under an identity Apple never bound
+                // to the account, which it refuses as -20970.
+                if Self.isPortalExpiry(error) {
+                    lastError = error
+                    continue
+                }
                 // Stale or cross-library blob: drop this host's identity and
                 // provision one fresh identity through the server's WebSocket.
-                if existingBlob != nil {
+                // A renewal never does this. Its blob is the one the session was
+                // minted with, and replacing it is what makes Apple reject the
+                // correct password as -20970.
+                if existingBlob != nil && !keepExistingIdentity {
                     LCSelfSignerKeychain.clearADIBlob(host: host)
                     LCSelfSignerKeychain.clearADIBlob(family: server.family)
                     anisetteManager.clearCache()
