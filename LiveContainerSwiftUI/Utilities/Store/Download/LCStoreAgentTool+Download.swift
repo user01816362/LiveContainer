@@ -146,7 +146,7 @@ enum LCStoreAgentToolDownload {
         if let appleError = error as? AppleAuthError {
             return "The App Store request failed (code \(appleError.code)). Check the separate Store session and try again."
         }
-        if let decryptError = error as? LCFairPlayError {
+        if let decryptError = error as? LCStoreDecryptLocalizedError {
             return decryptError.localizedMessage
         }
         return error.localizedDescription

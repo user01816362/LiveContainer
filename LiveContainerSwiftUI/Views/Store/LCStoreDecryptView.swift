@@ -11,7 +11,7 @@ final class LCStoreDecryptController: ObservableObject {
     @Published var busy = false
     @Published var fraction: Double = 0
     @Published var stage: LCStoreDecryptStage = .extracting
-    @Published var errorText: String?
+    @Published var failure: LCStoreDecryptFailure?
     @Published var result: LCStoreDecryptResult?
     @Published var redact = true
     @Published var selectedIPA: URL?
@@ -27,7 +27,7 @@ final class LCStoreDecryptController: ObservableObject {
         selectedIPA = url
         ownsSelectedIPA = importedCopy
         result = nil
-        errorText = nil
+        failure = nil
         fraction = 0
     }
 
@@ -40,14 +40,18 @@ final class LCStoreDecryptController: ObservableObject {
 
     func decrypt() {
         guard let source = selectedIPA else {
-            errorText = "lc.store.decrypt.error.noIPA".loc
+            failure = LCStoreDecryptFailure(
+                title: "lc.store.decrypt.failure.genericTitle".loc,
+                reason: "lc.store.decrypt.error.noIPA".loc,
+                advice: nil, isCertain: true, technicalDetail: nil
+            )
             return
         }
         guard !busy else { return }
         busy = true
         fraction = 0
         stage = .extracting
-        errorText = nil
+        failure = nil
         result = nil
 
         let output = LCStoreDecryptService.outputURL(
@@ -78,10 +82,18 @@ final class LCStoreDecryptController: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
-                    controller.errorText = error is CancellationError ? nil : controller.localized(error)
+                    if error is CancellationError {
+                        controller.cleanupSelectedImport()
+                    } else {
+                        controller.failure = (error as? LCStoreDecryptLocalizedError)?.structuredFailure
+                            ?? LCStoreDecryptFailure(
+                                title: "lc.store.decrypt.failure.genericTitle".loc,
+                                reason: error.localizedDescription,
+                                advice: nil, isCertain: true, technicalDetail: nil
+                            )
+                    }
                     controller.busy = false
                     controller.decryptTask = nil
-                    if error is CancellationError { controller.cleanupSelectedImport() }
                 }
             }
         }
@@ -90,11 +102,6 @@ final class LCStoreDecryptController: ObservableObject {
     func cancel() {
         decryptTask?.cancel()
     }
-
-    private func localized(_ error: Error) -> String {
-        if let failure = error as? LCFairPlayError { return failure.localizedMessage }
-        return error.localizedDescription
-    }
 }
 
 struct LCStoreDecryptView: View {
@@ -102,6 +109,7 @@ struct LCStoreDecryptView: View {
     let initialIPA: URL?
     @StateObject private var controller = LCStoreDecryptController()
     @State private var showingIPAImporter = false
+    @State private var environmentReport = ""
 
     var body: some View {
         Group {
@@ -127,6 +135,12 @@ struct LCStoreDecryptView: View {
                 Text("lc.store.decrypt.appGroupHint".loc)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                DisclosureGroup("lc.store.decrypt.environment".loc) {
+                    Text(environmentReport)
+                        .font(.caption2.monospaced())
+                        .textSelection(.enabled)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section {
@@ -148,10 +162,27 @@ struct LCStoreDecryptView: View {
                         .foregroundStyle(.secondary)
                     Button("lc.store.cancel".loc, role: .cancel) { controller.cancel() }
                 }
-                if let error = controller.errorText {
-                    Text(error)
-                        .foregroundStyle(.red)
-                        .font(.caption)
+            }
+
+            if let failure = controller.failure {
+                Section("lc.store.decrypt.failure.title".loc) {
+                    Text(failure.title).font(.headline)
+                    Text(failure.reason).font(.caption)
+                    if let advice = failure.advice {
+                        Text(advice).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !failure.isCertain {
+                        Text("lc.store.decrypt.failure.uncertain".loc)
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    if let detail = failure.technicalDetail, !detail.isEmpty {
+                        DisclosureGroup("lc.store.decrypt.failure.details".loc) {
+                            Text(detail)
+                                .font(.caption2.monospaced())
+                                .textSelection(.enabled)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
 
@@ -186,6 +217,7 @@ struct LCStoreDecryptView: View {
             showingIPAImporter = false
         }
         .onAppear {
+            environmentReport = LCSystemFairPlayEnvironment.describe()
             if controller.selectedIPA == nil, let initialIPA {
                 controller.selectIPA(initialIPA, importedCopy: false)
             }

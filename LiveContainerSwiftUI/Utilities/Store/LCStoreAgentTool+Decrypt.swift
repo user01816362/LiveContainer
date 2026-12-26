@@ -77,7 +77,7 @@ enum LCStoreAgentToolDecrypt {
     }
 
     private static func localized(_ error: Error) -> String {
-        if let failure = error as? LCFairPlayError { return failure.localizedMessage }
+        if let failure = error as? LCStoreDecryptLocalizedError { return failure.localizedMessage }
         return error.localizedDescription
     }
 

@@ -1,5 +1,13 @@
 import Foundation
 
+// Standalone-check stand-in for String.loc in Utilities/Shared.swift.
+extension String {
+    var loc: String { self }
+    func localizeWithFormat(_ arguments: CVarArg...) -> String {
+        String(format: self, arguments)
+    }
+}
+
 @main
 enum LCFairPlayMachOChecks {
     static func main() throws {
@@ -15,7 +23,20 @@ enum LCFairPlayMachOChecks {
         try checkFatMachO(in: directory, wide: true)
         print("PASS FAT64 Mach-O")
         try checkInvalidFatOffset(in: directory)
-        print("PASS Mach-O inspection: thin, FAT32, FAT64, cryptid clearing and invalid-range rejection")
+        checkFailureMapping()
+        print("PASS Mach-O inspection: thin, FAT32, FAT64, cryptid clearing, invalid-range rejection, structured failures")
+    }
+
+    private static func checkFailureMapping() {
+        let denied = LCFairPlayError.systemFairPlayRejected(systemError: EPERM, pagesRead: 0, pagesTotal: 8)
+        precondition(denied.localizedMessage.contains("EPERM 0 8"))
+        precondition(denied.failure().isCertain == false)
+        precondition(denied.failure().advice != nil)
+        precondition(LCFairPlayError.systemFairPlayNoContext.failure().isCertain == false)
+        precondition(LCFairPlayError.noWritableGroup.failure().isCertain == true)
+        let wrapped = LCStoreDecryptDiagnosticError(underlying: denied, detail: "entry=raw syscall 489")
+        precondition(wrapped.localizedMessage == denied.localizedMessage)
+        precondition(wrapped.structuredFailure.technicalDetail == "entry=raw syscall 489")
     }
 
     private static func checkThinMachO(in directory: URL) throws {
@@ -23,6 +44,7 @@ enum LCFairPlayMachOChecks {
         try makeThinMachO().write(to: url)
         let slices = try LCFairPlayMachO.encryptedSlices(at: url)
         precondition(slices.count == 1 && slices[0].base == 0)
+        precondition(slices[0].length == makeThinMachO().count)
         precondition(slices[0].offset == 0x4000 && slices[0].size == 0x4000)
         precondition(slices[0].cpu == 0x0100_000c && slices[0].cryptID == 48)
 
@@ -61,6 +83,7 @@ enum LCFairPlayMachOChecks {
 
         let slices = try LCFairPlayMachO.encryptedSlices(at: url)
         precondition(slices.count == 1 && slices[0].base == base)
+        precondition(slices[0].length == thin.count)
         precondition(slices[0].offset == 0x4000 && slices[0].size == 0x4000)
         precondition(slices[0].cryptID == base + 48)
     }

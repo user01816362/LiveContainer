@@ -1,6 +1,9 @@
 //  LCStoreDecryptService.swift
 //  LiveContainerSwiftUI
+//
 //  Safe archive staging and post-processing around iOS system FairPlay.
+//  Staging uses probed shared App Group containers; each candidate group is
+//  retried on a system FairPlay denial before giving up.
 
 import Foundation
 
@@ -112,159 +115,201 @@ enum LCStoreDecryptService {
             throw LCFairPlayError.badSize
         }
 
-        let work = try LCSystemFairPlayEnvironment.makeStagingDirectory()
+        let groups = LCSystemFairPlayEnvironment.writableGroups()
+        guard !groups.isEmpty else { throw LCFairPlayError.noWritableGroup }
+        var tried = Set<String>()
+        var lastFailure = LCFairPlayError.noWritableGroup
+        var lastDetail = ""
+
+        for _ in 0..<groups.count {
+            do {
+                let staging = try LCSystemFairPlayEnvironment.makeStagingDirectory(excluding: tried)
+                tried.insert(staging.group)
+                return try await run(
+                    staging: staging,
+                    source: source,
+                    destination: destination,
+                    options: options,
+                    onStage: onStage
+                )
+            } catch let diagnostic as LCStoreDecryptDiagnosticError {
+                lastFailure = diagnostic.underlying
+                lastDetail = diagnostic.detail
+                switch diagnostic.underlying {
+                case .systemFairPlayRejected, .systemFairPlayNoContext:
+                    continue
+                default:
+                    throw diagnostic
+                }
+            } catch let error as LCFairPlayError {
+                lastFailure = error
+                if case .appGroupUnavailable = error { continue }
+                throw error
+            }
+        }
+        throw LCStoreDecryptDiagnosticError(underlying: lastFailure, detail: lastDetail)
+    }
+
+    private static func run(
+        staging: LCSystemFairPlayStaging,
+        source: URL,
+        destination: URL,
+        options: LCStoreDecryptOptions,
+        onStage: @escaping @Sendable (Double, LCStoreDecryptStage) -> Void
+    ) async throws -> LCStoreDecryptResult {
+        let work = staging.url
+        let fm = FileManager.default
         defer { try? fm.removeItem(at: work) }
         let extracted = work.appendingPathComponent("extracted", isDirectory: true)
         try fm.createDirectory(at: extracted, withIntermediateDirectories: true)
-        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: extracted.path)
         let result = work.appendingPathComponent("result.ipa")
+        let collector = LCSystemFairPlayDiagnosticCollector()
+        collector.append("entry=\(staging.resolvedSymbol) group=\(staging.group) source=\(staging.source)")
+        collector.append("environment:\n\(LCSystemFairPlayEnvironment.describe())")
 
-        onStage(0.05, .extracting)
-        let extractionProgress = LCStoreArchiveProgress()
-        let extractionMonitor = Task.detached {
-            while !Task.isCancelled {
-                let rawFraction = extractionProgress.value.fractionCompleted
-                let fraction = rawFraction.isFinite ? min(1, max(0, rawFraction)) : 0
-                onStage(0.05 + fraction * 0.2, .extracting)
-                try? await Task.sleep(for: .milliseconds(120))
+        do {
+            onStage(0.05, .extracting)
+            let extractionProgress = LCStoreArchiveProgress()
+            let extractionMonitor = Task.detached {
+                while !Task.isCancelled {
+                    let rawFraction = extractionProgress.value.fractionCompleted
+                    let fraction = rawFraction.isFinite ? min(1, max(0, rawFraction)) : 0
+                    onStage(0.05 + fraction * 0.2, .extracting)
+                    try? await Task.sleep(for: .milliseconds(120))
+                }
             }
-        }
-        let extractError = await withTaskCancellationHandler {
-            LCExtractArchiveAtPathWithLimits(
-                source.path,
-                extracted.path,
-                [.skipUnsafeLinks, .stripLeadingSlashes, .normalizePermissions, .rejectDuplicatePaths],
-                maxArchiveExpandedBytes,
-                maxArchiveEntries,
-                extractionProgress.value
-            )
-        } onCancel: {
-            extractionProgress.cancel()
-        }
-        extractionMonitor.cancel()
-        await extractionMonitor.value
-        try Task.checkCancellation()
-        if let extractError {
-            if extractError == "Archive contains duplicate entry paths." {
-                throw LCFairPlayError.duplicatePath
+            let extractError = await withTaskCancellationHandler {
+                LCExtractArchiveAtPathWithLimits(
+                    source.path,
+                    extracted.path,
+                    [.skipUnsafeLinks, .stripLeadingSlashes, .normalizePermissions, .rejectDuplicatePaths],
+                    maxArchiveExpandedBytes,
+                    maxArchiveEntries,
+                    extractionProgress.value
+                )
+            } onCancel: {
+                extractionProgress.cancel()
             }
-            throw LCFairPlayError.extractionFailed(extractError)
-        }
-        try protectTree(at: extracted)
-        try Task.checkCancellation()
-
-        let relativePaths = try safeRelativePaths(in: extracted)
-        guard relativePaths.contains(where: { $0.hasPrefix("Payload/") && $0.contains(".app/") }) else {
-            throw LCFairPlayError.missingExecutable
-        }
-        let info = bundleInfo(in: extracted, relativePaths: relativePaths)
-
-        let binaries = try encryptedBinaries(relativePaths: relativePaths, extracted: extracted)
-        guard !binaries.isEmpty else { throw LCFairPlayError.noEncryptedSlice }
-        try replicateSinf(for: binaries, relativePaths: relativePaths, extracted: extracted)
-
-        onStage(0.25, .decrypting)
-        var changed = 0
-        let totalSlices = binaries.reduce(0) { $0 + $1.slices.count }
-        let cancellation = LCSystemFairPlayCancellation()
-        for binary in binaries {
+            extractionMonitor.cancel()
+            await extractionMonitor.value
             try Task.checkCancellation()
-            let handle = try FileHandle(forUpdating: binary.url)
-            defer { try? handle.close() }
-            let attributes = try fm.attributesOfItem(atPath: binary.url.path)
-            let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
-            let file = LCMachOFile(handle: handle, count: size)
-            for slice in binary.slices {
+            if let extractError {
+                if extractError == "Archive contains duplicate entry paths." {
+                    throw LCFairPlayError.duplicatePath
+                }
+                throw LCFairPlayError.extractionFailed(extractError)
+            }
+
+            let relativePaths = try safeRelativePaths(in: extracted)
+            guard relativePaths.contains(where: { $0.hasPrefix("Payload/") && $0.contains(".app/") }) else {
+                throw LCFairPlayError.missingExecutable
+            }
+            let info = bundleInfo(in: extracted, relativePaths: relativePaths)
+
+            let binaries = try encryptedBinaries(relativePaths: relativePaths, extracted: extracted)
+            guard !binaries.isEmpty else { throw LCFairPlayError.noEncryptedSlice }
+            try replicateSinf(for: binaries, relativePaths: relativePaths, extracted: extracted)
+
+            onStage(0.25, .decrypting)
+            var changed = 0
+            let totalSlices = binaries.reduce(0) { $0 + $1.slices.count }
+            let cancellation = LCSystemFairPlayCancellation()
+            var sliceIndex = 0
+            for binary in binaries {
                 try Task.checkCancellation()
-                let completedSlices = changed
-                try await LCSystemFairPlayRangeDecryptor.decrypt(
-                    fileURL: binary.url,
-                    slice: slice,
-                    cancellation: cancellation,
-                    onProgress: { fraction in
+                for slice in binary.slices {
+                    try Task.checkCancellation()
+                    let completedSlices = changed
+                    sliceIndex += 1
+                    let scratch = work.appendingPathComponent("slice-\(sliceIndex).fpdec")
+                    defer { try? fm.removeItem(at: scratch) }
+                    collector.append("binary=\(binary.relativePath) slice=\(slice.base) size=\(slice.size)")
+                    try await LCSystemFairPlayRangeDecryptor.decrypt(
+                        sourceURL: binary.url,
+                        scratchURL: scratch,
+                        slice: slice,
+                        cancellation: cancellation,
+                        collector: collector
+                    ) { fraction in
                         let aggregate = (Double(completedSlices) + fraction) / Double(max(1, totalSlices))
                         onStage(0.25 + aggregate * 0.4, .decrypting)
                     }
-                )
-                try Task.checkCancellation()
-                try LCFairPlayMachO.clearCryptID(file, for: slice)
-                changed += 1
+                    _ = try fm.replaceItemAt(binary.url, withItemAt: scratch)
+                    changed += 1
+                }
             }
-        }
-        guard changed > 0 else { throw LCFairPlayError.noEncryptedSlice }
+            guard changed > 0 else { throw LCFairPlayError.noEncryptedSlice }
 
-        for path in relativePaths where path.hasPrefix("Payload/") {
-            guard let url = safeStagedURL(path, in: extracted),
-                  isRegularFile(at: url, relativeTo: extracted) else { continue }
-            if try LCFairPlayMachO.containsEncryptedSlices(at: url) {
-                throw LCFairPlayError.incompleteDecryption
+            for path in relativePaths where path.hasPrefix("Payload/") {
+                guard let url = safeStagedURL(path, in: extracted),
+                      isRegularFile(at: url, relativeTo: extracted) else { continue }
+                if try LCFairPlayMachO.containsEncryptedSlices(at: url) {
+                    throw LCFairPlayError.incompleteDecryption
+                }
             }
-        }
 
-        if options.redactAccountData {
-            onStage(0.7, .redacting)
+            if options.redactAccountData {
+                onStage(0.7, .redacting)
+                do {
+                    try redactAccountData(in: extracted, relativePaths: relativePaths)
+                } catch {
+                    throw LCFairPlayError.redactionFailed
+                }
+            }
+
+            onStage(0.85, .rebuilding)
+            // Redaction removes SC_Info trees, so re-enumerate before sizing.
+            let archivePaths = try safeRelativePaths(in: extracted)
+            let zipProgress = LCStoreArchiveProgress(
+                totalUnitCount: try archiveByteCount(in: extracted, paths: archivePaths)
+            )
+            let zipMonitor = Task.detached {
+                while !Task.isCancelled {
+                    let rawFraction = zipProgress.value.fractionCompleted
+                    let fraction = rawFraction.isFinite ? min(1, max(0, rawFraction)) : 0
+                    onStage(0.85 + fraction * 0.14, .rebuilding)
+                    try? await Task.sleep(for: .milliseconds(120))
+                }
+            }
+            let zipError = await withTaskCancellationHandler {
+                LCCreateZipArchiveWithProgress(result.path, [
+                    ["sourcePath": extracted.path, "archivePrefix": ""]
+                ], zipProgress.value)
+            } onCancel: {
+                zipProgress.cancel()
+            }
+            zipMonitor.cancel()
+            await zipMonitor.value
+            try Task.checkCancellation()
+            if let zipError { throw LCFairPlayError.archiveFailed(zipError) }
+
+            let parent = destination.deletingLastPathComponent()
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            try fm.moveItem(at: result, to: destination)
             do {
-                try redactAccountData(in: extracted, relativePaths: relativePaths)
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                var output = destination
+                try output.setResourceValues(values)
             } catch {
-                throw LCFairPlayError.redactionFailed
+                try? fm.removeItem(at: destination)
+                throw error
             }
-        }
-
-        onStage(0.85, .rebuilding)
-        // Redaction removes SC_Info trees, so the path snapshot taken before
-        // decryption is stale here. Re-enumerate the staged tree before sizing
-        // the archive to avoid statting files that no longer exist.
-        let archivePaths = try safeRelativePaths(in: extracted)
-        let zipProgress = LCStoreArchiveProgress(
-            totalUnitCount: try archiveByteCount(in: extracted, paths: archivePaths)
-        )
-        let zipMonitor = Task.detached {
-            while !Task.isCancelled {
-                let rawFraction = zipProgress.value.fractionCompleted
-                let fraction = rawFraction.isFinite ? min(1, max(0, rawFraction)) : 0
-                onStage(0.85 + fraction * 0.14, .rebuilding)
-                try? await Task.sleep(for: .milliseconds(120))
-            }
-        }
-        let zipError = await withTaskCancellationHandler {
-            LCCreateZipArchiveWithProgress(result.path, [
-                ["sourcePath": extracted.path, "archivePrefix": ""]
-            ], zipProgress.value)
-        } onCancel: {
-            zipProgress.cancel()
-        }
-        zipMonitor.cancel()
-        await zipMonitor.value
-        try Task.checkCancellation()
-        if let zipError { throw LCFairPlayError.archiveFailed(zipError) }
-
-        let parent = destination.deletingLastPathComponent()
-        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: parent.path)
-        var parentValues = URLResourceValues()
-        parentValues.isExcludedFromBackup = true
-        var protectedParent = parent
-        try protectedParent.setResourceValues(parentValues)
-        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: result.path)
-        try fm.moveItem(at: result, to: destination)
-        do {
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            var output = destination
-            try output.setResourceValues(values)
+            onStage(1, .complete)
+            return LCStoreDecryptResult(
+                outputURL: destination,
+                decryptedSliceCount: changed,
+                redacted: options.redactAccountData,
+                bundleIdentifier: info?.bundleIdentifier,
+                displayName: info?.displayName,
+                version: info?.version
+            )
         } catch {
-            try? fm.removeItem(at: destination)
+            if let failure = error as? LCFairPlayError {
+                throw LCStoreDecryptDiagnosticError(underlying: failure, detail: collector.text())
+            }
             throw error
         }
-        onStage(1, .complete)
-        return LCStoreDecryptResult(
-            outputURL: destination,
-            decryptedSliceCount: changed,
-            redacted: options.redactAccountData,
-            bundleIdentifier: info?.bundleIdentifier,
-            displayName: info?.displayName,
-            version: info?.version
-        )
     }
 
     // MARK: - System FairPlay inputs
@@ -313,7 +358,6 @@ enum LCStoreDecryptService {
             ) else {
                 throw LCFairPlayError.missingLicense
             }
-
             for relative in license.replicationPaths {
                 try copySinf(license.source, to: relative, extracted: extracted)
             }
@@ -356,11 +400,18 @@ enum LCStoreDecryptService {
            data.count <= maxMetadataBytes,
            let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
            let sourcePaths = plist["SinfPaths"] as? [String] {
-            for rawPath in sourcePaths {
-                guard let candidate = resolveBundlePath(rawPath, bundle: bundle),
-                      candidate.lowercased().hasSuffix(".sinf"), paths.contains(candidate),
-                      let url = safeStagedURL(candidate, in: extracted),
-                      isRegularFile(at: url, relativeTo: extracted) else { continue }
+            let resolved = sourcePaths.compactMap { resolveBundlePath($0, bundle: bundle) }
+                .filter { $0.lowercased().hasSuffix(".sinf") && paths.contains($0) }
+            // Prefer the SINF matching CFBundleExecutable, then the first valid entry.
+            let infoPath = bundle + "/Info.plist"
+            let preferredName = (try? Data(contentsOf: extracted.appendingPathComponent(infoPath)))
+                .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
+                .flatMap { $0["CFBundleExecutable"] as? String }
+                .map { $0 + ".sinf" }
+            let chosen = resolved.first { preferredName != nil && $0.hasSuffix("/" + preferredName!) }
+                ?? resolved.first
+            if let chosen, let url = safeStagedURL(chosen, in: extracted),
+               isRegularFile(at: url, relativeTo: extracted) {
                 let replicationPaths = (plist["SinfReplicationPaths"] as? [String] ?? []).compactMap {
                     resolveBundlePath($0, bundle: bundle)
                 }.filter { $0.lowercased().hasSuffix(".sinf") }
@@ -400,12 +451,17 @@ enum LCStoreDecryptService {
             guard isRegularFile(at: destination, relativeTo: extracted) else {
                 throw LCFairPlayError.unsafePath
             }
+            // Replace a stale shipped SINF so fairplayd reads the primary license
+            // at the exact <dir>/SC_Info/<binary>.sinf path it resolves by path.
+            if try Data(contentsOf: source) != Data(contentsOf: destination) {
+                try fm.removeItem(at: destination)
+                try fm.copyItem(at: source, to: destination)
+            }
             return
         }
         try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard safeStagedURL(relativePath, in: extracted) != nil else { throw LCFairPlayError.unsafePath }
         try fm.copyItem(at: source, to: destination)
-        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: destination.path)
     }
 
     private static func enclosingAppPaths(for path: String) -> [String] {
@@ -548,7 +604,6 @@ enum LCStoreDecryptService {
                 fromPropertyList: redacted, format: format, options: 0
             )
             try clear.write(to: url, options: .atomic)
-            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
         }
     }
 
@@ -566,20 +621,5 @@ enum LCStoreDecryptService {
             return array.map(redactPropertyList)
         }
         return value
-    }
-
-    private static func protectTree(at root: URL) throws {
-        let fm = FileManager.default
-        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: root.path)
-        guard let enumerator = fm.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
-        ) else { return }
-        for case let url as URL in enumerator {
-            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
-            guard values.isSymbolicLink != true,
-                  values.isRegularFile == true || values.isDirectory == true else { continue }
-            try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
-        }
     }
 }

@@ -44,21 +44,33 @@ Account's region or purchase rights.
 5. The encrypted original is retained in `Documents/StoreDownloads/`. After
    validation, LiveContainer attempts iOS system FairPlay processing and only
    publishes a separate redacted IPA if every encrypted page is verified as
-   changed. This path requires the Apple Account that owns the app to be
+   plaintext. This path requires the Apple Account that owns the app to be
    authorized in system Settings → Apple Account → Media & Purchases; the
-   in-app Store session does not sign in to that system service. The installed
-   profile must grant an App Group so LiveContainer can create its protected
-   temporary staging directory. A physical-device attempt reached the system
-   remap and was denied after staging succeeded. The first build discarded the
-   OS error; the updated flow reports errno and page counts. EPERM/EACCES do not
-   reveal the exact cause. Possible causes include a mismatch between the
-   download account and system Media & Purchases authorization, an app owned by
-   another account or through Family Sharing, or missing device-side license
-   context, or iOS policy preventing the FairPlay service from reading the
-   staged license path. Check whether the app was installed and opened on this
-   device, but do not present that as a guaranteed fix. The encrypted original
-   remains available for retry. Do not report any one cause as confirmed or ask
-   the user to share account identifiers.
+   in-app Store session does not sign in to that system service. `fairplayd`
+   resolves `<dir>/SC_Info/<name>.sinf` by path against the device's FairPlay
+   keybag and refuses paths in app data containers (`Documents`/`Library`/`tmp`).
+   `LCSystemFairPlayEnvironment` resolves App Groups from
+   `Info.plist FairPlayAppGroup`, effective signed entitlements and
+   `embedded.mobileprovision`, probes each group for writability, and retries
+   staging in the next group on a system denial. App Groups are team-scoped;
+   AltStore or free personal-team re-signing drops them.
+   The C core uses `mremap_encrypted` (syscall 489, `cryptid=2`,
+   `PROT_READ | MAP_PRIVATE`) with `O_RDONLY`, aligned mapping geometry,
+   `F_ADDFILESIGS_RETURN` and guarded `PROT_EXEC`/`cryptid=1` fallbacks. It
+   writes plaintext only to a separate scratch file, verifies `pages_ok ==
+   pages_total && changed` with entropy and ARM64 code-word plausibility, and
+   reports per-mode errno from the primary `cid2` attempt first. A physical
+   device attempt reached the remap and was denied with `EPERM` (errno 1),
+   `0/8` pages — `text_crypter_create` returning `kIOReturnNotPrivileged` or
+   `vm_map_apple_protected` failing. EPERM/EACCES do not reveal the exact cause:
+   documented possibilities are a mismatch between the download account and
+   system Media & Purchases authorization, an app owned by another account or
+   through Family Sharing, missing device-side license context, or FairPlay's
+   path policy for the staged license. `ENOMEM` is neutral and is not evidence
+   of an account problem. The structured failure UI marks uncertain causes as
+   such, exposes a redacted environment/attempt diagnostic, and preserves the
+   encrypted original for retry. Do not ask the user to share account
+   identifiers.
    Local extraction is capped at 12 GiB expanded data and 200,000 archive
    entries, and rejects duplicate paths, to bound disk use and avoid ambiguous
    package contents from malformed or hostile IPA archives.
@@ -121,9 +133,12 @@ the exact LiveContainer signing setup works. Before describing the feature as
 device-verified, check the GitHub Actions archive on the target iOS 27 device:
 
 The first physical-device attempt confirmed the App Store download completed,
-then system FairPlay remapping was denied. That build discarded the OS error
-number. The updated flow captures errno and page counts, but EPERM/EACCES still
-do not identify whether the cause is system account authorization, direct app
+then system FairPlay remapping was denied with `EPERM` (errno 1), `0/8` pages.
+The hardened flow probes writable App Groups, retries each group on denial,
+tries the documented `cid2` and `cid1` modes with file-signature attachment,
+replaces stale `.sinf` files, verifies plaintext plausibility, and surfaces a
+redacted environment and per-mode diagnostic. EPERM/EACCES still do not
+identify whether the cause is system account authorization, direct app
 ownership, device-side license context, or iOS policy for the staged license
 path. Creating the App Group staging directory only proves LiveContainer can
 write there; it does not prove the FairPlay service can read the license from

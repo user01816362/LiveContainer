@@ -35378,6 +35378,183 @@
         }
       }
     }
+,
+    "lc.store.decrypt.error.noWritableGroup" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "لا تمنح ملف التوقيع المثبّت أي مجموعة تطبيقات مشتركة قابلة للكتابة. لا يستطيع FairPlay تجهيز التراخيص داخل حاوية بيانات التطبيق."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No writable shared App Group is granted by the installed signing profile. FairPlay cannot stage licenses in a data container."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.noContext" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تعذّر على iOS إنشاء سياق فك تشفير FairPlay (ENOMEM). لا يثبت هذا وجود مشكلة في الحساب أو الترخيص؛ أعد المحاولة مرة، ثم تحقق من مجموعة التطبيقات المشتركة وحساب النظام إن استمرّ."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iOS could not create a FairPlay decryption context (ENOMEM). This does not prove an account or license problem; retry once, then verify the staging App Group and system account if it persists."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.error.heuristic" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "أعاد iOS بايتات تبدو مفكوكة التشفير، لكنها لم تجتاز فحص النص الواضح. لم يُصدَّر أي ملف IPA؛ تم الاحتفاظ بالأصل المشفّر."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iOS returned decrypted-looking bytes, but they did not pass the plaintext plausibility check. No IPA was exported; the encrypted original was preserved."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.environment" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "بيئة FairPlay"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "FairPlay environment"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.failure.title" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "توقّف فك التشفير"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Decryption stopped"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.failure.deniedTitle" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "رفض iOS إعادة تعيين FairPlay"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iOS denied the FairPlay remap"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.failure.contextTitle" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تعذّر على iOS إنشاء سياق FairPlay"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iOS could not create a FairPlay context"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.failure.groupTitle" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "مجموعة التطبيقات المشتركة غير متاحة"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shared App Group unavailable"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.failure.genericTitle" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تعذّر إكمال فك التشفير"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Decryption could not finish"
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.failure.uncertain" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "هذا الرمز من النظام عام؛ الأسباب المذكورة احتمالات وليست تشخيصًا مؤكدًا."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This OS code is generic; the listed causes are possibilities, not a confirmed diagnosis."
+          }
+        }
+      }
+    },
+    "lc.store.decrypt.failure.details" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "التفاصيل التقنية"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Technical details"
+          }
+        }
+      }
+    }
   },
   "version" : "1.0"
 }

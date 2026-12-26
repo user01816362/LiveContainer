@@ -7,6 +7,7 @@ import Foundation
 
 struct LCFairPlaySlice: Sendable {
     let base: Int
+    let length: Int
     let offset: Int
     let size: Int
     let cryptID: Int
@@ -227,6 +228,7 @@ enum LCFairPlayMachO {
                     }
                     result.append(LCFairPlaySlice(
                         base: base,
+                        length: limit,
                         offset: encryptionOffset,
                         size: encryptionSize,
                         cryptID: cursor + 16,
