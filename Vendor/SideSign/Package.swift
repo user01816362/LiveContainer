@@ -47,6 +47,9 @@ let package = Package(
                 "CodeSignKit",
                 "GSACryptoKit"
             ],
+            linkerSettings: [
+                .linkedLibrary("archive")
+            ],
             path: "Sources"
         ),
     ],

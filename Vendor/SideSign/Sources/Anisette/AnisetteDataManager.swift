@@ -639,7 +639,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
         try zipData.write(to: tempZipURL, options: .atomic)
         defer { try? fm.removeItem(at: tempZipURL) }
 
-        try fm.unzipArchive(at: tempZipURL, to: libDir)
+        try Self.extractZip(at: tempZipURL, to: libDir)
 
         guard AnisetteClient.validateLibrariesExist(at: libDir, requiredLibraries: Constants.Anisette.Libraries.requiredNames) else {
             throw AnisetteError.missingRequiredLibs(Constants.Anisette.Libraries.requiredNames)
@@ -653,6 +653,61 @@ public final class AnisetteDataManager: @unchecked Sendable {
             requiredLibraries: Constants.Anisette.Libraries.requiredNames,
             libraryDirectoryResolver: { libDir }
         )
+    }
+
+    /// Extracts a zip with the system libarchive. Entries that escape the
+    /// destination, or that are links, are rejected. The previous helper lived
+    /// in a zip engine this package no longer ships.
+    private static func extractZip(at archiveURL: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        guard let reader = archive_read_new() else {
+            throw AnisetteError.downloadFailed("Could not open the Anisette library archive.")
+        }
+        defer { archive_read_free(reader) }
+        archive_read_support_format_zip(reader)
+        archive_read_support_filter_all(reader)
+        guard archive_read_open_filename(reader, archiveURL.path, 64 * 1024) == ARCHIVE_OK else {
+            throw AnisetteError.downloadFailed("Could not read the Anisette library archive.")
+        }
+
+        let root = destination.standardizedFileURL.path
+        while true {
+            var entry: OpaquePointer?
+            let status = archive_read_next_header(reader, &entry)
+            if status == ARCHIVE_EOF { break }
+            guard status == ARCHIVE_OK, let entry else {
+                throw AnisetteError.downloadFailed("Could not read an entry from the Anisette library archive.")
+            }
+            guard let rawName = archive_entry_pathname(entry).map({ String(cString: $0) }) else { continue }
+            if rawName.hasPrefix("/") || rawName.contains("..") {
+                throw AnisetteError.downloadFailed("The Anisette library archive contains an unsafe path.")
+            }
+            let kind = archive_entry_filetype(entry)
+            if kind == AE_IFLNK { continue }
+            let output = destination.appendingPathComponent(rawName).standardizedFileURL
+            guard output.path == root || output.path.hasPrefix(root + "/") else {
+                throw AnisetteError.downloadFailed("The Anisette library archive contains an unsafe path.")
+            }
+            if kind == AE_IFDIR {
+                try fm.createDirectory(at: output, withIntermediateDirectories: true)
+                continue
+            }
+            try fm.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard let handle = FileHandle(forWritingAtPath: { fm.createFile(atPath: output.path, contents: nil); return output.path }()) else {
+                throw AnisetteError.downloadFailed("Could not write \(rawName) from the Anisette library archive.")
+            }
+            defer { try? handle.close() }
+            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 64 * 1024)
+            defer { buffer.deallocate() }
+            while true {
+                let read = archive_read_data(reader, buffer, 64 * 1024)
+                if read == 0 { break }
+                if read < 0 {
+                    throw AnisetteError.downloadFailed("Could not read \(rawName) from the Anisette library archive.")
+                }
+                handle.write(Data(bytes: buffer, count: read))
+            }
+        }
     }
 
     private func resolveZipData(from oda: ODAInfo) async throws -> Data {
