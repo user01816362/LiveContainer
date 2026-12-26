@@ -9,6 +9,7 @@ import UIKit
 
 enum LCRemoteInstallQRCode {
     /// Encodes only an opaque, short-lived pairing URL — never credentials.
+    @MainActor
     static func image(from url: URL, pointSize: CGFloat = 220) -> UIImage? {
         guard let data = url.absoluteString.data(using: .utf8),
               let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
@@ -22,8 +23,8 @@ enum LCRemoteInstallQRCode {
         guard modules > 0, bitmap.height == modules else { return nil }
         let bytesPerRow = bitmap.bytesPerRow
         guard let raw = bitmap.dataProvider?.data else { return nil }
-        let pointer = CFDataGetBytePtr(raw)
-        let pixels = bitmap.pixelData
+        guard let pointer = CFDataGetBytePtr(raw), bitmap.bitsPerPixel / 8 >= 3 else { return nil }
+        let bytesPerPixel = bitmap.bitsPerPixel / 8
 
         let quiet = 4
         let total = modules + quiet * 2
@@ -41,9 +42,9 @@ enum LCRemoteInstallQRCode {
 
         let isDarkChannel = { (x: Int, y: Int) -> Bool in
             // CIImage origin is bottom-left; CGContext bitmap is top-left.
-            let offset = (modules - 1 - y) * bytesPerRow + x * pixels
+            let offset = (modules - 1 - y) * bytesPerRow + x * bytesPerPixel
             guard offset >= 0, offset + 2 < CFDataGetLength(raw) else { return false }
-            return pointer![offset] < 128
+            return pointer[offset] < 128
         }
         for y in 0..<modules {
             for x in 0..<modules where isDarkChannel(x, y) {
