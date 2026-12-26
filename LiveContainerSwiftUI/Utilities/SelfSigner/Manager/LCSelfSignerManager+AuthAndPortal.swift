@@ -366,6 +366,10 @@ extension LCSelfSignerManager {
         }
     }
 
+    func cancelPendingTwoFactor() {
+        cancelPendingTwoFactorIfNeeded()
+    }
+
     private func cancelPendingTwoFactorIfNeeded() {
         pendingTwoFactorPrompt = nil
         if let continuation = pendingTwoFactorContinuation {
