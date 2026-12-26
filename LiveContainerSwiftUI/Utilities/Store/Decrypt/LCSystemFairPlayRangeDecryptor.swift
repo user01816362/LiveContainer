@@ -77,7 +77,7 @@ private func lcAttempt(at index: Int, in stats: LCStoreFairPlayRangeStats) -> LC
     withUnsafePointer(to: stats.attempts) { pointer in
         pointer.withMemoryRebound(
             to: LCStoreFairPlayAttempt.self,
-            capacity: LC_STORE_FAIRPLAY_MAX_ATTEMPTS
+            capacity: Int(LC_STORE_FAIRPLAY_MAX_ATTEMPTS)
         ) { $0[index] }
     }
 }
