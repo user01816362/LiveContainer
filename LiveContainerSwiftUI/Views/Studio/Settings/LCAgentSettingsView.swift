@@ -34,6 +34,7 @@ struct LCAgentSettingsView: View {
     @State var oauthGeneration: Int = 0
     @State var oauthAuthenticator = LCAgentOAuthAuthenticator()
     @State private var showModelPicker = false
+    @State private var showProfiles = false
     @State private var showClearKeyConfirmation = false
     @State private var showClearAWSKeysConfirmation = false
     @State private var showSignOutOAuthConfirmation = false
@@ -68,6 +69,22 @@ struct LCAgentSettingsView: View {
                             }
                         }
                         .padding(.vertical, 2)
+                    }
+                }
+
+                Section {
+                    HStack {
+                        Image(systemName: "person.2.circle")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(draftConfig.displayName).font(.subheadline.weight(.semibold))
+                            Text("lc.agent.profiles.subtitle".loc)
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("lc.agent.profiles.manage".loc) { showProfiles = true }
+                            .buttonStyle(.borderless)
                     }
                 }
 
@@ -285,10 +302,22 @@ struct LCAgentSettingsView: View {
                     selectedModelID: displayedActiveModelID,
                     onSelect: { modelID in
                         customModelIDDraft = modelID
-                        draftConfig.selectedModelByProvider[draftConfig.activeProvider.rawValue] = modelID
+                        draftConfig.selectedModelByProvider[draftConfig.profileKey] = modelID
                         manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: false)
                     }
                 )
+            }
+            .sheet(isPresented: $showProfiles) {
+                LCAgentProviderProfilesView { config in
+                    cancelInFlightConnectionTestsAndOAuth()
+                    connectionBanner = nil
+                    apiKeyInput = ""
+                    draftConfig = config
+                    customModelIDDraft = config.selectedModelID
+                    refreshKeychainIndicators()
+                    manager.saveConfig(normalizedDraftConfig(), refreshCatalogIfChanged: true)
+                    manager.notifyCredentialsChanged()
+                }
             }
             .confirmationDialog(
                 clearKeyDialogTitle,
@@ -303,7 +332,7 @@ struct LCAgentSettingsView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This removes the stored credential for \(draftConfig.activeProvider.displayName) from the iOS Keychain.")
+                Text("This removes the stored credential for \(draftConfig.displayName) from the iOS Keychain.")
             }
             .confirmationDialog(
                 "Clear Saved AWS Keys?",
@@ -375,9 +404,9 @@ struct LCAgentSettingsView: View {
                 guard hasAppeared else { return }
                 let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
-                    draftConfig.selectedModelByProvider.removeValue(forKey: draftConfig.activeProvider.rawValue)
+                    draftConfig.selectedModelByProvider.removeValue(forKey: draftConfig.profileKey)
                 } else {
-                    draftConfig.selectedModelByProvider[draftConfig.activeProvider.rawValue] = trimmed
+                    draftConfig.selectedModelByProvider[draftConfig.profileKey] = trimmed
                 }
             }
             .onChange(of: draftConfig.customWireFormat) { _, _ in

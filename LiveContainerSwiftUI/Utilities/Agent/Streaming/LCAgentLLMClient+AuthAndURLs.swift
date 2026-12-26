@@ -33,7 +33,7 @@ extension LCAgentLLMClient {
         case .anthropic:
             guard let secret = resolveOverrideOrKeychainSecret(
                 overrideSecret: credentialOverride?.secret,
-                keychainLoader: { LCAgentKeychain.loadAPIKey(for: .anthropic) }
+                keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
             ) else {
                 throw LCAgentError.missingAPIKey(.anthropic)
             }
@@ -42,7 +42,7 @@ extension LCAgentLLMClient {
         case .openAI:
             guard let secret = resolveOverrideOrKeychainSecret(
                 overrideSecret: credentialOverride?.secret,
-                keychainLoader: { LCAgentKeychain.loadAPIKey(for: .openAI) }
+                keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
             ) else {
                 throw LCAgentError.missingAPIKey(.openAI)
             }
@@ -51,7 +51,7 @@ extension LCAgentLLMClient {
         case .deepSeek:
             guard let secret = resolveOverrideOrKeychainSecret(
                 overrideSecret: credentialOverride?.secret,
-                keychainLoader: { LCAgentKeychain.loadAPIKey(for: .deepSeek) }
+                keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
             ) else {
                 throw LCAgentError.missingAPIKey(.deepSeek)
             }
@@ -60,7 +60,7 @@ extension LCAgentLLMClient {
         case .openRouter:
             guard let secret = resolveOverrideOrKeychainSecret(
                 overrideSecret: credentialOverride?.secret,
-                keychainLoader: { LCAgentKeychain.loadAPIKey(for: .openRouter) }
+                keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
             ) else {
                 throw LCAgentError.missingAPIKey(.openRouter)
             }
@@ -69,7 +69,7 @@ extension LCAgentLLMClient {
         case .xAI:
             guard let secret = resolveOverrideOrKeychainSecret(
                 overrideSecret: credentialOverride?.secret,
-                keychainLoader: { LCAgentKeychain.loadAPIKey(for: .xAI) }
+                keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
             ) else {
                 throw LCAgentError.missingAPIKey(.xAI)
             }
@@ -78,7 +78,7 @@ extension LCAgentLLMClient {
         case .groq:
             guard let secret = resolveOverrideOrKeychainSecret(
                 overrideSecret: credentialOverride?.secret,
-                keychainLoader: { LCAgentKeychain.loadAPIKey(for: .groq) }
+                keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
             ) else {
                 throw LCAgentError.missingAPIKey(.groq)
             }
@@ -87,7 +87,7 @@ extension LCAgentLLMClient {
         case .mistral:
             guard let secret = resolveOverrideOrKeychainSecret(
                 overrideSecret: credentialOverride?.secret,
-                keychainLoader: { LCAgentKeychain.loadAPIKey(for: .mistral) }
+                keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
             ) else {
                 throw LCAgentError.missingAPIKey(.mistral)
             }
@@ -96,7 +96,7 @@ extension LCAgentLLMClient {
         case .gemini:
             guard let secret = resolveOverrideOrKeychainSecret(
                 overrideSecret: credentialOverride?.secret,
-                keychainLoader: { LCAgentKeychain.loadAPIKey(for: .gemini) }
+                keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
             ) else {
                 throw LCAgentError.missingAPIKey(.gemini)
             }
@@ -110,7 +110,7 @@ extension LCAgentLLMClient {
             case .bearer, .oauthPKCE:
                 guard let secret = resolveOverrideOrKeychainSecret(
                     overrideSecret: credentialOverride?.secret,
-                    keychainLoader: { LCAgentKeychain.loadAPIKey(for: .azureOpenAI) }
+                    keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
                 ) else {
                     throw LCAgentError.missingAPIKey(.azureOpenAI)
                 }
@@ -118,7 +118,7 @@ extension LCAgentLLMClient {
             case .customHeader, .xAPIKey, .awsSigV4:
                 guard let secret = resolveOverrideOrKeychainSecret(
                     overrideSecret: credentialOverride?.secret,
-                    keychainLoader: { LCAgentKeychain.loadAPIKey(for: .azureOpenAI) }
+                    keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
                 ) else {
                     throw LCAgentError.missingAPIKey(.azureOpenAI)
                 }
@@ -136,7 +136,7 @@ extension LCAgentLLMClient {
             }
             let secret = resolveOverrideOrKeychainSecret(
                 overrideSecret: credentialOverride?.secret,
-                keychainLoader: { LCAgentKeychain.loadAPIKey(for: .awsBedrock) }
+                keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
             )
             return (mode: .bearer, headerName: "Authorization", secret: secret)
 
@@ -158,13 +158,13 @@ extension LCAgentLLMClient {
                     } else {
                         token = await LCAgentOAuthAuthenticator.refreshAccessTokenIfNeeded(
                             config: config.oauthConfig,
-                            account: "custom"
+                            account: config.keychainOAuthAccount
                         )
                     }
                 } else {
                     token = await LCAgentOAuthAuthenticator.refreshAccessTokenIfNeeded(
                         config: config.oauthConfig,
-                        account: "custom"
+                        account: config.keychainOAuthAccount
                     )
                 }
                 guard let token, !token.isEmpty else {
@@ -177,14 +177,14 @@ extension LCAgentLLMClient {
             case .bearer:
                 let secret = resolveOverrideOrKeychainSecret(
                     overrideSecret: credentialOverride?.secret,
-                    keychainLoader: { LCAgentKeychain.loadAPIKey(for: .custom) }
+                    keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
                 )
                 return (mode: .bearer, headerName: "Authorization", secret: secret)
 
             case .xAPIKey:
                 let secret = resolveOverrideOrKeychainSecret(
                     overrideSecret: credentialOverride?.secret,
-                    keychainLoader: { LCAgentKeychain.loadAPIKey(for: .custom) }
+                    keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
                 )
                 return (mode: .xAPIKey, headerName: "x-api-key", secret: secret)
 
@@ -195,7 +195,7 @@ extension LCAgentLLMClient {
                 )
                 let secret = resolveOverrideOrKeychainSecret(
                     overrideSecret: credentialOverride?.secret,
-                    keychainLoader: { LCAgentKeychain.loadAPIKey(for: .custom) }
+                    keychainLoader: { LCAgentKeychain.loadAPIKey(for: config) }
                 )
                 return (mode: .customHeader, headerName: headerName, secret: secret)
 

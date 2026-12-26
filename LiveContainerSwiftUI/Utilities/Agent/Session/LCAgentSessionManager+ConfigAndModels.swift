@@ -393,24 +393,32 @@ extension LCAgentSessionManager {
             if config.awsAuthMode == .awsSigV4 {
                 return LCAgentKeychain.hasAWSCredentials()
             }
-            return LCAgentKeychain.hasAPIKey(for: .awsBedrock)
+            return provider == config.activeProvider
+                ? LCAgentKeychain.hasAPIKey(for: config)
+                : LCAgentKeychain.hasAPIKey(for: .awsBedrock)
         case .azureOpenAI:
-            return LCAgentKeychain.hasAPIKey(for: .azureOpenAI)
+            return (provider == config.activeProvider
+                    ? LCAgentKeychain.hasAPIKey(for: config)
+                    : LCAgentKeychain.hasAPIKey(for: .azureOpenAI))
                 && !config.azureEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .custom:
             switch config.customAuthMode {
             case .none:
                 return true
             case .oauthPKCE:
-                return LCAgentKeychain.hasOAuthToken(account: "custom")
+                return LCAgentKeychain.hasOAuthToken(account: config.keychainOAuthAccount)
             case .bearer, .xAPIKey, .customHeader:
                 let trimmedBase = config.customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                return !trimmedBase.isEmpty || LCAgentKeychain.hasAPIKey(for: .custom)
+                return !trimmedBase.isEmpty || (provider == config.activeProvider
+                    ? LCAgentKeychain.hasAPIKey(for: config)
+                    : LCAgentKeychain.hasAPIKey(for: .custom))
             case .awsSigV4:
                 return LCAgentKeychain.hasAWSCredentials()
             }
         case .anthropic, .openAI, .gemini, .deepSeek, .openRouter, .xAI, .groq, .mistral:
-            return LCAgentKeychain.hasAPIKey(for: provider)
+            return provider == config.activeProvider
+                ? LCAgentKeychain.hasAPIKey(for: config)
+                : LCAgentKeychain.hasAPIKey(for: provider)
         }
     }
 

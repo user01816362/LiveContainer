@@ -243,7 +243,7 @@ struct LCAgentChatView: View {
                     text: $composerText,
                     isFocused: $isComposerFocused,
                     showContextPopover: $showContextPopover,
-                    providerName: manager.config.activeProvider.displayName,
+                    providerName: manager.config.displayName,
                     modelDisplayName: activeModelName,
                     reasoningEffort: manager.config.enableThinking ? manager.config.reasoningEffort : .off,
                     activeContextTokens: manager.activeContextTokens,

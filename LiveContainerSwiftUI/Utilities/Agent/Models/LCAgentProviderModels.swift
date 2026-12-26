@@ -464,6 +464,9 @@ struct LCAgentOAuthConfig: Codable, Equatable, Sendable {
 
 struct LCAgentProviderConfig: Codable, Equatable, Sendable {
     var activeProvider: LCAgentProviderKind = .anthropic
+    var activeProfileID: String? = nil
+    var activeProfileLabel: String = ""
+    var customProviderLabel: String = "Custom"
     var selectedModelByProvider: [String: String] = [:]
     var customBaseURL: String = "http://127.0.0.1:11434/v1"
     var customWireFormat: LCAgentWireFormat = .openAIChat
@@ -493,6 +496,9 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
 
     init(
         activeProvider: LCAgentProviderKind = .anthropic,
+        activeProfileID: String? = nil,
+        activeProfileLabel: String = "",
+        customProviderLabel: String = "Custom",
         selectedModelByProvider: [String: String] = [:],
         customBaseURL: String = "http://127.0.0.1:11434/v1",
         customWireFormat: LCAgentWireFormat = .openAIChat,
@@ -517,6 +523,9 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         fallbackModelId: String = ""
     ) {
         self.activeProvider = activeProvider
+        self.activeProfileID = activeProfileID
+        self.activeProfileLabel = activeProfileLabel
+        self.customProviderLabel = customProviderLabel
         self.selectedModelByProvider = selectedModelByProvider
         self.customBaseURL = customBaseURL
         self.customWireFormat = customWireFormat
@@ -543,6 +552,9 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case activeProvider
+        case activeProfileID
+        case activeProfileLabel
+        case customProviderLabel
         case selectedModelByProvider
         case customBaseURL
         case customWireFormat
@@ -572,6 +584,9 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.activeProvider = try container.decodeIfPresent(LCAgentProviderKind.self, forKey: .activeProvider) ?? .anthropic
+        self.activeProfileID = try container.decodeIfPresent(String.self, forKey: .activeProfileID)
+        self.activeProfileLabel = try container.decodeIfPresent(String.self, forKey: .activeProfileLabel) ?? ""
+        self.customProviderLabel = try container.decodeIfPresent(String.self, forKey: .customProviderLabel) ?? "Custom"
         self.selectedModelByProvider = try container.decodeIfPresent([String: String].self, forKey: .selectedModelByProvider) ?? [:]
         self.customBaseURL = try container.decodeIfPresent(String.self, forKey: .customBaseURL) ?? "http://127.0.0.1:11434/v1"
         self.customWireFormat = try container.decodeIfPresent(LCAgentWireFormat.self, forKey: .customWireFormat) ?? .openAIChat
@@ -640,31 +655,34 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
 
     var selectedModelID: String {
         get {
-            if let explicit = selectedModelByProvider[activeProvider.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !explicit.isEmpty {
-                return explicit
+            let candidates = [profileKey, activeProvider.rawValue]
+            for key in candidates {
+                if let explicit = selectedModelByProvider[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !explicit.isEmpty {
+                    return explicit
+                }
             }
             return activeProvider.defaultModelID
         }
         set {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
-                selectedModelByProvider.removeValue(forKey: activeProvider.rawValue)
+                selectedModelByProvider.removeValue(forKey: profileKey)
             } else {
-                selectedModelByProvider[activeProvider.rawValue] = trimmed
+                selectedModelByProvider[profileKey] = trimmed
             }
         }
     }
 
     var activeExtraHeaders: [LCAgentExtraHeader] {
         get {
-            extraHeadersByProvider[activeProvider.rawValue] ?? []
+            extraHeadersByProvider[profileKey] ?? extraHeadersByProvider[activeProvider.rawValue] ?? []
         }
         set {
             if newValue.isEmpty {
-                extraHeadersByProvider.removeValue(forKey: activeProvider.rawValue)
+                extraHeadersByProvider.removeValue(forKey: profileKey)
             } else {
-                extraHeadersByProvider[activeProvider.rawValue] = newValue
+                extraHeadersByProvider[profileKey] = newValue
             }
         }
     }
@@ -740,8 +758,33 @@ struct LCAgentProviderConfig: Codable, Equatable, Sendable {
         }
     }
 
+    /// Namespace for per-profile models and extra headers. Built-in profiles
+    /// fall back to the legacy kind key when no profile has been selected yet.
+    var profileKey: String { activeProfileID ?? activeProvider.rawValue }
+
+    var keychainAPIKeyAccount: String {
+        if let id = activeProfileID, !id.hasPrefix("builtin.") {
+            return "apikey.profile.\(id)"
+        }
+        return "apikey.\(activeProvider.rawValue)"
+    }
+
+    var keychainOAuthAccount: String {
+        if let id = activeProfileID, !id.hasPrefix("builtin.") {
+            return "oauth.profile.\(id)"
+        }
+        return activeProvider == .custom ? "custom" : "oauth.profile.builtin.\(activeProvider.rawValue)"
+    }
+
+    var displayName: String {
+        let label = activeProfileLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !label.isEmpty { return label }
+        return activeProvider == .custom && !customProviderLabel.isEmpty
+            ? customProviderLabel : activeProvider.displayName
+    }
+
     var modelCatalogCacheKey: String {
-        "\(activeProvider.rawValue)|\(resolvedBaseURL.lowercased())|\(activeWireFormat.rawValue)"
+        "\(profileKey)|\(activeProvider.rawValue)|\(resolvedBaseURL.lowercased())|\(activeWireFormat.rawValue)"
     }
 
     var effectiveAuthMode: LCAgentAuthMode {

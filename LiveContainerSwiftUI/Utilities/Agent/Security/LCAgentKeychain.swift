@@ -183,6 +183,39 @@ enum LCAgentKeychain {
         return false
     }
 
+    // MARK: - Profile-Scoped Provider API Keys
+
+    static func saveAPIKey(_ key: String, for config: LCAgentProviderConfig) throws {
+        let cleaned = sanitizeSecret(key)
+        let account = config.keychainAPIKeyAccount
+        if cleaned.isEmpty {
+            deleteItem(service: apiKeyService, account: account)
+            return
+        }
+        try saveItem(cleaned, service: apiKeyService, account: account)
+    }
+
+    static func loadAPIKey(for config: LCAgentProviderConfig) -> String? {
+        guard let raw = loadItem(service: apiKeyService, account: config.keychainAPIKeyAccount) else {
+            return nil
+        }
+        let cleaned = sanitizeSecret(raw)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    static func deleteAPIKey(for config: LCAgentProviderConfig) {
+        deleteItem(service: apiKeyService, account: config.keychainAPIKeyAccount)
+    }
+
+    static func hasAPIKey(for config: LCAgentProviderConfig) -> Bool {
+        loadAPIKey(for: config) != nil
+    }
+
+    static func maskedAPIKeyPreview(for config: LCAgentProviderConfig) -> String? {
+        guard let key = loadAPIKey(for: config), !key.isEmpty else { return nil }
+        return maskedPreview(for: key)
+    }
+
     // MARK: - OAuth Tokens (Isolated from Provider API Keys)
 
     static func saveOAuthToken(_ token: String, account: String) throws {

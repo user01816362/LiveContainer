@@ -112,7 +112,7 @@ extension LCAgentSettingsView {
     }
 
     var activeExtraHeadersBinding: Binding<[LCAgentExtraHeader]> {
-        let key = draftConfig.activeProvider.rawValue
+        let key = draftConfig.profileKey
         return Binding(
             get: { draftConfig.extraHeadersByProvider[key] ?? [] },
             set: { newValue in
@@ -231,11 +231,11 @@ extension LCAgentSettingsView {
 
     func refreshKeychainIndicators() {
         let provider = draftConfig.activeProvider
-        hasStoredKey = LCAgentKeychain.hasAPIKey(for: provider)
-        maskedKeyPreview = LCAgentKeychain.maskedAPIKeyPreview(for: provider)
+        hasStoredKey = LCAgentKeychain.hasAPIKey(for: draftConfig)
+        maskedKeyPreview = LCAgentKeychain.maskedAPIKeyPreview(for: draftConfig)
         hasStoredAWSCredentials = LCAgentKeychain.hasAWSCredentials()
         maskedAWSAccessKeyPreview = LCAgentKeychain.maskedAWSAccessKeyPreview()
-        hasStoredOAuthToken = LCAgentKeychain.hasOAuthToken(account: "custom")
+        hasStoredOAuthToken = LCAgentKeychain.hasOAuthToken(account: draftConfig.keychainOAuthAccount)
     }
 
     func commitPendingChangesAndPersist() {
@@ -262,7 +262,7 @@ extension LCAgentSettingsView {
         } else if activeProviderAcceptsAPIKeyInput {
             let sanitized = LCAgentKeychain.sanitizeSecret(apiKeyInput)
             if !sanitized.isEmpty {
-                if (try? LCAgentKeychain.saveAPIKey(sanitized, for: draftConfig.activeProvider)) != nil {
+                if (try? LCAgentKeychain.saveAPIKey(sanitized, for: draftConfig)) != nil {
                     apiKeyInput = ""
                     revealAPIKey = false
                     refreshKeychainIndicators()
@@ -323,7 +323,7 @@ extension LCAgentSettingsView {
         let sanitized = LCAgentKeychain.sanitizeSecret(apiKeyInput)
         guard !sanitized.isEmpty else { return }
         do {
-            try LCAgentKeychain.saveAPIKey(sanitized, for: draftConfig.activeProvider)
+            try LCAgentKeychain.saveAPIKey(sanitized, for: draftConfig)
             apiKeyInput = ""
             revealAPIKey = false
             refreshKeychainIndicators()
@@ -332,7 +332,7 @@ extension LCAgentSettingsView {
             manager.saveConfig(config, refreshCatalogIfChanged: false)
             connectionBanner = ConnectionStatusBanner(
                 isSuccess: true,
-                message: "Saved credential in Keychain for \(draftConfig.activeProvider.displayName).",
+                message: "Saved credential in Keychain for \(draftConfig.displayName).",
                 latencyMs: nil,
                 usedFallback: false
             )
@@ -345,7 +345,7 @@ extension LCAgentSettingsView {
     }
 
     func clearAPIKey() {
-        LCAgentKeychain.deleteAPIKey(for: draftConfig.activeProvider)
+        LCAgentKeychain.deleteAPIKey(for: draftConfig)
         apiKeyInput = ""
         revealAPIKey = false
         refreshKeychainIndicators()
@@ -457,7 +457,7 @@ extension LCAgentSettingsView {
                     }
                 } else if testedAcceptsAPIKey {
                     if !testedSecret.isEmpty {
-                        if (try? LCAgentKeychain.saveAPIKey(testedSecret, for: configToTest.activeProvider)) != nil {
+                        if (try? LCAgentKeychain.saveAPIKey(testedSecret, for: configToTest)) != nil {
                             if LCAgentKeychain.sanitizeSecret(apiKeyInput) == testedSecret {
                                 apiKeyInput = ""
                                 revealAPIKey = false
@@ -478,7 +478,7 @@ extension LCAgentSettingsView {
                 let cleaned = result.message.trimmingCharacters(in: .whitespacesAndNewlines)
                 connectionBanner = ConnectionStatusBanner(
                     isSuccess: true,
-                    message: cleaned.isEmpty ? "Connected to \(configToTest.activeProvider.displayName)." : cleaned,
+                    message: cleaned.isEmpty ? "Connected to \(configToTest.displayName)." : cleaned,
                     latencyMs: result.latencyMs,
                     usedFallback: result.probeUsedFallback
                 )

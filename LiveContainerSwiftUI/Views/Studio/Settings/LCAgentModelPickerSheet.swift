@@ -61,7 +61,7 @@ struct LCAgentModelPickerSheet: View {
                         HStack(spacing: 10) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("Fetching models from \(config.activeProvider.displayName)…")
+                            Text("Fetching models from \(config.displayName)…")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
@@ -152,7 +152,7 @@ struct LCAgentModelPickerSheet: View {
                                     Text("Use \"\(trimmedSearch)\" as custom model ID")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
-                                    Text("Select this exact model identifier for \(config.activeProvider.displayName)")
+                                    Text("Select this exact model identifier for \(config.displayName)")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
@@ -171,7 +171,7 @@ struct LCAgentModelPickerSheet: View {
                             ContentUnavailableView {
                                 Label("No \(modalityFilter.title) Models", systemImage: modalityFilter.systemImage ?? "sparkles")
                             } description: {
-                                Text("No models from \(config.activeProvider.displayName) match the \(modalityFilter.title) filter.")
+                                Text("No models from \(config.displayName) match the \(modalityFilter.title) filter.")
                             } actions: {
                                 Button("Show All Models") {
                                     modalityFilter = .all
@@ -199,7 +199,7 @@ struct LCAgentModelPickerSheet: View {
             }
             .listStyle(.insetGrouped)
             }
-            .navigationTitle("\(config.activeProvider.displayName) Models")
+            .navigationTitle("\(config.displayName) Models")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, prompt: "Filter or enter custom model ID")
             .toolbar {

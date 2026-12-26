@@ -192,6 +192,10 @@ enum LCAgentSelfConfigTools {
             }
             credentialsByProvider[provider.rawValue] = entry
         }
+        credentialsByProvider["active_profile"] = [
+            "id": effectiveConfig.activeProfileID ?? "",
+            "display_name": effectiveConfig.displayName
+        ]
 
         var webSearchDict: [String: Any] = [
             "provider": wsConfig.provider.rawValue,
@@ -215,7 +219,8 @@ enum LCAgentSelfConfigTools {
 
         let root: [String: Any] = [
             "active_provider": effectiveConfig.activeProvider.rawValue,
-            "active_provider_display_name": effectiveConfig.activeProvider.displayName,
+            "active_provider_display_name": effectiveConfig.displayName,
+            "active_profile_display_name": effectiveConfig.displayName,
             "selected_model": effectiveConfig.selectedModelID,
             "selected_model_by_provider": effectiveConfig.selectedModelByProvider,
             "resolved_base_url": effectiveConfig.resolvedBaseURL,
