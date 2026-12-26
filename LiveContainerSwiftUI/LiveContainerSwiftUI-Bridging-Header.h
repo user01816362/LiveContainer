@@ -19,5 +19,6 @@
 #include "../LiveContainer/LCDeviceProfileCatalog.h"
 #include "Utilities/PackageEditor/LCMachOEditor.h"
 #include "Utilities/Store/Decrypt/LCSystemFairPlayCore.h"
+#include "Utilities/LCOSInstalledAppsProbe.h"
 
 #endif /* LiveContainerSwiftUI_Bridging_Header_h_h */

@@ -2,8 +2,14 @@ import Foundation
 import SwiftUI
 
 struct LCStorageManagementView: View {
+    private enum Scope: Int {
+        case liveContainer
+        case osInstalled
+    }
+
     @EnvironmentObject private var sharedModel: SharedModel
     @StateObject private var model = LCStorageManagementModel()
+    @State private var scope: Scope = .liveContainer
     @State private var refreshed = false
     @State private var isCleaning = false
     @State private var showDeepCleanSheet = false
@@ -12,11 +18,22 @@ struct LCStorageManagementView: View {
 
     var body: some View {
         Form {
-            LCStorageSummarySection(
-                breakdown: model.breakdown,
-                isCalculating: model.isCalculating,
-                errorInfo: model.errorInfo
-            )
+            Picker("lc.storage.scope".loc, selection: $scope) {
+                Text("lc.storage.scope.lc".loc).tag(Scope.liveContainer)
+                Text("lc.storage.scope.os".loc).tag(Scope.osInstalled)
+            }
+            .pickerStyle(.segmented)
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
+
+            if scope == .osInstalled {
+                LCOSInstalledAppsSection()
+            } else {
+                LCStorageSummarySection(
+                    breakdown: model.breakdown,
+                    isCalculating: model.isCalculating,
+                    errorInfo: model.errorInfo
+                )
 
             Section {
                 Button {
@@ -63,7 +80,8 @@ struct LCStorageManagementView: View {
                 onStorageChanged: {
                     await refresh()
                 }
-            )
+                )
+            }
         }
         .navigationTitle("lc.settings.storageManagement".loc)
         .navigationBarTitleDisplayMode(.inline)

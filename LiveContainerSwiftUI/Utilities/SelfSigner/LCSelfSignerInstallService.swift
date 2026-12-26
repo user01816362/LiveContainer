@@ -88,6 +88,7 @@ actor LCSelfSignerInstallService {
                 appIndex: Int,
                 profileBlobs: [Data],
                 mainProfile: SideSign.ProvisioningProfile,
+                extensionProfiles: [String: SideSign.ProvisioningProfile],
                 updatedExtensions: [LCSignedExtensionRecord]
             )
             case fullResign(
@@ -152,7 +153,20 @@ actor LCSelfSignerInstallService {
                 }
 
                 let certMatches = Self.normalizedSerial(app.certificateSerial) == activeSerialNorm
+                let teamMatches = app.teamID.isEmpty
+                    || app.teamID.localizedCaseInsensitiveCompare(team.identifier) == .orderedSame
+                let hasExtensionOwnedProfiles = app.extensions.contains { ext in
+                    guard !ext.profileUUID.isEmpty, let mainUUID = app.profileUUID else { return false }
+                    return ext.profileUUID.localizedCaseInsensitiveCompare(mainUUID) != .orderedSame
+                }
+                let preFlightBlock = LCSelfSignerProfileRefreshPolicy.preFlightBlock(
+                    installedVersion: app.version,
+                    ipaVersion: nil,
+                    isCustomized: false,
+                    hasExtensionOwnedProfiles: hasExtensionOwnedProfiles
+                )
                 let canProfileOnly = settings.preferProfileOnlyRefresh && certMatches
+                    && teamMatches && preFlightBlock == nil
 
                 if canProfileOnly {
                     preparedJobs.append(
@@ -160,6 +174,7 @@ actor LCSelfSignerInstallService {
                             appIndex: index,
                             profileBlobs: profileBlobs,
                             mainProfile: mainProfile,
+                            extensionProfiles: extensionProfilesByKey,
                             updatedExtensions: updatedExtensions
                         )
                     )
@@ -220,15 +235,15 @@ actor LCSelfSignerInstallService {
             try await ensureLoopbackReady()
 
             // Partition jobs: fast profile-only first, then non-self full re-signs, then self LiveContainer LAST.
-            var profileOnlyJobs: [(Int, [Data], SideSign.ProvisioningProfile, [LCSignedExtensionRecord])] = []
+            var profileOnlyJobs: [(Int, [Data], SideSign.ProvisioningProfile, [String: SideSign.ProvisioningProfile], [LCSignedExtensionRecord])] = []
             var nonSelfResignJobs: [(Int, URL, LCSignedBundleResult)] = []
             var selfResignJobs: [(Int, URL, LCSignedBundleResult)] = []
 
             let runningBundleID = Bundle.main.bundleIdentifier
             for job in preparedJobs {
                 switch job {
-                case .profileOnly(let idx, let blobs, let mainProfile, let exts):
-                    profileOnlyJobs.append((idx, blobs, mainProfile, exts))
+                case .profileOnly(let idx, let blobs, let mainProfile, let extProfiles, let exts):
+                    profileOnlyJobs.append((idx, blobs, mainProfile, extProfiles, exts))
                 case .fullResign(let idx, let url, let result):
                     let isSelfApp: Bool
                     if let runningBundleID, !runningBundleID.isEmpty {
@@ -244,13 +259,101 @@ actor LCSelfSignerInstallService {
                 }
             }
 
+            // Strict profile compatibility gate and post-install verification.
+            // Any refusal or failure falls back to a full signed install.
+            let installedProfileResult = try await LCSelfSignerDeviceBridge.shared.copyInstalledProvisioningProfiles(
+                rpPairingData: rpPairingData,
+                cachedPort: currentPort == 0 ? nil : currentPort
+            )
+            currentPort = installedProfileResult.1
+            let installedProfilesByUUID: [String: SideSign.ProvisioningProfile] = {
+                var map: [String: SideSign.ProvisioningProfile] = [:]
+                for data in installedProfileResult.0 {
+                    guard let profile = try? SideSign.ProvisioningProfile(data: data) else { continue }
+                    map[profile.uuid.uuidString.uppercased()] = profile
+                }
+                return map
+            }()
+            let now = Date()
+
+            let fallbackFullRefresh: (Int, String, SideSign.ProvisioningProfile, [String: SideSign.ProvisioningProfile], [LCSignedExtensionRecord], Double) async -> Void = { idx, reason, mainProfile, extProfiles, updatedExts, frac in
+                let app = workingApps[idx]
+                onProgress?(frac, "\(app.displayName) needs a full install (\(reason))…")
+                do {
+                    let sourceIPAURL: URL
+                    if let cached = Self.resolveCachedIPAURL(for: app) {
+                        sourceIPAURL = cached
+                    } else if app.isSelfLiveContainer {
+                        let url = try Self.packageRunningAppBundleAsTempIPA()
+                        tempFilesToCleanup.append(url)
+                        sourceIPAURL = url
+                    } else {
+                        throw LCSelfSignerError.signingFailed("Cached IPA is missing; re-sideload the IPA to refresh.")
+                    }
+                    let signedURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("lc-resign-\(UUID().uuidString).ipa")
+                    tempFilesToCleanup.append(signedURL)
+                    let isLiveContainerApp = app.isSelfLiveContainer
+                        || Self.isSecondaryLiveContainerBundleID(app.signedBundleID, teamID: team.identifier)
+                        || app.originalBundleID.lowercased().contains("livecontainer")
+                    let appGroups = Self.appGroupsForApp(
+                        isLiveContainer: isLiveContainerApp, teamID: team.identifier
+                    )
+                    let signed = try LCSelfSignerBundleSigner.signIPA(
+                        at: sourceIPAURL,
+                        outputIPAURL: signedURL,
+                        p12Data: identity.p12Data,
+                        p12Password: identity.password,
+                        teamID: team.identifier,
+                        mainProfile: mainProfile,
+                        extensionProfiles: extProfiles,
+                        targetMainBundleID: app.signedBundleID,
+                        stripWatchApps: settings.stripWatchAppsOnSign,
+                        appGroups: appGroups
+                    )
+                    let resolvedPort = try await LCSelfSignerDeviceBridge.shared.sideloadIPA(
+                        at: signedURL,
+                        bundleID: signed.mainBundleID,
+                        isUpgrade: true,
+                        rpPairingData: rpPairingData,
+                        cachedPort: currentPort == 0 ? nil : currentPort,
+                        progress: { _, _ in }
+                    )
+                    currentPort = resolvedPort
+                    var updated = app
+                    updated.profileUUID = mainProfile.uuid.uuidString
+                    updated.extensions = updatedExts
+                    updated.lastRefreshedAt = Date()
+                    updated.expirationDate = mainProfile.expirationDate
+                    updated.certificateSerial = identity.serial
+                    updated.teamID = team.identifier
+                    workingApps[idx] = updated
+                    refreshedBundleIDs.append(updated.signedBundleID)
+                    fullResignCount += 1
+                } catch {
+                    failedItems[app.signedBundleID] = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+                }
+            }
+
             // 2a. Fast <5s profile-only refresh via misagent_install.
+            var verifiedProfileUUIDs: Set<String> = []
             for (offset, item) in profileOnlyJobs.enumerated() {
-                let (idx, blobs, mainProfile, updatedExts) = item
+                let (idx, blobs, mainProfile, extProfiles, updatedExts) = item
                 let app = workingApps[idx]
                 let frac = 0.70 + (0.12 * Double(offset) / Double(max(1, profileOnlyJobs.count)))
+                var fallbackReason: String?
+                if let old = installedProfilesByUUID[app.profileUUID?.uppercased() ?? ""] {
+                    fallbackReason = LCSelfSignerProfileRefreshPolicy.replacementProblem(
+                        old: old, new: mainProfile, udid: deviceUDID, now: now
+                    )
+                } else {
+                    fallbackReason = "the installed profile couldn't be read"
+                }
+                if let fallbackReason {
+                    await fallbackFullRefresh(idx, fallbackReason, mainProfile, extProfiles, updatedExts, frac)
+                    continue
+                }
                 onProgress?(frac, "Installing fresh profile for \(app.displayName)…")
-
                 do {
                     let (_, resolvedPort) = try await LCSelfSignerDeviceBridge.shared.installProvisioningProfiles(
                         blobs,
@@ -258,6 +361,8 @@ actor LCSelfSignerInstallService {
                         cachedPort: currentPort == 0 ? nil : currentPort
                     )
                     currentPort = resolvedPort
+                    verifiedProfileUUIDs.insert(mainProfile.uuid.uuidString.uppercased())
+                    for ext in updatedExts { verifiedProfileUUIDs.insert(ext.profileUUID.uppercased()) }
 
                     var updated = workingApps[idx]
                     updated.profileUUID = mainProfile.uuid.uuidString
@@ -265,11 +370,38 @@ actor LCSelfSignerInstallService {
                     updated.lastRefreshedAt = Date()
                     updated.expirationDate = mainProfile.expirationDate
                     workingApps[idx] = updated
-
                     refreshedBundleIDs.append(updated.signedBundleID)
                     profileOnlyCount += 1
                 } catch {
-                    failedItems[app.signedBundleID] = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+                    await fallbackFullRefresh(idx, LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
+                                               mainProfile, extProfiles, updatedExts, frac)
+                }
+            }
+
+            // Confirm the new profiles are actually on the device before reporting success.
+            if !verifiedProfileUUIDs.isEmpty {
+                do {
+                    let after = try await LCSelfSignerDeviceBridge.shared.copyInstalledProvisioningProfiles(
+                        rpPairingData: rpPairingData,
+                        cachedPort: currentPort == 0 ? nil : currentPort
+                    )
+                    currentPort = after.1
+                    let listed = Set(after.0.compactMap { try? SideSign.ProvisioningProfile(data: $0) }
+                        .map { $0.uuid.uuidString.uppercased() })
+                    let missing = verifiedProfileUUIDs.subtracting(listed)
+                    if !missing.isEmpty {
+                        for (offset, item) in profileOnlyJobs.enumerated() {
+                            let (idx, _, mainProfile, extProfiles, updatedExts) = item
+                            guard missing.contains(mainProfile.uuid.uuidString.uppercased()) else { continue }
+                            profileOnlyCount = max(0, profileOnlyCount - 1)
+                            refreshedBundleIDs.removeAll { $0 == workingApps[idx].signedBundleID }
+                            let frac = 0.70 + (0.12 * Double(offset) / Double(max(1, profileOnlyJobs.count)))
+                            await fallbackFullRefresh(idx, "the device doesn't list the new profile",
+                                                       mainProfile, extProfiles, updatedExts, frac)
+                        }
+                    }
+                } catch {
+                    // Verification failure is non-fatal; misagent_install already succeeded.
                 }
             }
 
