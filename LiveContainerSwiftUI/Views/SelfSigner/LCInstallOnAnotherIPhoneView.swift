@@ -400,7 +400,7 @@ struct LCInstallOnAnotherIPhoneView: View {
                             .frame(maxWidth: .infinity)
                         }
                         if !install.pin.isEmpty {
-                            LCInstallPairingDigits(install.pin)
+                            LCInstallPairingDigits(code: install.pin)
                         }
                     }
                     LCInstallStatusView(status: install.status, error: install.error,

@@ -11,8 +11,8 @@ enum LCRemoteInstallQRCode {
     /// Encodes only an opaque, short-lived pairing URL — never credentials.
     @MainActor
     static func image(from url: URL, pointSize: CGFloat = 220) -> UIImage? {
-        guard let data = url.absoluteString.data(using: .utf8),
-              let filter = CIFilter.qrCodeGenerator() else { return nil }
+        guard let data = url.absoluteString.data(using: .utf8) else { return nil }
+        let filter = CIFilter.qrCodeGenerator()
         filter.message = data
         filter.correctionLevel = "M"
         guard let output = filter.outputImage else { return nil }
