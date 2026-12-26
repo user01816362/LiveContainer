@@ -1,0 +1,2 @@
+/* Gives the CLibArchive target one compiled file. The libarchive calls
+   themselves come from the system library linked by the package manifest. */
