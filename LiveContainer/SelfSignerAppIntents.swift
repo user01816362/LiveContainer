@@ -235,21 +235,19 @@ struct RefreshAllAppsIntent: AppIntent, LongRunningIntent, CancellableIntent {
     static var allowedExecutionTargets: IntentExecutionTargets { .main }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        progress.totalUnitCount = 100
+        progress.totalUnitCount = 1
         progress.completedUnitCount = 0
         progress.localizedDescription = String(localized: "Refreshing Apps…")
 
         let result = try await performBackgroundTask(options: []) {
-            try await SelfSignerIntentBridgeClient.execute(action: "refresh-all") { fraction, status in
-                let clamped = max(0, min(100, Int64((fraction * 100.0).rounded())))
-                self.progress.completedUnitCount = clamped
+            try await SelfSignerIntentBridgeClient.execute(action: "refresh-all") { _, status in
                 self.progress.localizedAdditionalDescription = status
             }
         } onCancel: { _ in
             SelfSignerIntentBridgeClient.cancelActive()
         }
 
-        progress.completedUnitCount = 100
+        progress.completedUnitCount = 1
 
         if result.failedCount > 0 {
             return .result(

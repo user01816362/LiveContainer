@@ -339,7 +339,7 @@ struct LCSelfSignerHubView: View {
             }
             if !signerManager.isSecondaryLiveContainer {
                 NavigationLink {
-                    LCSideBySideView()
+                    LCSideBySideWizardView()
                 } label: {
                     hubLinkRow("iphone.gen3.radiowaves.left.and.right", .blue, "lc.nearby.title".loc, "lc.nearby.another".loc)
                 }

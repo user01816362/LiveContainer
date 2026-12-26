@@ -388,6 +388,7 @@ actor LCSelfSignerInstallService {
         deviceModel: String? = nil,
         existingBundleIDs: Set<String> = [],
         peerHost: String? = nil,
+        sessionOverride: LCPortalSession? = nil,
         progress: (@Sendable (Double, String) -> Void)?,
         onBeforeSelfReinstall: (@MainActor @Sendable (LCSideloadedAppRecord) -> Void)? = nil
     ) async throws -> (
@@ -409,11 +410,18 @@ actor LCSelfSignerInstallService {
         let inspection = try LCSelfSignerBundleSigner.inspectIPA(at: sourceIPAURL)
 
         progress?(0.10, "Authenticating with Apple Developer Portal…")
-        let session = try await LCSelfSignerAuthService.shared.loadValidSession(
-            accountID: account.id,
-            settings: settings,
-            appleID: account.appleID
-        )
+        // A guest install already signed in and holds the session in memory.
+        // There is no keychain entry to load.
+        let session: LCPortalSession
+        if let sessionOverride {
+            session = sessionOverride
+        } else {
+            session = try await LCSelfSignerAuthService.shared.loadValidSession(
+                accountID: account.id,
+                settings: settings,
+                appleID: account.appleID
+            )
+        }
 
         progress?(0.16, "Preparing signing certificate…")
         let identity = try await LCSelfSignerPortalService.shared.ensureLocalSigningIdentity(

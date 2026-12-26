@@ -354,6 +354,10 @@ extension LCSelfSignerManager {
 
     // MARK: - Two-Factor Continuation Helpers
 
+    func answerTwoFactor(_ prompt: LCTwoFactorPromptKind) async -> LCTwoFactorUserReply {
+        await requestTwoFactorReply(for: prompt)
+    }
+
     private func requestTwoFactorReply(for prompt: LCTwoFactorPromptKind) async -> LCTwoFactorUserReply {
         cancelPendingTwoFactorIfNeeded()
         pendingTwoFactorPrompt = prompt

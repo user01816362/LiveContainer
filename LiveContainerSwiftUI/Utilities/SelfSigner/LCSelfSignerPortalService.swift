@@ -166,8 +166,13 @@ actor LCSelfSignerPortalService {
             throw LCSelfSignerError.signingFailed("Failed to export PKCS#12 identity: \(error.localizedDescription)")
         }
 
-        guard LCSelfSignerKeychain.saveP12(p12Data, password: password, accountID: account.id, teamID: team.identifier) else {
-            throw LCSelfSignerError.signingFailed("Failed to save signing certificate to host Keychain.")
+        // A guest install signs with a certificate that exists only for this run.
+        // Saving it would leave their signing key in this iPhone's keychain with
+        // no account to remove it later, so it stays in memory.
+        if account.id != "guest" {
+            guard LCSelfSignerKeychain.saveP12(p12Data, password: password, accountID: account.id, teamID: team.identifier) else {
+                throw LCSelfSignerError.signingFailed("Failed to save signing certificate to host Keychain.")
+            }
         }
 
         let cert = keyStore.certificate

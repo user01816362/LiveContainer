@@ -177,6 +177,24 @@ actor LCSelfSignerAuthService {
         }
     }
 
+    /// Signs someone else in for one install. The session stays in memory and
+    /// nothing is written to the keychain, so their password and signing
+    /// identity do not remain on this iPhone after the run.
+    func signInGuest(
+        appleID: String,
+        password: String,
+        settings: LCSelfSignerSettings,
+        twoFactorHandler: @escaping @Sendable (LCTwoFactorPromptKind) async -> LCTwoFactorUserReply
+    ) async throws -> (account: LCSignerAccountRecord, session: LCPortalSession) {
+        await acquireAuthentication()
+        defer { releaseAuthentication() }
+        try Task.checkCancellation()
+        return try await authenticate(
+            appleID: appleID, password: password, settings: settings,
+            persistSession: false, twoFactorHandler: twoFactorHandler
+        )
+    }
+
     func signIn(
         appleID: String,
         password: String,
@@ -199,6 +217,7 @@ actor LCSelfSignerAuthService {
         retryAttempt: Int = 0,
         freshIdentityAttempt: Int = 0,
         triedPhoneIDs: Set<String> = [],
+        persistSession: Bool = true,
         twoFactorHandler: @escaping @Sendable (LCTwoFactorPromptKind) async -> LCTwoFactorUserReply
     ) async throws -> (account: LCSignerAccountRecord, session: LCPortalSession) {
         let normalizedAppleID = appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -238,6 +257,7 @@ actor LCSelfSignerAuthService {
                     appleID: appleID, password: password, settings: settings,
                     challengeOverride: override, retryAttempt: retryAttempt + 1,
                     freshIdentityAttempt: freshIdentityAttempt, triedPhoneIDs: triedPhoneIDs,
+                    persistSession: persistSession,
                     twoFactorHandler: twoFactorHandler
                 )
             }
@@ -260,6 +280,7 @@ actor LCSelfSignerAuthService {
                         retryAttempt: retryAttempt + 1,
                         freshIdentityAttempt: freshIdentityAttempt,
                         triedPhoneIDs: nextTried,
+                        persistSession: persistSession,
                         twoFactorHandler: twoFactorHandler
                     )
                 }
@@ -286,6 +307,7 @@ actor LCSelfSignerAuthService {
                         challengeOverride: challengeOverride, retryAttempt: retryAttempt + 1,
                         freshIdentityAttempt: freshIdentityAttempt + 1,
                         triedPhoneIDs: triedPhoneIDs,
+                        persistSession: persistSession,
                         twoFactorHandler: twoFactorHandler
                     )
                 }
@@ -298,6 +320,7 @@ actor LCSelfSignerAuthService {
                         challengeOverride: challengeOverride, retryAttempt: retryAttempt + 1,
                         freshIdentityAttempt: 0,
                         triedPhoneIDs: triedPhoneIDs,
+                        persistSession: persistSession,
                         twoFactorHandler: twoFactorHandler
                     )
                 }
@@ -331,12 +354,13 @@ actor LCSelfSignerAuthService {
                 throw LCSelfSignerError.sessionExpired(appleID: normalizedAppleID)
             }
         }
-        let encodedSession = try JSONEncoder().encode(authSession.session)
-        guard LCSelfSignerKeychain.saveSessionData(encodedSession, accountID: accountID) else {
-            throw LCSelfSignerError.authenticationFailed("Could not persist Apple Account session in host Keychain.")
+        if persistSession {
+            let encodedSession = try JSONEncoder().encode(authSession.session)
+            guard LCSelfSignerKeychain.saveSessionData(encodedSession, accountID: accountID) else {
+                throw LCSelfSignerError.authenticationFailed("Could not persist Apple Account session in host Keychain.")
+            }
+            needsInteractiveLogin.remove(accountID)
         }
-
-        needsInteractiveLogin.remove(accountID)
         let teamRecords = portalTeams.map { Self.mapTeamRecord($0) }
         let preferredTeamID = teamRecords.first(where: { $0.kind.isPaid })?.teamID ?? teamRecords[0].teamID
         let rawDisplayName = authSession.account.name.trimmingCharacters(in: .whitespacesAndNewlines)
