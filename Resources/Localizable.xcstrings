@@ -7,13 +7,13 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "جنبًا إلى جنب"
+            "value" : "التثبيت على iPhone آخر"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Side by Side"
+            "value" : "Install on another iPhone"
           }
         }
       }

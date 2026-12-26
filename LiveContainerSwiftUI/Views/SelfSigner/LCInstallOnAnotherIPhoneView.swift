@@ -6,7 +6,7 @@ import Darwin
 /// Apple ID, which is kept in memory for the run and never written to the
 /// keychain, or the host can sign with the account already on this iPhone.
 @MainActor
-final class LCSideBySideWizard: ObservableObject {
+final class LCInstallOnAnotherIPhone: ObservableObject {
     enum Signer { case host, guest }
 
     @Published var signer: Signer = .host
@@ -136,7 +136,7 @@ final class LCSideBySideWizard: ObservableObject {
     /// A same-Wi-Fi page the other person opens to confirm the app. It carries
     /// no credentials. Their Apple ID is typed on this iPhone.
     func makeSharePage() -> URL? {
-        let address = WiFiAddress.current() ?? ""
+        let address = LCInstallWiFiAddress.current() ?? ""
         guard !address.isEmpty else { return nil }
         let app = source?.deletingPathExtension().lastPathComponent ?? "LiveContainer"
         let html = """
@@ -155,7 +155,7 @@ final class LCSideBySideWizard: ObservableObject {
     }
 }
 
-enum WiFiAddress {
+enum LCInstallWiFiAddress {
     static func current() -> String? {
         var first: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&first) == 0, let first else { return nil }
@@ -175,34 +175,34 @@ enum WiFiAddress {
     }
 }
 
-struct LCSideBySideWizardView: View {
-    @StateObject private var wizard = LCSideBySideWizard()
+struct LCInstallOnAnotherIPhoneView: View {
+    @StateObject private var install = LCInstallOnAnotherIPhone()
     @State private var picking = false
 
     var body: some View {
         Form {
             Section("App") {
-                Button { wizard.source = nil } label: {
+                Button { install.source = nil } label: {
                     HStack {
                         Label("This LiveContainer", systemImage: "square.stack.3d.up")
                         Spacer()
-                        if wizard.source == nil { Image(systemName: "checkmark") }
+                        if install.source == nil { Image(systemName: "checkmark") }
                     }
                 }
                 Button { picking = true } label: {
-                    Label(wizard.source?.lastPathComponent ?? "Choose an IPA", systemImage: "doc.badge.plus")
+                    Label(install.source?.lastPathComponent ?? "Choose an IPA", systemImage: "doc.badge.plus")
                 }
-            }.buttonStyle(.borderless).disabled(wizard.running)
+            }.buttonStyle(.borderless).disabled(install.running)
 
             Section {
-                Picker("Signed by", selection: $wizard.signer) {
-                    Text("My Apple ID").tag(LCSideBySideWizard.Signer.host)
-                    Text("Their Apple ID").tag(LCSideBySideWizard.Signer.guest)
+                Picker("Signed by", selection: $install.signer) {
+                    Text("My Apple ID").tag(LCInstallOnAnotherIPhone.Signer.host)
+                    Text("Their Apple ID").tag(LCInstallOnAnotherIPhone.Signer.guest)
                 }
-                if wizard.signer == .guest {
-                    TextField("Their Apple ID", text: $wizard.guestEmail)
+                if install.signer == .guest {
+                    TextField("Their Apple ID", text: $install.guestEmail)
                         .textContentType(.username).textInputAutocapitalization(.never).keyboardType(.emailAddress)
-                    SecureField("Password", text: $wizard.guestPassword)
+                    SecureField("Password", text: $install.guestPassword)
                     Text("Used once for this install and not saved on this iPhone.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -211,34 +211,34 @@ struct LCSideBySideWizardView: View {
             Section("The other iPhone") {
                 Text("Both iPhones join the same Wi-Fi. On the other one open Settings, Privacy & Security, Developer Mode, then LiveContainer Nearby, and enter the code shown here.")
                     .font(.footnote).foregroundStyle(.secondary)
-                if !wizard.pin.isEmpty {
-                    Text(verbatim: wizard.pin).font(.largeTitle.monospacedDigit().bold())
+                if !install.pin.isEmpty {
+                    Text(verbatim: install.pin).font(.largeTitle.monospacedDigit().bold())
                         .privacySensitive().frame(maxWidth: .infinity)
                 }
-                if let peer = wizard.peer {
+                if let peer = install.peer {
                     LabeledContent("Device", value: peer.name)
                 }
-                if let url = wizard.shareURL {
+                if let url = install.shareURL {
                     Text(url.absoluteString).font(.footnote.monospaced()).textSelection(.enabled)
                 }
             }
 
             Section {
-                if wizard.running { ProgressView(value: wizard.progress) }
-                if !wizard.status.isEmpty { Text(wizard.status) }
-                if let error = wizard.error { Text(error).foregroundStyle(.red) }
-                Button("Install", systemImage: "arrow.down.app") { wizard.start() }
-                    .disabled(!wizard.canRun)
-                if wizard.running {
-                    Button("Cancel", role: .cancel) { wizard.stop() }
+                if install.running { ProgressView(value: install.progress) }
+                if !install.status.isEmpty { Text(install.status) }
+                if let error = install.error { Text(error).foregroundStyle(.red) }
+                Button("Install", systemImage: "arrow.down.app") { install.start() }
+                    .disabled(!install.canRun)
+                if install.running {
+                    Button("Cancel", role: .cancel) { install.stop() }
                 }
             }
         }
         .navigationTitle("Install on another iPhone")
         .fileImporter(isPresented: $picking, allowedContentTypes: [.ipa, .tipa]) { result in
-            if case .success(let url) = result { wizard.source = url }
-            else if case .failure(let error) = result { wizard.error = error.localizedDescription }
+            if case .success(let url) = result { install.source = url }
+            else if case .failure(let error) = result { install.error = error.localizedDescription }
         }
-        .onDisappear { if !picking { wizard.stop() } }
+        .onDisappear { if !picking { install.stop() } }
     }
 }
