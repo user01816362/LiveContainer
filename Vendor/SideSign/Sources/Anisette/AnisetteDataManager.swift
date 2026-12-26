@@ -706,7 +706,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
                 if read < 0 {
                     throw AnisetteError.downloadFailed("Could not read \(rawName) from the Anisette library archive.")
                 }
-                handle.write(Data(bytes: buffer, count: read))
+                handle.write(Data(bytes: buffer, count: Int(read)))
             }
         }
     }
