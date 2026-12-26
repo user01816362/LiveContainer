@@ -95,7 +95,7 @@ private struct LCOSInstalledAppRow: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: app.isSystemApp ? "apple.logo" : "app.badge")
-                .foregroundStyle(app.isSystemApp ? .secondary : .accentColor)
+                .foregroundStyle(app.isSystemApp ? Color.secondary : Color.accentColor)
                 .frame(width: 26)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {

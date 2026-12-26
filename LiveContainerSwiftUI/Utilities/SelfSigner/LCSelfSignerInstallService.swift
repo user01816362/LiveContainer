@@ -156,8 +156,9 @@ actor LCSelfSignerInstallService {
                 let teamMatches = app.teamID.isEmpty
                     || app.teamID.localizedCaseInsensitiveCompare(team.identifier) == .orderedSame
                 let hasExtensionOwnedProfiles = app.extensions.contains { ext in
-                    guard !ext.profileUUID.isEmpty, let mainUUID = app.profileUUID else { return false }
-                    return ext.profileUUID.localizedCaseInsensitiveCompare(mainUUID) != .orderedSame
+                    guard let extUUID = ext.profileUUID, !extUUID.isEmpty,
+                          let mainUUID = app.profileUUID else { return false }
+                    return extUUID.localizedCaseInsensitiveCompare(mainUUID) != .orderedSame
                 }
                 let preFlightBlock = LCSelfSignerProfileRefreshPolicy.preFlightBlock(
                     installedVersion: app.version,
@@ -362,7 +363,9 @@ actor LCSelfSignerInstallService {
                     )
                     currentPort = resolvedPort
                     verifiedProfileUUIDs.insert(mainProfile.uuid.uuidString.uppercased())
-                    for ext in updatedExts { verifiedProfileUUIDs.insert(ext.profileUUID.uppercased()) }
+                    for ext in updatedExts {
+                        if let extUUID = ext.profileUUID { verifiedProfileUUIDs.insert(extUUID.uppercased()) }
+                    }
 
                     var updated = workingApps[idx]
                     updated.profileUUID = mainProfile.uuid.uuidString
