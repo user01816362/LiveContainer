@@ -75,7 +75,7 @@ final class LCSideBySideWizard: ObservableObject {
                     sessionOverride: guestSession,
                     progress: { @Sendable fraction, message in
                         Task { @MainActor in
-                            guard let self = self, self.generation == token else { return }
+                            guard self.generation == token else { return }
                             self.progress = fraction
                             self.status = message
                         }
