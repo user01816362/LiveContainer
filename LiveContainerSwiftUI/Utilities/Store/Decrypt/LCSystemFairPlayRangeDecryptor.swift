@@ -63,12 +63,22 @@ private func lcSystemFairPlayPoll(
 }
 
 private func lcModeName(_ mode: Int32) -> String {
+    // Order matches LCStoreFairPlayMode in LCSystemFairPlayCore.h.
     switch mode {
-    case Int32(LCStoreFairPlayModeReadCID2): "cid2"
-    case Int32(LCStoreFairPlayModeReadCID2Signatures): "cid2+sigs"
-    case Int32(LCStoreFairPlayModeExecCID1): "cid1+exec"
-    case Int32(LCStoreFairPlayModeExecCID1Signatures): "cid1+exec+sigs"
+    case 0: "cid2"
+    case 1: "cid2+sigs"
+    case 2: "cid1+exec"
+    case 3: "cid1+exec+sigs"
     default: "mode\(mode)"
+    }
+}
+
+private func lcAttempt(at index: Int, in stats: LCStoreFairPlayRangeStats) -> LCStoreFairPlayAttempt {
+    withUnsafePointer(to: stats.attempts) { pointer in
+        pointer.withMemoryRebound(
+            to: LCStoreFairPlayAttempt.self,
+            capacity: LC_STORE_FAIRPLAY_MAX_ATTEMPTS
+        ) { $0[index] }
     }
 }
 
@@ -124,7 +134,7 @@ enum LCSystemFairPlayRangeDecryptor {
             "entropy=\(String(format: "%.2f", stats.entropyBefore))->\(String(format: "%.2f", stats.entropyAfter))"
         collector.append(entry)
         for index in 0..<Int(stats.attemptCount) {
-            let attempt = stats.attempts[index]
+            let attempt = lcAttempt(at: index, in: stats)
             collector.append("  \(lcModeName(attempt.mode)) status=\(attempt.result) " +
                 "mremap=\(attempt.mremapReturn)(\(lcErrorName(attempt.systemError))) " +
                 "mmap=\(lcErrorName(attempt.mmapErrno)) sig=\(lcErrorName(attempt.signatureErrno)) " +
