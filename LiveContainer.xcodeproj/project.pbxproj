@@ -2032,10 +2032,10 @@
 		};
 		B2C3D4E52F9100110070E560 /* XCRemoteSwiftPackageReference "SideSign" */ = {
 			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/SideStore/SideSign.git";
+			repositoryURL = "https://github.com/user01816362/SideSign.git";
 			requirement = {
-				branch = main;
-				kind = branch;
+				kind = revision;
+				revision = 3e63c850aec94a0d30a34a8d10f9804abb57e21a;
 			};
 		};
 		B2C3D4E52F9100120070E560 /* XCRemoteSwiftPackageReference "AnisetteKit" */ = {
