@@ -12,9 +12,9 @@ enum LCRemoteInstallQRCode {
     @MainActor
     static func image(from url: URL, pointSize: CGFloat = 220) -> UIImage? {
         guard let data = url.absoluteString.data(using: .utf8),
-              let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
-        filter.setValue(data, forKey: "message")
-        filter.setValue("M", forKey: "correctionLevel")
+              let filter = CIFilter.qrCodeGenerator() else { return nil }
+        filter.message = data
+        filter.correctionLevel = "M"
         guard let output = filter.outputImage else { return nil }
         let context = CIContext()
         guard let bitmap = context.createCGImage(output, from: output.extent) else { return nil }

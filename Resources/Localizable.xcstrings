@@ -36629,6 +36629,55 @@
         }
       }
     }
+,
+    "lc.remote.install.appHint" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اختر ما تريد تثبيته على iPhone الآخر."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose what to install on the other iPhone."
+          }
+        }
+      }
+    },
+    "lc.remote.install.whoSignsHint" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "حساب Apple المستخدم للتوقيع يبقى على هذا iPhone."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The Apple Account used to sign the app stays on this iPhone."
+          }
+        }
+      }
+    },
+    "lc.remote.install.networkHint" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اعرض رمز QR أو أدخل عنوان iPhone الآخر المحلي."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show a QR code or type the other iPhone's LAN address."
+          }
+        }
+      }
+    }
   },
   "version" : "1.0"
 }

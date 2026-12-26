@@ -670,6 +670,9 @@ struct LCSettingsView: View {
             .sheet(isPresented: $helpPresent) {
                 LCHelpView(isPresent: $helpPresent)
             }
+            .sheet(isPresented: $isSelfSignerHubPresented) {
+                LCSelfSignerHubView()
+            }
         }
         .lcResultToast(payload: selfSignerResultBannerBinding)
         .onAppear() {
@@ -1050,9 +1053,6 @@ private struct LCSelfSignerSettingsSection: View {
             Text("Account & Self-Signing")
         } footer: {
             Text("Sign in once to self-refresh LiveContainer, automatically sync your JIT-less signing certificate, and sideload IPAs directly on-device.")
-        }
-        .sheet(isPresented: $isHubSheetPresented) {
-            LCSelfSignerHubView()
         }
     }
 
