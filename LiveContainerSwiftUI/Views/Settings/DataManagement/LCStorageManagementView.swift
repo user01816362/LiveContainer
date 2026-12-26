@@ -4,7 +4,7 @@ import SwiftUI
 struct LCStorageManagementView: View {
     private enum Scope: Int {
         case liveContainer
-        case osInstalled
+        case systems
     }
 
     @EnvironmentObject private var sharedModel: SharedModel
@@ -20,14 +20,14 @@ struct LCStorageManagementView: View {
         Form {
             Picker("lc.storage.scope".loc, selection: $scope) {
                 Text("lc.storage.scope.lc".loc).tag(Scope.liveContainer)
-                Text("lc.storage.scope.os".loc).tag(Scope.osInstalled)
+                Text("lc.storage.scope.systems".loc).tag(Scope.systems)
             }
             .pickerStyle(.segmented)
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
 
-            if scope == .osInstalled {
-                LCOSInstalledAppsSection()
+            if scope == .systems {
+                LCContainerSystemsStorageSection()
             } else {
                 LCStorageSummarySection(
                     breakdown: model.breakdown,

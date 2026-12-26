@@ -33506,8 +33506,7 @@
           }
         }
       }
-    }
-,
+    },
     "lc.store.decrypt.short" : {
       "localizations" : {
         "ar" : {
@@ -35377,8 +35376,7 @@
           }
         }
       }
-    }
-,
+    },
     "lc.store.decrypt.error.noWritableGroup" : {
       "localizations" : {
         "ar" : {
@@ -35554,8 +35552,7 @@
           }
         }
       }
-    }
-,
+    },
     "lc.agent.profiles.title" : {
       "localizations" : {
         "ar" : {
@@ -35971,8 +35968,7 @@
           }
         }
       }
-    }
-,
+    },
     "lc.remote.install.title" : {
       "localizations" : {
         "ar" : {
@@ -36628,8 +36624,7 @@
           }
         }
       }
-    }
-,
+    },
     "lc.remote.install.appHint" : {
       "localizations" : {
         "ar" : {
@@ -36677,249 +36672,7 @@
           }
         }
       }
-    }
-,
-    "lc.storage.osApps.title" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "المثبّتة على iPhone"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Installed on iPhone"
-          }
-        }
-      }
     },
-    "lc.storage.osApps.filter" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "العرض"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Show"
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.all" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "الكل"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "All"
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.user" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "التطبيقات"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Apps"
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.system" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "النظام"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "System"
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.search" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ابحث عن تطبيق أو معرّف الحزمة"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Search apps or bundle ID"
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.loading" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "فحص التطبيقات المثبّتة…"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Scanning installed apps…"
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.empty" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "لا توجد تطبيقات تطابق هذا الفلتر."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "No apps match this filter."
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.more %@" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ تطبيقات أخرى غير معروضة"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ more apps not shown"
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.count %@ %@" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ تطبيقات · %@ مقاس"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ apps · %@ measured"
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.systemBadge" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "نظام"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "System"
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.bundle %@" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "التطبيق: %@"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "App: %@"
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.data %@" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "البيانات: %@"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Data: %@"
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.sizeUnavailable" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "الحجم غير متاح"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "size unavailable"
-          }
-        }
-      }
-    },
-    "lc.storage.osApps.footer" : {
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تُقاس أحجام الحزم حيث يمكن قراءتها. يمنع sandbox في iOS قراءة حاويات بيانات التطبيقات الأخرى، لذا يُعرض حجم البيانات فقط عندما يكون متاحًا."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Bundle sizes are measured where readable. iOS sandboxing prevents reading other apps' data containers, so data size is shown only when accessible."
-          }
-        }
-      }
-    }
-,
     "lc.storage.scope" : {
       "localizations" : {
         "ar" : {
@@ -36951,19 +36704,196 @@
           }
         }
       }
-    },
-    "lc.storage.scope.os" : {
+    }
+,
+    "lc.storage.scope.systems" : {
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "على هذا iPhone"
+            "value" : "الأنظمة القابلة للإقلاع"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "On This iPhone"
+            "value" : "Bootable Systems"
+          }
+        }
+      }
+    },
+    "lc.storage.systems.title" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تخزين الأنظمة القابلة للإقلاع"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bootable Systems Storage"
+          }
+        }
+      }
+    },
+    "lc.storage.systems.installed %@" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ أنظمة مثبّتة"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ installed systems"
+          }
+        }
+      }
+    },
+    "lc.storage.systems.containers %@" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "صور الحاويات: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Container images: %@"
+          }
+        }
+      }
+    },
+    "lc.storage.systems.volumes" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "وحدات مساحة العمل"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Workspace Volumes"
+          }
+        }
+      }
+    },
+    "lc.storage.systems.workspace" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "مساحة عمل Linux"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linux workspace"
+          }
+        }
+      }
+    },
+    "lc.storage.systems.shared" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "مشترك مع Linux"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shared with Linux"
+          }
+        }
+      }
+    },
+    "lc.storage.systems.images" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "الصور المثبّتة"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Installed Images"
+          }
+        }
+      }
+    },
+    "lc.storage.systems.empty" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "لا توجد أنظمة حاويات مثبّتة بعد. أضف Alpine أو Debian من الأنظمة."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No container systems installed yet. Add Alpine or Debian in Systems."
+          }
+        }
+      }
+    },
+    "lc.storage.systems.lastBoot %@" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "آخر إقلاع: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Last booted: %@"
+          }
+        }
+      }
+    },
+    "lc.storage.systems.manage" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "إدارة الأنظمة والصور وCLI"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Manage Systems, Images & CLI"
+          }
+        }
+      }
+    },
+    "lc.storage.systems.refresh" : {
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تحديث الأحجام"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh Sizes"
           }
         }
       }
