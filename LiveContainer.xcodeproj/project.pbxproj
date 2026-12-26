@@ -37,6 +37,7 @@
 		A1B2C3D42F9000070070E560 /* SwiptermKernel in Frameworks */ = {isa = PBXBuildFile; productRef = A1B2C3D42F9000080070E560 /* SwiptermKernel */; };
 		B2C3D4E52F9100010070E560 /* IDevice in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100020070E560 /* IDevice */; };
 		B2C3D4E52F9100030070E560 /* SideSign in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100040070E560 /* SideSign */; };
+		B2C3D4E52F9100070070E560 /* GSACryptoKit in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100080070E560 /* GSACryptoKit */; };
 		B2C3D4E52F9100050070E560 /* AnisetteKit in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E52F9100060070E560 /* AnisetteKit */; };
 		F10000000000000000000003 /* AppleAuth in Frameworks */ = {isa = PBXBuildFile; productRef = F10000000000000000000002 /* AppleAuth */; };
 		C3D4E5F630A1000200731D42 /* SelfSignerAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3D4E5F630A1000100731D42 /* SelfSignerAppIntents.swift */; };
@@ -351,6 +352,7 @@
 				A1B2C3D42F9000070070E560 /* SwiptermKernel in Frameworks */,
 				B2C3D4E52F9100010070E560 /* IDevice in Frameworks */,
 				B2C3D4E52F9100030070E560 /* SideSign in Frameworks */,
+				B2C3D4E52F9100070070E560 /* GSACryptoKit in Frameworks */,
 				B2C3D4E52F9100050070E560 /* AnisetteKit in Frameworks */,
 				F10000000000000000000003 /* AppleAuth in Frameworks */,
 				E16D95752E1CD2B90068EB63 /* LiveContainerShared.framework in Frameworks */,
@@ -578,6 +580,7 @@
 				A1B2C3D42F9000080070E560 /* SwiptermKernel */,
 				B2C3D4E52F9100020070E560 /* IDevice */,
 				B2C3D4E52F9100040070E560 /* SideSign */,
+				B2C3D4E52F9100080070E560 /* GSACryptoKit */,
 				B2C3D4E52F9100060070E560 /* AnisetteKit */,
 				F10000000000000000000002 /* AppleAuth */,
 			);
@@ -838,8 +841,9 @@
 				A1B2C3D42F9000100070E560 /* XCRemoteSwiftPackageReference "libghostty-spm" */,
 				A1B2C3D42F9000110070E560 /* XCRemoteSwiftPackageReference "SwiptermKit" */,
 				B2C3D4E52F9100100070E560 /* XCLocalSwiftPackageReference "SwiftPackages/IDeviceSPM" */,
-				B2C3D4E52F9100110070E560 /* XCRemoteSwiftPackageReference "SideSign" */,
-				B2C3D4E52F9100120070E560 /* XCRemoteSwiftPackageReference "AnisetteKit" */,
+				B2C3D4E52F9100130070E560 /* XCLocalSwiftPackageReference "Vendor/SideSign" */,
+				B2C3D4E52F9100140070E560 /* XCLocalSwiftPackageReference "Vendor/GSACryptoKit" */,
+				B2C3D4E52F9100120070E560 /* XCLocalSwiftPackageReference "Vendor/AnisetteKit" */,
 				F10000000000000000000001 /* XCLocalSwiftPackageReference "Vendor/LiveContainerStoreAuth" */,
 			);
 			preferredProjectObjectVersion = 56;
@@ -2030,21 +2034,17 @@
 				version = 0.2.2026120804;
 			};
 		};
-		B2C3D4E52F9100110070E560 /* XCRemoteSwiftPackageReference "SideSign" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/user01816362/SideSign.git";
-			requirement = {
-				kind = revision;
-				revision = 3e63c850aec94a0d30a34a8d10f9804abb57e21a;
-			};
+		B2C3D4E52F9100130070E560 /* XCLocalSwiftPackageReference "Vendor/SideSign" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Vendor/SideSign;
 		};
-		B2C3D4E52F9100120070E560 /* XCRemoteSwiftPackageReference "AnisetteKit" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/mahee96/AnisetteKit.git";
-			requirement = {
-				branch = main;
-				kind = branch;
-			};
+		B2C3D4E52F9100140070E560 /* XCLocalSwiftPackageReference "Vendor/GSACryptoKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Vendor/GSACryptoKit;
+		};
+		B2C3D4E52F9100120070E560 /* XCLocalSwiftPackageReference "Vendor/AnisetteKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Vendor/AnisetteKit;
 		};
 /* End XCRemoteSwiftPackageReference section */
 
@@ -2081,12 +2081,17 @@
 		};
 		B2C3D4E52F9100040070E560 /* SideSign */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B2C3D4E52F9100110070E560 /* XCRemoteSwiftPackageReference "SideSign" */;
+			package = B2C3D4E52F9100130070E560 /* XCLocalSwiftPackageReference "Vendor/SideSign" */;
 			productName = SideSign;
+		};
+		B2C3D4E52F9100080070E560 /* GSACryptoKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B2C3D4E52F9100140070E560 /* XCLocalSwiftPackageReference "Vendor/GSACryptoKit" */;
+			productName = GSACryptoKit;
 		};
 		B2C3D4E52F9100060070E560 /* AnisetteKit */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B2C3D4E52F9100120070E560 /* XCRemoteSwiftPackageReference "AnisetteKit" */;
+			package = B2C3D4E52F9100120070E560 /* XCLocalSwiftPackageReference "Vendor/AnisetteKit" */;
 			productName = AnisetteKit;
 		};
 		F10000000000000000000002 /* AppleAuth */ = {

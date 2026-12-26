@@ -1,0 +1,10 @@
+Vendored sources, kept local so the app builds without the deleted SideSign fork.
+
+SideSign: SideStore/SideSign, GPL-3.0. The GrandSlam password exchange names this app
+(`X-Apple-Client-App-Name: LiveContainer`, `X-Apple-I-Client-Bundle-Id: com.kdt.livecontainer`)
+only for the `init` and `complete` operations. The zip archiver and its libdeflate
+dependency are removed; LiveContainer has its own signer.
+
+CodeSignKit: mahee96/CodeSignKit, AGPL-3.0.
+GSACryptoKit: mahee96/GSACryptoKit, AGPL-3.0.
+AnisetteKit: mahee96/AnisetteKit, AGPL-3.0.
