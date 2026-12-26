@@ -9,6 +9,7 @@
 import Foundation
 import Crypto
 import AnisetteKit
+import CLibArchive
 
 public enum AnisetteMode: Sendable, Equatable, Codable, Hashable {
     case remote(server: URL)

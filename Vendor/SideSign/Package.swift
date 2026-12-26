@@ -40,17 +40,23 @@ let package = Package(
 
     targets: [
         .target(
+            name: "CLibArchive",
+            path: "Sources/CLibArchive",
+            linkerSettings: [
+                .linkedLibrary("archive")
+            ]
+        ),
+        .target(
             name: "SideSign",
             dependencies: [
                 .product(name: "Crypto", package: "swift-crypto"),
                 "AnisetteKit",
                 "CodeSignKit",
-                "GSACryptoKit"
+                "GSACryptoKit",
+                "CLibArchive"
             ],
             path: "Sources",
-            linkerSettings: [
-                .linkedLibrary("archive")
-            ]
+            exclude: ["CLibArchive"]
         ),
     ],
 

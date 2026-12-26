@@ -1,0 +1,4 @@
+module CLibArchive {
+    header "clibarchive.h"
+    export *
+}
