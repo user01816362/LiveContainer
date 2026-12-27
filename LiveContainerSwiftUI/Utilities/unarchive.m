@@ -772,6 +772,24 @@ static NSString *LCWriteArchiveEntry(
     return nil;
 }
 
+/// Deflate level for every ZIP this writer produces, including IPA export.
+/// libarchive treats anything outside 0–9 as level 6 without reporting it, so
+/// the value is clamped here. 0 stores uncompressed; 6 matches zlib's default.
+@interface NSUserDefaults (LCArchiveCompression)
++ (instancetype)lcSharedDefaults;
+@end
+
+static int LCArchiveCompressionLevel(void) {
+    NSUserDefaults *defaults = NSUserDefaults.lcSharedDefaults;
+    if (!defaults || ![defaults objectForKey:@"LCArchiveCompressionLevel"]) {
+        return 6;
+    }
+    NSInteger level = [defaults integerForKey:@"LCArchiveCompressionLevel"];
+    if (level < 0) { return 0; }
+    if (level > 9) { return 9; }
+    return (int)level;
+}
+
 static NSString *LCCreateZipArchiveInternal(
     NSString *destinationPath,
     NSArray<NSDictionary<NSString *, id> *> *rootMappings,
@@ -810,6 +828,8 @@ static NSString *LCCreateZipArchiveInternal(
         errorMessage = [NSString stringWithFormat:@"Failed to configure ZIP format: %s", archive_error_string(aw) ?: "unknown"];
     } else if (archive_write_zip_set_compression_deflate(aw) != ARCHIVE_OK) {
         errorMessage = [NSString stringWithFormat:@"Failed to enable deflate compression: %s", archive_error_string(aw) ?: "unknown"];
+    } else if (archive_write_set_options(aw, [[NSString stringWithFormat:@"zip:compression-level=%d", LCArchiveCompressionLevel()] UTF8String]) != ARCHIVE_OK) {
+        errorMessage = [NSString stringWithFormat:@"Failed to set ZIP compression level: %s", archive_error_string(aw) ?: "unknown"];
     } else if (archive_write_set_options(aw, "zip:hdrcharset=UTF-8") != ARCHIVE_OK) {
         errorMessage = [NSString stringWithFormat:@"Failed to set ZIP UTF-8 header charset: %s", archive_error_string(aw) ?: "unknown"];
     } else if (archive_write_open_filename(aw, destinationPath.fileSystemRepresentation) != ARCHIVE_OK) {

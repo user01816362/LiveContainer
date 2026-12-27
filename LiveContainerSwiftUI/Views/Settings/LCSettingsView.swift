@@ -86,6 +86,7 @@ struct LCSettingsView: View {
     @AppStorage("LCKeepSelectedWhenQuit") var keepSelectedWhenQuit = false
     @AppStorage("LCWaitForDebugger") var waitForDebugger = false
     @AppStorage("LCSharePrivateDataWithLiveProcess") var sharePrivateDataWithLiveProcess = false
+    @AppStorage("LCArchiveCompressionLevel", store: LCUtils.appGroupUserDefault) var archiveCompressionLevel = 6
     @AppStorage("BKNoWatchdogs") var disableLiveProcessWatchdog = false
 
     @EnvironmentObject private var sharedModel : SharedModel
@@ -451,6 +452,23 @@ struct LCSettingsView: View {
                 }
 
                 Section {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("lc.settings.archiveCompression".loc)
+                        Text("lc.settings.archiveCompression.desc".loc)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: Binding(
+                        get: { Double(archiveCompressionLevel) },
+                        set: { archiveCompressionLevel = Int($0.rounded()) }
+                    ), in: 0...9, step: 1) {
+                        Text("lc.settings.archiveCompression".loc)
+                    } minimumValueLabel: {
+                        Text("0")
+                    } maximumValueLabel: {
+                        Text("9")
+                    }
+                    .accessibilityValue("\(archiveCompressionLevel)")
                     if sharedModel.multiLCStatus != 2 {
                         NavigationLink {
                             LCStorageManagementView()

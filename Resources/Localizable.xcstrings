@@ -1,6 +1,28 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "lc.settings.archiveCompression" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archive Compression"
+          }
+        }
+      }
+    },
+    "lc.settings.archiveCompression.desc" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deflate level for exported IPA files and ZIP archives. 0 stores without compression, 6 is the default, 9 is smallest and slowest. The format stays ZIP, which is what iOS installs."
+          }
+        }
+      }
+    },
     "lc.nearby.title" : {
       "extractionState" : "manual",
       "localizations" : {
