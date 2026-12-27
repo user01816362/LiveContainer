@@ -34,7 +34,7 @@ actor LCSelfSignerDeviceBridge {
         attributes: .concurrent
     )
 
-    internal var activePairingCancellation: LCPairingCancellationState?
+    internal let activePairingCancellation = LCPairingCancellationBox()
     internal var activeLocationSession: LCLocationSimulationSessionBox?
 
     private init() {}

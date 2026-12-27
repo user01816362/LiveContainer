@@ -283,6 +283,34 @@ internal let lcPairingPINTrampoline: @convention(c) (UnsafePointer<CChar>?, Unsa
 
 // MARK: - Pairing Cancellation & Advertising State
 
+/// The bridge is an actor, but Cancel on the pairing screen has to shut the
+/// socket down immediately from the main actor. This box is the reference both
+/// sides share; the state it holds locks itself.
+internal final class LCPairingCancellationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: LCPairingCancellationState?
+
+    func set(_ state: LCPairingCancellationState?) {
+        lock.lock()
+        self.state = state
+        lock.unlock()
+    }
+
+    func clear(_ state: LCPairingCancellationState) {
+        lock.lock()
+        if self.state === state { self.state = nil }
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        let state = self.state
+        self.state = nil
+        lock.unlock()
+        state?.cancel()
+    }
+}
+
 internal final class LCPairingCancellationState: @unchecked Sendable {
     private let lock = NSLock()
     private var _cancelled = false

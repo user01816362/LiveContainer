@@ -28,7 +28,7 @@ extension LCSelfSignerDeviceBridge {
         cancelInAppPairing()
 
         let cancelState = LCPairingCancellationState()
-        activePairingCancellation = cancelState
+        activePairingCancellation.set(cancelState)
 
         // 0. Request & verify Local Network authorization BEFORE advertising Bonjour.
         onStatus?("Requesting Local Network permission…")
@@ -55,9 +55,7 @@ extension LCSelfSignerDeviceBridge {
         await MainActor.run { keepAlive.start() }
 
         defer {
-            if activePairingCancellation === cancelState {
-                activePairingCancellation = nil
-            }
+            activePairingCancellation.clear(cancelState)
             Task { @MainActor in
                 advertiser.stop()
                 keepAlive.stop()
@@ -257,9 +255,10 @@ extension LCSelfSignerDeviceBridge {
         return result
     }
 
-    func cancelInAppPairing() {
-        activePairingCancellation?.cancel()
-        activePairingCancellation = nil
+    // nonisolated: stop() runs synchronously on the main actor and must shut
+    // the pairing socket down now. The box guards the reference with its own lock.
+    nonisolated func cancelInAppPairing() {
+        activePairingCancellation.cancel()
     }
 
     // MARK: - IPv4-First TCP Listener for In-App Pairing
