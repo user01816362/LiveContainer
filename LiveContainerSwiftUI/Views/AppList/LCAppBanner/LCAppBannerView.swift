@@ -31,6 +31,8 @@ final class LCAppBannerRootView: UIView {
         let isRunning: Bool
         let isSigningInProgress: Bool
         let signProgressBucket: Int
+        let isExporting: Bool
+        let exportProgressBucket: Int
         let activeDownloadId: UUID?
         let downloadState: LCDownloadTaskItem.State?
         let downloadProgressBucket: Int
@@ -335,6 +337,8 @@ final class LCAppBannerRootView: UIView {
             isRunning: model.isAppRunning,
             isSigningInProgress: model.isSigningInProgress,
             signProgressBucket: Int((model.signProgress * 100).rounded()),
+            isExporting: model.isExporting,
+            exportProgressBucket: Int((model.exportProgress * 100).rounded()),
             activeDownloadId: activeDownload?.id,
             downloadState: activeDownload?.state,
             downloadProgressBucket: Int(((activeDownload?.progress ?? 0) * 100).rounded()),
@@ -393,9 +397,10 @@ final class LCAppBannerRootView: UIView {
             : (UIColor(named: "AppBannerBG") ?? .secondarySystemBackground)
         runControl.update(
             color: accentColor,
-            isSigning: model.isSigningInProgress,
-            progress: model.signProgress,
-            isEnabled: !model.isAppRunning
+            isSigning: model.isSigningInProgress || model.isExporting,
+            progress: model.isExporting ? model.exportProgress : model.signProgress,
+            isEnabled: !model.isAppRunning && !model.isExporting,
+            status: model.isExporting ? "Exporting" : nil
         )
 
         if let activeDownload {
@@ -801,7 +806,7 @@ final class LCAppBannerRunControl: UIControl {
         bounds.insetBy(dx: -4, dy: -verticalHitExpansion).contains(point)
     }
 
-    func update(color: UIColor, isSigning: Bool, progress: Double, isEnabled: Bool) {
+    func update(color: UIColor, isSigning: Bool, progress: Double, isEnabled: Bool, status: String? = nil) {
         self.progress = min(max(progress, 0), 1)
         self.isEnabled = isEnabled
 
@@ -811,7 +816,8 @@ final class LCAppBannerRunControl: UIControl {
         titleLabel.isHidden = isSigning
         if isSigning {
             activityIndicator.startAnimating()
-            accessibilityValue = NumberFormatter.localizedString(from: NSNumber(value: self.progress), number: .percent)
+            let percent = NumberFormatter.localizedString(from: NSNumber(value: self.progress), number: .percent)
+            accessibilityValue = status.map { "\($0), \(percent)" } ?? percent
         } else {
             activityIndicator.stopAnimating()
             accessibilityValue = nil

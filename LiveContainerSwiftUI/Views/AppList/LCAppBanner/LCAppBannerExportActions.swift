@@ -3,9 +3,15 @@
 //  LiveContainerSwiftUI
 //
 
+import Darwin
 import Foundation
+import ObjectiveC
 import SwiftUI
 import UIKit
+
+private enum LCExportProgressObservation {
+    nonisolated(unsafe) static var key: UInt8 = 0
+}
 
 extension LCAppBannerViewController {
     func cloneApp() async {
@@ -152,8 +158,10 @@ extension LCAppBannerViewController {
     }
 
     func exportIPA(includeData: Bool) async {
+        let progress = Progress(totalUnitCount: 1)
+        beginExport(progress)
         do {
-            let exportURL = try await createExportIPA(includeData: includeData)
+            let exportURL = try await createExportIPA(includeData: includeData, progress: progress)
             await MainActor.run {
                 presentExportShareSheet(for: exportURL)
             }
@@ -162,6 +170,7 @@ extension LCAppBannerViewController {
                 showError(error.localizedDescription)
             }
         }
+        endExport()
     }
 
     func openStandaloneIPAEditor() async {
@@ -214,8 +223,10 @@ extension LCAppBannerViewController {
     }
 
     func exportData() async {
+        let progress = Progress(totalUnitCount: 1)
+        beginExport(progress)
         do {
-            let exportURL = try await createDataArchive()
+            let exportURL = try await createDataArchive(progress: progress)
             await MainActor.run {
                 presentExportShareSheet(for: exportURL)
             }
@@ -224,6 +235,7 @@ extension LCAppBannerViewController {
                 showError(error.localizedDescription)
             }
         }
+        endExport()
     }
 
     func openDylibAndFrameworkExportSelection() {
@@ -280,11 +292,13 @@ extension LCAppBannerViewController {
     }
 
     private func exportSelectedDylibsAndFrameworks(selectedItems: [AppBinaryExportItem]) async {
+        let progress = Progress(totalUnitCount: 1)
+        beginExport(progress)
         do {
             guard !selectedItems.isEmpty else {
                 throw "Select at least one item to export."
             }
-            let archiveURL = try await createSelectedBinaryArchive(selectedItems: selectedItems)
+            let archiveURL = try await createSelectedBinaryArchive(selectedItems: selectedItems, progress: progress)
             await MainActor.run {
                 presentExportShareSheet(for: archiveURL)
             }
@@ -293,6 +307,81 @@ extension LCAppBannerViewController {
                 showError(error.localizedDescription)
             }
         }
+        endExport()
+    }
+
+    /// Shows export progress on the banner and keeps it current while the
+    /// archive is written. The writer reports bytes on a background queue.
+    private func beginExport(_ progress: Progress) {
+        let model = configuration.model
+        let generation = UUID()
+        exportGeneration = generation
+        model.isExporting = true
+        model.exportProgress = 0
+        let observation = progress.observe(\.fractionCompleted) { [weak model] progress, _ in
+            let fraction = progress.fractionCompleted
+            Task { @MainActor [weak self, weak model] in
+                // The writer reports from a background queue. An update that
+                // lands after the export finished belongs to nobody.
+                guard let self, self.exportGeneration == generation else { return }
+                model?.exportProgress = fraction
+            }
+        }
+        objc_setAssociatedObject(progress, &LCExportProgressObservation.key, observation, .OBJC_ASSOCIATION_RETAIN)
+    }
+
+    private func endExport() {
+        exportGeneration = nil
+        let model = configuration.model
+        model.isExporting = false
+        model.exportProgress = 0
+    }
+
+    /// Bytes the writer will copy. The total is what makes the progress a
+    /// fraction instead of an unbounded count.
+    nonisolated private static func archiveByteCount(_ mappings: [[String: Any]]) -> Int64 {
+        var total: Int64 = 0
+        for mapping in mappings {
+            guard let path = mapping["sourcePath"] as? String else { continue }
+            let excluded = Set(mapping["excludedNames"] as? [String] ?? [])
+            total += directoryByteCount(URL(fileURLWithPath: path), excluded: excluded)
+        }
+        return max(total, 1)
+    }
+
+    nonisolated private static func directoryByteCount(_ url: URL, excluded: Set<String>) -> Int64 {
+        // Count only what the writer copies: regular files, not symlinks,
+        // .DS_Store, __MACOSX or AppleDouble resource forks. Counting those
+        // leaves the bar short of 100% for the whole archive.
+        let root = url.path
+        guard let dir = opendir(root) else {
+            var st = stat()
+            guard lstat(root, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return 0 }
+            return Int64(st.st_size)
+        }
+        defer { closedir(dir) }
+        var total: Int64 = 0
+        var pending = [root]
+        while let directory = pending.popLast() {
+            guard let handle = directory == root ? dir : opendir(directory) else { continue }
+            defer { if directory != root { closedir(handle) } }
+            while let entry = readdir(handle) {
+                let name = String(cString: entry.pointee.d_name)
+                if name == "." || name == ".." || name == ".DS_Store" || name == "__MACOSX"
+                    || name.hasPrefix("._") || excluded.contains(name) {
+                    continue
+                }
+                let path = (directory as NSString).appendingPathComponent(name)
+                var st = stat()
+                guard lstat(path, &st) == 0 else { continue }
+                switch st.st_mode & S_IFMT {
+                case S_IFREG: total += Int64(st.st_size)
+                case S_IFDIR: pending.append(path)
+                default: break
+                }
+            }
+        }
+        return total
     }
 
     @MainActor
@@ -379,7 +468,7 @@ extension LCAppBannerViewController {
         }
     }
 
-    private func createExportIPA(includeData: Bool) async throws -> URL {
+    private func createExportIPA(includeData: Bool, progress: Progress) async throws -> URL {
         let model = configuration.model
         var containerDataURL: URL? = nil
         var containerHasBookmark = false
@@ -399,7 +488,8 @@ extension LCAppBannerViewController {
             for: model,
             containerURL: containerDataURL,
             containerNeedsSecurityScope: containerHasBookmark,
-            includeData: includeData
+            includeData: includeData,
+            progress: progress
         )
     }
 
@@ -408,7 +498,8 @@ extension LCAppBannerViewController {
         containerURL: URL?,
         containerNeedsSecurityScope: Bool,
         includeData: Bool,
-        destinationDirectory: URL? = nil
+        destinationDirectory: URL? = nil,
+        progress: Progress? = nil
     ) async throws -> URL {
         let appInfo = model.appInfo
         guard let bundlePath = appInfo.bundlePath() else {
@@ -465,14 +556,18 @@ extension LCAppBannerViewController {
 
             let fileName = includeData ? "\(appName)-with-data.ipa" : "\(appName).ipa"
             let exportURL = try Self.makeExportOutputURL(fileName: fileName, destinationDirectory: destinationDirectory, fileManager: fm)
-            if let archiveError = LCCreateZipArchive(exportURL.path, mappings) {
+            if let progress {
+                progress.totalUnitCount = Self.archiveByteCount(mappings)
+                progress.completedUnitCount = 0
+            }
+            if let archiveError = LCCreateZipArchiveWithProgress(exportURL.path, mappings, progress) {
                 throw archiveError
             }
             return exportURL
         }.value
     }
 
-    private func createDataArchive() async throws -> URL {
+    private func createDataArchive(progress: Progress) async throws -> URL {
         guard let container = configuration.model.uiSelectedContainer else {
             throw "Select a container before exporting data."
         }
@@ -485,7 +580,8 @@ extension LCAppBannerViewController {
             appDisplayName: configuration.model.appInfo.displayName() ?? "App",
             containerName: container.name,
             containerURL: container.containerURL,
-            needsSecurityScope: container.storageBookMark != nil
+            needsSecurityScope: container.storageBookMark != nil,
+            progress: progress
         )
     }
 
@@ -494,7 +590,8 @@ extension LCAppBannerViewController {
         containerName rawContainerName: String,
         containerURL: URL,
         needsSecurityScope: Bool,
-        destinationDirectory: URL? = nil
+        destinationDirectory: URL? = nil,
+        progress: Progress? = nil
     ) async throws -> URL {
         let appName = Self.sanitizedFileStem(appDisplayName)
         let containerName = Self.sanitizedFileStem(rawContainerName)
@@ -526,21 +623,26 @@ extension LCAppBannerViewController {
                 "skipSymlinks": true,
                 "excludedNames": [".lc_profile_telemetry.plist", "tmp"]
             ]]
-            if let archiveError = LCCreateZipArchive(exportURL.path, mappings) {
+            if let progress {
+                progress.totalUnitCount = Self.archiveByteCount(mappings)
+                progress.completedUnitCount = 0
+            }
+            if let archiveError = LCCreateZipArchiveWithProgress(exportURL.path, mappings, progress) {
                 throw archiveError
             }
             return exportURL
         }.value
     }
 
-    private func createSelectedBinaryArchive(selectedItems: [AppBinaryExportItem]) async throws -> URL {
-        try await Self.exportBinaryArchive(for: configuration.model, selectedItems: selectedItems)
+    private func createSelectedBinaryArchive(selectedItems: [AppBinaryExportItem], progress: Progress) async throws -> URL {
+        try await Self.exportBinaryArchive(for: configuration.model, selectedItems: selectedItems, progress: progress)
     }
 
     static func exportBinaryArchive(
         for model: LCAppModel,
         selectedItems: [AppBinaryExportItem],
-        destinationDirectory: URL? = nil
+        destinationDirectory: URL? = nil,
+        progress: Progress? = nil
     ) async throws -> URL {
         let appInfo = model.appInfo
         guard appInfo.bundlePath() != nil else {
@@ -573,7 +675,11 @@ extension LCAppBannerViewController {
                 "archivePrefix": "",
                 "skipSymlinks": false
             ]]
-            if let archiveError = LCCreateZipArchive(archiveURL.path, mappings) {
+            if let progress {
+                progress.totalUnitCount = Self.archiveByteCount(mappings)
+                progress.completedUnitCount = 0
+            }
+            if let archiveError = LCCreateZipArchiveWithProgress(archiveURL.path, mappings, progress) {
                 throw archiveError
             }
             return archiveURL

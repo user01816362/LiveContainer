@@ -19,6 +19,8 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
     @Published var isAppRunning = false
     @Published var isSigningInProgress = false
     @Published var signProgress = 0.0
+    @Published var isExporting = false
+    @Published var exportProgress = 0.0
     @Published var metadataRevision: Int = 0
     private var observer : NSKeyValueObservation?
 

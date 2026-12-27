@@ -452,23 +452,28 @@ struct LCSettingsView: View {
                 }
 
                 Section {
+                    let level = Binding<Double>(
+                        get: { Double(archiveCompressionLevel) },
+                        set: { archiveCompressionLevel = Int($0.rounded()) }
+                    )
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("lc.settings.archiveCompression".loc)
+                        HStack {
+                            Text("lc.settings.archiveCompression".loc)
+                            Spacer()
+                            Text("\(Int(level.wrappedValue.rounded()))")
+                                .font(.body.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .contentTransition(.numericText())
+                                .accessibilityHidden(true)
+                        }
                         Text("lc.settings.archiveCompression.desc".loc)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
-                    Slider(value: Binding(
-                        get: { Double(archiveCompressionLevel) },
-                        set: { archiveCompressionLevel = Int($0.rounded()) }
-                    ), in: 0...9, step: 1) {
+                    Slider(value: level, in: 0...9, step: 1) {
                         Text("lc.settings.archiveCompression".loc)
-                    } minimumValueLabel: {
-                        Text("0")
-                    } maximumValueLabel: {
-                        Text("9")
                     }
-                    .accessibilityValue("\(archiveCompressionLevel)")
+                    .accessibilityValue("\(Int(level.wrappedValue.rounded()))")
                     if sharedModel.multiLCStatus != 2 {
                         NavigationLink {
                             LCStorageManagementView()
