@@ -71,8 +71,9 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
         // has to be told, or the screen stays on the pairing step.
         LCSelfSignerDeviceBridge.shared.cancelInAppPairing()
         running = false
-        lanServer?.stop()
+        let server = lanServer
         lanServer = nil
+        server?.stop()
         manager.cancelPendingTwoFactor()
         guestPassword = ""
         clearSession()
@@ -82,8 +83,9 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
     }
 
     private func stopPairingOnly() {
-        lanServer?.stop()
+        let server = lanServer
         lanServer = nil
+        server?.stop()
         manager.cancelPendingTwoFactor()
         clearSession()
     }
@@ -108,14 +110,26 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
         if networkMode == .qr {
             let app = source?.deletingPathExtension().lastPathComponent ?? "LiveContainer"
             let server = LCRemoteInstallLanServer(appName: app)
-            server.onURL = { [weak self] url in
-                Task { @MainActor in self?.shareURL = url }
-            }
             server.onVisit = { [weak self] in
                 Task { @MainActor in self?.pageOpened = true }
             }
+            server.onStop = { [weak self] reason in
+                Task { @MainActor in
+                    guard let self, self.lanServer === server else { return }
+                    // The QR was shown before the listener came up. A failure
+                    // means that address serves nothing, so take it down.
+                    self.shareURL = nil
+                    self.lanServer = nil
+                    self.error = reason ?? LCRemoteInstallError.serverUnavailable.localizedDescription
+                    self.running = false
+                    self.stop()
+                }
+            }
             lanServer = server
             if let ip = LCRemoteInstallEndpointValidator.ownWiFiIPv4() {
+                // The port is fixed, so the page address is known before the
+                // listener reports ready. Show it now; onStop reports a failure.
+                shareURL = URL(string: "http://\(ip):\(LCRemoteInstallLanServer.port)/\(server.token)")
                 server.start(lanHost: ip)
             } else {
                 error = LCRemoteInstallError.serverUnavailable.localizedDescription
@@ -145,13 +159,15 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
                 } else {
                     self.peer = paired
                 }
-                self.lanServer?.stop()
+                let server = self.lanServer
                 self.lanServer = nil
+                server?.stop()
                 self.running = false
                 self.step = .approve
             } catch {
-                self.lanServer?.stop()
+                let server = self.lanServer
                 self.lanServer = nil
+                server?.stop()
                 self.running = false
                 guard !Task.isCancelled else { return }
                 self.error = (error as? LCRemoteInstallError)?.localizedDescription

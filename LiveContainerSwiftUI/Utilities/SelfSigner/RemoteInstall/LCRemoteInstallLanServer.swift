@@ -4,43 +4,47 @@
 //  Foreground-only, read-only LAN confirmation page for the other iPhone.
 //  It never collects Apple credentials and carries no pairing secret: the
 //  actual trust root is Apple's 6-digit Remote Pairing PIN.
+//
+//  The listener uses NWListener(using:on:) with a fixed port, because the
+//  parameterless TCP initializer fails and the page then never exists. A
+//  connection is accepted by setting its handler and starting it. The reply
+//  is one message marked final, so TCP sends a FIN and the browser finishes
+//  loading instead of waiting on an open stream.
 
 import Foundation
 import Network
 
-private final class LCRemoteInstallCloseBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var connection: NWConnection?
-    init(_ connection: NWConnection) { self.connection = connection }
-    func close() {
-        lock.lock()
-        let connection = self.connection
-        self.connection = nil
-        lock.unlock()
-        connection?.cancel()
-    }
-}
-
 final class LCRemoteInstallLanServer: @unchecked Sendable {
+    /// Fixed so the QR can be shown before the listener reports ready, and so
+    /// a failure names the port instead of failing silently.
+    static let port: UInt16 = 9_782
+
     private let lock = NSLock()
     private var listener: NWListener?
     private var connections: [NWConnection] = []
-    private let sessionToken: String
+    let token: String
+    private var sessionToken: String { token }
     private let appName: String
 
     var onURL: (@Sendable (URL) -> Void)?
     var onVisit: (@Sendable () -> Void)?
-    var onStop: (@Sendable () -> Void)?
+    var onStop: (@Sendable (String?) -> Void)?
 
     init(appName: String) {
-        self.sessionToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        self.token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         self.appName = appName
     }
 
     func start(lanHost: String) {
         stop()
-        guard let listener = try? NWListener(using: .tcp) else {
-            DispatchQueue.main.async { self.onStop?() }
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(
+            host: .ipv4(.any),
+            port: .init(integerLiteral: Self.port)
+        )
+        parameters.allowLocalEndpointReuse = true
+        guard let listener = try? NWListener(using: parameters, on: .init(integerLiteral: Self.port)) else {
+            DispatchQueue.main.async { self.onStop?("Could not open port \(Self.port).") }
             return
         }
         self.lock.lock()
@@ -50,19 +54,21 @@ final class LCRemoteInstallLanServer: @unchecked Sendable {
         listener.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
-                guard let self, let port = listener.port else { return }
-                let url = URL(string: "http://\(lanHost):\(port.rawValue)/\(self.sessionToken)")
+                guard let self else { return }
+                let url = URL(string: "http://\(lanHost):\(Self.port)/\(self.sessionToken)")
                 DispatchQueue.main.async { if let url { self.onURL?(url) } }
-            case .failed, .cancelled:
-                listener.stateUpdateHandler = nil
-                listener.newConnectionHandler = nil
-                DispatchQueue.main.async { self?.onStop?() }
+            case .failed(let error):
+                self?.release(listener)
+                DispatchQueue.main.async { self?.onStop?(error.localizedDescription) }
+            case .cancelled:
+                self?.release(listener)
+                DispatchQueue.main.async { self?.onStop?(nil) }
             default:
                 break
             }
         }
         listener.newConnectionHandler = { [weak self] connection in
-            self?.handle(connection)
+            self?.accept(connection)
         }
         listener.start(queue: .global(qos: .userInitiated))
     }
@@ -74,93 +80,98 @@ final class LCRemoteInstallLanServer: @unchecked Sendable {
         self.listener = nil
         self.connections = []
         lock.unlock()
+        release(listener)
+        connections.forEach(close)
+    }
+
+    private func release(_ listener: NWListener?) {
         listener?.stateUpdateHandler = nil
         listener?.newConnectionHandler = nil
         listener?.cancel()
-        connections.forEach {
-            $0.stateUpdateHandler = nil
-            $0.cancel()
-        }
     }
 
-    private func handle(_ connection: NWConnection) {
+    private func accept(_ connection: NWConnection) {
         lock.lock()
         connections.append(connection)
         lock.unlock()
-
         connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
             switch state {
             case .ready:
-                // .ready can fire more than once. Read exactly once, but keep
-                // watching so the connection is dropped when it closes.
+                // .ready can fire again. Read once; keep watching for the close.
                 connection.stateUpdateHandler = { [weak self] state in
                     self?.dropIfClosed(connection, state)
                 }
-                self?.read(connection)
+                self.read(connection)
             default:
-                self?.dropIfClosed(connection, state)
+                self.dropIfClosed(connection, state)
             }
         }
         connection.start(queue: .global(qos: .userInitiated))
     }
 
     private func dropIfClosed(_ connection: NWConnection, _ state: NWConnection.State) {
-        if case .cancelled = state { drop(connection) }
-        if case .failed = state { drop(connection) }
+        switch state {
+        case .cancelled, .failed:
+            close(connection)
+            lock.lock()
+            connections.removeAll { $0 === connection }
+            lock.unlock()
+        default:
+            break
+        }
     }
 
-    private func drop(_ connection: NWConnection) {
-        // The handler retains the connection. Clear it or the object outlives the array.
+    private func close(_ connection: NWConnection) {
         connection.stateUpdateHandler = nil
-        lock.lock()
-        connections.removeAll { $0 === connection }
-        lock.unlock()
+        connection.cancel()
     }
 
     private func read(_ connection: NWConnection) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, _, error in
             guard let self, error == nil, let data,
                   let request = String(data: data, encoding: .utf8) else {
-                connection.cancel()
+                self?.close(connection)
                 return
             }
             let firstLine = request.split(separator: "\r\n", omittingEmptySubsequences: false).first ?? ""
             let parts = firstLine.split(separator: " ")
             let method = parts.first.map(String.init) ?? ""
             let path = parts.count >= 2 ? String(parts[1]) : ""
-            guard method == "GET", path == "/\(self.sessionToken)" else {
-                self.send("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                          on: connection)
-                return
+            let response: String
+            if method == "GET", path == "/\(self.sessionToken)" {
+                let body = self.page()
+                response = Self.header(status: "200 OK", type: "text/html; charset=utf-8",
+                                        length: body.utf8.count) + body
+                DispatchQueue.main.async { self.onVisit?() }
+            } else {
+                response = Self.header(status: "404 Not Found", type: "text/plain", length: 0)
             }
-            let body = self.page()
-            let header = """
-            HTTP/1.1 200 OK\r
-            Content-Type: text/html; charset=utf-8\r
-            Content-Length: \(body.utf8.count)\r
-            Cache-Control: no-store\r
-            X-Content-Type-Options: nosniff\r
-            Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r
-            Connection: close\r
-            \r
-            """
-            self.send(header + body, on: connection)
-            DispatchQueue.main.async { self.onVisit?() }
+            self.reply(response, on: connection)
         }
     }
 
-    private func send(_ text: String, on connection: NWConnection) {
-        // contentProcessed means the stack has the bytes. Cancel then, so the
-        // response is flushed and the connection is released. If the peer never
-        // acknowledges, the completion would hold the connection until stop();
-        // close it ourselves after a few seconds instead.
-        let box = LCRemoteInstallCloseBox(connection)
-        connection.send(content: Data(text.utf8), completion: .contentProcessed { _ in
-            box.close()
+    /// `finalMessage` plus `isComplete` is the documented TCP write-close: the
+    /// stack sends a FIN once it has the bytes, so the browser finishes the page.
+    private func reply(_ text: String, on connection: NWConnection) {
+        connection.send(content: Data(text.utf8), contentContext: .finalMessage, isComplete: true,
+                        completion: .contentProcessed { [weak self] _ in
+            self?.close(connection)
         })
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5) {
-            box.close()
-        }
+    }
+
+    private static func header(status: String, type: String, length: Int) -> String {
+        """
+        HTTP/1.1 \(status)\r
+        Content-Type: \(type)\r
+        Content-Length: \(length)\r
+        Cache-Control: no-store\r
+        X-Content-Type-Options: nosniff\r
+        Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r
+        Connection: close\r
+        \r
+
+        """
     }
 
     private func page() -> String {
