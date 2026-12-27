@@ -3,7 +3,6 @@
 //  LiveContainerSwiftUI
 //
 
-import Darwin
 import Foundation
 import ObjectiveC
 import SwiftUI
@@ -353,35 +352,37 @@ extension LCAppBannerViewController {
         // Count only what the writer copies: regular files, not symlinks,
         // .DS_Store, __MACOSX or AppleDouble resource forks. Counting those
         // leaves the bar short of 100% for the whole archive.
-        let root = url.path
-        guard let dir = opendir(root) else {
-            var st = stat()
-            guard lstat(root, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return 0 }
-            return Int64(st.st_size)
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return 0 }
+        guard isDirectory.boolValue else {
+            return fileSize(url)
         }
-        defer { closedir(dir) }
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
         var total: Int64 = 0
-        var pending = [root]
-        while let directory = pending.popLast() {
-            guard let handle = directory == root ? dir : opendir(directory) else { continue }
-            defer { if directory != root { closedir(handle) } }
-            while let entry = readdir(handle) {
-                let name = String(cString: entry.pointee.d_name)
-                if name == "." || name == ".." || name == ".DS_Store" || name == "__MACOSX"
-                    || name.hasPrefix("._") || excluded.contains(name) {
-                    continue
-                }
-                let path = (directory as NSString).appendingPathComponent(name)
-                var st = stat()
-                guard lstat(path, &st) == 0 else { continue }
-                switch st.st_mode & S_IFMT {
-                case S_IFREG: total += Int64(st.st_size)
-                case S_IFDIR: pending.append(path)
-                default: break
-                }
+        for case let file as URL in enumerator {
+            let name = file.lastPathComponent
+            if name == "__MACOSX" || name.hasPrefix("._") || excluded.contains(name) {
+                enumerator.skipDescendants()
+                continue
+            }
+            let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            if values?.isSymbolicLink == true { continue }
+            if values?.isRegularFile == true {
+                total += Int64(values?.fileSize ?? 0)
             }
         }
         return total
+    }
+
+    nonisolated private static func fileSize(_ url: URL) -> Int64 {
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard values?.isSymbolicLink != true, values?.isRegularFile == true else { return 0 }
+        return Int64(values?.fileSize ?? 0)
     }
 
     @MainActor

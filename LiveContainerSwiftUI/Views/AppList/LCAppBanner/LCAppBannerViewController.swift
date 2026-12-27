@@ -28,7 +28,7 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
     private var boundSizeModelKey: String?
     private var downloadProgressCancellable: AnyCancellable?
     private var boundDownloadTaskId: UUID?
-    fileprivate var exportGeneration: UUID?
+    var exportGeneration: UUID?
 
     init(delegate: LCAppBannerDelegate, config: LCAppBannerConfiguration) {
         self.delegate = delegate
