@@ -8,6 +8,19 @@
 import Foundation
 import Network
 
+private final class LCRemoteInstallCloseBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var connection: NWConnection?
+    init(_ connection: NWConnection) { self.connection = connection }
+    func close() {
+        lock.lock()
+        let connection = self.connection
+        self.connection = nil
+        lock.unlock()
+        connection?.cancel()
+    }
+}
+
 final class LCRemoteInstallLanServer: @unchecked Sendable {
     private let lock = NSLock()
     private var listener: NWListener?
@@ -41,6 +54,8 @@ final class LCRemoteInstallLanServer: @unchecked Sendable {
                 let url = URL(string: "http://\(lanHost):\(port.rawValue)/\(self.sessionToken)")
                 DispatchQueue.main.async { if let url { self.onURL?(url) } }
             case .failed, .cancelled:
+                listener.stateUpdateHandler = nil
+                listener.newConnectionHandler = nil
                 DispatchQueue.main.async { self?.onStop?() }
             default:
                 break
@@ -59,8 +74,13 @@ final class LCRemoteInstallLanServer: @unchecked Sendable {
         self.listener = nil
         self.connections = []
         lock.unlock()
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
         listener?.cancel()
-        connections.forEach { $0.cancel() }
+        connections.forEach {
+            $0.stateUpdateHandler = nil
+            $0.cancel()
+        }
     }
 
     private func handle(_ connection: NWConnection) {
@@ -68,10 +88,42 @@ final class LCRemoteInstallLanServer: @unchecked Sendable {
         connections.append(connection)
         lock.unlock()
 
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                // .ready can fire more than once. Read exactly once, but keep
+                // watching so the connection is dropped when it closes.
+                connection.stateUpdateHandler = { [weak self] state in
+                    self?.dropIfClosed(connection, state)
+                }
+                self?.read(connection)
+            default:
+                self?.dropIfClosed(connection, state)
+            }
+        }
+        connection.start(queue: .global(qos: .userInitiated))
+    }
+
+    private func dropIfClosed(_ connection: NWConnection, _ state: NWConnection.State) {
+        if case .cancelled = state { drop(connection) }
+        if case .failed = state { drop(connection) }
+    }
+
+    private func drop(_ connection: NWConnection) {
+        // The handler retains the connection. Clear it or the object outlives the array.
+        connection.stateUpdateHandler = nil
+        lock.lock()
+        connections.removeAll { $0 === connection }
+        lock.unlock()
+    }
+
+    private func read(_ connection: NWConnection) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, _, error in
-            defer { connection.cancel() }
             guard let self, error == nil, let data,
-                  let request = String(data: data, encoding: .utf8) else { return }
+                  let request = String(data: data, encoding: .utf8) else {
+                connection.cancel()
+                return
+            }
             let firstLine = request.split(separator: "\r\n", omittingEmptySubsequences: false).first ?? ""
             let parts = firstLine.split(separator: " ")
             let method = parts.first.map(String.init) ?? ""
@@ -98,9 +150,17 @@ final class LCRemoteInstallLanServer: @unchecked Sendable {
     }
 
     private func send(_ text: String, on connection: NWConnection) {
+        // contentProcessed means the stack has the bytes. Cancel then, so the
+        // response is flushed and the connection is released. If the peer never
+        // acknowledges, the completion would hold the connection until stop();
+        // close it ourselves after a few seconds instead.
+        let box = LCRemoteInstallCloseBox(connection)
         connection.send(content: Data(text.utf8), completion: .contentProcessed { _ in
-            connection.cancel()
+            box.close()
         })
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5) {
+            box.close()
+        }
     }
 
     private func page() -> String {

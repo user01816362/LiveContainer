@@ -67,12 +67,18 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
         generation = UUID()
         task?.cancel()
         task = nil
+        // Cancelling the task does not unblock the pairing socket. The bridge
+        // has to be told, or the screen stays on the pairing step.
+        LCSelfSignerDeviceBridge.shared.cancelInAppPairing()
         running = false
         lanServer?.stop()
         lanServer = nil
         manager.cancelPendingTwoFactor()
         guestPassword = ""
         clearSession()
+        error = nil
+        status = ""
+        if step == .pairing || step == .approve { step = .network }
     }
 
     private func stopPairingOnly() {
