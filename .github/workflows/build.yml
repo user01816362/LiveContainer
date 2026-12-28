@@ -178,18 +178,43 @@ jobs:
         run: |
           python .github/update_json.py
       - name: Nightly Release
-        uses: andelf/nightly-release@v2
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with: 
-          body: |
-            **Commit:** [${{ github.sha }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
-            **Message:** ${{ env.COMMIT_MSG }}
-            
-            This is a nightly release [created automatically with GitHub Actions workflow](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}).
-          files: |
-            ${{ needs.build.outputs.artifact }}
-            ${{ needs.build.outputs.artifact2 }}
-            ${{ needs.build.outputs.artifact3 }}
-            .github/apps_nightly.json
-            .github/apps_ss_lc.json
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag=nightly
+          body=$(printf '**Commit:** [%s](https://github.com/%s/commit/%s)\n**Message:** %s\n\nThis is a nightly release [created automatically with GitHub Actions workflow](%s/%s/actions/runs/%s/attempts/%s).\n' \
+            "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$COMMIT_MSG" \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT")
+
+          # Keep the previous assets until every new upload has succeeded, so a
+          # failed upload never leaves the nightly release empty.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "Nightly Release @ $(date -u +%Y%m%d)" --notes "$body" --prerelease
+          else
+            gh release create "$tag" --title "Nightly Release @ $(date -u +%Y%m%d)" --notes "$body" --prerelease --target "$GITHUB_SHA"
+          fi
+
+          files=(
+            "${{ needs.build.outputs.artifact }}"
+            "${{ needs.build.outputs.artifact2 }}"
+            "${{ needs.build.outputs.artifact3 }}"
+            ".github/apps_nightly.json"
+            ".github/apps_ss_lc.json"
+          )
+          for file in "${files[@]}"; do
+            name=$(basename "$file")
+            ok=0
+            for attempt in 1 2 3; do
+              if gh release upload "$tag" "$file" --clobber; then
+                ok=1
+                break
+              fi
+              echo "upload of $name failed (attempt $attempt), retrying" >&2
+              sleep $((attempt * 5))
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "giving up on $name" >&2
+              exit 1
+            fi
+          done
