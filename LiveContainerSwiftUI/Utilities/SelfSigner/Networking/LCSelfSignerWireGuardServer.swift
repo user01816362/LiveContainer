@@ -175,7 +175,16 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
             throw LCSelfSignerError.cellularOnlyNeedsWiFi
         }
 
-        let initialProbe = await server.probeLoopback(timeout: timeout)
+        // The tunnel is up when the device's own pairing service answers through
+        // it. Connecting to ourselves only proves the packet was reflected, and
+        // that self-connection is exactly what stalls the install on a cold
+        // WireGuard handshake. SideStore judges the tunnel the same way: the
+        // service answers, or it does not.
+        if await LCSelfSignerDeviceBridge.shared.pairingServiceAnswers() {
+            return
+        }
+
+        let initialProbe = await server.probeLoopback(timeout: min(timeout, 1.0))
         if initialProbe.active {
             return
         }

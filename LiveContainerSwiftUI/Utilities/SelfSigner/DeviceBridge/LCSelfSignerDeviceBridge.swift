@@ -121,9 +121,19 @@ actor LCSelfSignerDeviceBridge {
 
     // MARK: - RemotePairing Port Resolution
 
+    /// True when the RemotePairing service answers a handshake through the
+    /// loopback tunnel. A reflected self-connection does not count: the probe
+    /// rejects a socket whose local port is the port it dialed.
+    func pairingServiceAnswers(host: String = "10.7.0.1") async -> Bool {
+        // The readiness check must not scan all 16,000 ephemeral ports. The
+        // service is on the cached port, 49152, or the port Bonjour advertises.
+        (try? await resolveRPPairingPort(cachedPort: nil, host: host, scanAllPorts: false)) != nil
+    }
+
     func resolveRPPairingPort(
         cachedPort: UInt16?,
-        host: String = "10.7.0.1"
+        host: String = "10.7.0.1",
+        scanAllPorts: Bool = true
     ) async throws -> UInt16 {
         var triedPorts = Set<UInt16>([Self.lockdownPort])
 
@@ -157,6 +167,12 @@ actor LCSelfSignerDeviceBridge {
 
         guard host == Self.defaultHost else {
             throw LCSelfSignerError.tunnelFailed("lc.nearby.retry".loc)
+        }
+
+        guard scanAllPorts else {
+            throw LCSelfSignerError.tunnelFailed(
+                "The RemotePairing service did not answer on \(host). Turn on Loopback in WireGuard and retry."
+            )
         }
 
         // 4. Bounded parallel probe across ephemeral ports 49153...65535 (skipping 62078).
