@@ -260,21 +260,27 @@ actor LCSelfSignerInstallService {
                 }
             }
 
-            // Strict profile compatibility gate and post-install verification.
-            // Any refusal or failure falls back to a full signed install.
-            let installedProfileResult = try await LCSelfSignerDeviceBridge.shared.copyInstalledProvisioningProfiles(
-                rpPairingData: rpPairingData,
-                cachedPort: currentPort == 0 ? nil : currentPort
-            )
-            currentPort = installedProfileResult.1
-            let installedProfilesByUUID: [String: SideSign.ProvisioningProfile] = {
-                var map: [String: SideSign.ProvisioningProfile] = [:]
-                for data in installedProfileResult.0 {
-                    guard let profile = try? SideSign.ProvisioningProfile(data: data) else { continue }
-                    map[profile.uuid.uuidString.uppercased()] = profile
+            // The fast path needs the installed profiles to know a profile-only
+            // refresh is safe. misagent_copy_all fails with "Socket (Kind(NotConnected))"
+            // when the loopback tunnel drops the connection, and that used to abort
+            // the whole refresh. It is only a gate: an unreadable list means every
+            // app takes the full reinstall, which does not need the list.
+            var installedProfilesByUUID: [String: SideSign.ProvisioningProfile] = [:]
+            if !profileOnlyJobs.isEmpty {
+                do {
+                    let installedProfileResult = try await LCSelfSignerDeviceBridge.shared.copyInstalledProvisioningProfiles(
+                        rpPairingData: rpPairingData,
+                        cachedPort: currentPort == 0 ? nil : currentPort
+                    )
+                    currentPort = installedProfileResult.1
+                    for data in installedProfileResult.0 {
+                        guard let profile = try? SideSign.ProvisioningProfile(data: data) else { continue }
+                        installedProfilesByUUID[profile.uuid.uuidString.uppercased()] = profile
+                    }
+                } catch {
+                    onProgress?(0.66, "Couldn't read installed profiles. Refreshing with a full install…")
                 }
-                return map
-            }()
+            }
             let now = Date()
 
             let fallbackFullRefresh: (Int, String, SideSign.ProvisioningProfile, [String: SideSign.ProvisioningProfile], [LCSignedExtensionRecord], Double) async -> Void = { idx, reason, mainProfile, extProfiles, updatedExts, frac in
