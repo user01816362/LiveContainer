@@ -2030,8 +2030,8 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/swipt-automation/SwiptermKit";
 			requirement = {
-				kind = revision;
-				revision = 12384d711b95fce50da5ec43acba78e3be45c0b6;
+				kind = exactVersion;
+				version = 0.2.2026122903;
 			};
 		};
 		B2C3D4E52F9100130070E560 /* XCLocalSwiftPackageReference "Vendor/SideSign" */ = {

@@ -65,6 +65,40 @@ jobs:
           file_to_build=`ls -A | grep -i \\.xcworkspace\$ || ls -A | grep -i \\.xcodeproj\$`
           file_to_build=`echo $file_to_build | awk '{$1=$1;print}'`
           echo "file_to_build=$file_to_build" >> $GITHUB_OUTPUT
+      - name: Namespace CLibSwipterm headers
+        run: |
+          set -euo pipefail
+          # CLibSwipterm.xcframework and IDevice.xcframework both ship a
+          # top-level module.modulemap. Xcode's ProcessXCFramework copies them
+          # into the same $BUILT_PRODUCTS_DIR/include/module.modulemap, which
+          # fails the archive. Namespace CLibSwipterm's headers after SPM
+          # resolves, so they land in include/CLibSwipterm/ instead.
+          xcodebuild -resolvePackageDependencies \
+            -"${{ steps.filetype_parameter.outputs.filetype_parameter }}" \
+            "${{ steps.file_to_build.outputs.file_to_build }}"
+          xcf=$(find "$HOME/Library/Developer/Xcode/DerivedData" \
+            -path "*/SourcePackages/artifacts/swiptermkit/CLibSwipterm/CLibSwipterm.xcframework" \
+            -type d -print -quit)
+          if [ -z "$xcf" ]; then
+            echo "CLibSwipterm.xcframework not found after package resolution" >&2
+            exit 1
+          fi
+          python3 - "$xcf" <<'PY'
+          import pathlib, sys
+          xcf = pathlib.Path(sys.argv[1])
+          for header_dir in xcf.glob("*/Headers"):
+              target = header_dir / "CLibSwipterm"
+              if target.exists():
+                  continue
+              target.mkdir(parents=True, exist_ok=True)
+              for item in list(header_dir.iterdir()):
+                  if item.is_file():
+                      item.rename(target / item.name)
+              source = header_dir.parent / "Modules" / "module.modulemap"
+              if source.is_file():
+                  text = source.read_text().replace("framework module CLibSwipterm", "module CLibSwipterm")
+                  (target / "module.modulemap").write_text(text)
+          PY
       - name: Archive
         env:
           scheme: ${{ steps.scheme.outputs.scheme }}
