@@ -2031,7 +2031,7 @@
 			repositoryURL = "https://github.com/swipt-automation/SwiptermKit";
 			requirement = {
 				kind = exactVersion;
-				version = 0.2.2026120804;
+				version = 0.2.2026122903;
 			};
 		};
 		B2C3D4E52F9100130070E560 /* XCLocalSwiftPackageReference "Vendor/SideSign" */ = {
