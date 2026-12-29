@@ -77,7 +77,6 @@ struct LCLinuxFilesTab: View {
     @State private var isLoading = false
     @State private var searchQuery = ""
     @State private var loadError: String?
-    @State private var actionError: String?
     @State private var statusToast: String?
 
     // Modals & Alerts
@@ -183,9 +182,6 @@ struct LCLinuxFilesTab: View {
                 guard !Task.isCancelled else { return }
                 statusToast = nil
             }
-            .alert("Files", item: $actionError) { _ in
-                Button("OK", role: .cancel) {}
-            } message: { Text($0) }
         }
     }
 
@@ -232,7 +228,7 @@ struct LCLinuxFilesTab: View {
                                                 try await linuxManager.startOS(containerId: container.id)
                                                 await reloadGuestDirectory()
                                             } catch {
-                                                actionError = error.localizedDescription
+                                                LCLinuxAlertPresenter.shared.report(error, title: "Linux Files")
                                             }
                                         }
                                     }
@@ -407,7 +403,7 @@ struct LCLinuxFilesTab: View {
                                 try await linuxManager.startOS(containerId: target.id)
                                 await reloadGuestDirectory()
                             } catch {
-                                actionError = error.localizedDescription
+                                LCLinuxAlertPresenter.shared.report(error, title: "Linux Files")
                             }
                         }
                     } label: {
@@ -644,10 +640,13 @@ struct LCLinuxFilesTab: View {
                         initialText: text
                     )
                 } else {
-                    actionError = "\"\(entry.name)\" appears to be a binary file. Use Share / Export from the context menu to inspect it externally."
+                    LCLinuxAlertPresenter.shared.report(
+                        title: "Linux Files",
+                        message: "\"\(entry.name)\" appears to be a binary file. Use Share / Export from the context menu to inspect it externally."
+                    )
                 }
             } catch {
-                actionError = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Files")
             }
         }
     }
@@ -669,7 +668,7 @@ struct LCLinuxFilesTab: View {
                 await reloadGuestDirectory()
                 activeEditorDoc = LCLinuxGuestEditorDocument(path: targetPath, name: name, initialText: "")
             } catch {
-                actionError = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Files")
             }
         }
     }
@@ -684,7 +683,7 @@ struct LCLinuxFilesTab: View {
                 statusToast = "Created \(name)"
                 await reloadGuestDirectory()
             } catch {
-                actionError = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Files")
             }
         }
     }
@@ -699,7 +698,7 @@ struct LCLinuxFilesTab: View {
                 statusToast = "Renamed to \(trimmed)"
                 await reloadGuestDirectory()
             } catch {
-                actionError = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Files")
             }
         }
     }
@@ -711,7 +710,7 @@ struct LCLinuxFilesTab: View {
                 statusToast = "Deleted \(entry.name)"
                 await reloadGuestDirectory()
             } catch {
-                actionError = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Files")
             }
         }
     }
@@ -737,7 +736,7 @@ struct LCLinuxFilesTab: View {
                 activeExportTempDir = tempDir
                 shareItem = LCLinuxExportedFileItem(url: tempURL, tempDirectory: tempDir)
             } catch {
-                actionError = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Files")
             }
         }
     }
@@ -781,7 +780,6 @@ private struct LCLinuxGuestFileEditorSheet: View {
     @State private var jumpToLine: Int? = nil
     @State private var isSaving = false
     @State private var hasUnsavedChanges = false
-    @State private var errorMessage: String?
 
     init(
         document: LCLinuxGuestEditorDocument,
@@ -826,9 +824,6 @@ private struct LCLinuxGuestFileEditorSheet: View {
             .onChange(of: text) { _, newValue in
                 hasUnsavedChanges = (newValue != document.initialText)
             }
-            .alert("Save Failed", item: $errorMessage) { _ in
-                Button("OK", role: .cancel) {}
-            } message: { Text($0) }
         }
     }
 
@@ -841,7 +836,7 @@ private struct LCLinuxGuestFileEditorSheet: View {
                 hasUnsavedChanges = false
                 dismiss()
             } catch {
-                errorMessage = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Save Failed")
             }
             isSaving = false
         }

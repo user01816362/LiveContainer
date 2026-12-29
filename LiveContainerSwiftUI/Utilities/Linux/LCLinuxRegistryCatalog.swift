@@ -72,7 +72,24 @@ enum LCLinuxRegistryCatalog {
     /// Fetches arm64 tags from Docker Hub's public v2 API, newest/version-first.
     /// Falls back to an empty result on network or rate-limit failures so the
     /// caller can keep the static default tag.
-    static func fetchTags(for distro: LCLinuxDistroID, search: String = "") async -> [LCLinuxImageTag] {
+    enum FetchError: LocalizedError {
+        case requestFailed(URL, String)
+        case httpStatus(URL, Int)
+        case decodeFailed(URL, String)
+
+        var errorDescription: String? {
+            switch self {
+            case let .requestFailed(url, detail):
+                return "Couldn't reach \(url.deletingLastPathComponent().lastPathComponent): \(detail)"
+            case let .httpStatus(url, code):
+                return "\(url.deletingLastPathComponent().lastPathComponent) returned HTTP \(code). The default tag remains available."
+            case let .decodeFailed(url, detail):
+                return "Couldn't read the version list from \(url.deletingLastPathComponent().lastPathComponent): \(detail)"
+            }
+        }
+    }
+
+    static func fetchTags(for distro: LCLinuxDistroID, search: String = "") async throws -> [LCLinuxImageTag] {
         guard let repo = dockerHubRepository(for: distro) else { return [] }
         let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
         var components = URLComponents(string: "https://hub.docker.com/v2/repositories/\(repo)/tags")!
@@ -90,11 +107,24 @@ enum LCLinuxRegistryCatalog {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("LiveContainerStudio/1.0 (iOS; LiveContainer)", forHTTPHeaderField: "User-Agent")
 
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              let page = try? JSONDecoder().decode(TagPage.self, from: data) else {
-            return []
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            throw FetchError.requestFailed(url, error.localizedDescription)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw FetchError.requestFailed(url, "invalid response")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw FetchError.httpStatus(url, http.statusCode)
+        }
+        let page: TagPage
+        do {
+            page = try JSONDecoder().decode(TagPage.self, from: data)
+        } catch {
+            throw FetchError.decodeFailed(url, error.localizedDescription)
         }
 
         let tags = page.results.compactMap { entry -> LCLinuxImageTag? in

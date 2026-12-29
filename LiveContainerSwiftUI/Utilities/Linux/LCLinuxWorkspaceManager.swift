@@ -89,6 +89,7 @@ final class LCLinuxWorkspaceManager {
     @ObservationIgnored internal var hasLoaded = false
     @ObservationIgnored internal var sessionCounter = 0
     @ObservationIgnored internal var bootGeneration: UInt64 = 0
+    @ObservationIgnored internal var operationGeneration: UInt64 = 0
     @ObservationIgnored internal var isTransitioning = false
     @ObservationIgnored private var isSuspendedByBackground = false
     @ObservationIgnored private let lifecycleQueue = DispatchQueue(
@@ -192,6 +193,14 @@ final class LCLinuxWorkspaceManager {
 
     internal func setIsOperating(_ operating: Bool) {
         isOperating = operating
+    }
+
+    /// Requests cancellation of the current install/import/export at the next
+    /// safe boundary. The operation's catch block cleans up partial files.
+    func cancelCurrentOperation() {
+        guard isOperating else { return }
+        operationGeneration &+= 1
+        setStatusMessage("Cancelling…")
     }
 
     internal func setForwardedPorts(_ ports: [LinuxPort]) {
@@ -422,6 +431,7 @@ final class LCLinuxWorkspaceManager {
             isTransitioning = false
         }
         let stopGen = bootGeneration
+        let wasSuspendedByBackground = isSuspendedByBackground
         isSuspendedByBackground = false
         LCLinuxBackgroundKeepAlive.shared.updateContainerActive(false)
 
@@ -447,6 +457,16 @@ final class LCLinuxWorkspaceManager {
         networkStatus = nil
 
         if let activeRuntime {
+            if wasSuspendedByBackground {
+                // A queued background suspend must be drained and resumed
+                // before shutdown, or the suspended runtime can hang on teardown.
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    lifecycleQueue.async {
+                        activeRuntime.resume()
+                        continuation.resume()
+                    }
+                }
+            }
             await shutdownRuntime(activeRuntime)
         }
 
@@ -785,11 +805,11 @@ final class LCLinuxWorkspaceManager {
 
         let runnerScript = """
         #!/bin/sh
-        exec >\(Self.shellSingleQuote(stdoutPath)) 2>\(Self.shellSingleQuote(stderrPath))
+        exec >\(LCLinuxShellQuote.quote(stdoutPath)) 2>\(LCLinuxShellQuote.quote(stderrPath))
         if [ -r /etc/profile.d/livecontainer-github.sh ]; then
           . /etc/profile.d/livecontainer-github.sh
         fi
-        exec /bin/sh \(Self.shellSingleQuote(cmdScriptPath))
+        exec /bin/sh \(LCLinuxShellQuote.quote(cmdScriptPath))
         """
         try await rt.fileSystem.writeFile(runScriptPath, contents: Data(runnerScript.utf8), permissions: 0o700)
 
@@ -978,10 +998,6 @@ final class LCLinuxWorkspaceManager {
             }
         }
         return "/" + components.joined(separator: "/")
-    }
-
-    nonisolated internal static func shellSingleQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
     }
 
     nonisolated internal static func decodeBoundedExecOutput(_ data: Data, maxBytes: Int) -> String {

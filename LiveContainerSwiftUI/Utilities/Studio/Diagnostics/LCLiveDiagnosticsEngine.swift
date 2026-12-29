@@ -542,7 +542,7 @@ final class LCLiveDiagnosticsEngine {
         ext: String
     ) async -> [LCStudioDiagnostic] {
         let guestProjectDir = "/mnt/projects/\(projectId)"
-        let quotedFile = shellSingleQuote(filePath)
+        let quotedFile = LCLinuxShellQuote.quote(filePath)
         let command: String
 
         switch ext {
@@ -728,7 +728,4 @@ final class LCLiveDiagnosticsEngine {
         return deduplicateAndSort(diagnostics)
     }
 
-    private static func shellSingleQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
-    }
 }

@@ -82,6 +82,7 @@ extension LCAgentExtendedAppTools {
         .init(key: "LCRestartTerminatedApp", suite: .appGroup, category: "multitask", kind: .bool(defaultValue: false)),
         .init(key: "LCMaxOneAppOnStage", suite: .appGroup, category: "multitask", kind: .bool(defaultValue: false)),
         .init(key: "LCDockWidth", suite: .appGroup, category: "multitask", kind: .double(defaultValue: 80, min: 20, max: 120)),
+        .init(key: "LCDockStartCollapsed", suite: .appGroup, category: "multitask", kind: .bool(defaultValue: false)),
         .init(key: "LCHideCollapsedDock", suite: .appGroup, category: "multitask", kind: .bool(defaultValue: false)),
         .init(key: "LCAutoHideMultitaskDock", suite: .appGroup, category: "multitask", kind: .bool(defaultValue: false)),
         .init(key: "LCAutoHideMultitaskDockDelay", suite: .appGroup, category: "multitask", kind: .double(defaultValue: 3, min: 1, max: 10)),

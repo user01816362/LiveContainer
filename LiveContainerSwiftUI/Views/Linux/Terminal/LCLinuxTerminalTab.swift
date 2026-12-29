@@ -47,7 +47,6 @@ struct LCLinuxTerminalTab: View {
     @State private var handleCache = TerminalHandleCache()
     @State private var showFindDock = false
     @State private var isBootingOrSpawning = false
-    @State private var errorMessage: String?
 
     private var activeSessionID: UUID? {
         if let id = linuxManager.activeSessionId,
@@ -119,9 +118,6 @@ struct LCLinuxTerminalTab: View {
             .navigationTitle(navigationTitleText)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbarContent }
-            .alert("Terminal", item: $errorMessage) { _ in
-                Button("OK", role: .cancel) {}
-            } message: { Text($0) }
             .onAppear {
                 pruneStaleHandles()
                 consumePendingCommandIfReady()
@@ -383,8 +379,16 @@ struct LCLinuxTerminalTab: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(isBootingOrSpawning)
                         }
-                        Button("Manage Systems", action: onOpenSystems)
+                        HStack(spacing: 8) {
+                            Button("Manage Systems", action: onOpenSystems)
+                                .buttonStyle(.bordered)
+                            Button {
+                                UIPasteboard.general.string = reason
+                            } label: {
+                                Label("Copy", systemImage: "doc.on.doc")
+                            }
                             .buttonStyle(.bordered)
+                        }
                     }
 
                 case .stopped:
@@ -522,7 +526,7 @@ struct LCLinuxTerminalTab: View {
                     linuxManager.activeSessionId = created.id
                 }
             } catch {
-                errorMessage = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Terminal")
             }
         }
     }
@@ -536,7 +540,7 @@ struct LCLinuxTerminalTab: View {
                 )
                 linuxManager.activeSessionId = session.id
             } catch {
-                errorMessage = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Terminal")
             }
         }
     }
@@ -553,7 +557,7 @@ struct LCLinuxTerminalTab: View {
         let dir = shortcut.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         let cmd = shortcut.command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cmd.isEmpty else { return }
-        let fullCommand = dir.isEmpty ? cmd : "cd \(shellEscaped(dir)) && \(cmd)"
+        let fullCommand = dir.isEmpty ? cmd : "cd \(LCLinuxShellQuote.quote(dir)) && \(cmd)"
         if let session = activeSession {
             session.sendCommand(fullCommand)
         } else {
@@ -594,9 +598,9 @@ struct LCLinuxTerminalTab: View {
 
     private func sendPending(dir: String?, cmd: String?, to session: LCLinuxTerminalSession) {
         if let dir, let cmd {
-            session.sendCommand("cd \(shellEscaped(dir)) && \(cmd)")
+            session.sendCommand("cd \(LCLinuxShellQuote.quote(dir)) && \(cmd)")
         } else if let dir {
-            session.sendCommand("cd \(shellEscaped(dir))")
+            session.sendCommand("cd \(LCLinuxShellQuote.quote(dir))")
         } else if let cmd {
             session.sendCommand(cmd)
         }
@@ -624,7 +628,4 @@ struct LCLinuxTerminalTab: View {
         }
     }
 
-    private func shellEscaped(_ value: String) -> String {
-        "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
-    }
 }

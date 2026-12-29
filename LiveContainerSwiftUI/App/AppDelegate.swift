@@ -39,6 +39,7 @@ import Intents
             _ = LCDownloadManager.shared
             Task { @MainActor in
                 AltStoreSourcesViewModel.shared.loadSourcesIfNeeded()
+                LCSelfSignerAutoRefreshScheduler.shared.handleLaunch()
             }
         }
         

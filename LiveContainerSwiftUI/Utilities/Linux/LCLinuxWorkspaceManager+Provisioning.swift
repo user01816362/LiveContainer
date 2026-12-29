@@ -42,18 +42,23 @@ extension LCLinuxWorkspaceManager {
             throw LCLinuxError.invalidOCIReference(rawRef)
         }
 
+        // Keep the OS install alive if the app is backgrounded mid-download.
+        let backgroundGuard = LCBackgroundTaskGuard(name: "LCLinuxInstallOS")
+
         let containerId = UUID().uuidString
         let rootURL = containerRootURL(for: containerId)
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("lc-oci-\(containerId)", isDirectory: true)
 
         setIsOperating(true)
+        let opGen = operationGeneration
         lastError = nil
         setOperationProgress(0)
         setRuntimeState(.provisioning("Resolving \(parsedReference.description)…", 0.02))
         setStatusMessage("Resolving \(parsedReference.description)…")
 
         defer {
+            backgroundGuard.end()
             Task.detached(priority: .utility) {
                 try? FileManager.default.removeItem(at: tempDir)
             }
@@ -73,6 +78,7 @@ extension LCLinuxWorkspaceManager {
             rootLayers.reserveCapacity(layers.count)
 
             for (index, layer) in layers.enumerated() {
+                guard operationGeneration == opGen else { throw CancellationError() }
                 let layerURL = tempDir.appendingPathComponent("layer-\(index).tar")
                 let baseDownloaded = downloadedBytes
                 let layerLabel = "Downloading layer \(index + 1)/\(layers.count)…"
@@ -108,8 +114,10 @@ extension LCLinuxWorkspaceManager {
                 }
             }
 
+            guard operationGeneration == opGen else { throw CancellationError() }
             try Self.writeBaseGuestConfiguration(builder: builder, hostname: hostname)
             try await builder.finish()
+            guard operationGeneration == opGen else { throw CancellationError() }
 
             let detectedShell = Self.detectDefaultShell(at: rootURL, fallback: distro.defaultShellPath)
             let diskBytes = await Task.detached(priority: .utility) {
@@ -168,6 +176,7 @@ extension LCLinuxWorkspaceManager {
             throw LCLinuxError.operationInProgress
         }
 
+        let backgroundGuard = LCBackgroundTaskGuard(name: "LCLinuxImportArchive")
         let accessing = archiveURL.startAccessingSecurityScopedResource()
         defer {
             if accessing {
@@ -184,6 +193,7 @@ extension LCLinuxWorkspaceManager {
         let hostname = Self.sanitizedHostname(from: finalName)
 
         setIsOperating(true)
+        let opGen = operationGeneration
         lastError = nil
         setOperationProgress(0.05)
         let importMessage = "Importing Linux archive…"
@@ -191,6 +201,7 @@ extension LCLinuxWorkspaceManager {
         setRuntimeState(.provisioning(importMessage, 0.05))
 
         defer {
+            backgroundGuard.end()
             setIsOperating(false)
         }
 
@@ -225,8 +236,10 @@ extension LCLinuxWorkspaceManager {
                 }
             }
 
+            guard operationGeneration == opGen else { throw CancellationError() }
             try Self.writeBaseGuestConfiguration(builder: builder, hostname: hostname)
             try await builder.finish()
+            guard operationGeneration == opGen else { throw CancellationError() }
 
             let detectedShell = Self.detectDefaultShell(at: rootURL, fallback: distro.defaultShellPath)
             let diskBytes = await Task.detached(priority: .utility) {
@@ -286,11 +299,14 @@ extension LCLinuxWorkspaceManager {
             throw LCLinuxError.containerNotInstalled(record.name)
         }
 
+        let backgroundGuard = LCBackgroundTaskGuard(name: "LCLinuxExportArchive")
         setIsOperating(true)
+        let opGen = operationGeneration
         lastError = nil
         setOperationProgress(0)
         setStatusMessage("Exporting \(record.name)…")
         defer {
+            backgroundGuard.end()
             setIsOperating(false)
         }
 
@@ -317,6 +333,7 @@ extension LCLinuxWorkspaceManager {
                     self?.setStatusMessage("Exporting \(record.name)… (\(Int((fraction * 100).rounded()))%)")
                 }
             }
+            guard operationGeneration == opGen else { throw CancellationError() }
             setOperationProgress(1.0)
             setStatusMessage("Exported \(destinationURL.lastPathComponent)")
             return destinationURL
@@ -364,11 +381,18 @@ extension LCLinuxWorkspaceManager {
                 setStatusMessage("\(record.softwarePreset.displayName) ready")
             } else {
                 let tail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                lastError = "First-boot package install exited \(result.exitCode)\(tail.isEmpty ? "" : ": \(tail.suffix(200))")"
+                let detail = "First-boot package install exited \(result.exitCode)\(tail.isEmpty ? "" : ": \(tail.suffix(200))")"
+                lastError = detail
+                LCLinuxAlertPresenter.shared.report(
+                    title: "Linux Packages",
+                    message: detail,
+                    actions: [.init(title: "Retry on Next Boot", role: .default) {}]
+                )
             }
         } catch {
             guard bootGeneration == generation else { return }
             lastError = "First-boot package install failed: \(error.localizedDescription)"
+            LCLinuxAlertPresenter.shared.report(error, title: "Linux Packages", context: "First-boot package install failed")
         }
     }
 

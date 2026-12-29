@@ -18,7 +18,7 @@ extension LCLinuxWorkspaceManager {
         containerId: String? = nil
     ) async throws -> [LCLinuxGuestFileEntry] {
         let normalized = Self.normalizeGuestPath(path)
-        let quotedDir = Self.shellSingleQuote(normalized)
+        let quotedDir = LCLinuxShellQuote.quote(normalized)
         let script = """
         dir=\(quotedDir)
         [ -d "$dir" ] || { echo "Not a directory: $dir" >&2; exit 20; }
@@ -231,7 +231,7 @@ extension LCLinuxWorkspaceManager {
         } catch {
             let result = try await execOnRuntime(
                 rt,
-                command: "rm -rf -- \(Self.shellSingleQuote(normalized))",
+                command: "rm -rf -- \(LCLinuxShellQuote.quote(normalized))",
                 workingDirectory: "/",
                 timeoutSeconds: 30
             )
@@ -251,7 +251,7 @@ extension LCLinuxWorkspaceManager {
         let normalizedNew = Self.normalizeGuestPath(newPath)
         let result = try await execOnRuntime(
             rt,
-            command: "mv -- \(Self.shellSingleQuote(normalizedOld)) \(Self.shellSingleQuote(normalizedNew))",
+            command: "mv -- \(LCLinuxShellQuote.quote(normalizedOld)) \(LCLinuxShellQuote.quote(normalizedNew))",
             workingDirectory: "/",
             timeoutSeconds: 30
         )

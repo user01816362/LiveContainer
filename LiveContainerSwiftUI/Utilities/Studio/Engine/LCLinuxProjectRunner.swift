@@ -98,7 +98,7 @@ enum LCLinuxProjectRunner {
         timings.append(LCStudioPhaseTiming(name: "Boot Container", durationSeconds: Date().timeIntervalSince(bootStart)))
 
         let guestProjectDir = "/mnt/projects/\(project.id)"
-        let quotedGuestDir = shellSingleQuote(guestProjectDir)
+        let quotedGuestDir = LCLinuxShellQuote.quote(guestProjectDir)
 
         // Verify /mnt/projects mount exposes this project
         do {
@@ -520,7 +520,7 @@ enum LCLinuxProjectRunner {
             return "main.py"
         }()
 
-        let cmd = "\(venvPrefix).venv/bin/python \(shellSingleQuote(entryFile))"
+        let cmd = "\(venvPrefix).venv/bin/python \(LCLinuxShellQuote.quote(entryFile))"
         return LaunchPlan(command: cmd, port: validPort(settings.linuxDevPort))
     }
 
@@ -846,7 +846,4 @@ enum LCLinuxProjectRunner {
         return port
     }
 
-    private static func shellSingleQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
 }

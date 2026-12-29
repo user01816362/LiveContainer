@@ -405,6 +405,7 @@ final class LCAppModel: ObservableObject, Identifiable, Hashable {
 
                 let startMaximized = !explicitMultitask || UserDefaults.standard.bool(forKey: "LCLaunchMultitaskMaximized")
                 let collapseDock = !explicitMultitask
+                    || LCUtils.appGroupUserDefault.bool(forKey: "LCDockStartCollapsed")
                 let pid: Int = try await withCheckedThrowingContinuation { continuation in
                     let resumed = OSAllocatedUnfairLock(initialState: false)
                     LCUtils.launchMultitaskGuestApp(

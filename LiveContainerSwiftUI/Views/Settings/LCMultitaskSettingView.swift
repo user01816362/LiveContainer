@@ -17,6 +17,7 @@ struct LCMultitaskSettingView: View {
     @AppStorage("LCRestartTerminatedApp", store: LCUtils.appGroupUserDefault) var restartTerminatedApp = false
     @AppStorage("LCMaxOneAppOnStage", store: LCUtils.appGroupUserDefault) var onlyOneAppOnStage = false
     @AppStorage("LCDockWidth", store: LCUtils.appGroupUserDefault) var dockWidth: Double = 80
+    @AppStorage("LCDockStartCollapsed", store: LCUtils.appGroupUserDefault) var dockStartCollapsed: Bool = false
     @AppStorage("LCHideCollapsedDock", store: LCUtils.appGroupUserDefault) var hideCollapsedDock: Bool = false
     @AppStorage("LCAutoHideMultitaskDock", store: LCUtils.appGroupUserDefault) var autoHideDock: Bool = false
     @AppStorage("LCAutoHideMultitaskDockDelay", store: LCUtils.appGroupUserDefault) var autoHideDockDelay: Double = 3.0
@@ -131,6 +132,14 @@ struct LCMultitaskSettingView: View {
                         .tint(.accentColor)
                     }
                     .padding(.vertical, 4)
+                    Toggle(isOn: $dockStartCollapsed) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("lc.settings.dockStartCollapsed".loc)
+                            Text("lc.settings.dockStartCollapsedDesc".loc)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Toggle(isOn: hideCollapsedDockBinding) {
                         Text("lc.settings.hideCollapsedDock".loc)
                     }

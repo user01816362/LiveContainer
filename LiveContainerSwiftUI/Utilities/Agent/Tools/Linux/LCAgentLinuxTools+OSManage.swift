@@ -732,7 +732,12 @@ extension LCAgentLinuxTools {
             return errorOutcome("Dynamic version listing is not available for '\(distro.rawValue)'; pass an explicit 'oci_reference' to 'create'.")
         }
         let query = trimmedArg(args, "query")
-        let tags = await LCLinuxRegistryCatalog.fetchTags(for: distro, search: query)
+        let tags: [LCLinuxImageTag]
+        do {
+            tags = try await LCLinuxRegistryCatalog.fetchTags(for: distro, search: query)
+        } catch {
+            return errorOutcome("\(error.localizedDescription) You can still pass an 'oci_reference' directly.")
+        }
         guard !tags.isEmpty else {
             return errorOutcome("No arm64 version tags found for '\(distro.rawValue)'\(query.isEmpty ? "" : " matching '\(query)'"). The registry may be unreachable or rate-limited; you can still pass an 'oci_reference' directly.")
         }

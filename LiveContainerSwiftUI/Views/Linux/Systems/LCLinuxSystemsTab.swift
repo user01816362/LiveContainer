@@ -35,7 +35,6 @@ struct LCLinuxSystemsTab: View {
     @State private var pendingImportArchiveURL: URL?
     @State private var importArchiveName = ""
     @State private var exportItem: LCLinuxExportArchiveItem?
-    @State private var errorMessage: String?
     @State private var statusToast: String?
 
     private var catalogDistros: [LCLinuxDistroID] {
@@ -185,7 +184,7 @@ struct LCLinuxSystemsTab: View {
                     importArchiveName = url.deletingPathExtension().deletingPathExtension().lastPathComponent
                     pendingImportArchiveURL = url
                 case .failure(let error):
-                    errorMessage = error.localizedDescription
+                    LCLinuxAlertPresenter.shared.report(error, title: "Linux Systems")
                 }
             }
             .alert("Import Linux Archive", item: $pendingImportArchiveURL) { url in
@@ -206,9 +205,7 @@ struct LCLinuxSystemsTab: View {
             } message: { container in
                 Text("This permanently removes \"\(container.name)\" and its guest root filesystem (\(ByteCountFormatter.string(fromByteCount: container.diskBytes, countStyle: .file))).")
             }
-            .alert("Systems", item: $errorMessage) { _ in
-                Button("OK", role: .cancel) {}
-            } message: { Text($0) }
+            .modifier(LCLinuxProgressOverlay(manager: linuxManager))
         }
     }
 
@@ -491,7 +488,7 @@ struct LCLinuxSystemsTab: View {
                 }
                 onOpenTerminal()
             } catch {
-                errorMessage = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Systems")
             }
         }
     }
@@ -503,7 +500,7 @@ struct LCLinuxSystemsTab: View {
                 try await linuxManager.restartOS()
                 statusToast = "Restarted Linux OS"
             } catch {
-                errorMessage = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Systems")
             }
         }
     }
@@ -530,7 +527,7 @@ struct LCLinuxSystemsTab: View {
                 linuxManager.selectedContainerId = record.id
                 statusToast = "Installed \(record.name)"
             } catch {
-                errorMessage = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Systems")
             }
         }
     }
@@ -551,7 +548,7 @@ struct LCLinuxSystemsTab: View {
                 linuxManager.selectedContainerId = record.id
                 statusToast = "Imported \(record.name)"
             } catch {
-                errorMessage = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Systems")
             }
         }
     }
@@ -563,7 +560,7 @@ struct LCLinuxSystemsTab: View {
                 let archiveURL = try await linuxManager.exportOSArchive(containerId: container.id)
                 exportItem = LCLinuxExportArchiveItem(url: archiveURL)
             } catch {
-                errorMessage = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Systems")
             }
         }
     }
@@ -575,7 +572,7 @@ struct LCLinuxSystemsTab: View {
                 try await linuxManager.deleteOS(containerId: container.id)
                 statusToast = "Deleted \(container.name)"
             } catch {
-                errorMessage = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Systems")
             }
         }
     }
@@ -644,14 +641,18 @@ private struct LCLinuxInstallDistroSheet: View {
         guard supportsVersionPicker else { return }
         isLoadingTags = true
         tagLoadError = nil
-        let fetched = await LCLinuxRegistryCatalog.fetchTags(for: distro, search: tagSearch)
-        isLoadingTags = false
-        if fetched.isEmpty {
-            tagLoadError = tagSearch.isEmpty
-                ? "Could not fetch the version list. The default tag remains available."
-                : "No matching arm64 tags found for '\(tagSearch)'."
+        do {
+            let fetched = try await LCLinuxRegistryCatalog.fetchTags(for: distro, search: tagSearch)
+            isLoadingTags = false
+            tagLoadError = fetched.isEmpty && !tagSearch.isEmpty
+                ? "No matching arm64 tags found for '\(tagSearch)'."
+                : nil
+            availableTags = fetched
+        } catch {
+            isLoadingTags = false
+            tagLoadError = error.localizedDescription
+            availableTags = []
         }
-        availableTags = fetched
     }
 
     var body: some View {
@@ -816,7 +817,7 @@ private struct LCLinuxContainerConfigSheet: View {
     @State private var newPortText = ""
     @State private var newPortProtocol: LinuxPort.TransportProtocol = .tcp
     @State private var togglingMountIDs: Set<String> = []
-    @State private var errorMessage: String?
+    @State private var pendingReservedPort: UInt16?
 
     init(container: LCLinuxContainerRecord) {
         _draft = State(initialValue: container)
@@ -894,7 +895,7 @@ private struct LCLinuxContainerConfigSheet: View {
                                             if let idx = draft.hostMounts.firstIndex(where: { $0.id == mountID }) {
                                                 draft.hostMounts[idx].enabled = previousValue
                                             }
-                                            errorMessage = error.localizedDescription
+                                            LCLinuxAlertPresenter.shared.report(error, title: "Linux Systems")
                                         }
                                     }
                                 }
@@ -921,10 +922,6 @@ private struct LCLinuxContainerConfigSheet: View {
                     }
                 } header: {
                     Text("Host Mounts")
-                } footer: {
-                    if isCurrentlyRunning {
-                        Text("Host mount changes for a running VM take effect after restarting the VM.")
-                    }
                 }
 
                 Section {
@@ -990,7 +987,7 @@ private struct LCLinuxContainerConfigSheet: View {
                                                 enabled: enabled
                                             )
                                         } catch {
-                                            errorMessage = error.localizedDescription
+                                            LCLinuxAlertPresenter.shared.report(error, title: "Linux Systems")
                                         }
                                     }
                                 ))
@@ -1007,6 +1004,20 @@ private struct LCLinuxContainerConfigSheet: View {
             .scrollBounceBehavior(.basedOnSize)
             .navigationTitle("Configure \(draft.name)")
             .navigationBarTitleDisplayMode(.inline)
+            .confirmationDialog("Forward reserved port \(pendingReservedPort.map(String.init) ?? "")?", isPresented: Binding(
+                get: { pendingReservedPort != nil },
+                set: { if !$0 { pendingReservedPort = nil } }
+            )) {
+                if let port = pendingReservedPort {
+                    Button("Forward Port \(port)") {
+                        pendingReservedPort = nil
+                        commitPortForward(port)
+                    }
+                }
+                Button("Cancel", role: .cancel) { pendingReservedPort = nil }
+            } message: {
+                Text("This port is used by iOS system services or local pairing tunnels. Forwarding it may break those services.")
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -1017,24 +1028,30 @@ private struct LCLinuxContainerConfigSheet: View {
                             try linuxManager.updateContainerConfig(draft)
                             dismiss()
                         } catch {
-                            errorMessage = error.localizedDescription
+                            LCLinuxAlertPresenter.shared.report(error, title: "Linux Systems")
                         }
                     }
                 }
             }
-            .alert("Configuration", item: $errorMessage) { _ in
-                Button("OK", role: .cancel) {}
-            } message: { Text($0) }
         }
     }
 
     private func addPortForward() {
         guard let portNum = parsedForwardPort else { return }
+        // Well-known iOS services share loopback ports; confirm before binding one.
+        if portNum < 1024 || [51820, 62078, 49152].contains(portNum) {
+            pendingReservedPort = portNum
+            return
+        }
+        commitPortForward(portNum)
+    }
+
+    private func commitPortForward(_ portNum: UInt16) {
         do {
             try linuxManager.setPortForwarding(port: portNum, proto: newPortProtocol, enabled: true)
             newPortText = ""
         } catch {
-            errorMessage = error.localizedDescription
+            LCLinuxAlertPresenter.shared.report(error, title: "Linux Systems")
         }
     }
 
@@ -1042,7 +1059,7 @@ private struct LCLinuxContainerConfigSheet: View {
         do {
             try linuxManager.setPortForwarding(port: port.number, proto: port.transportProtocol, enabled: false)
         } catch {
-            errorMessage = error.localizedDescription
+            LCLinuxAlertPresenter.shared.report(error, title: "Linux Systems")
         }
     }
 }

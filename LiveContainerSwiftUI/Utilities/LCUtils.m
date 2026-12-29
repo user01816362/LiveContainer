@@ -175,8 +175,9 @@ static UIWindow * _Nullable LCPrimaryHostWindowInScene(UIWindowScene * _Nullable
         }
 
         MultitaskDockManager *dock = [MultitaskDockManager shared];
+        BOOL shouldCollapseDock = collapseDock || [NSUserDefaults.lcSharedDefaults boolForKey:@"LCDockStartCollapsed"];
         BOOL dockWasAlreadyVisible = dock.isVisible;
-        if (collapseDock && !dockWasAlreadyVisible) {
+        if (shouldCollapseDock && !dockWasAlreadyVisible) {
             [dock prepareInitialCollapsedState:YES];
         }
 
@@ -196,7 +197,7 @@ static UIWindow * _Nullable LCPrimaryHostWindowInScene(UIWindowScene * _Nullable
             launcherView.view.center = rootVC.view.center;
         }
 
-        if (collapseDock) {
+        if (shouldCollapseDock) {
             if (dockWasAlreadyVisible) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (!dock.isCollapsed) {

@@ -1008,6 +1008,7 @@ struct LCSettingsView: View {
 
 private struct LCSelfSignerSettingsSection: View {
     private let signerManager = LCSelfSignerManager.shared
+    @ObservedObject private var autoRefresh = LCSelfSignerAutoRefreshScheduler.shared
     @Binding var isHubSheetPresented: Bool
     let onError: (String) -> Void
 
@@ -1066,6 +1067,34 @@ private struct LCSelfSignerSettingsSection: View {
             Toggle("Auto-Sync JIT-less Certificate", isOn: autoSyncBinding)
 
             Toggle("7-Day Expiry Reminders", isOn: remindersBinding)
+
+            Toggle("Scheduled Self-Refresh", isOn: Binding(
+                get: { autoRefresh.enabled },
+                set: { autoRefresh.enabled = $0 }
+            ))
+            if autoRefresh.enabled {
+                Picker("Refresh Interval", selection: Binding(
+                    get: { autoRefresh.intervalHours },
+                    set: { autoRefresh.intervalHours = $0 }
+                )) {
+                    Text("Every 6 hours").tag(6)
+                    Text("Every 12 hours").tag(12)
+                    Text("Every 24 hours").tag(24)
+                }
+                if let last = autoRefresh.lastRunAt {
+                    Text("Last automatic refresh: \(last.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                if let error = autoRefresh.lastError {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                    Button("Copy Refresh Diagnostics") {
+                        UIPasteboard.general.string = error
+                    }
+                }
+            }
 
             Picker("Anisette Mode", selection: anisetteBinding) {
                 ForEach(LCAnisetteStrategy.allCases) { strategy in
@@ -1131,6 +1160,7 @@ private struct LCSelfSignerSettingsSection: View {
         defer { isRefreshingSelf = false }
         do {
             _ = try await signerManager.refreshSelf()
+            LCSelfSignerAutoRefreshScheduler.shared.noteManualRefreshSucceeded()
         } catch {
             if signerManager.activeResultBanner?.style != .failure {
                 onError(error.localizedDescription)

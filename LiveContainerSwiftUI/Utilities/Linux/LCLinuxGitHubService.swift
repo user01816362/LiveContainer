@@ -423,16 +423,16 @@ final class LCLinuxGitHubService {
             var lines: [String] = [
                 "# Auto-managed by LiveContainer GitHub Service",
                 "export GIT_TERMINAL_PROMPT=0",
-                "export GH_TOKEN=\(Self.shellSingleQuote(token))",
-                "export GITHUB_TOKEN=\(Self.shellSingleQuote(token))"
+                "export GH_TOKEN=\(LCLinuxShellQuote.quote(token))",
+                "export GITHUB_TOKEN=\(LCLinuxShellQuote.quote(token))"
             ]
             if let name = envVars["GIT_AUTHOR_NAME"] {
-                let q = Self.shellSingleQuote(name)
+                let q = LCLinuxShellQuote.quote(name)
                 lines.append("export GIT_AUTHOR_NAME=\(q)")
                 lines.append("export GIT_COMMITTER_NAME=\(q)")
             }
             if let email = envVars["GIT_AUTHOR_EMAIL"] {
-                let q = Self.shellSingleQuote(email)
+                let q = LCLinuxShellQuote.quote(email)
                 lines.append("export GIT_AUTHOR_EMAIL=\(q)")
                 lines.append("export GIT_COMMITTER_EMAIL=\(q)")
             }
@@ -593,10 +593,6 @@ final class LCLinuxGitHubService {
             return parsed.errorDescription ?? parsed.message
         }
         return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func shellSingleQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
     }
 
     private static func replacingMarkedBlock(

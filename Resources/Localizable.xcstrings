@@ -1,6 +1,28 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "lc.settings.dockStartCollapsed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start with Dock Collapsed"
+          }
+        }
+      }
+    },
+    "lc.settings.dockStartCollapsedDesc" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Multitask windows open with the floating dock collapsed, so apps fill the screen. You can still expand the dock at any time."
+          }
+        }
+      }
+    },
     "lc.settings.archiveCompression" : {
       "extractionState" : "manual",
       "localizations" : {

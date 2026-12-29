@@ -45,7 +45,6 @@ struct LCLinuxSettingsTab: View {
     @State private var showFontImporter = false
     @State private var editingShortcut: LCLinuxCommandShortcut?
     @State private var isCreatingShortcut = false
-    @State private var errorMessage: String?
     @State private var statusToast: String?
     @State private var keepAliveStatus = ""
 
@@ -112,9 +111,6 @@ struct LCLinuxSettingsTab: View {
             ) { result in
                 handleFontImport(result)
             }
-            .alert("Settings", item: $errorMessage) { _ in
-                Button("OK", role: .cancel) {}
-            } message: { Text($0) }
             .onDisappear {
                 devicePollTask?.cancel()
             }
@@ -548,7 +544,7 @@ struct LCLinuxSettingsTab: View {
                 patInput = ""
                 statusToast = "Connected as @\(profile.login)"
             } catch {
-                errorMessage = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Settings")
             }
             isSubmittingPAT = false
         }
@@ -569,13 +565,13 @@ struct LCLinuxSettingsTab: View {
                         statusToast = "Connected as @\(profile.login)"
                     } catch {
                         if !Task.isCancelled {
-                            errorMessage = error.localizedDescription
+                            LCLinuxAlertPresenter.shared.report(error, title: "Linux Settings")
                         }
                     }
                 }
             } catch {
                 isStartingDeviceFlow = false
-                errorMessage = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Settings")
             }
         }
     }
@@ -593,10 +589,10 @@ struct LCLinuxSettingsTab: View {
                 linuxManager.savePreferences()
                 statusToast = "Imported font \(family)"
             } catch {
-                errorMessage = error.localizedDescription
+                LCLinuxAlertPresenter.shared.report(error, title: "Linux Settings")
             }
         case .failure(let error):
-            errorMessage = error.localizedDescription
+            LCLinuxAlertPresenter.shared.report(error, title: "Linux Settings")
         }
     }
 
@@ -786,6 +782,8 @@ private struct LCLinuxShortcutEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft: LCLinuxCommandShortcut
+    @State private var suggestions: [LCLinuxCommandShortcut] = []
+    @State private var suggestionsFailed = false
     let isNew: Bool
     let onSave: (LCLinuxCommandShortcut) -> Void
 
@@ -808,6 +806,14 @@ private struct LCLinuxShortcutEditorSheet: View {
     private var canSave: Bool {
         !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !draft.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func loadSuggestions() async {
+        suggestionsFailed = false
+        suggestions = await LCLinuxShortcutSuggestions.suggestions()
+        if suggestions.isEmpty {
+            suggestionsFailed = true
+        }
     }
 
     var body: some View {
@@ -852,6 +858,32 @@ private struct LCLinuxShortcutEditorSheet: View {
                     }
                     .scrollIndicators(.hidden)
                 }
+
+                if isNew && (!suggestions.isEmpty || suggestionsFailed) {
+                    Section("Suggested") {
+                        if suggestions.isEmpty {
+                            Button("Retry") { Task { await loadSuggestions() } }
+                            Text("No SSH hosts or coding agents detected in the running Linux OS.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(suggestions) { item in
+                                Button {
+                                    draft.name = item.name
+                                    draft.command = item.command
+                                    draft.systemImage = item.systemImage
+                                    draft.workingDirectory = item.workingDirectory
+                                } label: {
+                                    Label("\(item.name) — \(item.command)", systemImage: item.systemImage)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .task {
+                guard isNew else { return }
+                await loadSuggestions()
             }
             .navigationTitle(isNew ? "New Shortcut" : "Edit Shortcut")
             .navigationBarTitleDisplayMode(.inline)
