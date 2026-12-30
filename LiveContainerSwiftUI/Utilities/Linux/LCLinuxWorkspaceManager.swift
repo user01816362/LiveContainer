@@ -549,7 +549,7 @@ final class LCLinuxWorkspaceManager {
         let container = containers.first(where: { $0.id == containerId })
         let effectiveWorkDir = (workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "/root"
         let env = buildGuestEnvironment()
-        let terminal = try rt.makeTerminal(size: TerminalSize(columns: 80, rows: 24))
+        let terminal = try await rt.makeTerminal(size: TerminalSize(columns: 80, rows: 24))
 
         let desiredShell = container?.defaultShell.trimmingCharacters(in: .whitespacesAndNewlines) ?? "/bin/sh"
         let process = try await launchInteractiveShell(

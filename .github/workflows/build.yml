@@ -65,14 +65,14 @@ jobs:
           file_to_build=`ls -A | grep -i \\.xcworkspace\$ || ls -A | grep -i \\.xcodeproj\$`
           file_to_build=`echo $file_to_build | awk '{$1=$1;print}'`
           echo "file_to_build=$file_to_build" >> $GITHUB_OUTPUT
-      - name: Namespace CLibSwipterm headers
+      - name: Prepare runtime headers
         run: |
           set -euo pipefail
-          # CLibSwipterm.xcframework and IDevice.xcframework both ship a
-          # top-level module.modulemap. Xcode's ProcessXCFramework copies them
-          # into the same $BUILT_PRODUCTS_DIR/include/module.modulemap, which
-          # fails the archive. Namespace CLibSwipterm's headers after SPM
-          # resolves, so they land in include/CLibSwipterm/ instead.
+          # Two binary runtime XCFrameworks ship a top-level module.modulemap.
+          # Xcode's ProcessXCFramework copies them into the same
+          # $BUILT_PRODUCTS_DIR/include/module.modulemap, which fails the
+          # archive. Namespace one runtime's headers after SPM resolves so they
+          # land in a unique include subdirectory instead.
           xcodebuild -resolvePackageDependencies \
             -"${{ steps.filetype_parameter.outputs.filetype_parameter }}" \
             "${{ steps.file_to_build.outputs.file_to_build }}"
