@@ -245,7 +245,7 @@ extension LCAgentLinuxTools {
                     return errorOutcome("Invalid protocol '\(protoRaw)'. Allowed: 'tcp', 'udp'.")
                 }
                 let enabled = args["enabled"]?.boolValue ?? true
-                let transportProto: LinuxPort.TransportProtocol = proto == "udp" ? .udp : .tcp
+                let transportProto: ContainerPort.TransportProtocol = proto == "udp" ? .udp : .tcp
                 do {
                     try manager.setPortForwarding(
                         port: UInt16(portInt),

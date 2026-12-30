@@ -235,12 +235,12 @@ extension LCLinuxWorkspaceManager {
 
     internal func loadForwardedPorts() {
         guard let data = try? Data(contentsOf: portsFileURL),
-              let decoded = try? JSONDecoder().decode([LinuxPort].self, from: data) else {
+              let decoded = try? JSONDecoder().decode([ContainerPort].self, from: data) else {
             setForwardedPorts([])
             return
         }
-        var seen = Set<LinuxPort>()
-        var deduplicated: [LinuxPort] = []
+        var seen = Set<ContainerPort>()
+        var deduplicated: [ContainerPort] = []
         deduplicated.reserveCapacity(decoded.count)
         for port in decoded where seen.insert(port).inserted {
             deduplicated.append(port)

@@ -81,8 +81,8 @@ final class LCLinuxWorkspaceManager {
     var lastError: String?
     private(set) var operationProgress: Double = 0
     private(set) var isOperating: Bool = false
-    private(set) var forwardedPorts: [LinuxPort] = []
-    private(set) var networkStatus: LinuxNetworkStatus?
+    private(set) var forwardedPorts: [ContainerPort] = []
+    private(set) var networkStatus: ContainerNetworkStatus?
     private(set) var customFontFamilies: [String] = []
 
     @ObservationIgnored internal var runtime: LinuxRuntime?
@@ -203,7 +203,7 @@ final class LCLinuxWorkspaceManager {
         setStatusMessage("Cancelling…")
     }
 
-    internal func setForwardedPorts(_ ports: [LinuxPort]) {
+    internal func setForwardedPorts(_ ports: [ContainerPort]) {
         forwardedPorts = ports
     }
 
@@ -384,7 +384,7 @@ final class LCLinuxWorkspaceManager {
                 throw CancellationError()
             }
 
-            rt.observeNetworkStatus { [weak self] in
+            rt.network.observe { [weak self] in
                 Task { @MainActor [weak self] in
                     self?.refreshNetworkStatus()
                 }
@@ -392,7 +392,7 @@ final class LCLinuxWorkspaceManager {
 
             runtime = rt
             activeContainerId = record.id
-            networkStatus = rt.networkStatus
+            networkStatus = rt.network.status
 
             if let idx = containers.firstIndex(where: { $0.id == record.id }) {
                 containers[idx].lastBootedAt = Date()
@@ -549,7 +549,7 @@ final class LCLinuxWorkspaceManager {
         let container = containers.first(where: { $0.id == containerId })
         let effectiveWorkDir = (workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "/root"
         let env = buildGuestEnvironment()
-        let terminal = try rt.makeTerminal(size: LinuxTerminal.Size(columns: 80, rows: 24))
+        let terminal = try rt.makeTerminal(size: TerminalSize(columns: 80, rows: 24))
 
         let desiredShell = container?.defaultShell.trimmingCharacters(in: .whitespacesAndNewlines) ?? "/bin/sh"
         let process = try await launchInteractiveShell(
@@ -662,11 +662,11 @@ final class LCLinuxWorkspaceManager {
 
     func setPortForwarding(
         port: UInt16,
-        proto: LinuxPort.TransportProtocol,
+        proto: ContainerPort.TransportProtocol,
         enabled: Bool
     ) throws {
         ensureLoaded()
-        let linuxPort = LinuxPort(proto, port)
+        let linuxPort = ContainerPort(proto, port)
         if enabled {
             if !forwardedPorts.contains(linuxPort) {
                 forwardedPorts.append(linuxPort)
@@ -683,8 +683,8 @@ final class LCLinuxWorkspaceManager {
         persistForwardedPorts()
 
         if let rt = runtime {
-            rt.setForwarding(linuxPort, enabled: enabled)
-            networkStatus = rt.networkStatus
+            rt.network.setForwarding(linuxPort, enabled: enabled)
+            networkStatus = rt.network.status
         }
     }
 
@@ -857,7 +857,7 @@ final class LCLinuxWorkspaceManager {
             signal = sig.rawValue
         case nil:
             exitCode = outcome.timedOut ? 124 : 1
-            signal = outcome.timedOut ? LinuxSignal.kill.rawValue : nil
+            signal = outcome.timedOut ? ProcessSignal.kill.rawValue : nil
         }
 
         return LCLinuxExecResult(
@@ -901,9 +901,9 @@ final class LCLinuxWorkspaceManager {
     internal func waitForProcess(
         _ process: LinuxProcess,
         timeoutSeconds: Double
-    ) async -> (termination: LinuxProcess.Termination?, timedOut: Bool) {
+    ) async -> (termination: ProcessTermination?, timedOut: Bool) {
         let clampedTimeout = max(timeoutSeconds, 0.5)
-        return await withTaskGroup(of: (LinuxProcess.Termination?, Bool).self) { group in
+        return await withTaskGroup(of: (ProcessTermination?, Bool).self) { group in
             group.addTask {
                 let term = await process.termination
                 return (term, false)
@@ -970,7 +970,7 @@ final class LCLinuxWorkspaceManager {
     }
 
     private func refreshNetworkStatus() {
-        networkStatus = runtime?.networkStatus
+        networkStatus = runtime?.network.status
     }
 
     // MARK: - Shared Pure Helpers

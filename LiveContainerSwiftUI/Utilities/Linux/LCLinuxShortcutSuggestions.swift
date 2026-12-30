@@ -13,7 +13,7 @@ enum LCLinuxShortcutSuggestions {
         let manager = LCLinuxWorkspaceManager.shared
         guard let runtime = manager.runtime else { return [] }
         var result: [LCLinuxCommandShortcut] = []
-        let existing = Set(manager.preferences.shortcuts.map(\.name.lowercased()))
+        let existing = Set(manager.preferences.shortcuts.map { $0.name.lowercased() })
 
         if let sshConfig = try? await manager.readGuestFile(path: "/root/.ssh/config") {
             let text = String(data: sshConfig, encoding: .utf8) ?? ""
@@ -26,9 +26,9 @@ enum LCLinuxShortcutSuggestions {
                 guard !existing.contains(name.lowercased()) else { continue }
                 result.append(LCLinuxCommandShortcut(
                     name: name,
-                    command: "ssh \(host)",
                     systemImage: "network",
-                    workingDirectory: "/root"
+                    workingDirectory: "/root",
+                    command: "ssh \(host)"
                 ))
             }
         }
@@ -46,9 +46,9 @@ enum LCLinuxShortcutSuggestions {
                 if (try? await runtime.fileSystem.stat("\(dir)/\(binary)")) != nil {
                     result.append(LCLinuxCommandShortcut(
                         name: binary,
-                        command: binary,
                         systemImage: symbol,
-                        workingDirectory: "/root"
+                        workingDirectory: "/root",
+                        command: binary
                     ))
                     break
                 }

@@ -388,7 +388,7 @@ enum LCAgentLinuxTools {
         return value
     }
 
-    static func formatNetworkStatus(_ status: LinuxNetworkStatus?) -> String {
+    static func formatNetworkStatus(_ status: ContainerNetworkStatus?) -> String {
         guard let status else { return "offline" }
         return String(describing: status)
     }

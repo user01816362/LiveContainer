@@ -80,7 +80,7 @@ struct LCLinuxBrowserTab: View {
         browserManager.activeTab
     }
 
-    private var forwardedTCPPorts: [LinuxPort] {
+    private var forwardedTCPPorts: [ContainerPort] {
         linuxManager.forwardedPorts.filter { $0.transportProtocol == .tcp }
     }
 

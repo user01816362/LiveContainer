@@ -111,7 +111,7 @@ final class LCLinuxTerminalSession: Identifiable {
 
     func resize(columns: UInt16, rows: UInt16) {
         guard columns > 0, rows > 0 else { return }
-        terminal.resize(LinuxTerminal.Size(columns: columns, rows: rows))
+        terminal.resize(TerminalSize(columns: columns, rows: rows))
     }
 
     func attachOutputHandler(_ handler: @escaping @MainActor (Data) -> Void) {

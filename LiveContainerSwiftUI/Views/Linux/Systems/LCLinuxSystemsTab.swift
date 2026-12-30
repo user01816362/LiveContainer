@@ -815,7 +815,7 @@ private struct LCLinuxContainerConfigSheet: View {
 
     @State private var draft: LCLinuxContainerRecord
     @State private var newPortText = ""
-    @State private var newPortProtocol: LinuxPort.TransportProtocol = .tcp
+    @State private var newPortProtocol: ContainerPort.TransportProtocol = .tcp
     @State private var togglingMountIDs: Set<String> = []
     @State private var pendingReservedPort: UInt16?
 
@@ -930,8 +930,8 @@ private struct LCLinuxContainerConfigSheet: View {
                             .keyboardType(.numberPad)
                             .font(.system(.body, design: .monospaced))
                         Picker("Protocol", selection: $newPortProtocol) {
-                            Text("TCP").tag(LinuxPort.TransportProtocol.tcp)
-                            Text("UDP").tag(LinuxPort.TransportProtocol.udp)
+                            Text("TCP").tag(ContainerPort.TransportProtocol.tcp)
+                            Text("UDP").tag(ContainerPort.TransportProtocol.udp)
                         }
                         .pickerStyle(.segmented)
                         .frame(width: 110)
@@ -1055,7 +1055,7 @@ private struct LCLinuxContainerConfigSheet: View {
         }
     }
 
-    private func removePortForward(_ port: LinuxPort) {
+    private func removePortForward(_ port: ContainerPort) {
         do {
             try linuxManager.setPortForwarding(port: port.number, proto: port.transportProtocol, enabled: false)
         } catch {
