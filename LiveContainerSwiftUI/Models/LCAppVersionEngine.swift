@@ -335,6 +335,7 @@ struct LCSourceVersionOffer: Identifiable, Hashable, Sendable {
     let localizedDescription: String?
     let downloadURL: URL
     let size: Int64?
+    let minOSVersion: String?
 
     var displayVersion: String {
         LCVersionComparator.formatDisplayVersion(version: version, build: buildVersion)
@@ -364,6 +365,10 @@ struct LCAppVersionGroup: Identifiable, Hashable, Sendable {
 
     var updateKey: String {
         LCVersionComparator.updateKey(version: version, build: buildVersion)
+    }
+
+    var bestMinOSVersion: String? {
+        offers.compactMap { $0.minOSVersion }.first { !$0.isEmpty }
     }
 }
 
@@ -440,7 +445,8 @@ struct AltStoreCatalogIndex: Sendable {
                         releaseDate: versionItem.releaseDate,
                         localizedDescription: versionItem.localizedDescription,
                         downloadURL: versionItem.downloadURL,
-                        size: versionItem.size
+                        size: versionItem.size,
+                        minOSVersion: versionItem.minOSVersion
                     )
                     offersByBundle[bundleKey, default: []].append(offer)
                     let groupKey = LCVersionComparator.normalizedGroupKey(

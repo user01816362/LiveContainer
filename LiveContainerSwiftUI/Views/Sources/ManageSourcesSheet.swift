@@ -172,11 +172,13 @@ struct LCSourceAppBanner: View {
         } else {
             versionPart = latest.version
         }
+        let osPart = latest.minOSVersion.flatMap { $0.isEmpty ? nil : "iOS \($0)+" }
         let count = sourcesVM.availableVersionCount(forBundleId: app.bundleIdentifier)
-        if count > 1 {
-            return "\(versionPart) • \(count) versions • \(app.bundleIdentifier)"
-        }
-        return "\(versionPart) • \(app.bundleIdentifier)"
+        var parts = [versionPart]
+        if let osPart { parts.append(osPart) }
+        if count > 1 { parts.append("\(count) versions") }
+        parts.append(app.bundleIdentifier)
+        return parts.joined(separator: " • ")
     }
 
     private var subtitleText: String {

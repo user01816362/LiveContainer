@@ -16,6 +16,7 @@ struct AltStoreSourceAppVersion: Identifiable, Hashable, Sendable {
     let localizedDescription: String?
     let downloadURL: URL
     let size: Int64?
+    let minOSVersion: String?
 }
 
 struct AltStoreSourceApp: Identifiable, Hashable, Sendable {
@@ -91,6 +92,7 @@ struct AltStoreSourceAppResponse: Decodable, Sendable {
     let versionDescription: String?
     let downloadURL: String?
     let size: Int64?
+    let minOSVersion: String?
     let localizedDescription: String?
     let iconURL: String?
     let tintColor: String?
@@ -100,7 +102,7 @@ struct AltStoreSourceAppResponse: Decodable, Sendable {
     enum CodingKeys: String, CodingKey {
         case beta, name, bundleIdentifier, developerName, subtitle
         case version, buildVersion, buildNumber
-        case versionDate, versionDescription, downloadURL, size
+        case versionDate, versionDescription, downloadURL, size, minOSVersion
         case localizedDescription, iconURL, tintColor, screenshotURLs, versions
     }
 
@@ -118,6 +120,7 @@ struct AltStoreSourceAppResponse: Decodable, Sendable {
         versionDescription = try container.decodeIfPresent(String.self, forKey: .versionDescription)
         downloadURL = try container.decodeIfPresent(String.self, forKey: .downloadURL)
         size = container.lcDecodeFlexibleInt64(forKey: .size)
+        minOSVersion = container.lcDecodeFlexibleString(forKey: .minOSVersion)
         localizedDescription = try container.decodeIfPresent(String.self, forKey: .localizedDescription)
         iconURL = try container.decodeIfPresent(String.self, forKey: .iconURL)
         tintColor = try container.decodeIfPresent(String.self, forKey: .tintColor)
@@ -133,6 +136,7 @@ struct AltStoreSourceAppVersionResponse: Decodable, Sendable {
     let localizedDescription: String?
     let downloadURL: String?
     let size: Int64?
+    let minOSVersion: String?
 
     enum CodingKeys: String, CodingKey {
         case version
@@ -142,6 +146,7 @@ struct AltStoreSourceAppVersionResponse: Decodable, Sendable {
         case localizedDescription
         case downloadURL
         case size
+        case minOSVersion
     }
 
     init(from decoder: Decoder) throws {
@@ -153,6 +158,7 @@ struct AltStoreSourceAppVersionResponse: Decodable, Sendable {
         localizedDescription = try container.decodeIfPresent(String.self, forKey: .localizedDescription)
         downloadURL = try container.decodeIfPresent(String.self, forKey: .downloadURL)
         size = container.lcDecodeFlexibleInt64(forKey: .size)
+        minOSVersion = container.lcDecodeFlexibleString(forKey: .minOSVersion)
     }
 }
 

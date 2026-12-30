@@ -188,7 +188,8 @@ enum AltStoreSourceLoader {
                 releaseDate: DateParsing.parse(version.date),
                 localizedDescription: version.localizedDescription,
                 downloadURL: downloadURL,
-                size: version.size
+                size: version.size,
+                minOSVersion: version.minOSVersion
             )
         }
     }
@@ -208,7 +209,8 @@ enum AltStoreSourceLoader {
             releaseDate: DateParsing.parse(response.versionDate),
             localizedDescription: response.versionDescription ?? response.localizedDescription,
             downloadURL: downloadURL,
-            size: response.size
+            size: response.size,
+            minOSVersion: response.minOSVersion
         )
     }
 

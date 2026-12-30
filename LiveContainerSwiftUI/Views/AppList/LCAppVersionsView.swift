@@ -16,6 +16,8 @@ struct LCVersionHistoryTarget: Identifiable, Hashable, Sendable {
     let fallbackIconURL: URL?
     let targetRelativeBundlePath: String?
     let preferredSourceURL: URL?
+    let screenshotURLs: [URL]
+    let aboutText: String?
 
     @MainActor
     init(app: LCAppModel) {
@@ -27,6 +29,8 @@ struct LCVersionHistoryTarget: Identifiable, Hashable, Sendable {
         self.fallbackIconURL = nil
         self.targetRelativeBundlePath = relPath
         self.preferredSourceURL = app.appInfo.sourceURL.flatMap(URL.init(string:))
+        self.screenshotURLs = []
+        self.aboutText = nil
     }
 
     @MainActor
@@ -37,6 +41,8 @@ struct LCVersionHistoryTarget: Identifiable, Hashable, Sendable {
         self.fallbackIconURL = sourceApp.iconURL
         self.targetRelativeBundlePath = installedApp?.appInfo.relativeBundlePath
         self.preferredSourceURL = installedApp?.appInfo.sourceURL.flatMap(URL.init(string:)) ?? sourceURL
+        self.screenshotURLs = sourceApp.screenshots
+        self.aboutText = sourceApp.description ?? sourceApp.subtitle
     }
 }
 
@@ -174,6 +180,36 @@ struct LCAppVersionsView: View {
                         }
                     }
                 )
+            }
+
+            if !target.screenshotURLs.isEmpty || !(target.aboutText?.isEmpty ?? true) {
+                Section("Details") {
+                    if let about = target.aboutText, !about.isEmpty {
+                        Text(about)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    if !target.screenshotURLs.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                ForEach(Array(target.screenshotURLs.prefix(8)), id: \.self) { url in
+                                    AsyncImage(url: url) { phase in
+                                        switch phase {
+                                        case .success(let image):
+                                            image.resizable().scaledToFill()
+                                        default:
+                                            Color.secondary.opacity(0.12)
+                                        }
+                                    }
+                                    .frame(width: 110, height: 220)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
             }
 
             if isSecondaryLC {
@@ -382,6 +418,9 @@ private struct LCVersionGroupRow: View {
         if let size = group.bestSize, size > 0 {
             parts.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
         }
+        if let minOS = group.bestMinOSVersion {
+            parts.append("iOS \(minOS)+")
+        }
         if group.offers.count == 1 {
             parts.append(group.primaryOffer.sourceName)
         } else {
@@ -427,9 +466,10 @@ private struct LCVersionGroupRow: View {
 
             if let notes = group.bestReleaseNotes, !notes.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(notes)
+                    Text(Self.linkedMarkdown(notes))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                         .lineLimit(isNotesExpanded ? nil : 3)
                         .fixedSize(horizontal: false, vertical: true)
 
@@ -442,6 +482,35 @@ private struct LCVersionGroupRow: View {
             }
         }
         .padding(.vertical, 4)
+        .contextMenu {
+            Button("Copy Download Link", systemImage: "doc.on.doc") {
+                UIPasteboard.general.string = group.primaryOffer.downloadURL.absoluteString
+            }
+        }
+    }
+
+    private static func linkedMarkdown(_ text: String) -> AttributedString {
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+            return AttributedString(text)
+        }
+        let ns = text as NSString
+        var replacements: [(NSRange, String)] = []
+        detector.enumerateMatches(in: text, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
+            guard let match, let url = match.url,
+                  let raw = Range(match.range, in: text),
+                  text[raw].hasPrefix("http") else { return }
+            // Skip URLs already inside Markdown link syntax: [label](url) or [url](url).
+            let before = text[..<raw.lowerBound]
+            guard !before.hasSuffix("]("), !before.hasSuffix("["), !before.hasSuffix("(") else { return }
+            replacements.append((match.range, "[\(url.absoluteString)](\(url.absoluteString))"))
+        }
+        var markdown = text
+        for (range, replacement) in replacements.reversed() {
+            if let swiftRange = Range(range, in: markdown) {
+                markdown.replaceSubrange(swiftRange, with: replacement)
+            }
+        }
+        return (try? AttributedString(markdown: markdown)) ?? AttributedString(text)
     }
 
     @ViewBuilder
