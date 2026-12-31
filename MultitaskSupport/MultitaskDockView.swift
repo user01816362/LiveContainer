@@ -935,6 +935,9 @@ final class AppInfoProvider {
     }
 
     private func animateViewAppearance(_ view: UIView, from center: CGPoint?, in window: UIWindow) {
+        for item in apps where item.view !== view {
+            (item.view?._viewDelegate() as? DecoratedAppSceneViewController)?.relinquishVideoRotation()
+        }
         let isHidden = view.isHidden || view.alpha < 0.1
         let decoratedVC = view._viewDelegate() as? DecoratedAppSceneViewController
         let isMaximized = decoratedVC?.isMaximized ?? false

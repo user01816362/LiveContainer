@@ -449,16 +449,15 @@ final class LCSelfSignerManager {
         guard !isSecondaryLiveContainer else { return }
         reloadPairingStatusFromKeychain()
 
-        let netState = LCSelfSignerWireGuardServer.shared.currentNetworkState()
-        let probe = await LCSelfSignerWireGuardServer.shared.probeLoopback(timeout: 1.5)
+        let probe = await LCSelfSignerWireGuardServer.probeLoopbackAsync(timeout: 1.5)
 
         var updated = pairingStatus
         updated.loopbackActive = probe.active
         updated.loopbackBackend = probe.backend
         updated.wireGuardPortOccupiedByOtherApp = LCSelfSignerWireGuardServer.shared.isPortOccupiedByOtherApp
-        updated.isOnWiFi = netState.isOnWiFi
-        updated.isCellularOnly = netState.isCellularOnly
-        updated.developerModeEnabled = netState.developerModeEnabled
+        updated.isOnWiFi = probe.isOnWiFi
+        updated.isCellularOnly = probe.isCellularOnly
+        updated.developerModeEnabled = probe.developerModeEnabled
         pairingStatus = updated
     }
 

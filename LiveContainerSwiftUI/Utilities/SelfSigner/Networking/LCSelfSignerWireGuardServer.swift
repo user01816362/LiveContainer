@@ -239,6 +239,48 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
         }
     }
 
+    /// Runs the loopback/network diagnostics off the main actor so refreshing
+    /// Self-Signer status never stalls the UI. Pure diagnostics does not start
+    /// the foreground-only UDP reflector.
+    nonisolated static func probeLoopbackAsync(
+        timeout: TimeInterval = 1.5,
+        startReflectorIfNeeded: Bool = false
+    ) async -> (active: Bool, backend: LCLoopbackBackend, isOnWiFi: Bool, isCellularOnly: Bool, developerModeEnabled: Bool?) {
+        let server = LCSelfSignerWireGuardServer.shared
+        return await withCheckedContinuation { continuation in
+            server.probeQueue.async {
+                let netState = server.currentNetworkState()
+                if startReflectorIfNeeded && !server.isRunning {
+                    _ = server.start()
+                }
+                let packetsBefore = server.reflectedPacketCount
+                let tcpReflected = Self.performTCPLoopbackProbe(
+                    targetIP: Self.loopbackTargetIP,
+                    timeout: max(0.3, timeout)
+                )
+                let routeBackend = Self.classifyLoopbackRouteBackend(targetIP: Self.loopbackTargetIP)
+                let active: Bool
+                let backend: LCLoopbackBackend
+                if tcpReflected {
+                    active = true
+                    backend = server.reflectedPacketCount > packetsBefore
+                        ? .wireGuardReflector
+                        : (routeBackend != .none ? routeBackend : (server.isRunning ? .wireGuardReflector : .localDevVPN))
+                } else if !startReflectorIfNeeded, routeBackend != .none {
+                    active = true
+                    backend = routeBackend
+                } else {
+                    active = false
+                    backend = .none
+                }
+                continuation.resume(returning: (
+                    active, backend, netState.isOnWiFi,
+                    netState.isCellularOnly, netState.developerModeEnabled
+                ))
+            }
+        }
+    }
+
     func currentNetworkState() -> (isOnWiFi: Bool, isCellularOnly: Bool, developerModeEnabled: Bool?) {
         var isOnWiFi = false
         var hasCellular = false

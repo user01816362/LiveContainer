@@ -24,6 +24,7 @@ struct LCMultitaskSettingView: View {
     @AppStorage("LCRedirectURLToHost", store: LCUtils.appGroupUserDefault) var redirectURLToHost = false
     @AppStorage("LCMultitaskEmulateSpoofViewport", store: LCUtils.appGroupUserDefault) var emulateSpoofViewport = false
     @AppStorage("LCKeepMinimizedAppsActive", store: LCUtils.appGroupUserDefault) var keepMinimizedAppsActive = false
+    @AppStorage("LCFollowVideoRotation", store: LCUtils.appGroupUserDefault) var followVideoRotation = false
     
     private var hideCollapsedDockBinding: Binding<Bool> {
         Binding(
@@ -94,6 +95,9 @@ struct LCMultitaskSettingView: View {
                     }
                     Toggle(isOn: $redirectURLToHost) {
                         Text("lc.settings.redirectURLToHost".loc)
+                    }
+                    Toggle(isOn: $followVideoRotation) {
+                        Text("lc.settings.followVideoRotation".loc)
                     }
 
                 }

@@ -645,7 +645,7 @@ extension LCAppListView {
         
         if url.scheme == "sidestore" && UserDefaults.sideStoreExist() {
             UserDefaults.standard.setValue(url.absoluteString, forKey: "launchAppUrlScheme")
-            LCUtils.openSideStore(delegate: self)
+            LCUtils.openSideStoreWithLoopbackCheck(delegate: self, urlStr: url.absoluteString)
             return
         }
         

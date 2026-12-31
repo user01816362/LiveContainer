@@ -10,9 +10,30 @@
 #import "UIKitPrivate.h"
 #import "../LiveContainer/utils.h"
 #import "../LiveContainer/LCDeviceProfileCatalog.h"
+#import "../LiveContainer/LiveContainer/LCMultitaskRotation.h"
 #import <LocalAuthentication/LocalAuthentication.h>
 #import "Localization.h"
 #pragma clang diagnostic ignored "-Wundeclared-selector"
+
+@interface LCUIWindowSceneHookShim : NSObject
+- (void)lc_video_requestGeometry:(UIWindowSceneGeometryPreferences *)preferences
+                    errorHandler:(void (^)(NSError *))handler API_AVAILABLE(ios(16.0));
+@end
+
+static void LCSafeSwizzleMethod(Class targetCls, SEL origSel, Class srcCls, SEL hookSel) {
+    if (!targetCls || !srcCls) return;
+    Method origM = class_getInstanceMethod(targetCls, origSel);
+    Method hookM = class_getInstanceMethod(srcCls, hookSel);
+    if (!origM || !hookM) return;
+    class_addMethod(targetCls, origSel, method_getImplementation(origM), method_getTypeEncoding(origM));
+    class_addMethod(targetCls, hookSel, method_getImplementation(hookM), method_getTypeEncoding(hookM));
+    Method targetOrig = class_getInstanceMethod(targetCls, origSel);
+    Method targetHook = class_getInstanceMethod(targetCls, hookSel);
+    if (targetOrig && targetHook && targetOrig != targetHook) {
+        method_exchangeImplementations(targetOrig, targetHook);
+    }
+}
+
 #include <dlfcn.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -1761,6 +1782,12 @@ static void UIKitGuestHooksInit(void) {
     }
     swizzle(UIScene.class, @selector(scene:didReceiveActions:fromTransitionContext:), @selector(hook_scene:didReceiveActions:fromTransitionContext:));
     swizzle(UIScene.class, @selector(openURL:options:completionHandler:), @selector(hook_openURL:options:completionHandler:));
+    if (@available(iOS 16.0, *)) {
+        if (NSUserDefaults.isLiveProcess && [NSUserDefaults.lcSharedDefaults integerForKey:@"LCMultitaskMode"] == 0) {
+            LCSafeSwizzleMethod(UIWindowScene.class, @selector(requestGeometryUpdateWithPreferences:errorHandler:),
+                                LCUIWindowSceneHookShim.class, @selector(lc_video_requestGeometry:errorHandler:));
+        }
+    }
     NSInteger LCOrientationLockDirection = [NSUserDefaults.guestAppInfo[@"LCOrientationLock"] integerValue];
     if(LCOrientationLockDirection != 0 && [UIDevice.currentDevice userInterfaceIdiom] == UIUserInterfaceIdiomPhone) {
         switch (LCOrientationLockDirection) {
@@ -4098,3 +4125,18 @@ static void LCInstallWebAuthSessionHooks(void) {
         // still receives the safe ASWebAuthenticationSession hooks above.
     });
 }
+
+@implementation LCUIWindowSceneHookShim
+- (void)lc_video_requestGeometry:(UIWindowSceneGeometryPreferences *)preferences
+                    errorHandler:(void (^)(NSError *))handler API_AVAILABLE(ios(16.0)) {
+    [self lc_video_requestGeometry:preferences errorHandler:handler];
+    NSUserDefaults *defaults = NSUserDefaults.lcSharedDefaults;
+    if (![defaults boolForKey:LCFollowVideoRotation] ||
+        ![preferences isKindOfClass:UIWindowSceneGeometryPreferencesIOS.class]) return;
+    UIInterfaceOrientationMask mask = ((UIWindowSceneGeometryPreferencesIOS *)preferences).interfaceOrientations;
+    NSString *key = LCVideoRequestKey(getpid());
+    [defaults setObject:@{@"mask": @(mask), @"time": @(CFAbsoluteTimeGetCurrent())} forKey:key];
+    [defaults synchronize];
+    notify_post(key.UTF8String);
+}
+@end

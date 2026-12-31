@@ -526,4 +526,19 @@ extension LCUtils {
             }
         }
     }
+
+    /// Ensures the local loopback tunnel is answering before launching the
+    /// built-in SideStore app or handling a sidestore:// deep link, without
+    /// touching any external VPN or proxy configuration.
+    @MainActor
+    static func openSideStoreWithLoopbackCheck(delegate: LCAppModelDelegate? = nil, urlStr: String? = nil) {
+        Task { @MainActor in
+            let probe = await LCSelfSignerWireGuardServer.probeLoopbackAsync(timeout: 1.0)
+            if !probe.active, !probe.isCellularOnly,
+               LCSelfSignerManager.shared.pairingStatus.isPaired {
+                try? await LCSelfSignerWireGuardServer.ensureLoopbackReady()
+            }
+            openSideStore(delegate: delegate, urlStr: urlStr)
+        }
+    }
 }

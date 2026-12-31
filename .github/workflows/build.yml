@@ -151,6 +151,13 @@ jobs:
           (cd studio_repack && zip -qr "../${scheme}+Studio.ipa" Payload -x "._*" -x ".DS_Store" -x "__MACOSX")
           ls -lh "${scheme}+Studio.ipa"
 
+      - name: Generate SHA256 manifest
+        run: |
+          set -euo pipefail
+          shasum -a 256 "${scheme}.ipa" "${scheme}+SideStore.ipa" "${scheme}+Studio.ipa" > SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Upload a Build Artifact
         uses: actions/upload-artifact@v7
         with:
@@ -168,6 +175,12 @@ jobs:
         with:
           name: ${{ env.scheme }}+Studio.ipa
           path: ${{ env.scheme }}+Studio.ipa
+
+      - name: Upload SHA256SUMS
+        uses: actions/upload-artifact@v7
+        with:
+          name: SHA256SUMS.txt
+          path: SHA256SUMS.txt
 
   release__nightly:
     name: Nightly Release
@@ -195,6 +208,10 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: ${{ needs.build.outputs.artifact3 }}
+      - name: Download SHA256SUMS
+        uses: actions/download-artifact@v8
+        with:
+          name: SHA256SUMS.txt
       - name: Get Commit Info
         id: commit_info
         run: |
@@ -235,6 +252,7 @@ jobs:
             "${{ needs.build.outputs.artifact3 }}"
             ".github/apps_nightly.json"
             ".github/apps_ss_lc.json"
+            "SHA256SUMS.txt"
           )
           for file in "${files[@]}"; do
             name=$(basename "$file")

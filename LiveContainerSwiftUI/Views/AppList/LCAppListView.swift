@@ -406,7 +406,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             if UserDefaults.sideStoreExist() {
                 let iconSize = min(24, max(20, UIFont.preferredFont(forTextStyle: .body).lineHeight))
                 Button {
-                    LCUtils.openSideStore(delegate: self)
+                    LCUtils.openSideStoreWithLoopbackCheck(delegate: self)
                 } label: {
                     if let cachedSideStoreIcon {
                         IconImageView(icon: cachedSideStoreIcon)

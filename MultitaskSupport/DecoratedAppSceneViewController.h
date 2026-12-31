@@ -22,6 +22,7 @@
 - (void)minimizeWindowPiP;
 - (void)unminimizeWindowPiP;
 - (void)updateVerticalConstraints;
+- (void)relinquishVideoRotation;
 @property(nonatomic, copy, nullable) void (^ NS_SWIFT_SENDABLE pidAvailableHandler)(NSNumber * _Nullable pid, NSError * _Nullable error);
 @end
 
