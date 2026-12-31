@@ -62,13 +62,22 @@ final class LCSelfSignerAutoRefreshScheduler: ObservableObject {
     /// Never invent a team-qualified ID that the installed profile disallows.
     static func resolveTaskIdentifiers() -> (processing: String, watchdog: String)? {
         let permitted = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] ?? []
-        let processing = "com.kdt.livecontainer.bgtask.autorefresh"
-        let watchdog = "com.kdt.livecontainer.bgtask.autorefresh.watchdog"
-        func allowed(_ id: String) -> Bool {
-            permitted.contains(id) || permitted.contains("com.kdt.livecontainer.bgtask.*")
+        // Re-signing can prefix the bundle ID (and therefore the wildcard task
+        // ID) with a team or secondary-bundle prefix. Derive the two IDs from
+        // the prefix actually installed rather than only accepting one literal.
+        for entry in permitted where entry.hasSuffix(".bgtask.*") {
+            let prefix = String(entry.dropLast(2)) // drop ".*"
+            let processing = "\(prefix).autorefresh"
+            let watchdog = "\(prefix).autorefresh.watchdog"
+            return (processing, watchdog)
         }
-        guard allowed(processing), allowed(watchdog) else { return nil }
-        return (processing, watchdog)
+        for processing in permitted where processing.hasSuffix(".autorefresh") {
+            let watchdog = "\(processing).watchdog"
+            if permitted.contains(watchdog) {
+                return (processing, watchdog)
+            }
+        }
+        return nil
     }
 
     func handleLaunch() {
