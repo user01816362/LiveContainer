@@ -147,19 +147,37 @@ actor LCSelfSignerAuthService {
             }
         }
 
-        onAnisetteSuccess?(result.sourceLabel, result.serverURL)
+        if !suppressAnisetteCallback {
+            onAnisetteSuccess?(result.sourceLabel, result.serverURL)
+        }
         return result
     }
 
     // MARK: - Apple Account Sign-In
 
-    private var needsInteractiveLogin = Set<String>()
+    private var needsInteractiveLoginUntil: [String: Date] = [:]
     private var sessionChecks: [String: Task<LCPortalSession, Error>] = [:]
+
+    private func requiresInteractiveLogin(_ accountID: String) -> Bool {
+        guard let until = needsInteractiveLoginUntil[accountID] else { return false }
+        if Date() < until { return true }
+        needsInteractiveLoginUntil.removeValue(forKey: accountID)
+        return false
+    }
+
+    private func requireInteractiveLogin(_ accountID: String) {
+        needsInteractiveLoginUntil[accountID] = Date().addingTimeInterval(600)
+    }
+
+    private func clearInteractiveLogin(_ accountID: String) {
+        needsInteractiveLoginUntil.removeValue(forKey: accountID)
+    }
 
     // Actor isolation alone permits another login at every await. Keep one
     // owner through the complete portal exchange, including interactive 2FA.
     private var authenticating = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var suppressAnisetteCallback = false
 
     private func acquireAuthentication() async {
         if authenticating {
@@ -189,6 +207,8 @@ actor LCSelfSignerAuthService {
         await acquireAuthentication()
         defer { releaseAuthentication() }
         try Task.checkCancellation()
+        suppressAnisetteCallback = true
+        defer { suppressAnisetteCallback = false }
         return try await authenticate(
             appleID: appleID, password: password, settings: settings,
             persistSession: false, twoFactorHandler: twoFactorHandler
@@ -359,7 +379,10 @@ actor LCSelfSignerAuthService {
             guard LCSelfSignerKeychain.saveSessionData(encodedSession, accountID: accountID) else {
                 throw LCSelfSignerError.authenticationFailed("Could not persist Apple Account session in host Keychain.")
             }
-            needsInteractiveLogin.remove(accountID)
+            if let host = anisette.serverURL, !host.isEmpty {
+                _ = LCSelfSignerKeychain.saveString(host, forKey: LCSelfSignerKeychain.anisetteHostKey(accountID))
+            }
+            clearInteractiveLogin(accountID)
         }
         let teamRecords = portalTeams.map { Self.mapTeamRecord($0) }
         let preferredTeamID = teamRecords.first(where: { $0.kind.isPaid })?.teamID ?? teamRecords[0].teamID
@@ -436,7 +459,7 @@ actor LCSelfSignerAuthService {
 
         // Keep a usable token until expiry when automatic renewal is disabled.
         let expiresSoon = storedSession.expirationDate.map { $0.timeIntervalSinceNow <= 600 } ?? false
-        let renewEarly = expiresSoon && !needsInteractiveLogin.contains(accountID)
+        let renewEarly = expiresSoon && !requiresInteractiveLogin(accountID)
             && LCSelfSignerKeychain.loadSessionData(accountID: accountID) == rawSessionData
             && LCSelfSignerKeychain.loadString(forKey: LCSelfSignerKeychain.renewalKey(accountID))?.isEmpty == false
 
@@ -456,7 +479,7 @@ actor LCSelfSignerAuthService {
         }
 
         try Task.checkCancellation()
-        guard !needsInteractiveLogin.contains(accountID),
+        guard !requiresInteractiveLogin(accountID),
               let password = LCSelfSignerKeychain.loadString(forKey: LCSelfSignerKeychain.renewalKey(accountID)),
               !password.isEmpty else {
             throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
@@ -466,7 +489,8 @@ actor LCSelfSignerAuthService {
         // not with a blob provisioned by whichever server answers first.
         var renewalSettings = settings
         if renewalSettings.preferredAnisetteServerURL?.isEmpty != false,
-           let bound = settings.lastWorkingAnisetteURL, !bound.isEmpty {
+           let bound = LCSelfSignerKeychain.loadString(forKey: LCSelfSignerKeychain.anisetteHostKey(accountID))
+               ?? settings.lastWorkingAnisetteURL, !bound.isEmpty {
             renewalSettings.preferredAnisetteServerURL = bound
         }
         // A renewal must not fall through to On-Device Anisette. That path
@@ -492,11 +516,13 @@ actor LCSelfSignerAuthService {
             return result.session
         } catch {
             try Task.checkCancellation()
+            // Transient network/server faults must not force interactive login.
+            if Self.isTransientRenewalError(error) { throw error }
             guard let failure = error as? LCSelfSignerError else { throw error }
             switch failure {
             case .authenticationCancelled, .authenticationFailed:
                 if LCSelfSignerKeychain.loadSessionData(accountID: accountID) == rawSessionData {
-                    self.needsInteractiveLogin.insert(accountID)
+                    requireInteractiveLogin(accountID)
                 }
             default:
                 throw failure
@@ -505,9 +531,18 @@ actor LCSelfSignerAuthService {
         }
     }
 
+    nonisolated static func isTransientRenewalError(_ error: Error) -> Bool {
+        if error is URLError { return true }
+        let message = error.localizedDescription.lowercased()
+        return message.contains("anisette") || message.contains("timed out")
+            || message.contains("error sending request") || message.contains("(429 ")
+            || message.contains("server error (5")
+    }
+
     nonisolated static func isPortalExpiry(_ error: Error) -> Bool {
         let message = error.localizedDescription.lowercased()
         return message.contains("session has expired") || message.contains("session expired")
+            || message.contains("developer error 1100") || message.contains("http 401")
     }
 
     // MARK: - Private Anisette Helpers

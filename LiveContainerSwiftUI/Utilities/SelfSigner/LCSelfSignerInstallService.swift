@@ -220,6 +220,13 @@ actor LCSelfSignerInstallService {
                 }
             } catch {
                 failedItems[app.signedBundleID] = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+                // A portal session expiry during Phase 1 must surface the sign-in
+                // sheet, not disappear into per-app failedItems.
+                if LCSelfSignerAuthService.isPortalExpiry(error) {
+                    await MainActor.run {
+                        LCSelfSignerManager.shared.handleOperationError(error)
+                    }
+                }
             }
         }
 
@@ -318,13 +325,34 @@ actor LCSelfSignerInstallService {
                         stripWatchApps: settings.stripWatchAppsOnSign,
                         appGroups: appGroups
                     )
+                    if app.isSelfLiveContainer {
+                        var prospective = workingApps[idx]
+                        prospective.profileUUID = mainProfile.uuid.uuidString
+                        prospective.extensions = updatedExts
+                        prospective.lastRefreshedAt = Date()
+                        prospective.expirationDate = mainProfile.expirationDate
+                        prospective.certificateSerial = identity.serial
+                        prospective.teamID = team.identifier
+                        var snapshotBeforeSelf = workingApps
+                        snapshotBeforeSelf[idx] = prospective
+                        await onBeforeSelfReinstall?(snapshotBeforeSelf)
+                    }
+                    var beforeProxyUpgrade: (@Sendable () -> Void)?
+                    if app.isSelfLiveContainer {
+                        beforeProxyUpgrade = {
+                            Task { @MainActor in
+                                Self.beginGracefulSelfSuspendForUpgrade()
+                            }
+                        }
+                    }
                     let resolvedPort = try await LCSelfSignerDeviceBridge.shared.sideloadIPA(
                         at: signedURL,
                         bundleID: signed.mainBundleID,
                         isUpgrade: true,
                         rpPairingData: rpPairingData,
                         cachedPort: currentPort == 0 ? nil : currentPort,
-                        progress: { _, _ in }
+                        progress: { _, _ in },
+                        onBeforeInstallProxyUpgrade: beforeProxyUpgrade
                     )
                     currentPort = resolvedPort
                     var updated = app

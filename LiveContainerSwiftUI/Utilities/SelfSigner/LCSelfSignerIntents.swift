@@ -83,7 +83,7 @@ public final class LCSelfSignerIntentBridge: NSObject {
                 let elapsed = Date().timeIntervalSince(startedAt)
                 if let signerError = error as? LCSelfSignerError {
                     switch signerError {
-                    case .notSignedIn:
+                    case .notSignedIn, .sessionExpired:
                         onComplete(false, 0, 0, elapsed, "signin", nil)
                     default:
                         let scrubbed = LCSelfSignerKeychain.scrubSensitiveTokens(signerError.localizedDescription)

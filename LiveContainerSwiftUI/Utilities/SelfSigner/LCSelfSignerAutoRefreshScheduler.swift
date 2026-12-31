@@ -151,9 +151,16 @@ final class LCSelfSignerAutoRefreshScheduler: ObservableObject {
         let completion = LCBackgroundTaskOnceCompletion(task)
         task.expirationHandler = { completion.finish(success: false) }
         do {
-            _ = try await LCSelfSignerManager.shared.refreshSelf()
+            let summary = try await LCSelfSignerManager.shared.refreshSelf()
             guard !completion.isFinished else { return }
             defaults.removeObject(forKey: Keys.activeRunID)
+            if let firstFailure = summary.failedItems.values.first {
+                defaults.set(LCSelfSignerKeychain.scrubSensitiveTokens(firstFailure),
+                             forKey: Keys.lastError)
+                scheduleNext()
+                completion.finish(success: false)
+                return
+            }
             defaults.removeObject(forKey: Keys.lastError)
             defaults.set(Date(), forKey: Keys.lastRun)
             scheduleNext()

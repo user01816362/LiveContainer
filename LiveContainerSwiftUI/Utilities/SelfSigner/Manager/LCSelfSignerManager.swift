@@ -271,7 +271,7 @@ final class LCSelfSignerManager {
         } catch {
             guard !Task.isCancelled, activeAccount?.id == account.id,
                   !isBusy, !isSignInSheetPresented else { return }
-            lastError = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+            handleOperationError(error)
         }
     }
 

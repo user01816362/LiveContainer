@@ -184,15 +184,11 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
             return
         }
 
-        let initialProbe = await server.probeLoopback(timeout: min(timeout, 1.0))
-        if initialProbe.active {
-            return
-        }
-
+        // A TCP self-reflection probe only proves the packet came back, not that
+        // the device's pairing service answered. Always require the real service.
         let started = server.start()
         if !started {
-            let recheck = await server.probeLoopback(timeout: min(timeout, 2.0))
-            if recheck.active {
+            if await LCSelfSignerDeviceBridge.shared.pairingServiceAnswers() {
                 return
             }
             if server.isPortOccupiedByOtherApp {
@@ -201,8 +197,7 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
             throw LCSelfSignerError.loopbackUnavailable("Unable to start the local WireGuard loopback reflector.")
         }
 
-        let postStartProbe = await server.probeLoopback(timeout: timeout)
-        guard postStartProbe.active else {
+        guard await LCSelfSignerDeviceBridge.shared.pairingServiceAnswers() else {
             throw LCSelfSignerError.loopbackUnavailable("Loopback tunnel did not answer probe after starting WireGuard reflector.")
         }
     }

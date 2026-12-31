@@ -452,9 +452,17 @@ public extension DeveloperPortal {
         } else if let expiryStr = tokens["expiry"] as? String, let parsed = ISO8601DateFormatter().date(from: expiryStr) {
             expirationDate = parsed
             timeToLive = parsed.timeIntervalSince(now)
+        } else if let expiryValue = tokens["expiry"] as? Double ?? (tokens["expiry"] as? Int).map(Double.init) {
+            // Apple sends numeric seconds or milliseconds without documenting the unit.
+            let seconds = expiryValue >= 100_000_000_000 ? expiryValue / 1000 : expiryValue
+            expirationDate = Date(timeIntervalSince1970: seconds)
+            timeToLive = expirationDate?.timeIntervalSince(now)
         } else if let ttl = tokens["ttl"] as? Double ?? (tokens["ttl"] as? Int).map(Double.init) {
             timeToLive = ttl
             expirationDate = now.addingTimeInterval(ttl)
+        } else if let duration = tokens["duration"] as? Double ?? (tokens["duration"] as? Int).map(Double.init) {
+            timeToLive = duration
+            expirationDate = now.addingTimeInterval(duration)
         } else if let exp = tokens["expiry-date"] as? Date {
             expirationDate = exp
             timeToLive = exp.timeIntervalSince(now)

@@ -40,6 +40,8 @@ extension LCSelfSignerManager {
 
             let key = LCSelfSignerKeychain.renewalKey(authResult.account.id)
             guard LCSelfSignerKeychain.saveString(password, forKey: key) else {
+                // Do not leave a valid session with no renewal secret behind.
+                LCSelfSignerKeychain.deleteSessionData(accountID: authResult.account.id)
                 throw LCSelfSignerError.authenticationFailed("Keychain could not securely save the Developer Portal password, so automatic session renewal is unavailable. Check Keychain access and sign in again.")
             }
             var signedInAccount = authResult.account
