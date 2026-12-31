@@ -534,7 +534,9 @@ extension LCUtils {
     static func openSideStoreWithLoopbackCheck(delegate: LCAppModelDelegate? = nil, urlStr: String? = nil) {
         Task { @MainActor in
             let probe = await LCSelfSignerWireGuardServer.probeLoopbackAsync(timeout: 1.0)
-            if !probe.active, !probe.isCellularOnly,
+            // A full-tunnel proxy owns 10.7.0.1, so starting our reflector
+            // cannot make the pairing service answer. Don't attempt it.
+            if !probe.active, !probe.isCellularOnly, probe.backend != .fullTunnelProxy,
                LCSelfSignerManager.shared.pairingStatus.isPaired {
                 try? await LCSelfSignerWireGuardServer.ensureLoopbackReady()
             }

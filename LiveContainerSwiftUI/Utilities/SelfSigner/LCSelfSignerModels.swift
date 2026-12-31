@@ -209,6 +209,9 @@ enum LCLoopbackBackend: String, Codable, Sendable {
     case none
     case wireGuardReflector = "wireguard"
     case localDevVPN = "localdevvpn"
+    /// A tunnel interface owns the default route, so it is a full-tunnel proxy
+    /// (Clash, Surge, Stash, Loon, Karing and similar), not a pairing tunnel.
+    case fullTunnelProxy = "fulltunnelproxy"
 }
 
 struct LCPairingStatus: Equatable, Sendable {
@@ -368,7 +371,7 @@ enum LCSelfSignerError: LocalizedError, Sendable {
         case .missingPairingFile:
             return "No pairing record found. Pair this device on iOS 27+ or import an .rppairing file first."
         case .loopbackUnavailable(let detail):
-            return "Local loopback VPN is not active. Turn on Loopback in WireGuard (or LocalDevVPN) and try again. (\(detail))"
+            return "Local loopback is not answering. LiveContainer starts its own loopback reflector; if a VPN or proxy app is connected, disconnect it or exclude 10.7.0.1 and retry. (\(detail))"
         case .wireGuardPortInUse:
             return "UDP port 127.0.0.1:51820 is already held by another app. Swipe away that app and retry."
         case .cellularOnlyNeedsWiFi:

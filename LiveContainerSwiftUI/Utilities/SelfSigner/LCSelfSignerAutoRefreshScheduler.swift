@@ -158,7 +158,18 @@ final class LCSelfSignerAutoRefreshScheduler: ObservableObject {
         let runID = UUID().uuidString
         defaults.set(runID, forKey: Keys.activeRunID)
         let completion = LCBackgroundTaskOnceCompletion(task)
-        task.expirationHandler = { completion.finish(success: false) }
+        task.expirationHandler = { [defaults] in
+            // Record the timeout here. If the process is killed before the
+            // catch below runs, the next launch must not mistake a known
+            // timeout for a crash with an unknown outcome.
+            if defaults.string(forKey: Keys.activeRunID) == runID {
+                defaults.removeObject(forKey: Keys.activeRunID)
+                defaults.set("Automatic refresh was stopped because the system ended the background task.",
+                             forKey: Keys.lastError)
+                defaults.set(true, forKey: Keys.needsConfirmation)
+            }
+            completion.finish(success: false)
+        }
         do {
             let summary = try await LCSelfSignerManager.shared.refreshSelf()
             guard !completion.isFinished else { return }
@@ -166,7 +177,10 @@ final class LCSelfSignerAutoRefreshScheduler: ObservableObject {
             if let firstFailure = summary.failedItems.values.first {
                 defaults.set(LCSelfSignerKeychain.scrubSensitiveTokens(firstFailure),
                              forKey: Keys.lastError)
-                scheduleNext()
+                // A completed run that still failed an app is a real failure.
+                // Stop until a manual refresh succeeds instead of retrying it
+                // unattended on every interval.
+                defaults.set(true, forKey: Keys.needsConfirmation)
                 completion.finish(success: false)
                 return
             }
@@ -179,8 +193,9 @@ final class LCSelfSignerAutoRefreshScheduler: ObservableObject {
             defaults.removeObject(forKey: Keys.activeRunID)
             defaults.set(LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
                          forKey: Keys.lastError)
-            // Do not auto-retry after a failed or interrupted run.
-            scheduleNext()
+            // A thrown refresh is not transient from here: the next launch
+            // would otherwise reschedule it forever. Require a manual refresh.
+            defaults.set(true, forKey: Keys.needsConfirmation)
             completion.finish(success: false)
         }
     }

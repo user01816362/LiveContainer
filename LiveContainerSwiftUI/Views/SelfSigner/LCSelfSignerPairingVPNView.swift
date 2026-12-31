@@ -80,6 +80,15 @@ struct LCSelfSignerPairingVPNView: View {
                 )
             }
 
+            if status.loopbackBackend == .fullTunnelProxy {
+                warningRow(
+                    icon: "network.slash",
+                    color: .orange,
+                    title: "Full-Tunnel Proxy Owns the Route",
+                    detail: "A VPN or proxy app is carrying all traffic, including the pairing address 10.7.0.1. Disconnect it, or exclude 10.7.0.1 from its tunnel, then retry."
+                )
+            }
+
             if status.isCellularOnly {
                 warningRow(
                     icon: "antenna.radiowaves.left.and.right.slash",
@@ -106,7 +115,11 @@ struct LCSelfSignerPairingVPNView: View {
                 }
             }
             LabeledContent("Loopback") {
-                statusPill(loopbackLabel(for: status), color: status.loopbackActive ? .green : .secondary)
+                let proxyBlocked = status.loopbackBackend == .fullTunnelProxy
+                statusPill(
+                    loopbackLabel(for: status),
+                    color: proxyBlocked ? .orange : (status.loopbackActive ? .green : .secondary)
+                )
             }
             LabeledContent("Developer Mode") {
                 let text = status.developerModeEnabled.map { $0 ? "Enabled" : "Disabled" } ?? "Unknown"
@@ -468,10 +481,14 @@ struct LCSelfSignerPairingVPNView: View {
     }
 
     private func loopbackLabel(for status: LCPairingStatus) -> String {
+        // A proxy is inactive as a pairing tunnel but must still be named.
+        // The generic inactive label would hide the warning's cause.
+        if status.loopbackBackend == .fullTunnelProxy { return "Full-Tunnel Proxy" }
         guard status.loopbackActive else { return "Inactive" }
         switch status.loopbackBackend {
         case .wireGuardReflector: return "WireGuard Reflector"
         case .localDevVPN: return "LocalDevVPN"
+        case .fullTunnelProxy: return "Full-Tunnel Proxy"
         case .none: return "Active"
         }
     }

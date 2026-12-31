@@ -184,6 +184,13 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
             return
         }
 
+        // Don't start our reflector underneath a proxy that already owns the
+        // route to the pairing address. Starting it would not change the route
+        // and would make later diagnostics claim our reflector is active.
+        if await Self.classifyLoopbackRouteBackendAsync() == .fullTunnelProxy {
+            throw LCSelfSignerError.loopbackUnavailable("A full-tunnel proxy owns the route to 10.7.0.1, so the pairing service cannot answer through it.")
+        }
+
         // A TCP self-reflection probe only proves the packet came back, not that
         // the device's pairing service answered. Always require the real service.
         let started = server.start()
@@ -198,6 +205,10 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
         }
 
         guard await LCSelfSignerDeviceBridge.shared.pairingServiceAnswers() else {
+            let route = await Self.classifyLoopbackRouteBackendAsync()
+            if route == .fullTunnelProxy {
+                throw LCSelfSignerError.loopbackUnavailable("A full-tunnel proxy owns the route to 10.7.0.1, so the pairing service cannot answer through it.")
+            }
             throw LCSelfSignerError.loopbackUnavailable("Loopback tunnel did not answer probe after starting WireGuard reflector.")
         }
     }
@@ -218,23 +229,25 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
                     targetIP: Self.loopbackTargetIP,
                     timeout: max(0.3, timeout)
                 )
+                let detected = Self.classifyLoopbackRouteBackend(targetIP: Self.loopbackTargetIP)
+                // A proxy that owns the route wins over our packet counter.
+                // Our reflector answering underneath it does not make the
+                // pairing address reachable.
+                if detected == .fullTunnelProxy {
+                    continuation.resume(returning: (false, .fullTunnelProxy))
+                    return
+                }
                 guard tcpReflected else {
-                    continuation.resume(returning: (false, .none))
+                    continuation.resume(returning: (detected == .none ? (false, .none) : (true, detected)))
                     return
                 }
 
                 let packetsAfter = self.reflectedPacketCount
-                if packetsAfter > packetsBefore {
+                if packetsAfter > packetsBefore || self.isRunning {
                     continuation.resume(returning: (true, .wireGuardReflector))
                     return
                 }
-
-                let detected = Self.classifyLoopbackRouteBackend(targetIP: Self.loopbackTargetIP)
-                if detected != .none {
-                    continuation.resume(returning: (true, detected))
-                } else {
-                    continuation.resume(returning: (true, self.isRunning ? .wireGuardReflector : .localDevVPN))
-                }
+                continuation.resume(returning: (true, detected == .none ? .none : detected))
             }
         }
     }
@@ -250,22 +263,29 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
         return await withCheckedContinuation { continuation in
             server.probeQueue.async {
                 let netState = server.currentNetworkState()
-                if startReflectorIfNeeded && !server.isRunning {
+                let routeBackend = Self.classifyLoopbackRouteBackend(targetIP: Self.loopbackTargetIP)
+                // Classify before starting anything. A proxy that owns the
+                // route makes starting our reflector pointless and misleading.
+                if startReflectorIfNeeded && !server.isRunning && routeBackend != .fullTunnelProxy {
                     _ = server.start()
                 }
                 let packetsBefore = server.reflectedPacketCount
-                let tcpReflected = Self.performTCPLoopbackProbe(
-                    targetIP: Self.loopbackTargetIP,
-                    timeout: max(0.3, timeout)
-                )
-                let routeBackend = Self.classifyLoopbackRouteBackend(targetIP: Self.loopbackTargetIP)
+                let tcpReflected = routeBackend == .fullTunnelProxy
+                    ? false
+                    : Self.performTCPLoopbackProbe(
+                        targetIP: Self.loopbackTargetIP,
+                        timeout: max(0.3, timeout)
+                    )
                 let active: Bool
                 let backend: LCLoopbackBackend
-                if tcpReflected {
-                    active = true
-                    backend = server.reflectedPacketCount > packetsBefore
+                if routeBackend == .fullTunnelProxy {
+                    active = false
+                    backend = .fullTunnelProxy
+                } else if tcpReflected {
+                    backend = server.reflectedPacketCount > packetsBefore || server.isRunning
                         ? .wireGuardReflector
-                        : (routeBackend != .none ? routeBackend : (server.isRunning ? .wireGuardReflector : .localDevVPN))
+                        : (routeBackend != .none ? routeBackend : .none)
+                    active = true
                 } else if !startReflectorIfNeeded, routeBackend != .none {
                     active = true
                     backend = routeBackend
@@ -559,6 +579,16 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
 
     // MARK: - Routing Table Classification (WireGuard vs LocalDevVPN /32 utun*)
 
+    /// Route classification opens sockets, so callers on the main actor must
+    /// use this instead of the synchronous classifier.
+    private static func classifyLoopbackRouteBackendAsync() async -> LCLoopbackBackend {
+        await withCheckedContinuation { continuation in
+            shared.probeQueue.async {
+                continuation.resume(returning: classifyLoopbackRouteBackend(targetIP: loopbackTargetIP))
+            }
+        }
+    }
+
     private static func classifyLoopbackRouteBackend(targetIP: String) -> LCLoopbackBackend {
         guard let sourceIP = udpRouteSourceIP(to: targetIP) else {
             return .none
@@ -570,14 +600,18 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
             return .none
         }
 
-        // If the same interface is also the global default route, still check if it's our 10.7.0.10 WireGuard tunnel.
+        // Our own loopback profile uses 10.7.0.10 regardless of what else routes.
         if sourceIP == wireGuardLocalIP {
             return .wireGuardReflector
         }
+        // A tunnel that carries only the loopback target (and not the default
+        // route) is a /32 pairing tunnel such as LocalDevVPN.
         if defaultSource != sourceIP {
             return .localDevVPN
         }
-        return .localDevVPN
+        // The same tunnel owns the default route, so it is a full-tunnel proxy.
+        // It is not a pairing tunnel and must not be reported as one.
+        return .fullTunnelProxy
     }
 
     private static func udpRouteSourceIP(to destinationIP: String) -> String? {

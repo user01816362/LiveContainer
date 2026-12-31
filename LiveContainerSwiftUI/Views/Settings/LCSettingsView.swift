@@ -1086,6 +1086,11 @@ private struct LCSelfSignerSettingsSection: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                if autoRefresh.needsManualConfirmation {
+                    Text("Automatic refresh is paused until a manual refresh succeeds.")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
                 if let error = autoRefresh.lastError {
                     Text(error)
                         .font(.footnote)
@@ -1159,8 +1164,10 @@ private struct LCSelfSignerSettingsSection: View {
         isRefreshingSelf = true
         defer { isRefreshingSelf = false }
         do {
-            _ = try await signerManager.refreshSelf()
-            LCSelfSignerAutoRefreshScheduler.shared.noteManualRefreshSucceeded()
+            let summary = try await signerManager.refreshSelf()
+            if summary.failedItems.isEmpty {
+                LCSelfSignerAutoRefreshScheduler.shared.noteManualRefreshSucceeded()
+            }
         } catch {
             if signerManager.activeResultBanner?.style != .failure {
                 onError(error.localizedDescription)
