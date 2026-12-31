@@ -689,7 +689,7 @@ extension LCAppSettingsView : LCContainerViewDelegate {
             }
 
         } catch {
-            errorInfo = "Cannot create Library/Preferences folder!".loc
+            errorInfo = "lc.settings.containerPreferencesFolderError".loc
             errorShow = true
         }
         return container.containerURL

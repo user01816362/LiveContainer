@@ -81,7 +81,7 @@ struct LCEntitlementView : View {
                         .font(.system(.subheadline, design: .monospaced))
                 }
             }
-            .navigationTitle(isLiveProcess ? "LiveProcess Entitlements" : "LiveContainer Entitlements")
+            .navigationTitle(isLiveProcess ? "lc.settings.liveProcessEntitlements".loc : "lc.settings.liveContainerEntitlements".loc)
             .navigationBarTitleDisplayMode(.inline)
         } else {
             Text("lc.common.loading".loc)
@@ -235,13 +235,13 @@ struct LCJITLessDiagnoseView : View {
                     NavigationLink {
                         LCEntitlementView(isLiveProcess: false)
                     } label: {
-                        Text("LiveContainer Entitlements".loc)
+                        Text("lc.settings.liveContainerEntitlements".loc)
                     }
                     if sharedModel.multiLCStatus == 0 {
                         NavigationLink {
                             LCEntitlementView(isLiveProcess: true)
                         } label: {
-                            Text("LiveProcess Entitlements".loc)
+                            Text("lc.settings.liveProcessEntitlements".loc)
                         }
                     }
                 }
