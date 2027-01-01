@@ -42,17 +42,7 @@ public extension DeveloperPortal {
             "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
             "X-Apple-I-SRL-NO": anisetteData.serialNumber,
             "X-Apple-I-Client-Time": anisetteData.clientTime,
-            "X-Apple-I-TimeZone": anisetteData.timeZone,
-            // Since 2026-12-25 Apple answers the password exchange with -20970,
-            // "your account information was entered incorrectly", before it
-            // reads the account, unless the request says which app it comes
-            // from. The header alone is not read. The name has to be in the
-            // client payload the exchange carries, and the client app field
-            // (capp) has to be there too. The header is not enough. This
-            // dictionary is built for the password exchange only, so the token
-            // request stays unnamed.
-            "X-Apple-Client-App-Name": "LiveContainer",
-            "capp": "LiveContainer"
+            "X-Apple-I-TimeZone": anisetteData.timeZone
         ]
 
         guard let srpClient = SRPClient(),
@@ -346,15 +336,11 @@ public extension DeveloperPortal {
             "Connection": "close"
         ]
         if namesApp {
+            // SideInstaller's app_headers() sends exactly these two, and only
+            // on the password exchange. Their comment: a name in either header,
+            // any name, is enough, and the other requests are sent without it.
             headers["X-Apple-Client-App-Name"] = "LiveContainer"
-            // The name alone still gets -20970. The clients that sign in also
-            // send the app's bundle id, and Apple reads it from this header.
-            // The installed id changes when LiveContainer is re-signed, so it
-            // comes from the running app rather than a constant.
-            if let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
-                headers["X-Apple-I-Client-Bundle-Id"] = bundleID
-            }
-            headers["X-Apple-I-Client-Bundle-Id"] = "com.kdt.livecontainer"
+            headers["X-Apple-I-Client-Bundle-Id"] = Bundle.main.bundleIdentifier ?? "com.kdt.livecontainer"
         }
         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
 
