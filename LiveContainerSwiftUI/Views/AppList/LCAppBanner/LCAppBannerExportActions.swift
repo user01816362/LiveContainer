@@ -12,6 +12,27 @@ private enum LCExportProgressObservation {
     nonisolated(unsafe) static var key: UInt8 = 0
 }
 
+private enum LCDataImportPickerAssociation {
+    nonisolated(unsafe) static var key: UInt8 = 0
+}
+
+/// Handles the data-import picker separately from the export picker. The
+/// controller is the delegate of both, and an import must not be cleaned up
+/// as if it were an exported file.
+private final class LCDataImportPickerDelegate: NSObject, UIDocumentPickerDelegate {
+    static let shared = LCDataImportPickerDelegate()
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let banner = objc_getAssociatedObject(controller, &LCDataImportPickerAssociation.key) as? LCAppBannerViewController,
+              let url = urls.first else {
+            return
+        }
+        Task { [weak banner] in
+            await banner?.importDataArchive(from: url)
+        }
+    }
+}
+
 extension LCAppBannerViewController {
     func cloneApp() async {
         do {
@@ -221,11 +242,49 @@ extension LCAppBannerViewController {
         }
     }
 
+    /// One container exports immediately. Several become a submenu, because
+    /// exporting whichever container happens to be selected is not a choice.
+    func exportDataMenu() -> UIMenuElement {
+        let containers = configuration.model.uiContainers
+        let action = { (container: LCContainer) -> UIAction in
+            UIAction(title: container.name) { [weak self] _ in
+                Task { [weak self] in
+                    await self?.exportData(of: container)
+                }
+            }
+        }
+        if containers.count == 1, let only = containers.first {
+            return UIAction(
+                title: "Export Data",
+                image: UIImage(systemName: "folder.fill")
+            ) { [weak self] _ in
+                Task { [weak self] in
+                    await self?.exportData(of: only)
+                }
+            }
+        }
+        return UIMenu(
+            title: "Export Data",
+            image: UIImage(systemName: "folder.fill"),
+            children: containers.map(action)
+        )
+    }
+
     func exportData() async {
+        guard let container = configuration.model.uiSelectedContainer else {
+            await MainActor.run {
+                showError("Select a container before exporting data.")
+            }
+            return
+        }
+        await exportData(of: container)
+    }
+
+    func exportData(of container: LCContainer) async {
         let progress = Progress(totalUnitCount: 1)
         beginExport(progress)
         do {
-            let exportURL = try await createDataArchive(progress: progress)
+            let exportURL = try await createDataArchive(of: container, progress: progress)
             await MainActor.run {
                 presentExportShareSheet(for: exportURL)
             }
@@ -568,10 +627,162 @@ extension LCAppBannerViewController {
         }.value
     }
 
-    private func createDataArchive(progress: Progress) async throws -> URL {
-        guard let container = configuration.model.uiSelectedContainer else {
-            throw "Select a container before exporting data."
+    func presentDataImportPicker() {
+        guard presentedViewController == nil else { return }
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.zip],
+            asCopy: true
+        )
+        picker.delegate = LCDataImportPickerDelegate.shared
+        picker.allowsMultipleSelection = false
+        objc_setAssociatedObject(
+            picker,
+            &LCDataImportPickerAssociation.key,
+            self,
+            .OBJC_ASSOCIATION_ASSIGN
+        )
+        present(picker, animated: true)
+    }
+
+    func importDataArchive(from url: URL) async {
+        let progress = Progress(totalUnitCount: 1)
+        beginExport(progress)
+        do {
+            let name = try await Self.importDataArchive(
+                from: url,
+                into: configuration.model,
+                progress: progress
+            )
+            await MainActor.run {
+                showExportSuccess("Imported container \"\(name)\".")
+            }
+        } catch {
+            await MainActor.run {
+                showError(error.localizedDescription)
+            }
         }
+        endExport()
+    }
+
+    /// Restores an exported data archive into a new container. The archive is
+    /// never merged into an existing container, so an import cannot overwrite
+    /// data the user did not choose to replace.
+    static func importDataArchive(
+        from url: URL,
+        into model: LCAppModel,
+        progress: Progress? = nil
+    ) async throws -> String {
+        guard model.uiContainers.count < SharedModel.keychainAccessGroupCount else {
+            throw "This app already has the maximum number of containers."
+        }
+        guard let bundleIdentifier = model.appInfo.bundleIdentifier(), !bundleIdentifier.isEmpty else {
+            throw "Unable to read the app's bundle identifier."
+        }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        let folderName = UUID().uuidString
+        let destination = model.uiIsShared
+            ? LCPath.lcGroupDataPath.appendingPathComponent(folderName, isDirectory: true)
+            : LCPath.dataPath.appendingPathComponent(folderName, isDirectory: true)
+
+        let displayName = try await Task.detached(priority: .userInitiated) { () -> String in
+            let fm = FileManager.default
+            let staging = fm.temporaryDirectory
+                .appendingPathComponent("LCDataImport-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: staging) }
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+
+            let limits = Progress(totalUnitCount: 1)
+            if let extractError = LCExtractArchiveAtPathWithLimits(
+                url.path,
+                staging.path,
+                [.skipUnsafeLinks, .stripLeadingSlashes, .normalizePermissions, .rejectDuplicatePaths],
+                8 * 1024 * 1024 * 1024,
+                200_000,
+                limits
+            ) {
+                throw extractError
+            }
+
+            let entries = try fm.contentsOfDirectory(
+                at: staging,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )
+            guard !entries.isEmpty else {
+                throw "The archive does not contain any container data."
+            }
+            // A container that holds only Documents/ is still a container.
+            // Unwrap a single directory only when it, and not the archive
+            // root, is the one that actually looks like a container.
+            let source: URL
+            if entries.count == 1,
+               (try? entries[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+               Self.looksLikeContainer(entries[0], fileManager: fm),
+               !Self.looksLikeContainer(staging, fileManager: fm) {
+                source = entries[0]
+            } else {
+                source = staging
+            }
+
+            try fm.createDirectory(
+                at: destination.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            do {
+                try fm.copyItem(at: source, to: destination)
+            } catch {
+                try? fm.removeItem(at: destination)
+                throw error
+            }
+
+            let plistURL = destination.appendingPathComponent("LCContainerInfo.plist")
+            if let data = try? Data(contentsOf: plistURL),
+               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+               let stored = plist["name"] as? String,
+               !stored.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return stored
+            }
+            return "Imported Data"
+        }.value
+
+        let container = LCContainer.makeNewContainer(
+            folderName: folderName,
+            name: displayName,
+            isShared: model.uiIsShared
+        )
+        let group = LCContainer.allocateKeychainGroupId(excluding: model.uiContainers)
+        container.makeLCContainerInfoPlist(appIdentifier: bundleIdentifier, keychainGroupId: group)
+
+        model.uiContainers.append(container)
+        if model.uiSelectedContainer == nil {
+            model.uiSelectedContainer = container
+        }
+        if model.uiDefaultDataFolder == nil {
+            model.uiDefaultDataFolder = folderName
+            model.appInfo.dataUUID = folderName
+        }
+        model.appInfo.containers = model.uiContainers
+        if !model.uiIsShared && !DataManager.shared.model.appDataFolderNames.contains(folderName) {
+            DataManager.shared.model.appDataFolderNames.append(folderName)
+        }
+        if let relativeBundlePath = model.appInfo.relativeBundlePath {
+            LCAppStorageSizeStore.shared.invalidateApp(
+                relativeBundlePath: relativeBundlePath,
+                includeBundle: false
+            )
+        }
+        progress?.completedUnitCount = progress?.totalUnitCount ?? 1
+        return displayName
+    }
+
+    nonisolated private static func looksLikeContainer(_ url: URL, fileManager: FileManager) -> Bool {
+        let markers = ["LCContainerInfo.plist", "Documents", "Library"]
+        return markers.contains { fileManager.fileExists(atPath: url.appendingPathComponent($0).path) }
+    }
+
+    private func createDataArchive(of container: LCContainer, progress: Progress) async throws -> URL {
         if container.storageBookMark != nil && container.resolvedContainerURL == nil {
             throw container.bookmarkResolved
                 ? "lc.container.externalStorageUnavailable".loc

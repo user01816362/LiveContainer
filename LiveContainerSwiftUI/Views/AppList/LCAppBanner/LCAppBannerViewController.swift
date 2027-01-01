@@ -389,7 +389,7 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
         )
         sectionChildren.append(addToHomeScreenMenu)
 
-        let dataExportDisabled: UIMenuElement.Attributes = model.uiSelectedContainer == nil ? [.disabled] : []
+        let dataExportDisabled: UIMenuElement.Attributes = model.uiContainers.isEmpty ? [.disabled] : []
         let metadataEditDisabled: UIMenuElement.Attributes = !isPrimaryLC ? [.disabled] : []
         sectionChildren.append(UIMenu(
             title: "Inspect & Files",
@@ -463,14 +463,12 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
                         await self?.openStandaloneIPAEditor()
                     }
                 },
+exportDataMenu(),
                 UIAction(
-                    title: "Export Data",
-                    image: UIImage(systemName: "folder.fill"),
-                    attributes: dataExportDisabled
+                    title: "Import Data",
+                    image: UIImage(systemName: "square.and.arrow.down")
                 ) { [weak self] _ in
-                    Task { [weak self] in
-                        await self?.exportData()
-                    }
+                    self?.presentDataImportPicker()
                 },
                 UIAction(
                     title: "Export IPA + Data",
