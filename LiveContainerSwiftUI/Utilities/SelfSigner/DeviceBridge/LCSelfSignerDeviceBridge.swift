@@ -190,8 +190,23 @@ actor LCSelfSignerDeviceBridge {
             return found
         }
 
+        // The port scan failed. Report what the loopback transport actually
+        // did, instead of telling someone whose reflector is up to "verify
+        // Wi-Fi and Loopback VPN are active".
+        let route = await LCSelfSignerWireGuardServer.classifyLoopbackRouteBackendAsync()
+        if route == .fullTunnelProxy {
+            throw LCSelfSignerError.loopbackUnavailable(
+                "A full-tunnel proxy owns the route to \(host), so the pairing service cannot answer through it. Exclude 10.7.0.0/24 from the proxy and retry."
+            )
+        }
+        let probe = await LCSelfSignerWireGuardServer.shared.probeLoopback(timeout: 1.0)
+        if probe.active {
+            throw LCSelfSignerError.tunnelFailed(
+                "The local loopback tunnel is up, but the device's RemotePairing service did not answer on \(host). On the other iPhone check Developer Mode and Wi-Fi; on this iPhone check that no proxy is filtering 10.7.0.0/24."
+            )
+        }
         throw LCSelfSignerError.tunnelFailed(
-            "Unable to locate the iOS RemotePairing service on \(host). Verify Wi-Fi and Loopback VPN are active."
+            "Unable to locate the iOS RemotePairing service on \(host). Turn on Loopback in WireGuard (or connect a /32 pairing tunnel such as LocalDevVPN) on Wi-Fi and retry."
         )
     }
 

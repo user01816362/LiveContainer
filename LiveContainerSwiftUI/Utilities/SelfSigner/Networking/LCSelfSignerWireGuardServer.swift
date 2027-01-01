@@ -589,7 +589,7 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
 
     /// Route classification opens sockets, so callers on the main actor must
     /// use this instead of the synchronous classifier.
-    private static func classifyLoopbackRouteBackendAsync() async -> LCLoopbackBackend {
+    static func classifyLoopbackRouteBackendAsync() async -> LCLoopbackBackend {
         await withCheckedContinuation { continuation in
             shared.probeQueue.async {
                 continuation.resume(returning: classifyLoopbackRouteBackend(targetIP: loopbackTargetIP))
