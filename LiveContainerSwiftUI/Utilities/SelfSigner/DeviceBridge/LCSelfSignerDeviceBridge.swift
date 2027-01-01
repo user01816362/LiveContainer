@@ -256,27 +256,42 @@ actor LCSelfSignerDeviceBridge {
         cachedPort: UInt16?,
         host: String = defaultHost
     ) async throws -> LCTunnelSessionBox {
-        let port = try await resolveRPPairingPort(cachedPort: cachedPort, host: host)
         let hostLabel = deterministicHostLabel(for: rpPairingData)
-
-        do {
-            return try await dialRPPairingTunnel(
-                rpPairingData: rpPairingData,
-                host: host,
-                port: port,
-                hostLabel: hostLabel
-            )
-        } catch {
-            // If a cached port just rotated, resolve fresh without cache and retry once.
-            guard cachedPort != nil else { throw error }
-            let freshPort = try await resolveRPPairingPort(cachedPort: nil, host: host)
-            return try await dialRPPairingTunnel(
-                rpPairingData: rpPairingData,
-                host: host,
-                port: freshPort,
-                hostLabel: hostLabel
-            )
+        var lastError: Error?
+        // iOS's pairing listener can reset the first connection while it is
+        // coming up or after a port rotation. Retry in bounded rounds,
+        // re-resolving the port so a stale cache never pins us to a dead one.
+        for attempt in 0..<6 {
+            if attempt > 0 {
+                try await Task.sleep(for: .milliseconds(700))
+                try Task.checkCancellation()
+            }
+            let useCache = attempt == 0 ? cachedPort : nil
+            do {
+                let port = try await resolveRPPairingPort(cachedPort: useCache, host: host)
+                return try await dialRPPairingTunnel(
+                    rpPairingData: rpPairingData,
+                    host: host,
+                    port: port,
+                    hostLabel: hostLabel
+                )
+            } catch {
+                lastError = error
+                let raw = error.localizedDescription.lowercased()
+                let transient = raw.contains("connection reset by peer")
+                    || raw.contains("connectionreset")
+                    || raw.contains("code 54")
+                    || error is URLError
+                guard transient else { throw error }
+            }
         }
+        let finalError = lastError ?? LCSelfSignerError.tunnelFailed("Unable to open the RemotePairing tunnel to \(host).")
+        let raw = finalError.localizedDescription.lowercased()
+        if raw.contains("connection reset by peer") || raw.contains("connectionreset")
+            || raw.contains("code 54") {
+            throw await Self.connectionResetDiagnosis(host: host)
+        }
+        throw finalError
     }
 
     private func dialRPPairingTunnel(
@@ -285,8 +300,7 @@ actor LCSelfSignerDeviceBridge {
         port: UInt16,
         hostLabel: String
     ) async throws -> LCTunnelSessionBox {
-        do {
-            return try await runBlockingFFI {
+        return try await runBlockingFFI {
             var pairingPtr: OpaquePointer?
             try rpPairingData.withUnsafeBytes { rawBuf in
                 guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
@@ -344,14 +358,6 @@ actor LCSelfSignerDeviceBridge {
             }
             return LCTunnelSessionBox(adapter: rawAdapter, handshake: rawHandshake, resolvedPort: port)
             }
-        } catch {
-            let raw = error.localizedDescription.lowercased()
-            if raw.contains("connection reset by peer") || raw.contains("connectionreset")
-                || raw.contains("code 54") {
-                throw await Self.connectionResetDiagnosis(host: host)
-            }
-            throw error
-        }
     }
 
     /// A TCP reset from the pairing listener is a route problem, not a bad
