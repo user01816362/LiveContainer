@@ -694,7 +694,20 @@ actor LCSelfSignerAuthService {
             let overrideHeaders = Self.makeAnisetteOverrideHeaders(
                 deviceUUID: deviceUUID, serverURL: serverURL
             )
-            let existingBlob = forceFreshBlob ? nil :
+            // Apple binds an identity to the serial it was provisioned with.
+            // A full sign-in must not reuse a blob made with a retired serial
+            // (or one cached before we started recording it), or Apple refuses
+            // it intermittently with -20970 / -22410. A token renewal keeps
+            // its original identity even if its serial is old.
+            let cachedSerial = LCSelfSignerKeychain.loadADIBlobSerial(host: host)
+            let serialRetired = !keepExistingIdentity &&
+                cachedSerial != AnisetteConstants.defaultSerialNumber
+            if serialRetired {
+                LCSelfSignerKeychain.clearADIBlob(host: host)
+                LCSelfSignerKeychain.clearADIBlob(family: server.family)
+                anisetteManager.clearCache()
+            }
+            let existingBlob = (forceFreshBlob || serialRetired) ? nil :
                 (LCSelfSignerKeychain.loadADIBlob(host: host)
                     ?? LCSelfSignerKeychain.loadLegacyADIBlob(family: server.family))
 
@@ -706,7 +719,17 @@ actor LCSelfSignerAuthService {
                     headers: overrideHeaders
                 )
                 if let newBlob = result.newAdiBlob, !newBlob.isEmpty {
-                    LCSelfSignerKeychain.saveADIBlob(newBlob, host: host)
+                    LCSelfSignerKeychain.saveADIBlob(
+                        newBlob, host: host,
+                        serialNumber: overrideHeaders.serialNumber ?? AnisetteConstants.defaultSerialNumber
+                    )
+                } else if existingBlob != nil, cachedSerial == nil {
+                    // A blob from before serials were recorded was just accepted
+                    // with the current serial, so record that serial now.
+                    LCSelfSignerKeychain.saveADIBlob(
+                        existingBlob!, host: host,
+                        serialNumber: overrideHeaders.serialNumber ?? AnisetteConstants.defaultSerialNumber
+                    )
                 }
                 return (result.data, server.name, serverURL.absoluteString)
             } catch {
@@ -736,7 +759,10 @@ actor LCSelfSignerAuthService {
                             headers: overrideHeaders
                         )
                         if let newBlob = retryResult.newAdiBlob, !newBlob.isEmpty {
-                            LCSelfSignerKeychain.saveADIBlob(newBlob, host: host)
+                            LCSelfSignerKeychain.saveADIBlob(
+                                newBlob, host: host,
+                                serialNumber: overrideHeaders.serialNumber ?? AnisetteConstants.defaultSerialNumber
+                            )
                         }
                         return (retryResult.data, server.name, serverURL.absoluteString)
                     } catch let retryError {

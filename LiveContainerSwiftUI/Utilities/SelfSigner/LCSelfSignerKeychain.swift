@@ -154,18 +154,30 @@ enum LCSelfSignerKeychain {
         "\(adiKeyPrefix)host.\(host.lowercased())"
     }
 
-    static func saveADIBlob(_ data: Data, host: String) {
+    private static func blobSerialKey(_ host: String) -> String {
+        "\(adiKeyPrefix)host.\(host.lowercased()).serial"
+    }
+
+    static func saveADIBlob(_ data: Data, host: String, serialNumber: String? = nil) {
         _ = saveData(data, forKey: hostKey(host))
+        if let serialNumber {
+            _ = saveString(serialNumber, forKey: blobSerialKey(host))
+        }
     }
 
     static func loadADIBlob(host: String) -> Data? {
-        if let blob = loadData(forKey: hostKey(host)) { return blob }
-        // One-time migration from the old coarse per-family key.
-        return nil
+        loadData(forKey: hostKey(host))
+    }
+
+    /// The serial the cached identity was minted with. Missing means an older
+    /// cached blob, whose serial isn't known.
+    static func loadADIBlobSerial(host: String) -> String? {
+        loadString(forKey: blobSerialKey(host))
     }
 
     static func clearADIBlob(host: String) {
         deleteData(forKey: hostKey(host))
+        deleteData(forKey: blobSerialKey(host))
     }
 
     static func loadLegacyADIBlob(family: LCADIServerFamily) -> Data? {
