@@ -124,10 +124,15 @@ actor LCSelfSignerDeviceBridge {
     /// True when the RemotePairing service answers a handshake through the
     /// loopback tunnel. A reflected self-connection does not count: the probe
     /// rejects a socket whose local port is the port it dialed.
-    func pairingServiceAnswers(host: String = "10.7.0.1") async -> Bool {
+    func pairingServiceAnswers(
+        host: String = "10.7.0.1",
+        cachedPort: UInt16? = nil
+    ) async -> Bool {
         // The readiness check must not scan all 16,000 ephemeral ports. The
         // service is on the cached port, 49152, or the port Bonjour advertises.
-        (try? await resolveRPPairingPort(cachedPort: nil, host: host, scanAllPorts: false)) != nil
+        // Every other caller passes the cached port; this one must too, or a
+        // dynamic RSD port looks like a dead tunnel.
+        (try? await resolveRPPairingPort(cachedPort: cachedPort, host: host, scanAllPorts: false)) != nil
     }
 
     func resolveRPPairingPort(

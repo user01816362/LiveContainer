@@ -371,7 +371,7 @@ enum LCSelfSignerError: LocalizedError, Sendable {
         case .missingPairingFile:
             return "No pairing record found. Pair this device on iOS 27+ or import an .rppairing file first."
         case .loopbackUnavailable(let detail):
-            return "Local loopback is not answering. LiveContainer starts its own loopback reflector; if a VPN or proxy app is connected, disconnect it or exclude 10.7.0.1 and retry. (\(detail))"
+            return "Local loopback is not answering. Turn on Loopback in WireGuard (or connect a /32 pairing tunnel such as LocalDevVPN) on Wi-Fi, then retry. If a full-tunnel proxy is connected, exclude 10.7.0.0/24 from it. (\(detail))"
         case .wireGuardPortInUse:
             return "UDP port 127.0.0.1:51820 is already held by another app. Swipe away that app and retry."
         case .cellularOnlyNeedsWiFi:

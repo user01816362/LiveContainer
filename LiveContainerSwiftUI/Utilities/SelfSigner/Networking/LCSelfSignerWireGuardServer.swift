@@ -175,12 +175,14 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
             throw LCSelfSignerError.cellularOnlyNeedsWiFi
         }
 
-        // The tunnel is up when the device's own pairing service answers through
-        // it. Connecting to ourselves only proves the packet was reflected, and
-        // that self-connection is exactly what stalls the install on a cold
-        // WireGuard handshake. SideStore judges the tunnel the same way: the
-        // service answers, or it does not.
-        if await LCSelfSignerDeviceBridge.shared.pairingServiceAnswers() {
+        let cachedPort = await MainActor.run { LCSelfSignerManager.shared.pairingStatus.cachedRPPairingPort }
+        let bridge = LCSelfSignerDeviceBridge.shared
+
+        // Prefer the real pairing service, including the cached dynamic port.
+        // A reflected self-connection is not proof, but the route check below
+        // is a bounded fallback when Bonjour isn't advertising through the
+        // tunnel or the device is mid-handshake.
+        if await bridge.pairingServiceAnswers(cachedPort: cachedPort) {
             return
         }
 
@@ -191,11 +193,9 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
             throw LCSelfSignerError.loopbackUnavailable("A full-tunnel proxy owns the route to 10.7.0.1, so the pairing service cannot answer through it.")
         }
 
-        // A TCP self-reflection probe only proves the packet came back, not that
-        // the device's pairing service answered. Always require the real service.
         let started = server.start()
         if !started {
-            if await LCSelfSignerDeviceBridge.shared.pairingServiceAnswers() {
+            if await bridge.pairingServiceAnswers(cachedPort: cachedPort) {
                 return
             }
             if server.isPortOccupiedByOtherApp {
@@ -204,11 +204,19 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
             throw LCSelfSignerError.loopbackUnavailable("Unable to start the local WireGuard loopback reflector.")
         }
 
-        guard await LCSelfSignerDeviceBridge.shared.pairingServiceAnswers() else {
-            let route = await Self.classifyLoopbackRouteBackendAsync()
-            if route == .fullTunnelProxy {
-                throw LCSelfSignerError.loopbackUnavailable("A full-tunnel proxy owns the route to 10.7.0.1, so the pairing service cannot answer through it.")
-            }
+        if await bridge.pairingServiceAnswers(cachedPort: cachedPort) {
+            return
+        }
+        // Restores the bounded route probe removed in 870e658. Reflection
+        // through the loopback tunnel means the route exists even when the
+        // pairing service is temporarily silent; never treat a proxy as a
+        // working route.
+        let route = await Self.classifyLoopbackRouteBackendAsync()
+        if route == .fullTunnelProxy {
+            throw LCSelfSignerError.loopbackUnavailable("A full-tunnel proxy owns the route to 10.7.0.1, so the pairing service cannot answer through it.")
+        }
+        let probe = await server.probeLoopback(timeout: min(timeout, 1.0))
+        guard probe.active, probe.backend != .fullTunnelProxy else {
             throw LCSelfSignerError.loopbackUnavailable("Loopback tunnel did not answer probe after starting WireGuard reflector.")
         }
     }
