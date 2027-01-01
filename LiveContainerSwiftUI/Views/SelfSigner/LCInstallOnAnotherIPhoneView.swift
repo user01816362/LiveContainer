@@ -3,8 +3,8 @@
 //
 //  Install on another iPhone. Apple Remote Pairing is the trust boundary:
 //  the guest confirms with Apple's 6-digit PIN in Settings → Developer Mode.
-//  Apple ID/password/2FA stay on this iPhone; the LAN URL/QR serves only a
-//  read-only pairing instruction page with no credentials.
+//  Apple ID/password/2FA stay on this iPhone. The other iPhone is reached on
+//  Wi-Fi by its LAN IP, verified against the pairing UDID.
 
 import SwiftUI
 import UIKit
@@ -13,12 +13,10 @@ import UniformTypeIdentifiers
 @MainActor
 final class LCInstallOnAnotherIPhone: ObservableObject {
     enum Signer { case host, guest }
-    enum NetworkMode { case qr, manual }
     enum Step { case app, signer, network, pairing, approve, done }
 
     @Published var step: Step = .app
     @Published var signer: Signer = .host
-    @Published var networkMode: NetworkMode = .qr
     @Published var source: URL?
     @Published var guestEmail = ""
     @Published var guestPassword = ""
@@ -26,8 +24,6 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
     @Published var manualIPError: String?
     @Published var peer: LCSelfSignerPeer?
     @Published var pin = ""
-    @Published var shareURL: URL?
-    @Published var pageOpened = false
     @Published var status = ""
     @Published var error: String?
     @Published var progress = 0.0
@@ -35,7 +31,6 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
 
     private var task: Task<Void, Never>?
     private var generation = UUID()
-    private var lanServer: LCRemoteInstallLanServer?
     private let manager = LCSelfSignerManager.shared
 
     var manualAddressValid: Bool {
@@ -43,8 +38,7 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
     }
 
     var canPrepare: Bool {
-        guard !running else { return false }
-        if networkMode == .manual, !manualAddressValid { return false }
+        guard !running, manualAddressValid else { return false }
         switch signer {
         case .host: return manager.activeAccount != nil
         case .guest: return guestEmail.contains("@") && guestPassword.count >= 8
@@ -59,8 +53,6 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
         status = ""
         pin = ""
         peer = nil
-        shareURL = nil
-        pageOpened = false
     }
 
     func stop() {
@@ -71,9 +63,6 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
         // has to be told, or the screen stays on the pairing step.
         LCSelfSignerDeviceBridge.shared.cancelInAppPairing()
         running = false
-        let server = lanServer
-        lanServer = nil
-        server?.stop()
         manager.cancelPendingTwoFactor()
         guestPassword = ""
         clearSession()
@@ -83,9 +72,6 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
     }
 
     private func stopPairingOnly() {
-        let server = lanServer
-        lanServer = nil
-        server?.stop()
         manager.cancelPendingTwoFactor()
         clearSession()
     }
@@ -93,8 +79,6 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
     private func clearSession() {
         pin = ""
         peer = nil
-        shareURL = nil
-        pageOpened = false
     }
 
     func prepare() {
@@ -105,37 +89,11 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
         error = nil
         progress = 0
         status = "Waiting for the other iPhone…"
-        pageOpened = false
 
-        if networkMode == .qr {
-            let app = source?.deletingPathExtension().lastPathComponent ?? "LiveContainer"
-            let server = LCRemoteInstallLanServer(appName: app)
-            server.onVisit = { [weak self] in
-                Task { @MainActor in self?.pageOpened = true }
-            }
-            server.onStop = { [weak self] reason in
-                Task { @MainActor in
-                    guard let self, self.lanServer === server else { return }
-                    // The QR was shown before the listener came up. A failure
-                    // means that address serves nothing, so take it down.
-                    self.shareURL = nil
-                    self.lanServer = nil
-                    self.error = reason ?? LCRemoteInstallError.serverUnavailable.localizedDescription
-                    self.running = false
-                    self.stop()
-                }
-            }
-            lanServer = server
-            if let ip = LCRemoteInstallEndpointValidator.ownWiFiIPv4() {
-                // The port is fixed, so the page address is known before the
-                // listener reports ready. Show it now; onStop reports a failure.
-                shareURL = URL(string: "http://\(ip):\(LCRemoteInstallLanServer.port)/\(server.token)")
-                server.start(lanHost: ip)
-            } else {
-                error = LCRemoteInstallError.serverUnavailable.localizedDescription
-                running = false
-                return
-            }
+        guard let manual = try? LCRemoteInstallEndpointValidator.normalizeAndValidate(manualIP) else {
+            manualIPError = LCRemoteInstallError.invalidIPv4.localizedDescription
+            running = false
+            return
         }
 
         step = .pairing
@@ -144,30 +102,19 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
             do {
                 let paired = try await pair(token)
                 try Task.checkCancellation()
-                if self.networkMode == .manual,
-                   let manual = try? LCRemoteInstallEndpointValidator.normalizeAndValidate(self.manualIP) {
-                    let verified = try await LCSelfSignerDeviceBridge.shared.queryDeviceUDID(
-                        rpPairingData: paired.pairing, peerHost: manual
-                    )
-                    guard verified == paired.udid else {
-                        throw LCRemoteInstallError.ownAddress
-                    }
-                    self.peer = LCSelfSignerPeer(
-                        name: paired.name, model: paired.model, udid: paired.udid,
-                        address: manual, pairing: paired.pairing
-                    )
-                } else {
-                    self.peer = paired
+                let verified = try await LCSelfSignerDeviceBridge.shared.queryDeviceUDID(
+                    rpPairingData: paired.pairing, peerHost: manual
+                )
+                guard verified == paired.udid else {
+                    throw LCRemoteInstallError.ownAddress
                 }
-                let server = self.lanServer
-                self.lanServer = nil
-                server?.stop()
+                self.peer = LCSelfSignerPeer(
+                    name: paired.name, model: paired.model, udid: paired.udid,
+                    address: manual, pairing: paired.pairing
+                )
                 self.running = false
                 self.step = .approve
             } catch {
-                let server = self.lanServer
-                self.lanServer = nil
-                server?.stop()
                 self.running = false
                 guard !Task.isCancelled else { return }
                 self.error = (error as? LCRemoteInstallError)?.localizedDescription
@@ -347,41 +294,22 @@ struct LCInstallOnAnotherIPhoneView: View {
                     LCInstallCard(icon: "wifi", tint: .cyan,
                                   title: "lc.remote.install.networkMode".loc,
                                   subtitle: "lc.remote.install.networkHint".loc) {
-                        Picker("lc.remote.install.connection".loc, selection: $install.networkMode) {
-                            Text("lc.remote.install.qrMode".loc).tag(LCInstallOnAnotherIPhone.NetworkMode.qr)
-                            Text("lc.remote.install.manualMode".loc).tag(LCInstallOnAnotherIPhone.NetworkMode.manual)
-                        }
-                        .pickerStyle(.segmented)
-                        if install.networkMode == .manual {
-                            Divider()
-                            TextField("192.168.1.42", text: $install.manualIP)
-                                .textInputAutocapitalization(.never).keyboardType(.numbersAndPunctuation)
-                            if let hint = LCRemoteInstallEndpointValidator.ownWiFiIPv4() {
-                                Text("lc.remote.install.wifiHint %@".localizeWithFormat(hint))
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            if let err = install.manualIPError {
-                                Label(err, systemImage: "exclamationmark.triangle.fill")
-                                    .font(.caption).foregroundStyle(.red)
-                            }
-                        } else {
-                            Label("lc.remote.install.lanExplanation".loc, systemImage: "qrcode")
+                        TextField("192.168.1.42", text: $install.manualIP)
+                            .textInputAutocapitalization(.never).keyboardType(.numbersAndPunctuation)
+                        if let hint = LCRemoteInstallEndpointValidator.ownWiFiIPv4() {
+                            Text("lc.remote.install.wifiHint %@".localizeWithFormat(hint))
                                 .font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let err = install.manualIPError {
+                            Label(err, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption).foregroundStyle(.red)
                         }
                     }
                     HStack(spacing: 12) {
                         LCInstallSecondaryButton("lc.remote.install.back".loc) { install.resetTo(.signer) }
-                        LCInstallPrimaryButton("lc.remote.install.prepare".loc, systemImage: "qrcode") {
+                        LCInstallPrimaryButton("lc.remote.install.prepare".loc, systemImage: "arrow.right") {
                             install.manualIPError = nil
-                            do {
-                                if install.networkMode == .manual {
-                                    _ = try LCRemoteInstallEndpointValidator.normalizeAndValidate(install.manualIP)
-                                }
-                                install.prepare()
-                            } catch {
-                                install.manualIPError = (error as? LCRemoteInstallError)?.localizedDescription
-                                    ?? error.localizedDescription
-                            }
+                            install.prepare()
                         }
                         .disabled(!install.canPrepare)
                     }
@@ -391,36 +319,6 @@ struct LCInstallOnAnotherIPhoneView: View {
                     LCInstallCard(icon: "iphone.gen3.radiowaves.left.and.right", tint: .blue,
                                   title: "lc.remote.install.pairing".loc,
                                   subtitle: "lc.remote.install.pairInstructions".loc) {
-                        if let url = install.shareURL,
-                           let image = LCRemoteInstallQRCode.image(from: url) {
-                            VStack(spacing: 10) {
-                                Image(uiImage: image)
-                                    .interpolation(.none).resizable().scaledToFit()
-                                    .frame(width: 200, height: 200)
-                                    .background(.white, in: .rect(cornerRadius: 16))
-                                    .overlay(RoundedRectangle(cornerRadius: 16)
-                                        .stroke(Color.secondary.opacity(0.25), lineWidth: 1))
-                                    .accessibilityLabel("lc.remote.install.qrLabel".loc)
-                                HStack(spacing: 6) {
-                                    Text(url.absoluteString)
-                                        .font(.caption2.monospaced()).textSelection(.enabled)
-                                        .lineLimit(2)
-                                    Button {
-                                        UIPasteboard.general.string = url.absoluteString
-                                    } label: {
-                                        Image(systemName: "doc.on.doc")
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("Copy pairing link")
-                                }
-                                if install.pageOpened {
-                                    Label("lc.remote.install.pageOpened".loc,
-                                          systemImage: "checkmark.circle.fill")
-                                        .font(.caption).foregroundStyle(.green)
-                                }
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
                         if !install.pin.isEmpty {
                             LCInstallPairingDigits(code: install.pin)
                         }

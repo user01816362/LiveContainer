@@ -61123,97 +61123,97 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "على iPhone الآخر افتح الإعدادات ← الخصوصية والأمان ← وضع المطوّر، ثم اضغط الاقتران مع LiveContainer وأدخل الرمز أدناه. لا تُطلب بيانات Apple في صفحة الويب."
+            "value" : "على iPhone الآخر افتح «الإعدادات → الخصوصية والأمان → وضع المطور»، ثم اضغط «الاقتران مع LiveContainer» وأدخل الرمز أدناه. لا يُطلب حساب Apple."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "On the other iPhone open Settings → Privacy & Security → Developer Mode, tap Pair with LiveContainer, and enter the code below. No Apple ID is requested on the web page."
+            "value" : "On the other iPhone open Settings → Privacy & Security → Developer Mode, tap Pair with LiveContainer, and enter the code below. No Apple ID is requested."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在另一台 iPhone 上打开「设置 → 隐私与安全性 → 开发者模式」，点按「与 LiveContainer 配对」，并输入下方代码。网页不会要求输入 Apple ID。"
+            "value" : "在另一台 iPhone 上打开“设置 → 隐私与安全性 → 开发者模式”，轻点“与 LiveContainer 配对”，然后输入下方代码。不会要求输入 Apple 账户。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在另一台 iPhone 上開啟「設定 → 隱私權與安全性 → 開發者模式」，點按「與 LiveContainer 配對」，並輸入下方代碼。網頁不會要求輸入 Apple ID。"
+            "value" : "在另一台 iPhone 上開啟「設定 → 隱私權與安全性 → 開發者模式」，輕點「與 LiveContainer 配對」，然後輸入下方代碼。不會要求輸入 Apple 帳號。"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Öffnen Sie auf dem anderen iPhone „Einstellungen → Datenschutz & Sicherheit → Entwicklermodus“, tippen Sie auf „Mit LiveContainer koppeln“ und geben Sie den untenstehenden Code ein. Auf der Webseite wird keine Apple ID abgefragt."
+            "value" : "Öffne auf dem anderen iPhone „Einstellungen → Datenschutz & Sicherheit → Entwicklermodus“, tippe auf „Mit LiveContainer koppeln“ und gib den Code unten ein. Es wird keine Apple-ID verlangt."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sur l’autre iPhone, ouvrez « Réglages → Confidentialité et sécurité → Mode développeur », touchez « Appairer avec LiveContainer » et saisissez le code ci-dessous. Aucune Apple ID n’est demandée sur la page web."
+            "value" : "Sur l’autre iPhone, ouvrez « Réglages → Confidentialité et sécurité → Mode développeur », touchez « Associer à LiveContainer » et saisissez le code ci-dessous. Aucun identifiant Apple n’est demandé."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "En el otro iPhone abre Ajustes → Privacidad y seguridad → Modo desarrollador, toca Emparejar con LiveContainer e introduce el código de abajo. No se solicita ningún Apple ID en la página web."
+            "value" : "En el otro iPhone abre «Ajustes → Privacidad y seguridad → Modo de desarrollador», pulsa «Vincular con LiveContainer» e introduce el código de abajo. No se pide ninguna cuenta de Apple."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sull'altro iPhone apri Impostazioni → Privacy e sicurezza → Modalità sviluppatore, tocca Associa con LiveContainer e inserisci il codice qui sotto. Nessun Apple ID viene richiesto nella pagina web."
+            "value" : "Sull’altro iPhone apri «Impostazioni → Privacy e sicurezza → Modalità sviluppatore», tocca «Associa a LiveContainer» e inserisci il codice qui sotto. Non viene richiesto alcun account Apple."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No outro iPhone, abra Ajustes → Privacidade e Segurança → Modo de Desenvolvedor, toque em Parear com LiveContainer e digite o código abaixo. Nenhuma Apple ID é solicitada na página da web."
+            "value" : "No outro iPhone, abra «Ajustes → Privacidade e Segurança → Modo de Desenvolvedor», toque em «Emparelhar com LiveContainer» e digite o código abaixo. Nenhuma conta Apple é solicitada."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Na drugim iPhone otwórz Ustawienia → Prywatność i bezpieczeństwo → Tryb programisty, dotknij „Paruj z LiveContainer” i wpisz poniższy kod. Strona internetowa nie wymaga Apple ID."
+            "value" : "Na drugim iPhonie otwórz „Ustawienia → Prywatność i bezpieczeństwo → Tryb dewelopera”, dotknij „Paruj z LiveContainer” i wpisz poniższy kod. Nie jest wymagane konto Apple."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "相手のiPhoneで「設定」→「プライバシーとセキュリティ」→「デベロッパモード」を開き、「LiveContainerとペアリング」をタップして、下のコードを入力します。WebページでApple IDは求められません。"
+            "value" : "もう一方の iPhone で「設定 → プライバシーとセキュリティ → 開発者モード」を開き、「LiveContainer とペアリング」をタップして下のコードを入力してください。Apple アカウントは要求されません。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "다른 iPhone에서 설정 → 개인정보 보호 및 보안 → 개발자 모드를 열고 LiveContainer와 페어링을 탭한 뒤 아래 코드를 입력하세요. 웹 페이지에서는 Apple ID를 묻지 않습니다."
+            "value" : "다른 iPhone에서 「설정 → 개인 정보 및 보안 → 개발자 모드」를 열고 「LiveContainer와 페어링」을 누른 뒤 아래 코드를 입력하세요. Apple 계정은 요구되지 않습니다."
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Trên iPhone kia, mở Cài đặt → Quyền riêng tư và bảo mật → Chế độ nhà phát triển, chạm Ghép cặp với LiveContainer, rồi nhập mã bên dưới. Trang web không yêu cầu Apple ID."
+            "value" : "Trên iPhone kia mở «Cài đặt → Quyền riêng tư & Bảo mật → Chế độ Nhà phát triển», nhấn «Ghép với LiveContainer» và nhập mã bên dưới. Không yêu cầu tài khoản Apple."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "На другом iPhone откройте «Настройки» → «Конфиденциальность и безопасность» → «Режим разработчика», нажмите «Сопряжение с LiveContainer» и введите код ниже. На веб-странице Apple ID не запрашивается."
+            "value" : "На другом iPhone откройте «Настройки → Конфиденциальность и безопасность → Режим разработчика», нажмите «Связать с LiveContainer» и введите код ниже. Учётная запись Apple не требуется."
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Diğer iPhone’da Ayarlar → Gizlilik ve Güvenlik → Geliştirici Modu’nu açın, LiveContainer ile eşleştir’e dokunun ve aşağıdaki kodu girin. Web sayfasında Apple ID istenmez."
+            "value" : "Diğer iPhone’da «Ayarlar → Gizlilik ve Güvenlik → Geliştirici Modu»nu açın, «LiveContainer ile Eşleştir»e dokunun ve aşağıdaki kodu girin. Apple hesabı istenmez."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Öppna Inställningar → Integritet och säkerhet → Utvecklarläge på den andra iPhone, tryck på Parkoppla med LiveContainer och ange koden nedan. Inget Apple ID efterfrågas på webbsidan."
+            "value" : "Öppna «Inställningar → Integritet och säkerhet → Utvecklarläge» på den andra iPhonen, tryck på «Koppla med LiveContainer» och ange koden nedan. Inget Apple-konto begärs."
           }
         }
       }
@@ -63123,97 +63123,97 @@
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "اعرض رمز QR أو أدخل عنوان iPhone الآخر المحلي."
+            "value" : "أدخل عنوان الشبكة المحلية لهاتف iPhone الآخر على نفس شبكة Wi-Fi."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Show a QR code or type the other iPhone's LAN address."
+            "value" : "Enter the other iPhone's LAN address on the same Wi-Fi."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "显示二维码，或输入另一台 iPhone 的局域网地址。"
+            "value" : "输入同一 Wi-Fi 下另一台 iPhone 的局域网地址。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "顯示 QR Code，或輸入另一台 iPhone 的區域網路位址。"
+            "value" : "輸入同一 Wi-Fi 下另一台 iPhone 的區域網路位址。"
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Zeigen Sie einen QR-Code an oder geben Sie die LAN-Adresse des anderen iPhone ein."
+            "value" : "Gib die LAN-Adresse des anderen iPhones im selben Wi-Fi ein."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Affichez un QR code ou saisissez l’adresse LAN de l’autre iPhone."
+            "value" : "Saisissez l’adresse LAN de l’autre iPhone sur le même Wi-Fi."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Muestra un código QR o escribe la dirección LAN del otro iPhone."
+            "value" : "Introduce la dirección LAN del otro iPhone en la misma Wi-Fi."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mostra un codice QR oppure digita l'indirizzo LAN dell'altro iPhone."
+            "value" : "Inserisci l’indirizzo LAN dell’altro iPhone sulla stessa Wi-Fi."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Mostre um código QR ou digite o endereço da rede local do outro iPhone."
+            "value" : "Digite o endereço LAN do outro iPhone na mesma Wi-Fi."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Pokaż kod QR lub wpisz adres LAN drugiego iPhone."
+            "value" : "Wpisz adres LAN drugiego iPhonesa w tej samej sieci Wi-Fi."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "QRコードを表示するか、相手のiPhoneのLANアドレスを入力します。"
+            "value" : "同じ Wi-Fi 上のもう一方の iPhone の LAN アドレスを入力してください。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "QR 코드를 표시하거나 다른 iPhone의 LAN 주소를 입력하세요."
+            "value" : "같은 Wi-Fi에 연결된 다른 iPhone의 LAN 주소를 입력하세요."
           }
         },
         "vi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Hiện mã QR hoặc nhập địa chỉ LAN của iPhone kia."
+            "value" : "Nhập địa chỉ LAN của iPhone kia trên cùng mạng Wi-Fi."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Покажите QR-код или введите LAN-адрес другого iPhone."
+            "value" : "Введите LAN-адрес другого iPhone в той же сети Wi-Fi."
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bir QR kodu gösterin veya diğer iPhone’un LAN adresini yazın."
+            "value" : "Aynı Wi-Fi ağındaki diğer iPhone’un LAN adresini girin."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Visa en QR-kod eller skriv den andra iPhonens LAN-adress."
+            "value" : "Ange den andra iPhones LAN-adress på samma Wi-Fi."
           }
         }
       }
