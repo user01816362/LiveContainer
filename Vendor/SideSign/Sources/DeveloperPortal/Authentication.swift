@@ -338,13 +338,6 @@ public extension DeveloperPortal {
         if namesApp {
             headers["X-Apple-Client-App-Name"] = "LiveContainer"
             headers["X-Apple-I-Client-Bundle-Id"] = Bundle.main.bundleIdentifier ?? "com.kdt.livecontainer"
-            // Optional. Presents the sign-in as Xcode, which some accounts need
-            // before Apple will issue a developer token. Off unless turned on,
-            // so the ordinary sign-in stays our own.
-            if h.grandSlam.presentAsXcode {
-                headers["X-Xcode-Version"] = h.grandSlam.xcodeVersion
-                headers["X-Apple-App-Info"] = h.grandSlam.authApp
-            }
         }
         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
 
