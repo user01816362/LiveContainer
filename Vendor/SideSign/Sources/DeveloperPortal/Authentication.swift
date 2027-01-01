@@ -622,7 +622,7 @@ public extension DeveloperPortal {
         let preferredMode: TwoFactorDeliveryMode = isTrustedDevice ? .trustedDevice : .sms
 
         var currentRequest: TwoFactorRequest = codeAlreadySent
-            ? .trustedDevice(error: nil)
+            ? .trustedDevice(error: nil, phoneNumbers: phoneNumbers)
             : .selectDeliveryMethod(preferredMode: preferredMode, phoneNumbers: phoneNumbers)
         var activeChannel: TwoFactorAuthChannel? = codeAlreadySent ? .trustedDevice : nil
 
@@ -634,7 +634,7 @@ public extension DeveloperPortal {
                 case .requestTrustedDevice:
                     try await sendTrustedDevice2FACodeRequest(context: context)
                     activeChannel = .trustedDevice
-                    currentRequest = .trustedDevice(error: nil)
+                    currentRequest = .trustedDevice(error: nil, phoneNumbers: phoneNumbers)
 
                 case .requestSMS(let targetPhoneID):
                     let result = try await sendPhone2FACodeRequest(mode: "sms", phoneID: targetPhoneID, knownPhoneNumbers: phoneNumbers, context: context)
@@ -672,7 +672,7 @@ public extension DeveloperPortal {
                             debugLog("[SideSign] 2FA verification failed, retrying: \(message)")
                             switch channel {
                                 case .trustedDevice:
-                                    currentRequest = .trustedDevice(error: message)
+                                    currentRequest = .trustedDevice(error: message, phoneNumbers: phoneNumbers)
                                 case .sms(let phoneID):
                                     currentRequest = .sms(phoneNumbers: phoneNumbers, activeID: phoneID, error: message)
                                 case .voice(let phoneID):

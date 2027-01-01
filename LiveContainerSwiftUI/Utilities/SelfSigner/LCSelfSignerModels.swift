@@ -294,7 +294,7 @@ struct LCTwoFactorPhoneOption: Identifiable, Hashable, Sendable {
 
 enum LCTwoFactorPromptKind: Equatable, Sendable {
     case chooseMethod(phones: [LCTwoFactorPhoneOption])
-    case trustedDeviceCode(errorMessage: String?)
+    case trustedDeviceCode(errorMessage: String?, phones: [LCTwoFactorPhoneOption] = [])
     case smsCode(phones: [LCTwoFactorPhoneOption], activePhoneID: String, errorMessage: String?)
     case voiceCode(phones: [LCTwoFactorPhoneOption], activePhoneID: String, errorMessage: String?)
 }

@@ -62,7 +62,8 @@ struct LCSelfSignerSignInSheet: View {
                     switch newPrompt {
                     case .chooseMethod(let phones):
                         knownTrustedPhones = usablePhoneOptions(phones)
-                    case .trustedDeviceCode:
+                    case .trustedDeviceCode(_, let phones):
+                        if !phones.isEmpty { knownTrustedPhones = usablePhoneOptions(phones) }
                         focusedField = .twoFactorCode
                     case .smsCode(let phones, _, _), .voiceCode(let phones, _, _):
                         if !phones.isEmpty { knownTrustedPhones = usablePhoneOptions(phones) }
@@ -184,12 +185,13 @@ struct LCSelfSignerSignInSheet: View {
         switch prompt {
         case .chooseMethod(let phones):
             chooseMethodView(phones: usablePhoneOptions(phones))
-        case .trustedDeviceCode(let errorMessage):
+        case .trustedDeviceCode(let errorMessage, let phones):
+            let resolvedPhones = challengePhoneOptions(phones)
             codeEntryView(
                 title: "Enter Verification Code",
                 subtitle: "A 6-digit code was sent to your trusted Apple devices.",
                 errorMessage: errorMessage,
-                phones: knownTrustedPhones,
+                phones: resolvedPhones,
                 currentChannel: .trustedDevice,
                 resendAction: {
                     submitTwoFactor(.useTrustedDevice, statusMessage: "Requesting trusted device code…")
@@ -403,24 +405,31 @@ struct LCSelfSignerSignInSheet: View {
             .controlSize(.large)
             .disabled(twoFactorCode.count != 6)
 
-            GlassEffectContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    if let resendAction {
-                        Button {
-                            twoFactorCode = ""
-                            resendAction()
-                        } label: {
-                            LCGlassButtonLabel(
-                                title: "Resend Code",
-                                systemImage: "arrow.clockwise",
-                                fillsWidth: true
-                            )
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.regular)
-                    }
+            // Show every delivery option inline, the way Apple's own 2FA sheet
+            // does, instead of hiding them behind a menu that can be empty.
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Didn't get it?")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
 
-                    Menu {
+                GlassEffectContainer(spacing: 8) {
+                    VStack(spacing: 8) {
+                        if let resendAction {
+                            Button {
+                                twoFactorCode = ""
+                                resendAction()
+                            } label: {
+                                LCGlassButtonLabel(
+                                    title: "Send a new code to my devices",
+                                    systemImage: "arrow.clockwise",
+                                    fillsWidth: true,
+                                    font: .subheadline
+                                )
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(.regular)
+                        }
+
                         if currentChannel != .trustedDevice {
                             Button {
                                 submitTwoFactor(
@@ -428,47 +437,58 @@ struct LCSelfSignerSignInSheet: View {
                                     statusMessage: "Requesting trusted device code…"
                                 )
                             } label: {
-                                Label("Trusted Apple Device", systemImage: "iphone.radiowaves.left.and.right")
+                                LCGlassButtonLabel(
+                                    title: "Send a code to my devices",
+                                    systemImage: "iphone.radiowaves.left.and.right",
+                                    fillsWidth: true,
+                                    font: .subheadline
+                                )
                             }
+                            .buttonStyle(.glass)
+                            .controlSize(.regular)
                         }
 
-                        if !phones.isEmpty {
-                            ForEach(phones) { phone in
-                                if currentChannel != .sms(phoneID: phone.id) {
-                                    Button {
-                                        submitTwoFactor(
-                                            .useSMS(phoneID: phone.id),
-                                            statusMessage: phone.number.isEmpty
-                                                ? "Sending SMS verification code…"
-                                                : "Sending SMS to \(phone.number)…"
-                                        )
-                                    } label: {
-                                        Label(phone.number.isEmpty ? "Send SMS Code" : "SMS to \(phone.number)", systemImage: "message.fill")
-                                    }
+                        ForEach(phones) { phone in
+                            if currentChannel != .sms(phoneID: phone.id) {
+                                Button {
+                                    submitTwoFactor(
+                                        .useSMS(phoneID: phone.id),
+                                        statusMessage: phone.number.isEmpty
+                                            ? "Sending SMS verification code…"
+                                            : "Sending SMS to \(phone.number)…"
+                                    )
+                                } label: {
+                                    LCGlassButtonLabel(
+                                        title: phone.number.isEmpty ? "Text a verification code" : "Text \(phone.number)",
+                                        systemImage: "message.fill",
+                                        fillsWidth: true,
+                                        font: .subheadline
+                                    )
                                 }
-                                if currentChannel != .voice(phoneID: phone.id) {
-                                    Button {
-                                        submitTwoFactor(
-                                            .useVoice(phoneID: phone.id),
-                                            statusMessage: phone.number.isEmpty
-                                                ? "Requesting voice call code…"
-                                                : "Requesting call to \(phone.number)…"
-                                        )
-                                    } label: {
-                                        Label(phone.number.isEmpty ? "Voice Call Code" : "Voice Call to \(phone.number)", systemImage: "phone.fill")
-                                    }
+                                .buttonStyle(.glass)
+                                .controlSize(.regular)
+                            }
+                            if currentChannel != .voice(phoneID: phone.id) {
+                                Button {
+                                    submitTwoFactor(
+                                        .useVoice(phoneID: phone.id),
+                                        statusMessage: phone.number.isEmpty
+                                            ? "Requesting voice call code…"
+                                            : "Requesting call to \(phone.number)…"
+                                    )
+                                } label: {
+                                    LCGlassButtonLabel(
+                                        title: phone.number.isEmpty ? "Call with a verification code" : "Call \(phone.number)",
+                                        systemImage: "phone.fill",
+                                        fillsWidth: true,
+                                        font: .subheadline
+                                    )
                                 }
+                                .buttonStyle(.glass)
+                                .controlSize(.regular)
                             }
                         }
-                    } label: {
-                        LCGlassButtonLabel(
-                            title: "Switch Method",
-                            systemImage: "arrow.left.arrow.right",
-                            fillsWidth: true
-                        )
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.regular)
                 }
             }
             .font(.subheadline)

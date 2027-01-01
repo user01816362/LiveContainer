@@ -891,8 +891,12 @@ actor LCSelfSignerAuthService {
                 promptKind = .chooseMethod(
                     phones: phoneNumbers.map { LCTwoFactorPhoneOption(id: $0.id, number: $0.number) }
                 )
-            case .trustedDevice(let error):
-                promptKind = .trustedDeviceCode(errorMessage: error)
+            case .trustedDevice(let error, let phoneNumbers):
+                phoneCandidates?.record(phoneNumbers.map(\.id))
+                promptKind = .trustedDeviceCode(
+                    errorMessage: error,
+                    phones: phoneNumbers.map { LCTwoFactorPhoneOption(id: $0.id, number: $0.number) }
+                )
             case .sms(let phoneNumbers, let activeID, let error):
                 phoneCandidates?.record(phoneNumbers.map(\.id) + [activeID])
                 promptKind = .smsCode(
