@@ -13,10 +13,12 @@ import UniformTypeIdentifiers
 @MainActor
 final class LCInstallOnAnotherIPhone: ObservableObject {
     enum Signer { case host, guest }
+    enum NetworkMode { case settings, manual }
     enum Step { case app, signer, network, pairing, approve, done }
 
     @Published var step: Step = .app
     @Published var signer: Signer = .host
+    @Published var networkMode: NetworkMode = .settings
     @Published var source: URL?
     @Published var guestEmail = ""
     @Published var guestPassword = ""
@@ -38,7 +40,8 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
     }
 
     var canPrepare: Bool {
-        guard !running, manualAddressValid else { return false }
+        guard !running else { return false }
+        if networkMode == .manual, !manualAddressValid { return false }
         switch signer {
         case .host: return manager.activeAccount != nil
         case .guest: return guestEmail.contains("@") && guestPassword.count >= 8
@@ -90,10 +93,16 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
         progress = 0
         status = "Waiting for the other iPhone…"
 
-        guard let manual = try? LCRemoteInstallEndpointValidator.normalizeAndValidate(manualIP) else {
-            manualIPError = LCRemoteInstallError.invalidIPv4.localizedDescription
-            running = false
-            return
+        let targetIP: String?
+        if networkMode == .manual {
+            guard let manual = try? LCRemoteInstallEndpointValidator.normalizeAndValidate(manualIP) else {
+                manualIPError = LCRemoteInstallError.invalidIPv4.localizedDescription
+                running = false
+                return
+            }
+            targetIP = manual
+        } else {
+            targetIP = nil
         }
 
         step = .pairing
@@ -102,16 +111,22 @@ final class LCInstallOnAnotherIPhone: ObservableObject {
             do {
                 let paired = try await pair(token)
                 try Task.checkCancellation()
-                let verified = try await LCSelfSignerDeviceBridge.shared.queryDeviceUDID(
-                    rpPairingData: paired.pairing, peerHost: manual
-                )
-                guard verified == paired.udid else {
-                    throw LCRemoteInstallError.ownAddress
+                if let manual = targetIP {
+                    let verified = try await LCSelfSignerDeviceBridge.shared.queryDeviceUDID(
+                        rpPairingData: paired.pairing, peerHost: manual
+                    )
+                    guard verified == paired.udid else {
+                        throw LCRemoteInstallError.ownAddress
+                    }
+                    self.peer = LCSelfSignerPeer(
+                        name: paired.name, model: paired.model, udid: paired.udid,
+                        address: manual, pairing: paired.pairing
+                    )
+                } else {
+                    // The address came from the TCP connection the other iPhone
+                    // made when it paired from its own Settings.
+                    self.peer = paired
                 }
-                self.peer = LCSelfSignerPeer(
-                    name: paired.name, model: paired.model, udid: paired.udid,
-                    address: manual, pairing: paired.pairing
-                )
                 self.running = false
                 self.step = .approve
             } catch {
@@ -292,22 +307,40 @@ struct LCInstallOnAnotherIPhoneView: View {
 
                 if install.step == .network {
                     LCInstallCard(icon: "wifi", tint: .cyan,
-                                  title: "lc.remote.install.networkMode".loc,
-                                  subtitle: "lc.remote.install.networkHint".loc) {
-                        TextField("lc.remote.install.manualIP".loc, text: $install.manualIP)
-                            .textInputAutocapitalization(.never).keyboardType(.numbersAndPunctuation)
-                        if let hint = LCRemoteInstallEndpointValidator.ownWiFiIPv4() {
-                            Text("lc.remote.install.wifiHint %@".localizeWithFormat(hint))
-                                .font(.caption).foregroundStyle(.secondary)
+                                  title: "lc.remote.install.askIP".loc,
+                                  subtitle: "lc.remote.install.askIPOptional".loc) {
+                        LCInstallChoiceRow(
+                            icon: "network",
+                            title: "lc.remote.install.askIPYes".loc,
+                            detail: "lc.remote.install.askIPYesDetail".loc,
+                            selected: install.networkMode == .manual
+                        ) { install.networkMode = .manual }
+                        LCInstallChoiceRow(
+                            icon: "gearshape",
+                            title: "lc.remote.install.askIPNo".loc,
+                            detail: "lc.remote.install.askIPNoDetail".loc,
+                            selected: install.networkMode == .settings
+                        ) {
+                            install.networkMode = .settings
+                            install.manualIPError = nil
                         }
-                        if let err = install.manualIPError {
-                            Label(err, systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).foregroundStyle(.red)
+                        if install.networkMode == .manual {
+                            Divider()
+                            TextField("lc.remote.install.manualIP".loc, text: $install.manualIP)
+                                .textInputAutocapitalization(.never).keyboardType(.numbersAndPunctuation)
+                            if let hint = LCRemoteInstallEndpointValidator.ownWiFiIPv4() {
+                                Text("lc.remote.install.wifiHint %@".localizeWithFormat(hint))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            if let err = install.manualIPError {
+                                Label(err, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption).foregroundStyle(.red)
+                            }
                         }
                     }
                     HStack(spacing: 12) {
                         LCInstallSecondaryButton("lc.remote.install.back".loc) { install.resetTo(.signer) }
-                        LCInstallPrimaryButton("lc.remote.install.prepare".loc, systemImage: "arrow.right") {
+                        LCInstallPrimaryButton("lc.remote.install.next".loc, systemImage: "arrow.right") {
                             install.manualIPError = nil
                             install.prepare()
                         }
@@ -318,7 +351,9 @@ struct LCInstallOnAnotherIPhoneView: View {
                 if install.step == .pairing {
                     LCInstallCard(icon: "iphone.gen3.radiowaves.left.and.right", tint: .blue,
                                   title: "lc.remote.install.pairing".loc,
-                                  subtitle: "lc.remote.install.pairInstructions".loc) {
+                                  subtitle: install.networkMode == .settings
+                                      ? "lc.remote.install.pairInstructions".loc
+                                      : "lc.remote.install.networkHint".loc) {
                         if !install.pin.isEmpty {
                             LCInstallPairingDigits(code: install.pin)
                         }
@@ -464,16 +499,27 @@ private struct LCInstallCard<Content: View>: View {
 private struct LCInstallChoiceRow: View {
     let icon: String
     let title: String
+    var detail: String? = nil
     let selected: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: icon).foregroundStyle(.secondary).accessibilityHidden(true)
-                Text(title).lineLimit(1)
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: icon).foregroundStyle(.secondary)
+                    .frame(width: 22).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.subheadline.weight(.semibold))
+                    if let detail {
+                        Text(detail).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 Spacer()
-                if selected { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                if selected {
+                    Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
+                }
             }
             .padding(.vertical, 8)
             .contentShape(Rectangle())
