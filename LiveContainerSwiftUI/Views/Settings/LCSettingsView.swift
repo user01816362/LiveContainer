@@ -230,16 +230,17 @@ struct LCSettingsView: View {
                                 }
                             }
                         }
-                        // Always offered. SideInstaller and any other signer land
-                        // here as SelfSigner, which used to hide the file picker
-                        // entirely. A manual certificate is checked against the
-                        // team that signed this build, so it can't clash with one.
-                        Button {
-                            Task { await importCertificate() }
-                        } label: {
-                            Text(certificateDataFound
-                                 ? "Replace Certificate (.p12/.pfx)"
-                                 : "lc.settings.importCertificate".loc)
+                        // Shown whenever no certificate is installed, even if an
+                        // Apple account is still signed in. The old menu hid this
+                        // behind the account, so removing the certificate did
+                        // nothing until you signed out. It stays hidden while a
+                        // certificate is installed; Remove is the way to clear it.
+                        if !certificateDataFound {
+                            Button {
+                                Task { await importCertificate() }
+                            } label: {
+                                Text("lc.settings.importCertificate".loc)
+                            }
                         }
 
                         if certificateDataFound {
