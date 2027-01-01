@@ -41,6 +41,7 @@ struct LCSelfSignerPairingVPNView: View {
             diagnosticsSection(status: status)
             inAppPairingSection
             loopbackAndPairingFilesSection(status: status)
+            proxyBypassSection
             automationGuideSection
         }
         .listStyle(.insetGrouped)
@@ -85,7 +86,7 @@ struct LCSelfSignerPairingVPNView: View {
                     icon: "network.slash",
                     color: .orange,
                     title: "Full-Tunnel Proxy Owns the Route",
-                    detail: "A VPN or proxy app is carrying all traffic, including the pairing address 10.7.0.1. Disconnect it, or exclude 10.7.0.1 from its tunnel, then retry."
+                    detail: "A VPN or proxy app is carrying all traffic, including the pairing subnet 10.7.0.0/24. Disconnect it, or share the bypass file for that app below, then retry."
                 )
             }
 
@@ -96,6 +97,10 @@ struct LCSelfSignerPairingVPNView: View {
                     title: "Cellular Only — Wi-Fi Required",
                     detail: "iOS blocks local WireGuard pairing tunnels without Wi-Fi. Connect to Wi-Fi and retry."
                 )
+                NavigationLink("What to do on cellular") {
+                    LCSelfSignerCellularGuideView()
+                }
+                .font(.caption)
             } else if status.isOnWiFi {
                 Label("Wi-Fi Active — Local Tunnel Eligible", systemImage: "wifi")
                     .font(.subheadline)
@@ -360,6 +365,33 @@ struct LCSelfSignerPairingVPNView: View {
         }
     }
 
+    // MARK: - Proxy Bypass
+
+    private var proxyBypassSection: some View {
+        Section {
+            ForEach(LCSelfSignerProxyBypass.snippets) { snippet in
+                Button {
+                    shareProxyBypass(snippet)
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(snippet.appName).foregroundStyle(.primary)
+                            Text(snippet.summary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "arrow.up.doc")
+                    }
+                }
+            }
+        } header: {
+            Text("Proxy Bypass")
+        } footer: {
+            Text("Each file only tells that app to send \(LCSelfSignerProxyBypass.pairingSubnet) direct. It does not change the app's proxies or other rules. Import it as an override, module or plugin so a subscription update does not remove it.")
+        }
+    }
+
     // MARK: - Zero-Computer & Shortcuts Guide
 
     private var automationGuideSection: some View {
@@ -517,6 +549,12 @@ struct LCSelfSignerPairingVPNView: View {
     private func exportLoopbackConfig() {
         errorMessage = nil
         do { exportedConfig = ExportedLoopbackFile(url: try signerManager.exportLoopbackConfigFile()) }
+        catch { errorMessage = error.localizedDescription }
+    }
+
+    private func shareProxyBypass(_ snippet: LCSelfSignerProxyBypass.Snippet) {
+        errorMessage = nil
+        do { exportedConfig = ExportedLoopbackFile(url: try LCSelfSignerProxyBypass.write(snippet)) }
         catch { errorMessage = error.localizedDescription }
     }
 
