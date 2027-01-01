@@ -24,7 +24,7 @@ extension LCSelfSignerDeviceBridge {
         temporaryPeer: Bool = false,
         onStatus: (@Sendable (String) -> Void)? = nil,
         onPIN: @escaping @Sendable (String) -> Void
-    ) async throws -> (rpPairingData: Data, udid: String?, deviceName: String?, deviceModel: String?, peerAddress: String?) {
+    ) async throws -> (rpPairingData: Data, udid: String?, deviceName: String?, deviceModel: String?, peerAddress: String?, connectionFD: Int32) {
         cancelInAppPairing()
 
         let cancelState = LCPairingCancellationState()
@@ -148,7 +148,7 @@ extension LCSelfSignerDeviceBridge {
         // 3. Accept incoming pairing connections from iOS Settings and run pair-setup.
         // Loop until a real pairing handshake completes, cancellation occurs, or the 180s deadline expires,
         // closing transient probe client sockets cleanly rather than aborting on the first probe.
-        let result: (Data, String?, String?, String?, String?) = try await withTaskCancellationHandler {
+        let result: (Data, String?, String?, String?, String?, Int32) = try await withTaskCancellationHandler {
             try await runBlockingFFI(on: pairingQueue) {
                 defer {
                     cancelState.clearListenFD()
@@ -181,12 +181,7 @@ extension LCSelfSignerDeviceBridge {
                         cancelState.setActiveClientFD(clientFD)
 
                         let address = temporaryPeer ? Self.peerIPv4(clientFD) : nil
-                        let attemptResult: (Data, String?, String?, String?, String?)? = {
-                            defer {
-                                cancelState.clearActiveClientFD()
-                                Darwin.close(clientFD)
-                            }
-
+                        let attemptResult: (Data, String?, String?, String?, String?, Int32?)? = {
                             var peerDevicePtr: UnsafeMutablePointer<RpPairingPeerDeviceC>?
                             var pairingFilePtr: OpaquePointer?
 
@@ -202,11 +197,17 @@ extension LCSelfSignerDeviceBridge {
                                 idevice_error_free(err)
                                 if let peerDevicePtr { rppairing_peer_device_free(peerDevicePtr) }
                                 if let pairingFilePtr { rp_pairing_file_free(pairingFilePtr) }
+                                // A probe or a rejected attempt owns nothing, so the
+                                // socket is closed here. A successful one is not.
+                                cancelState.clearActiveClientFD()
+                                Darwin.close(clientFD)
                                 return nil
                             }
 
                             guard let rawPairingFile = pairingFilePtr else {
                                 if let peerDevicePtr { rppairing_peer_device_free(peerDevicePtr) }
+                                cancelState.clearActiveClientFD()
+                                Darwin.close(clientFD)
                                 return nil
                             }
                             let pairingFileBox = LCRpPairingFileBox(rawPairingFile)
@@ -226,20 +227,29 @@ extension LCSelfSignerDeviceBridge {
                             var outLen: UInt = 0
                             if let serializeErr = rp_pairing_file_to_bytes(pairingFileBox.handle, &outBytes, &outLen) {
                                 idevice_error_free(serializeErr)
+                                cancelState.clearActiveClientFD()
+                                Darwin.close(clientFD)
                                 return nil
                             }
                             guard let outBytes, outLen > 0 else {
+                                cancelState.clearActiveClientFD()
+                                Darwin.close(clientFD)
                                 return nil
                             }
                             defer { idevice_data_free(outBytes, outLen) }
 
                             let data = Data(bytes: outBytes, count: Int(outLen))
                             if !temporaryPeer { _ = LCSelfSignerKeychain.savePairingHostIdentity(prepared.hostAltIRK) }
-                            return (data, udid, deviceName, deviceModel, address)
+                            // pairable_host_accept_fd duplicates the fd, so this one
+                            // is still ours. SideInstaller keeps the connection up
+                            // until the pairing file is saved; iOS commits the host
+                            // to Settings while it is open and drops it if we hang
+                            // up first. The caller closes it after saving.
+                            return (data, udid, deviceName, deviceModel, address, clientFD)
                         }()
 
-                        if let completed = attemptResult {
-                            return completed
+                        if let completed = attemptResult, let kept = completed.5 {
+                            return (completed.0, completed.1, completed.2, completed.3, completed.4, kept)
                         }
 
                         if cancelState.isCancelled {
@@ -252,7 +262,14 @@ extension LCSelfSignerDeviceBridge {
             cancelState.cancel()
         }
 
-        return result
+        return (result.0, result.1, result.2, result.3, result.4, result.5)
+    }
+
+    /// Closes the pairing connection kept open so iOS Settings could commit the
+    /// host. Safe to call with -1.
+    nonisolated func closePairingConnection(_ fd: Int32) {
+        guard fd >= 0 else { return }
+        Darwin.close(fd)
     }
 
     // nonisolated: stop() runs synchronously on the main actor and must shut

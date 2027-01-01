@@ -76,6 +76,10 @@ extension LCSelfSignerManager {
                 }
             }
 
+            // The connection stayed open so iOS Settings could commit the host.
+            // It's done once the record is saved, and it must close on failure too.
+            defer { LCSelfSignerDeviceBridge.shared.closePairingConnection(result.connectionFD) }
+
             guard LCSelfSignerKeychain.saveRPPairingData(result.rpPairingData) else {
                 throw LCSelfSignerError.pairingFailed("Could not save pairing record to host Keychain.")
             }

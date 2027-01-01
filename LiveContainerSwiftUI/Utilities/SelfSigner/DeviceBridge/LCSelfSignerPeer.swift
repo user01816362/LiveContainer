@@ -41,6 +41,9 @@ extension LCSelfSignerDeviceBridge {
 
     func pairNearby(onPIN: @escaping @Sendable (String) -> Void) async throws -> LCSelfSignerPeer {
         let result = try await startInAppPairing(hostName: "LiveContainer Nearby", temporaryPeer: true, onPIN: onPIN)
+        // A nearby peer isn't saved in Settings, so nothing is waiting on this
+        // connection. Close it once the handshake has the record.
+        closePairingConnection(result.connectionFD)
         try Task.checkCancellation()
         guard let address = result.peerAddress else {
             throw LCSelfSignerError.pairingFailed("lc.nearby.network".loc)
