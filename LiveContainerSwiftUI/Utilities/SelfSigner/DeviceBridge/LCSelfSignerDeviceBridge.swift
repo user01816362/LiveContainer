@@ -285,7 +285,8 @@ actor LCSelfSignerDeviceBridge {
         port: UInt16,
         hostLabel: String
     ) async throws -> LCTunnelSessionBox {
-        try await runBlockingFFI {
+        do {
+            return try await runBlockingFFI {
             var pairingPtr: OpaquePointer?
             try rpPairingData.withUnsafeBytes { rawBuf in
                 guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
@@ -333,11 +334,6 @@ actor LCSelfSignerDeviceBridge {
             } catch {
                 if let handshakePtr { rsd_handshake_free(handshakePtr) }
                 if let adapterPtr { adapter_free(adapterPtr) }
-                let raw = error.localizedDescription.lowercased()
-                if raw.contains("connection reset by peer") || raw.contains("connectionreset")
-                    || raw.contains("code 54") {
-                    throw await Self.connectionResetDiagnosis(host: host)
-                }
                 throw error
             }
 
@@ -347,6 +343,14 @@ actor LCSelfSignerDeviceBridge {
                 throw LCSelfSignerError.tunnelFailed("Tunnel creation succeeded without adapter/handshake handles.")
             }
             return LCTunnelSessionBox(adapter: rawAdapter, handshake: rawHandshake, resolvedPort: port)
+            }
+        } catch {
+            let raw = error.localizedDescription.lowercased()
+            if raw.contains("connection reset by peer") || raw.contains("connectionreset")
+                || raw.contains("code 54") {
+                throw await Self.connectionResetDiagnosis(host: host)
+            }
+            throw error
         }
     }
 
