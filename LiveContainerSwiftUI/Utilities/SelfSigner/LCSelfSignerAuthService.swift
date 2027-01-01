@@ -366,12 +366,15 @@ actor LCSelfSignerAuthService {
 
         let accountID = Self.resolveAccountID(account: authSession.account, fallbackAppleID: normalizedAppleID, dsid: authSession.session.dsid)
         if let renewing {
-            // A sign-out or interactive login may have happened while awaiting Apple.
+            // A sign-out or a newer sign-in may have happened while this
+            // renewal was waiting on Apple. That is not an expired session:
+            // the account changed underneath us, so the result is discarded
+            // and the caller keeps what is already saved.
             guard accountID == renewing.id,
                   LCSelfSignerKeychain.loadSessionData(accountID: accountID) == renewing.session,
                   let previous = try? JSONDecoder().decode(LCPortalSession.self, from: renewing.session),
                   previous.dsid == authSession.session.dsid else {
-                throw LCSelfSignerError.sessionExpired(appleID: normalizedAppleID)
+                throw LCSelfSignerError.authenticationCancelled
             }
         }
         if persistSession {
@@ -516,18 +519,33 @@ actor LCSelfSignerAuthService {
             return result.session
         } catch {
             try Task.checkCancellation()
-            // Transient network/server faults must not force interactive login.
+            // A renewal is a password replay. It fails for reasons that have
+            // nothing to do with the saved token: a cancelled prompt, a server
+            // fault, a password Apple rejected. Only an explicit session
+            // rejection means the token is dead. Everything else keeps the
+            // saved session and surfaces the real error, instead of telling
+            // the user their session expired.
             if Self.isTransientRenewalError(error) { throw error }
-            guard let failure = error as? LCSelfSignerError else { throw error }
-            switch failure {
-            case .authenticationCancelled, .authenticationFailed:
-                if LCSelfSignerKeychain.loadSessionData(accountID: accountID) == rawSessionData {
-                    requireInteractiveLogin(accountID)
+            let saved = LCSelfSignerKeychain.loadSessionData(accountID: accountID)
+            if case LCSelfSignerError.authenticationCancelled = error, saved != rawSessionData {
+                // The session changed while this renewal waited on Apple. A
+                // newer one is already saved, so use it. A deleted one is the
+                // only case that still needs a sign-in.
+                if let saved,
+                   let newer = try? JSONDecoder().decode(LCPortalSession.self, from: saved),
+                   newer.dsid == storedSession.dsid, newer.isValid {
+                    return newer
                 }
-            default:
-                throw failure
+                throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
             }
-            throw LCSelfSignerError.sessionExpired(appleID: resolvedAppleID)
+            // Apple rejecting the token is the only reason to stop retrying.
+            // The rejection arrives as an authentication failure, not as
+            // sessionExpired, so the latch has to key off the rejection text.
+            let alreadyExpired = { if case LCSelfSignerError.sessionExpired = error { return true }; return false }()
+            if saved == rawSessionData, (Self.isPortalExpiry(error) || alreadyExpired) {
+                requireInteractiveLogin(accountID)
+            }
+            throw error
         }
     }
 
@@ -956,6 +974,15 @@ actor LCSelfSignerAuthService {
             }
         }
         let detail = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
+        // Since 2026-12-25 Apple answers the first sign-in request with -20970
+        // before it checks the password, so the words it sends are wrong.
+        // Repeating them makes people change a correct password and can lock
+        // the account.
+        if detail.contains("-20970") {
+            return .authenticationFailed(
+                "Apple turned the sign-in down before checking your password (-20970). Check the email address for a typo. If it is right, another password or another attempt will not help and can lock the account."
+            )
+        }
         if isAnisetteEnvironmentMismatch(error) {
             return .authenticationFailed(
                 "\(detail) Apple did not accept the device details from this Anisette server before checking your password. Pick another server in the Anisette Server menu or try again later."

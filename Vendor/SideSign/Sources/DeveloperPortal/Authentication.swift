@@ -42,7 +42,14 @@ public extension DeveloperPortal {
             "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
             "X-Apple-I-SRL-NO": anisetteData.serialNumber,
             "X-Apple-I-Client-Time": anisetteData.clientTime,
-            "X-Apple-I-TimeZone": anisetteData.timeZone
+            "X-Apple-I-TimeZone": anisetteData.timeZone,
+            // Since 2026-12-25 Apple answers the password exchange with -20970,
+            // "your account information was entered incorrectly", before it
+            // reads the account, unless the request says which app it comes
+            // from. The header alone is not read. The name has to be in the
+            // client payload the exchange carries. This dictionary is built
+            // for the password exchange only, so the token request stays unnamed.
+            "X-Apple-Client-App-Name": "LiveContainer"
         ]
 
         guard let srpClient = SRPClient(),
