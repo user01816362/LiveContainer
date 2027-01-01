@@ -145,7 +145,7 @@ actor LCSelfSignerDeviceBridge {
         // 1. Check cached port first.
         if let cached = cachedPort, cached > 0, !triedPorts.contains(cached) {
             triedPorts.insert(cached)
-            if await probeRPPairingPortAsync(host: host, port: cached, connectTimeout: 1.5, answerTimeout: 2.0) {
+            if await probeRPPairingPortAsync(host: host, port: cached, connectTimeout: 8.0, answerTimeout: 10.0) {
                 return cached
             }
         }
@@ -153,7 +153,7 @@ actor LCSelfSignerDeviceBridge {
         // 2. Check well-known default port 49152.
         if !triedPorts.contains(Self.defaultRPPairingPort) {
             triedPorts.insert(Self.defaultRPPairingPort)
-            if await probeRPPairingPortAsync(host: host, port: Self.defaultRPPairingPort, connectTimeout: 1.5, answerTimeout: 2.0) {
+            if await probeRPPairingPortAsync(host: host, port: Self.defaultRPPairingPort, connectTimeout: 8.0, answerTimeout: 10.0) {
                 return Self.defaultRPPairingPort
             }
         }
@@ -165,7 +165,7 @@ actor LCSelfSignerDeviceBridge {
 
         for port in bonjourPorts where !triedPorts.contains(port) {
             triedPorts.insert(port)
-            if await probeRPPairingPortAsync(host: host, port: port, connectTimeout: 1.5, answerTimeout: 2.0) {
+            if await probeRPPairingPortAsync(host: host, port: port, connectTimeout: 8.0, answerTimeout: 10.0) {
                 return port
             }
         }
@@ -328,7 +328,18 @@ actor LCSelfSignerDeviceBridge {
                     }
                 }
             }
-            try Self.checkFFI(err, context: "tunnel_create_rppairing")
+            do {
+                try Self.checkFFI(err, context: "tunnel_create_rppairing")
+            } catch {
+                if let handshakePtr { rsd_handshake_free(handshakePtr) }
+                if let adapterPtr { adapter_free(adapterPtr) }
+                let raw = error.localizedDescription.lowercased()
+                if raw.contains("connection reset by peer") || raw.contains("connectionreset")
+                    || raw.contains("code 54") {
+                    throw await Self.connectionResetDiagnosis(host: host)
+                }
+                throw error
+            }
 
             guard let rawAdapter = adapterPtr, let rawHandshake = handshakePtr else {
                 if let handshakePtr { rsd_handshake_free(handshakePtr) }
@@ -337,6 +348,27 @@ actor LCSelfSignerDeviceBridge {
             }
             return LCTunnelSessionBox(adapter: rawAdapter, handshake: rawHandshake, resolvedPort: port)
         }
+    }
+
+    /// A TCP reset from the pairing listener is a route problem, not a bad
+    /// pairing file. Report what the loopback transport actually did instead
+    /// of the raw Rust errno.
+    private static func connectionResetDiagnosis(host: String) async -> LCSelfSignerError {
+        let route = await LCSelfSignerWireGuardServer.classifyLoopbackRouteBackendAsync()
+        if route == .fullTunnelProxy {
+            return .loopbackUnavailable(
+                "A full-tunnel proxy owns the route to \(host) and reset the pairing connection. Disconnect it or exclude 10.7.0.0/24, then retry."
+            )
+        }
+        let probe = await LCSelfSignerWireGuardServer.shared.probeLoopback(timeout: 1.0)
+        if probe.active {
+            return .tunnelFailed(
+                "The loopback reflector answered, but the device's RemotePairing service reset the tunnel connection to \(host). Check that no other VPN or proxy is filtering 10.7.0.0/24 and that the device is on the same Wi-Fi with Developer Mode on. Pairing again will not fix a route problem."
+            )
+        }
+        return .loopbackUnavailable(
+            "The loopback route is down, so the pairing connection to \(host) was reset. Turn on Loopback in WireGuard (or connect a /32 pairing tunnel such as LocalDevVPN) on Wi-Fi and retry."
+        )
     }
 
     private func deterministicHostLabel(for rpPairingData: Data) -> String {
@@ -407,8 +439,8 @@ actor LCSelfSignerDeviceBridge {
                     let ok = await self.probeRPPairingPortAsync(
                         host: host,
                         port: port,
-                        connectTimeout: 0.35,
-                        answerTimeout: 0.65
+                        connectTimeout: 2.0,
+                        answerTimeout: 3.0
                     )
                     return ok ? port : nil
                 }
