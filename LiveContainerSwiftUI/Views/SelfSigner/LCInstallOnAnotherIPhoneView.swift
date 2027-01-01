@@ -294,7 +294,7 @@ struct LCInstallOnAnotherIPhoneView: View {
                     LCInstallCard(icon: "wifi", tint: .cyan,
                                   title: "lc.remote.install.networkMode".loc,
                                   subtitle: "lc.remote.install.networkHint".loc) {
-                        TextField("192.168.1.42", text: $install.manualIP)
+                        TextField("lc.remote.install.manualIP".loc, text: $install.manualIP)
                             .textInputAutocapitalization(.never).keyboardType(.numbersAndPunctuation)
                         if let hint = LCRemoteInstallEndpointValidator.ownWiFiIPv4() {
                             Text("lc.remote.install.wifiHint %@".localizeWithFormat(hint))
