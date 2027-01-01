@@ -336,11 +336,15 @@ public extension DeveloperPortal {
             "Connection": "close"
         ]
         if namesApp {
-            // SideInstaller's app_headers() sends exactly these two, and only
-            // on the password exchange. Their comment: a name in either header,
-            // any name, is enough, and the other requests are sent without it.
             headers["X-Apple-Client-App-Name"] = "LiveContainer"
             headers["X-Apple-I-Client-Bundle-Id"] = Bundle.main.bundleIdentifier ?? "com.kdt.livecontainer"
+            // Optional. Presents the sign-in as Xcode, which some accounts need
+            // before Apple will issue a developer token. Off unless turned on,
+            // so the ordinary sign-in stays our own.
+            if h.grandSlam.presentAsXcode {
+                headers["X-Xcode-Version"] = h.grandSlam.xcodeVersion
+                headers["X-Apple-App-Info"] = h.grandSlam.authApp
+            }
         }
         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
 

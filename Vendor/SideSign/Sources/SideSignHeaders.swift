@@ -27,17 +27,24 @@ public struct SideSignHeaders: Codable, Sendable, Equatable {
         public var service: String
         public var headerVersion: String
         public var authApp: String
+        public var xcodeVersion: String
+        /// When set, the password exchange also names Xcode. Off by default.
+        public var presentAsXcode: Bool = false
         public var userAgent: String
 
         public init(
             service: String = Constants.GrandSlam.service,
             headerVersion: String = Constants.GrandSlam.headerVersion,
             authApp: String = Constants.GrandSlam.authApp,
+            xcodeVersion: String = Constants.GrandSlam.xcodeVersion,
+            presentAsXcode: Bool = false,
             userAgent: String = Constants.GrandSlam.userAgent
         ) {
             self.service = service
             self.headerVersion = headerVersion
             self.authApp = authApp
+            self.xcodeVersion = xcodeVersion
+            self.presentAsXcode = presentAsXcode
             self.userAgent = userAgent
         }
     }

@@ -13,7 +13,9 @@ public enum AnisetteConstants {
     public static let defaultUserAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
     public static let defaultRoutingInfo    = "17106176"    // 0x01050500 default US routing code 
     public static let defaultLocalUserID    = "0000000000000000000000000000000000000000000000000000000000000001"
-    public static let defaultSerialNumber   = "0"
+    // Zero is refused (-29004). A Mac-shaped serial is accepted, and the
+    // identity that gets accepted is reused for later sign-ins.
+    public static let defaultSerialNumber   = "C02000010000"
     public static let defaultLocale         = "en_US"
     public static let defaultTimeZone       = "UTC"
     public static let posixLocaleIdentifier = "en_US_POSIX"
