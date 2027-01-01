@@ -884,9 +884,13 @@ struct LCSettingsView: View {
             errorShow = true
             return
         }
+        // Same rule the Self-Signer sync uses. A certificate from another team
+        // can't sign a guest the installed app is entitled to run, so it's
+        // refused. A different certificate from the SAME team is a renewal and
+        // is accepted; guest apps re-sign with it on their next launch.
         let expectedTeam = LCSharedUtils.teamIdentifier()
-        guard let expectedTeam, preview.teamID == expectedTeam else {
-            errorInfo = "Certificate team \(preview.teamID ?? "unknown") does not match LiveContainer's team \(expectedTeam ?? "unknown"). Only a certificate from the same team that signed LiveContainer can be imported."
+        if let expectedTeam, let teamID = preview.teamID, teamID != expectedTeam {
+            errorInfo = "Certificate team \(teamID) does not match LiveContainer's team \(expectedTeam). A certificate from another team can't sign apps for this install."
             errorShow = true
             return
         }
