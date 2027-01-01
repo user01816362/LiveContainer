@@ -218,7 +218,8 @@ struct LCSettingsView: View {
                                 }
                             }
                             .disabled(isSyncingCertFromSelfSigner || signerManager.isBusy)
-                        } else if store == .AltStore || store == .SideStore {
+                        }
+                        if store == .AltStore || store == .SideStore {
                             Button {
                                 Task { await importCertificateFromSideStore() }
                             } label: {
@@ -228,14 +229,17 @@ struct LCSettingsView: View {
                                     Text("lc.settings.importCertificateFromStore %@".localizeWithFormat(storeName))
                                 }
                             }
-                        } else {
-                            Button {
-                                Task { await importCertificate() }
-                            } label: {
-                                Text(certificateDataFound
-                                     ? "Replace Certificate (.p12/.pfx)"
-                                     : "lc.settings.importCertificate".loc)
-                            }
+                        }
+                        // Always offered. SideInstaller and any other signer land
+                        // here as SelfSigner, which used to hide the file picker
+                        // entirely. A manual certificate is checked against the
+                        // team that signed this build, so it can't clash with one.
+                        Button {
+                            Task { await importCertificate() }
+                        } label: {
+                            Text(certificateDataFound
+                                 ? "Replace Certificate (.p12/.pfx)"
+                                 : "lc.settings.importCertificate".loc)
                         }
 
                         if certificateDataFound {
