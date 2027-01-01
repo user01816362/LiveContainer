@@ -252,13 +252,6 @@ extension LCSelfSignerDeviceBridge {
             cancelState.cancel()
         }
 
-        // The pairing file is ready here, but iOS Settings writes the host
-        // into its paired-devices list only after the host stays reachable for
-        // a moment. Freeing it the instant the handshake returns is what makes
-        // the pairing succeed for us while Settings shows nothing.
-        if !temporaryPeer {
-            try? await Task.sleep(for: .seconds(8))
-        }
         return result
     }
 
