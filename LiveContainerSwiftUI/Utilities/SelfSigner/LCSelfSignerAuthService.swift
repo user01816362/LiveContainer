@@ -245,9 +245,11 @@ actor LCSelfSignerAuthService {
             throw LCSelfSignerError.authenticationFailed("Apple Account email and password are required.")
         }
 
+        let asXcode = settings.presentAsXcodeIdentity
+        LCPortal.shared.customHeaders.grandSlam.presentAsXcode = asXcode
         let anisette = try await fetchAnisetteData(
             settings: settings,
-            forceFreshBlob: freshIdentityAttempt > 0,
+            forceFreshBlob: freshIdentityAttempt > 0 || (asXcode && renewing == nil),
             keepExistingIdentity: renewing != nil
         )
         let phoneCandidates = LCPhoneCandidateBox()
@@ -580,9 +582,13 @@ actor LCSelfSignerAuthService {
                 $0.family == .windows && $0.url.caseInsensitiveCompare(url.absoluteString) == .orderedSame
             }
         } ?? false
+        let asXcode = LCSelfSignerManager.shared.settings.presentAsXcodeIdentity
         if isWindows {
             headers.clientInfo = LCAnisetteDefaults.windowsClientInfo
             headers.userAgent = LCAnisetteDefaults.akdUserAgent
+        } else if asXcode {
+            headers.clientInfo = LCAnisetteDefaults.xcodeClientInfo
+            headers.userAgent = LCAnisetteDefaults.xcodeUserAgent
         } else {
             headers.clientInfo = LCAnisetteDefaults.clientInfo
             headers.userAgent = LCAnisetteDefaults.userAgent

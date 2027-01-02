@@ -1070,6 +1070,14 @@ private struct LCSelfSignerSettingsSection: View {
 
             Toggle("Auto-Sync JIT-less Certificate", isOn: autoSyncBinding)
 
+            Toggle("lc.settings.signInAsXcode".loc, isOn: Binding(
+                get: { signerManager.settings.presentAsXcodeIdentity },
+                set: { newValue in
+                    signerManager.updateSettings { $0.presentAsXcodeIdentity = newValue }
+                    LCPortal.shared.customHeaders.grandSlam.presentAsXcode = newValue
+                }
+            ))
+
             Toggle("7-Day Expiry Reminders", isOn: remindersBinding)
 
             Toggle("Scheduled Self-Refresh", isOn: Binding(

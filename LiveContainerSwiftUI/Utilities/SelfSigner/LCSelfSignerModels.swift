@@ -54,6 +54,9 @@ enum LCAnisetteDefaults {
     /// Apple GSA requires `<Mac OS X;26.6;...>` rather than `<macOS;26.6;...>` to avoid HTTP 503.
     static let clientInfo = "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
     static let userAgent = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
+    /// Alternative identity for accounts that refuse the default sign-in.
+    static let xcodeClientInfo = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+    static let xcodeUserAgent = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"
     static let windowsClientInfo = "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.iTunes/12.12.4.1)>"
     static let akdUserAgent = "akd/1.0 CFNetwork/808.1.4"
     static let defaultODASourceURL = URL(string: "https://servers.sidestore.io/servers.json")!
@@ -266,6 +269,8 @@ struct LCSelfSignerSettings: Codable, Equatable, Sendable {
     var reuseMainAppIDWhenPossible: Bool = false
     var stripWatchAppsOnSign: Bool = true
     var lastWorkingAnisetteURL: String?
+    /// Off unless switched on. Presents the Xcode developer-service identity.
+    var presentAsXcodeIdentity: Bool = false
 }
 
 // MARK: - Persistent Store Snapshot (Non-Sensitive Metadata Only)

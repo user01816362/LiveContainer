@@ -42,7 +42,9 @@ public extension DeveloperPortal {
             "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
             "X-Apple-I-SRL-NO": anisetteData.serialNumber,
             "X-Apple-I-Client-Time": anisetteData.clientTime,
-            "X-Apple-I-TimeZone": anisetteData.timeZone
+            "X-Apple-I-TimeZone": anisetteData.timeZone,
+            // The Xcode developer-service identity names the client in cpd.
+            "capp": customHeaders.grandSlam.presentAsXcode ? "Xcode" : "LiveContainer"
         ]
 
         guard let srpClient = SRPClient(),
@@ -336,8 +338,16 @@ public extension DeveloperPortal {
             "Connection": "close"
         ]
         if namesApp {
-            headers["X-Apple-Client-App-Name"] = "LiveContainer"
-            headers["X-Apple-I-Client-Bundle-Id"] = Bundle.main.bundleIdentifier ?? "com.kdt.livecontainer"
+            let asXcode = h.grandSlam.presentAsXcode
+            headers["X-Apple-Client-App-Name"] = asXcode ? "Xcode" : "LiveContainer"
+            headers["X-Apple-I-Client-Bundle-Id"] = asXcode
+                ? "com.apple.dt.Xcode"
+                : (Bundle.main.bundleIdentifier ?? "com.kdt.livecontainer")
+            if asXcode {
+                headers["X-Xcode-Version"] = h.grandSlam.xcodeVersion
+                headers["X-Apple-App-Info"] = h.grandSlam.authApp
+                headers["X-Apple-I-SRL-NO"] = anisetteData.serialNumber
+            }
         }
         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
 
