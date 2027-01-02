@@ -21,6 +21,9 @@ struct LCSourcesView: View {
     @EnvironmentObject private var downloadManager: LCDownloadManager
 
     @State private var isViewAppeared = false
+    @State private var sourceToEdit: AltStoreSourcesViewModel.SourceItem?
+    @State private var editedSourceURL = ""
+    @State private var sourceToast: String?
 
     var body: some View {
         sourcesNavigationStack
@@ -55,6 +58,32 @@ struct LCSourcesView: View {
                 LCAppVersionsView(target: target, isPresentedAsSheet: true)
                     .presentationDetents([.large])
             }
+            .alert("lc.sources.editSource".loc, isPresented: Binding<Bool>(
+                get: { sourceToEdit != nil },
+                set: { if !$0 { sourceToEdit = nil } }
+            )) {
+                TextField("https://example.com/source.json", text: $editedSourceURL)
+                    .textContentType(.URL)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                Button("lc.common.done".loc) {
+                    guard let target = sourceToEdit else { return }
+                    let newValue = editedSourceURL
+                    sourceToEdit = nil
+                    Task {
+                        if let error = await viewModel.replaceSource(target, with: newValue) {
+                            errorMessage = error
+                        } else {
+                            sourceToast = "lc.sources.sourceUpdated".loc
+                        }
+                    }
+                }
+                Button("lc.common.cancel".loc, role: .cancel) {
+                    sourceToEdit = nil
+                }
+            }
+            .lcToast(message: $sourceToast)
     }
 
     private var sourcesNavigationStack: some View {
@@ -196,6 +225,14 @@ struct LCSourcesView: View {
                 )
             },
             onRemove: { sourcePendingRemoval = item },
+            onCopy: {
+                UIPasteboard.general.string = item.url.absoluteString
+                sourceToast = "lc.sources.sourceCopied".loc
+            },
+            onEdit: {
+                editedSourceURL = item.url.absoluteString
+                sourceToEdit = item
+            },
             toggleExpanded: { toggleExpansion(for: item.id) }
         )
         .padding(.horizontal)
@@ -353,6 +390,8 @@ private struct AltStoreSourceSectionView: View {
     let onInstall: (AltStoreSourceApp) -> Void
     let onShowVersions: (AltStoreSourceApp) -> Void
     let onRemove: () -> Void
+    let onCopy: () -> Void
+    let onEdit: () -> Void
     let toggleExpanded: () -> Void
 
     var body: some View {
@@ -375,6 +414,8 @@ private struct AltStoreSourceSectionView: View {
                     ProgressView()
                 } else {
                     Menu {
+                        Button("lc.sources.copySource".loc, systemImage: "doc.on.doc", action: onCopy)
+                        Button("lc.sources.editSource".loc, systemImage: "pencil", action: onEdit)
                         Button("lc.sources.refresh".loc, systemImage: "arrow.clockwise", action: onRefresh)
                         Button("lc.sources.removeSource".loc, systemImage: "trash", role: .destructive, action: onRemove)
                     } label: {

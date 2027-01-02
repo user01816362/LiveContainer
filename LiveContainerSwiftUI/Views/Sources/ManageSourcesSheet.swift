@@ -16,6 +16,10 @@ struct ManageSourcesSheet: View {
     @State private var manualSourceValue = ""
     @State private var isAddingManual = false
     @State private var sourcePendingRemoval: AltStoreSourcesViewModel.SourceItem?
+    @State private var sourceToEdit: AltStoreSourcesViewModel.SourceItem?
+    @State private var editedSourceURL = ""
+    @State private var editError: String?
+    @State private var sourceToast: String?
     @FocusState private var isManualFieldFocused: Bool
 
     var body: some View {
@@ -39,6 +43,33 @@ struct ManageSourcesSheet: View {
                                         .foregroundStyle(.secondary)
                                         .textSelection(.enabled)
                                 }
+                            }
+                            .contextMenu {
+                                Button("lc.sources.copySource".loc, systemImage: "doc.on.doc") {
+                                    copySource(item)
+                                }
+                                Button("lc.sources.editSource".loc, systemImage: "pencil") {
+                                    editedSourceURL = item.url.absoluteString
+                                    sourceToEdit = item
+                                }
+                                Button("lc.sources.refresh".loc, systemImage: "arrow.clockwise") {
+                                    Task { await viewModel.refreshSource(item) }
+                                }
+                            }
+                            .swipeActions(edge: .leading) {
+                                Button {
+                                    copySource(item)
+                                } label: {
+                                    Label("lc.sources.copySource".loc, systemImage: "doc.on.doc")
+                                }
+                                .tint(.blue)
+                                Button {
+                                    editedSourceURL = item.url.absoluteString
+                                    sourceToEdit = item
+                                } label: {
+                                    Label("lc.sources.editSource".loc, systemImage: "pencil")
+                                }
+                                .tint(.orange)
                             }
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
@@ -109,6 +140,47 @@ struct ManageSourcesSheet: View {
         } message: { item in
             Text("lc.sources.removeConfirmation.message %@".localizeWithFormat(item.displayName))
         }
+        .alert("lc.sources.editSource".loc, isPresented: Binding<Bool>(
+            get: { sourceToEdit != nil },
+            set: { if !$0 { sourceToEdit = nil; editError = nil } }
+        )) {
+            TextField("https://example.com/source.json", text: $editedSourceURL)
+                .textContentType(.URL)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+            Button("lc.common.done".loc) {
+                guard let target = sourceToEdit else { return }
+                let newValue = editedSourceURL
+                sourceToEdit = nil
+                editError = nil
+                Task {
+                    if let error = await viewModel.replaceSource(target, with: newValue) {
+                        editError = error
+                    } else {
+                        sourceToast = "lc.sources.sourceUpdated".loc
+                    }
+                }
+            }
+            Button("lc.common.cancel".loc, role: .cancel) {
+                sourceToEdit = nil
+                editError = nil
+            }
+        }
+        .alert("lc.common.error".loc, isPresented: Binding<Bool>(
+            get: { editError != nil },
+            set: { if !$0 { editError = nil } }
+        )) {
+            Button("lc.common.ok".loc, role: .cancel) {}
+        } message: {
+            Text(editError ?? "")
+        }
+        .lcToast(message: $sourceToast)
+    }
+
+    private func copySource(_ item: AltStoreSourcesViewModel.SourceItem) {
+        UIPasteboard.general.string = item.url.absoluteString
+        sourceToast = "lc.sources.sourceCopied".loc
     }
 
     private func resolvedIconURL(for item: AltStoreSourcesViewModel.SourceItem) -> URL? {

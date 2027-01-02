@@ -181,6 +181,27 @@ final class AltStoreSourcesViewModel: ObservableObject {
         return nil
     }
 
+    /// Edits a source URL in place: removes the old entry and its cache, then
+    /// adds and refreshes the replacement. Rejects invalid or duplicate URLs.
+    func replaceSource(_ item: SourceItem, with rawValue: String) async -> String? {
+        guard let normalizedURL = normalizeSourceURL(from: rawValue) else {
+            return "lc.sources.error.invalidUrl".loc
+        }
+        if normalizedURL == item.url { return nil }
+        if sources.contains(where: { $0.url == normalizedURL && $0.id != item.id }) {
+            return "lc.sources.error.duplicate".loc
+        }
+
+        let oldURL = item.url
+        sources.removeAll { $0.id == item.id }
+        Task.detached(priority: .background) { Self.removeCache(for: oldURL) }
+        sources.append(SourceItem(url: normalizedURL, isLoading: true))
+        persistSources()
+        await refreshSource(url: normalizedURL)
+        await rebuildCatalogIndexAndUpdates()
+        return nil
+    }
+
     func removeSource(_ item: SourceItem) {
         sources.removeAll { $0.id == item.id }
         persistSources()
