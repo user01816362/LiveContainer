@@ -666,13 +666,14 @@ actor LCSelfSignerAuthService {
     /// Only servers on the same ADI library interchange identities. Clear a
     /// refused identity from its exact library siblings, never across libraries.
     private static func clearSiblingADIBlobs(for failedURL: String?) {
-        guard let failedHost = normalizedServerURL(from: failedURL)?.host?.lowercased() else {
+        guard let failedHost = normalizedServerURL(from: failedURL).flatMap({ $0.host })?.lowercased(),
+              !failedHost.isEmpty else {
             // An ODA failure has no remote host; clear only the ODA identity.
             LCSelfSignerKeychain.clearADIBlob(family: .oda)
             return
         }
         guard let family = LCAnisetteDefaults.defaultServers.first(where: {
-            normalizedServerURL(from: $0.url)?.host?.lowercased() == failedHost
+            normalizedServerURL(from: $0.url).flatMap({ $0.host })?.lowercased() == failedHost
         })?.family else {
             LCSelfSignerKeychain.clearADIBlob(host: failedHost)
             return
@@ -680,7 +681,7 @@ actor LCSelfSignerAuthService {
         LCSelfSignerKeychain.clearADIBlob(host: failedHost)
         guard family == .mac || family == .newerMac else { return }
         for server in LCAnisetteDefaults.defaultServers where server.family == family {
-            guard let host = normalizedServerURL(from: server.url)?.host?.lowercased(),
+            guard let host = normalizedServerURL(from: server.url).flatMap({ $0.host })?.lowercased(),
                   host != failedHost else { continue }
             LCSelfSignerKeychain.clearADIBlob(host: host)
         }
