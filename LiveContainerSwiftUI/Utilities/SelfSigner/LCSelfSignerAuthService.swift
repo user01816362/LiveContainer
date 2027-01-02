@@ -574,7 +574,8 @@ actor LCSelfSignerAuthService {
     /// identity if the user explicitly selects that server.
     private static func makeAnisetteOverrideHeaders(
         deviceUUID: UUID,
-        serverURL: URL? = nil
+        serverURL: URL? = nil,
+        asXcode: Bool = false
     ) -> AnisetteRequestHeaders {
         var headers = AnisetteRequestHeaders()
         let isWindows = serverURL.map { url in
@@ -582,7 +583,6 @@ actor LCSelfSignerAuthService {
                 $0.family == .windows && $0.url.caseInsensitiveCompare(url.absoluteString) == .orderedSame
             }
         } ?? false
-        let asXcode = LCSelfSignerManager.shared.settings.presentAsXcodeIdentity
         if isWindows {
             headers.clientInfo = LCAnisetteDefaults.windowsClientInfo
             headers.userAgent = LCAnisetteDefaults.akdUserAgent
@@ -698,7 +698,8 @@ actor LCSelfSignerAuthService {
             // SPIM calls from iOS get HTTP 401 and leave -45063 pending ADI
             // sessions, so always let AnisetteKit/SideSign own provisioning.
             let overrideHeaders = Self.makeAnisetteOverrideHeaders(
-                deviceUUID: deviceUUID, serverURL: serverURL
+                deviceUUID: deviceUUID, serverURL: serverURL,
+                asXcode: settings.presentAsXcodeIdentity
             )
             // Apple binds an identity to the serial it was provisioned with.
             // A full sign-in must not reuse a blob made with a retired serial
