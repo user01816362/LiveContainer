@@ -469,7 +469,7 @@ final class LCSelfSignerManager {
         let retry: @MainActor () async -> Void
     }
 
-    @Published var certificateConflict: LCCertificateConflict?
+    var certificateConflict: LCCertificateConflict?
 
     internal func handleOperationError(
         _ error: Error,
