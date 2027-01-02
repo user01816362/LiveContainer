@@ -306,7 +306,9 @@ extension LCSelfSignerManager {
             lastNotice = outcome.message
             return outcome.message
         } catch {
-            handleOperationError(error)
+            handleOperationError(error) { [weak self] in
+                _ = try? await self?.syncJITLessCertificateNow(forceRegenerate: false)
+            }
             throw error
         }
     }

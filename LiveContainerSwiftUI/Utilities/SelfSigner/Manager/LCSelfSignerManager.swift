@@ -463,13 +463,33 @@ final class LCSelfSignerManager {
 
     // MARK: - Busy State & Guard Helpers
 
-    internal func handleOperationError(_ error: Error) {
+    struct LCCertificateConflict: Identifiable {
+        let id = UUID()
+        let message: String
+        let retry: @MainActor () async -> Void
+    }
+
+    @Published var certificateConflict: LCCertificateConflict?
+
+    internal func handleOperationError(
+        _ error: Error,
+        retry: (@MainActor () async -> Void)? = nil
+    ) {
         if error is CancellationError {
             return
         }
         let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
         lastError = clean
-        if case LCSelfSignerError.sessionExpired(let appleID) = error {
+        if LCSelfSignerPortalService.isMaximumCertificatesError(error) {
+            // Like a conflict popup: offer to revoke a certificate and resume,
+            // never silently revoke one and never strand the user on an error.
+            certificateConflict = LCCertificateConflict(
+                message: clean,
+                retry: retry ?? { [weak self] in _ = try? await self?.refreshSelf() }
+            )
+            activeHubSection = .certificates
+            isHubPresented = true
+        } else if case LCSelfSignerError.sessionExpired(let appleID) = error {
             let trimmed = appleID.trimmingCharacters(in: .whitespacesAndNewlines)
             prefilledSignInAppleID = trimmed.isEmpty ? activeAccount?.appleID : trimmed
             isSignInSheetPresented = true

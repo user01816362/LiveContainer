@@ -222,9 +222,12 @@ actor LCSelfSignerInstallService {
                 failedItems[app.signedBundleID] = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
                 // A portal session expiry during Phase 1 must surface the sign-in
                 // sheet, not disappear into per-app failedItems.
-                if LCSelfSignerAuthService.isPortalExpiry(error) {
+                if LCSelfSignerAuthService.isPortalExpiry(error)
+                    || LCSelfSignerPortalService.isMaximumCertificatesError(error) {
                     await MainActor.run {
-                        LCSelfSignerManager.shared.handleOperationError(error)
+                        LCSelfSignerManager.shared.handleOperationError(error) {
+                            _ = try? await LCSelfSignerManager.shared.refreshSelf()
+                        }
                     }
                 }
             }

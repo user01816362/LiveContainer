@@ -507,7 +507,7 @@ actor LCSelfSignerPortalService {
         return machine == managedMachineName.lowercased() || machine.hasPrefix("livecontainer")
     }
 
-    private static func isMaximumCertificatesError(_ error: Error) -> Bool {
+    static func isMaximumCertificatesError(_ error: Error) -> Bool {
         if case SideSign.DeveloperPortalError.tooManyCertificates = error {
             return true
         }
@@ -515,7 +515,9 @@ actor LCSelfSignerPortalService {
             return code == 7460 || code == 35
         }
         let desc = error.localizedDescription.lowercased()
-        return desc.contains("maximum number of certificates") || desc.contains("7460")
+        return desc.contains("maximum number of certificates")
+            || desc.contains("maximum development certificates")
+            || desc.contains("7460")
     }
 
     private static func localCertificateSerial(accountID: String, teamID: String) -> String? {

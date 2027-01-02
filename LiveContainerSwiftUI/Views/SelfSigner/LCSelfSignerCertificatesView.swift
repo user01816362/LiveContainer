@@ -16,9 +16,46 @@ struct LCSelfSignerCertificatesView: View {
     @State private var isRevokingCert = false
     @State private var statusMessage: String?
     @State private var errorMessage: String?
+    @State private var conflictRetry: (() async -> Void)?
 
     var body: some View {
         List {
+            if let conflict = signerManager.certificateConflict {
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.shield.fill")
+                                .foregroundStyle(.orange)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("A signing certificate already exists")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(conflict.message)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text("Revoking is permanent: apps signed with that certificate stop launching until re-signed. Choose a certificate to revoke below, then the interrupted operation continues.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Button {
+                            Task { await startConflictRevoke(conflict) }
+                        } label: {
+                            LCGlassButtonLabel(
+                                title: "Revoke and retry",
+                                systemImage: "arrow.clockwise.circle",
+                                prominent: true,
+                                fillsWidth: true,
+                                isBusy: isRevokingCert
+                            )
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(.orange)
+                        .controlSize(.large)
+                    }
+                }
+            }
+
             if let statusMessage {
                 Section {
                     HStack(alignment: .top, spacing: 10) {
@@ -81,9 +118,18 @@ struct LCSelfSignerCertificatesView: View {
         }
         .alert("Revoke Certificate?", item: $certificateToRevoke) { cert in
             Button("Revoke Certificate", role: .destructive) {
-                Task { await revoke(cert) }
+                Task {
+                    let retry = conflictRetry
+                    conflictRetry = nil
+                    await revoke(cert)
+                    guard signerManager.certificateConflict != nil else { return }
+                    signerManager.certificateConflict = nil
+                    if let retry { await retry() }
+                }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {
+                conflictRetry = nil
+            }
         } message: { cert in
             if cert.isXcodeManaged {
                 Text("'\(cert.name)' is Xcode-managed and is never automatically revoked by LiveContainer. Revoking it may invalidate apps signed from Xcode on \(cert.machineName).")
@@ -418,6 +464,22 @@ struct LCSelfSignerCertificatesView: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func startConflictRevoke(
+        _ conflict: LCSelfSignerManager.LCCertificateConflict
+    ) async {
+        if signerManager.certificates.isEmpty {
+            await reloadCertificates()
+        }
+        // Prefer a non-Xcode certificate, as the portal service does.
+        guard let cert = signerManager.certificates.first(where: { !$0.isXcodeManaged })
+                ?? signerManager.certificates.first else {
+            errorMessage = "No certificates were loaded. Pull to refresh and try again."
+            return
+        }
+        conflictRetry = conflict.retry
+        certificateToRevoke = cert
     }
 
     private func revoke(_ cert: LCSignerCertificateRecord) async {
