@@ -666,7 +666,8 @@ actor LCSelfSignerAuthService {
     /// Only servers on the same ADI library interchange identities. Clear a
     /// refused identity from its exact library siblings, never across libraries.
     private static func clearSiblingADIBlobs(for failedURL: String?) {
-        guard let failedHost = normalizedServerURL(from: failedURL).flatMap({ $0.host })?.lowercased(),
+        guard let failedURL,
+              let failedHost = normalizedServerURL(from: failedURL)?.host?.lowercased(),
               !failedHost.isEmpty else {
             // An ODA failure has no remote host; clear only the ODA identity.
             LCSelfSignerKeychain.clearADIBlob(family: .oda)
