@@ -45,6 +45,14 @@ struct LCSelfSignerCellularGuideView: View {
             } header: {
                 Text("Shortcut Order")
             }
+
+            Section {
+                Text("Airplane Mode does not work with LiveContainer's built-in WireGuard loopback: WireGuard pauses while the iPhone is offline, so the tunnel stops. The Airplane Mode trick needs LocalDevVPN, which keeps running offline and is no longer on the App Store. Joining Wi-Fi is the working route on cellular.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("Why Not Airplane Mode")
+            }
         }
         .navigationTitle("Cellular Refresh")
         .navigationBarTitleDisplayMode(.inline)
