@@ -252,14 +252,6 @@ enum LCSelfSignerKeychain {
         deleteData(forKey: "pairing.lockdown")
     }
 
-    static func savePairingHostIdentity(_ data: Data) -> Bool {
-        saveData(data, forKey: "pairing.host_identity")
-    }
-
-    static func loadPairingHostIdentity() -> Data? {
-        loadData(forKey: "pairing.host_identity")
-    }
-
     /// Sanitizes error/log text before exposing it to UI logs or AI Agent outputs.
     static func scrubSensitiveTokens(_ raw: String) -> String {
         var text = raw

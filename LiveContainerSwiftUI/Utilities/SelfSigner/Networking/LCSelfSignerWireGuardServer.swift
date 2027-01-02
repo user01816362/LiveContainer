@@ -186,18 +186,18 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
             return
         }
 
-        // Don't start our reflector underneath a proxy that already owns the
-        // route to the pairing address. Starting it would not change the route
-        // and would make later diagnostics claim our reflector is active.
-        if await Self.classifyLoopbackRouteBackendAsync() == .fullTunnelProxy {
-            throw LCSelfSignerError.loopbackUnavailable("A full-tunnel proxy owns the route to 10.7.0.1, so the pairing service cannot answer through it.")
+        // A reflected self-connection is a bounded fallback when Bonjour is
+        // silent or the service is mid-handshake. Never reject a working tunnel
+        // just because another VPN also owns a default route.
+        let initialProbe = await server.probeLoopback(timeout: min(timeout, 1.0))
+        if initialProbe.active {
+            return
         }
 
         let started = server.start()
         if !started {
-            if await bridge.pairingServiceAnswers(cachedPort: cachedPort) {
-                return
-            }
+            let recheck = await server.probeLoopback(timeout: min(timeout, 2.0))
+            if recheck.active { return }
             if server.isPortOccupiedByOtherApp {
                 throw LCSelfSignerError.wireGuardPortInUse
             }
@@ -207,16 +207,8 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
         if await bridge.pairingServiceAnswers(cachedPort: cachedPort) {
             return
         }
-        // Restores the bounded route probe removed in 870e658. Reflection
-        // through the loopback tunnel means the route exists even when the
-        // pairing service is temporarily silent; never treat a proxy as a
-        // working route.
-        let route = await Self.classifyLoopbackRouteBackendAsync()
-        if route == .fullTunnelProxy {
-            throw LCSelfSignerError.loopbackUnavailable("A full-tunnel proxy owns the route to 10.7.0.1, so the pairing service cannot answer through it.")
-        }
-        let probe = await server.probeLoopback(timeout: min(timeout, 1.0))
-        guard probe.active, probe.backend != .fullTunnelProxy else {
+        let postStartProbe = await server.probeLoopback(timeout: min(timeout, 2.0))
+        guard postStartProbe.active else {
             throw LCSelfSignerError.loopbackUnavailable("Loopback tunnel did not answer probe after starting WireGuard reflector.")
         }
     }
@@ -237,25 +229,22 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
                     targetIP: Self.loopbackTargetIP,
                     timeout: max(0.3, timeout)
                 )
-                let detected = Self.classifyLoopbackRouteBackend(targetIP: Self.loopbackTargetIP)
-                // A proxy that owns the route wins over our packet counter.
-                // Our reflector answering underneath it does not make the
-                // pairing address reachable.
-                if detected == .fullTunnelProxy {
-                    continuation.resume(returning: (false, .fullTunnelProxy))
-                    return
-                }
                 guard tcpReflected else {
-                    continuation.resume(returning: (detected == .none ? (false, .none) : (true, detected)))
+                    continuation.resume(returning: (false, .none))
                     return
                 }
 
                 let packetsAfter = self.reflectedPacketCount
-                if packetsAfter > packetsBefore || self.isRunning {
+                if packetsAfter > packetsBefore {
                     continuation.resume(returning: (true, .wireGuardReflector))
                     return
                 }
-                continuation.resume(returning: (true, detected == .none ? .none : detected))
+                let detected = Self.classifyLoopbackRouteBackend(targetIP: Self.loopbackTargetIP)
+                if detected != .none {
+                    continuation.resume(returning: (true, detected == .fullTunnelProxy ? .localDevVPN : detected))
+                } else {
+                    continuation.resume(returning: (true, self.isRunning ? .wireGuardReflector : .localDevVPN))
+                }
             }
         }
     }
@@ -271,35 +260,29 @@ final class LCSelfSignerWireGuardServer: @unchecked Sendable {
         return await withCheckedContinuation { continuation in
             server.probeQueue.async {
                 let netState = server.currentNetworkState()
-                let routeBackend = Self.classifyLoopbackRouteBackend(targetIP: Self.loopbackTargetIP)
-                // Classify before starting anything. A proxy that owns the
-                // route makes starting our reflector pointless and misleading.
-                if startReflectorIfNeeded && !server.isRunning && routeBackend != .fullTunnelProxy {
+                if startReflectorIfNeeded && !server.isRunning {
                     _ = server.start()
                 }
                 let packetsBefore = server.reflectedPacketCount
-                let tcpReflected = routeBackend == .fullTunnelProxy
-                    ? false
-                    : Self.performTCPLoopbackProbe(
-                        targetIP: Self.loopbackTargetIP,
-                        timeout: max(0.3, timeout)
-                    )
+                let tcpReflected = Self.performTCPLoopbackProbe(
+                    targetIP: Self.loopbackTargetIP,
+                    timeout: max(0.3, timeout)
+                )
+                let routeBackend = Self.classifyLoopbackRouteBackend(targetIP: Self.loopbackTargetIP)
                 let active: Bool
                 let backend: LCLoopbackBackend
-                if routeBackend == .fullTunnelProxy {
-                    active = false
-                    backend = .fullTunnelProxy
-                } else if tcpReflected {
-                    backend = server.reflectedPacketCount > packetsBefore || server.isRunning
-                        ? .wireGuardReflector
-                        : (routeBackend != .none ? routeBackend : .none)
+                if tcpReflected {
                     active = true
-                } else if !startReflectorIfNeeded, routeBackend != .none {
+                    backend = server.reflectedPacketCount > packetsBefore
+                        ? .wireGuardReflector
+                        : (routeBackend != .none && routeBackend != .fullTunnelProxy
+                            ? routeBackend : (server.isRunning ? .wireGuardReflector : .localDevVPN))
+                } else if !startReflectorIfNeeded, routeBackend != .none, routeBackend != .fullTunnelProxy {
                     active = true
                     backend = routeBackend
                 } else {
                     active = false
-                    backend = .none
+                    backend = routeBackend
                 }
                 continuation.resume(returning: (
                     active, backend, netState.isOnWiFi,

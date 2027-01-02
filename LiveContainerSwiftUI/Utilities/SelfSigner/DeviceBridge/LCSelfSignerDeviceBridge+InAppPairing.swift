@@ -239,7 +239,6 @@ extension LCSelfSignerDeviceBridge {
                             defer { idevice_data_free(outBytes, outLen) }
 
                             let data = Data(bytes: outBytes, count: Int(outLen))
-                            if !temporaryPeer { _ = LCSelfSignerKeychain.savePairingHostIdentity(prepared.hostAltIRK) }
                             // pairable_host_accept_fd duplicates the fd, so this one
                             // is still ours. SideInstaller keeps the connection up
                             // until the pairing file is saved; iOS commits the host

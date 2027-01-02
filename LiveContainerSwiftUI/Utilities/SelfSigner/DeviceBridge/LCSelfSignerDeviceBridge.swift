@@ -145,7 +145,7 @@ actor LCSelfSignerDeviceBridge {
         // 1. Check cached port first.
         if let cached = cachedPort, cached > 0, !triedPorts.contains(cached) {
             triedPorts.insert(cached)
-            if await probeRPPairingPortAsync(host: host, port: cached, connectTimeout: 8.0, answerTimeout: 10.0) {
+            if await probeRPPairingPortAsync(host: host, port: cached, connectTimeout: 2.0, answerTimeout: 3.0) {
                 return cached
             }
         }
@@ -153,7 +153,7 @@ actor LCSelfSignerDeviceBridge {
         // 2. Check well-known default port 49152.
         if !triedPorts.contains(Self.defaultRPPairingPort) {
             triedPorts.insert(Self.defaultRPPairingPort)
-            if await probeRPPairingPortAsync(host: host, port: Self.defaultRPPairingPort, connectTimeout: 8.0, answerTimeout: 10.0) {
+            if await probeRPPairingPortAsync(host: host, port: Self.defaultRPPairingPort, connectTimeout: 2.0, answerTimeout: 3.0) {
                 return Self.defaultRPPairingPort
             }
         }
@@ -165,7 +165,7 @@ actor LCSelfSignerDeviceBridge {
 
         for port in bonjourPorts where !triedPorts.contains(port) {
             triedPorts.insert(port)
-            if await probeRPPairingPortAsync(host: host, port: port, connectTimeout: 8.0, answerTimeout: 10.0) {
+            if await probeRPPairingPortAsync(host: host, port: port, connectTimeout: 2.0, answerTimeout: 3.0) {
                 return port
             }
         }
@@ -190,19 +190,10 @@ actor LCSelfSignerDeviceBridge {
             return found
         }
 
-        // The port scan failed. Report what the loopback transport actually
-        // did, instead of telling someone whose reflector is up to "verify
-        // Wi-Fi and Loopback VPN are active".
-        let route = await LCSelfSignerWireGuardServer.classifyLoopbackRouteBackendAsync()
-        if route == .fullTunnelProxy {
-            throw LCSelfSignerError.loopbackUnavailable(
-                "A full-tunnel proxy owns the route to \(host), so the pairing service cannot answer through it. Exclude 10.7.0.0/24 from the proxy and retry."
-            )
-        }
         let probe = await LCSelfSignerWireGuardServer.shared.probeLoopback(timeout: 1.0)
         if probe.active {
             throw LCSelfSignerError.tunnelFailed(
-                "The local loopback tunnel is up, but the device's RemotePairing service did not answer on \(host). On the other iPhone check Developer Mode and Wi-Fi; on this iPhone check that no proxy is filtering 10.7.0.0/24."
+                "The loopback tunnel is up, but the device's RemotePairing service did not answer on \(host). Check Developer Mode and Wi-Fi, and that no proxy is filtering 10.7.0.0/24."
             )
         }
         throw LCSelfSignerError.tunnelFailed(
@@ -365,15 +356,13 @@ actor LCSelfSignerDeviceBridge {
     /// of the raw Rust errno.
     private static func connectionResetDiagnosis(host: String) async -> LCSelfSignerError {
         let route = await LCSelfSignerWireGuardServer.classifyLoopbackRouteBackendAsync()
-        if route == .fullTunnelProxy {
-            return .loopbackUnavailable(
-                "A full-tunnel proxy owns the route to \(host) and reset the pairing connection. Disconnect it or exclude 10.7.0.0/24, then retry."
-            )
-        }
+        let proxyNote = route == .fullTunnelProxy
+            ? " A full-tunnel proxy owns the route to \(host); exclude 10.7.0.0/24 from it."
+            : ""
         let probe = await LCSelfSignerWireGuardServer.shared.probeLoopback(timeout: 1.0)
         if probe.active {
             return .tunnelFailed(
-                "The loopback reflector answered, but the device's RemotePairing service reset the tunnel connection to \(host). Check that no other VPN or proxy is filtering 10.7.0.0/24 and that the device is on the same Wi-Fi with Developer Mode on. Pairing again will not fix a route problem."
+                "The loopback tunnel answered, but the device's RemotePairing service reset the tunnel connection to \(host). If the in-app pairing is no longer recognized by Settings, pair this device again.\(proxyNote)"
             )
         }
         return .loopbackUnavailable(
@@ -449,8 +438,8 @@ actor LCSelfSignerDeviceBridge {
                     let ok = await self.probeRPPairingPortAsync(
                         host: host,
                         port: port,
-                        connectTimeout: 2.0,
-                        answerTimeout: 3.0
+                        connectTimeout: 0.35,
+                        answerTimeout: 0.65
                     )
                     return ok ? port : nil
                 }
