@@ -972,11 +972,12 @@ actor LCSelfSignerAuthService {
     }
 
     /// Apple GSA / ADI codes meaning this Anisette identity or its claimed
-    /// client environment was refused before the Apple Account password was
-    /// checked (-29004 environment mismatch, -80045 provenance mismatch,
-    /// -80046 Android ADI, -45061 not provisioned for this server).
+    /// client environment was refused because the anisette identity does not
+    /// match the device it was provisioned as (-22410), or before the Apple
+    /// Account password was checked (-29004 environment mismatch, -80045
+    /// provenance mismatch, -80046 Android ADI, -45061 not provisioned).
     private static func isAnisetteEnvironmentMismatch(_ error: Error) -> Bool {
-        let codes = [-29004, -80045, -80046, -45061]
+        let codes = [-22410, -29004, -80045, -80046, -45061]
         if case LCPortalServerError.underlyingError(let code, _) = error,
            codes.contains(code) {
             return true
@@ -1021,9 +1022,10 @@ actor LCSelfSignerAuthService {
             )
         }
         if isAnisetteEnvironmentMismatch(error) {
-            return .authenticationFailed(
-                "\(detail) Apple did not accept the device details from this Anisette server before checking your password. Pick another server in the Anisette Server menu or try again later."
-            )
+            let hint = detail.contains("-22410")
+                ? " The Anisette identity was made for different device details than this sign-in; a fresh identity was requested."
+                : " Apple did not accept the device details from this Anisette server before checking your password."
+            return .authenticationFailed("\(detail)\(hint) Pick another server in the Anisette Server menu or try again later.")
         }
         return .authenticationFailed(detail)
     }
