@@ -191,11 +191,17 @@ final class LCSelfSignerAutoRefreshScheduler: ObservableObject {
         } catch {
             guard !completion.isFinished else { return }
             defaults.removeObject(forKey: Keys.activeRunID)
-            defaults.set(LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
-                         forKey: Keys.lastError)
-            // A thrown refresh is not transient from here: the next launch
-            // would otherwise reschedule it forever. Require a manual refresh.
-            defaults.set(true, forKey: Keys.needsConfirmation)
+            // A superseded or cancelled sign-in is not a failed refresh; don't
+            // pause automatic refreshes or show "Sign-in was cancelled".
+            let benign = (error is CancellationError)
+                || { if case LCSelfSignerError.authenticationCancelled = error { return true }; return false }()
+            if !benign {
+                defaults.set(LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription),
+                             forKey: Keys.lastError)
+                // A thrown refresh is not transient from here: the next launch
+                // would otherwise reschedule it forever. Require a manual refresh.
+                defaults.set(true, forKey: Keys.needsConfirmation)
+            }
             completion.finish(success: false)
         }
     }

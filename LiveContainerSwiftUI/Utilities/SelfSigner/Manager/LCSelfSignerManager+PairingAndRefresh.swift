@@ -389,7 +389,9 @@ extension LCSelfSignerManager {
             return result.summary
         } catch {
             handleOperationError(error)
-            if !(error is CancellationError) {
+            let benign = (error is CancellationError)
+                || { if case LCSelfSignerError.authenticationCancelled = error { return true }; return false }()
+            if !benign {
                 activeResultBanner = LCResultBannerPayload(
                     style: .failure,
                     title: "Refresh Failed",

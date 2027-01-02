@@ -264,13 +264,15 @@ final class LCSelfSignerManager {
         let refreshOnLaunch = (UserDefaults.standard.object(forKey: Self.refreshOnLaunchKey) as? Bool) ?? true
         guard refreshOnLaunch,
               let account = activeAccount, !isSignInSheetPresented, !isBusy else { return }
+        beginBusy("Checking Apple Account session…", progress: nil)
+        defer { endBusy() }
         do {
             _ = try await LCSelfSignerAuthService.shared.loadValidSession(
                 accountID: account.id, settings: settings, appleID: account.appleID
             )
         } catch {
             guard !Task.isCancelled, activeAccount?.id == account.id,
-                  !isBusy, !isSignInSheetPresented else { return }
+                  !isSignInSheetPresented else { return }
             handleOperationError(error)
         }
     }
@@ -475,7 +477,11 @@ final class LCSelfSignerManager {
         _ error: Error,
         retry: (@MainActor () async -> Void)? = nil
     ) {
+        // A superseded or cancelled sign-in is not a failure to report.
         if error is CancellationError {
+            return
+        }
+        if case LCSelfSignerError.authenticationCancelled = error {
             return
         }
         let clean = LCSelfSignerKeychain.scrubSensitiveTokens(error.localizedDescription)
