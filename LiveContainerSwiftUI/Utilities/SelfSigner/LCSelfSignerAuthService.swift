@@ -317,13 +317,14 @@ actor LCSelfSignerAuthService {
             // token was rejected, and the identity that minted it is still the
             // right one. Replacing it makes Apple check the password against an
             // unbound identity and answer -20970, so a renewal keeps its blob.
-            if renewing == nil && retryAttempt < 7 &&
+            if renewing == nil && retryAttempt < 12 &&
                 Self.isAnisetteEnvironmentMismatch(authError) {
-                if freshIdentityAttempt < 3,
-                   let serverURL = anisette.serverURL,
-                   let host = Self.normalizedServerURL(from: serverURL)?.host?.lowercased() {
-                    LCSelfSignerKeychain.clearADIBlob(host: host)
-                    anisetteManager.clearCache()
+                // Refused identities on the same ADI library are removed so the
+                // next attempt provisions a fresh one rather than repeating it.
+                Self.clearSiblingADIBlobs(for: anisette.serverURL)
+                anisetteManager.clearCache()
+                if freshIdentityAttempt < 6,
+                   anisette.serverURL != nil {
                     return try await authenticate(
                         appleID: appleID, password: password, settings: settings,
                         challengeOverride: challengeOverride, retryAttempt: retryAttempt + 1,
@@ -662,6 +663,29 @@ actor LCSelfSignerAuthService {
         return [LCAnisetteServerConfig(name: "Bound (\(hostLabel))", url: url.absoluteString, family: .custom, isEnabled: true)]
     }
 
+    /// Only servers on the same ADI library interchange identities. Clear a
+    /// refused identity from its exact library siblings, never across libraries.
+    private static func clearSiblingADIBlobs(for failedURL: String?) {
+        guard let failedHost = normalizedServerURL(from: failedURL)?.host?.lowercased() else {
+            // An ODA failure has no remote host; clear only the ODA identity.
+            LCSelfSignerKeychain.clearADIBlob(family: .oda)
+            return
+        }
+        guard let family = LCAnisetteDefaults.defaultServers.first(where: {
+            normalizedServerURL(from: $0.url)?.host?.lowercased() == failedHost
+        })?.family else {
+            LCSelfSignerKeychain.clearADIBlob(host: failedHost)
+            return
+        }
+        LCSelfSignerKeychain.clearADIBlob(host: failedHost)
+        guard family == .mac || family == .newerMac else { return }
+        for server in LCAnisetteDefaults.defaultServers where server.family == family {
+            guard let host = normalizedServerURL(from: server.url)?.host?.lowercased(),
+                  host != failedHost else { continue }
+            LCSelfSignerKeychain.clearADIBlob(host: host)
+        }
+    }
+
     private static func alternateServerURL(to failedURL: String?) -> URL? {
         let failedHost = failedURL.flatMap { normalizedServerURL(from: $0) }?.host?.lowercased()
         for server in LCAnisetteDefaults.defaultServers.filter(\.isEnabled) {
@@ -707,6 +731,8 @@ actor LCSelfSignerAuthService {
             // it intermittently with -20970 / -22410. A token renewal keeps
             // its original identity even if its serial is old.
             let cachedSerial = LCSelfSignerKeychain.loadADIBlobSerial(host: host)
+            // Every blob we write records its serial. A missing one is a legacy
+            // blob from before serial recording, so a full sign-in replaces it.
             let serialRetired = !keepExistingIdentity &&
                 cachedSerial != AnisetteConstants.defaultSerialNumber
             if serialRetired {

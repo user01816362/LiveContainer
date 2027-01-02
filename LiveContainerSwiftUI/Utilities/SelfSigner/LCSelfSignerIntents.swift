@@ -85,6 +85,8 @@ public final class LCSelfSignerIntentBridge: NSObject {
                     switch signerError {
                     case .notSignedIn, .sessionExpired:
                         onComplete(false, 0, 0, elapsed, "signin", nil)
+                    case .authenticationCancelled:
+                        onComplete(false, 0, 0, elapsed, "cancelled", nil)
                     default:
                         let scrubbed = LCSelfSignerKeychain.scrubSensitiveTokens(signerError.localizedDescription)
                         onComplete(false, 0, 0, elapsed, "error", scrubbed)
